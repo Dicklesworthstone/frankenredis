@@ -105,6 +105,144 @@ pub struct GenerationRecord {
     pub auth_mac: String,
 }
 
+/// Exclusive authority to change a primary artifact or its recovery generation.
+///
+/// The lock is attached to a stable sibling file, never to the primary inode
+/// that publication replaces. All persistence writers must hold this guard
+/// through generation revocation, primary rename, and directory sync. It also
+/// serializes sidecar publication, retirement, scrubbing, and in-place repair.
+/// Contention fails immediately instead of blocking the server or deadlocking
+/// a caller that accidentally attempts a nested mutation.
+#[derive(Debug)]
+#[must_use = "keep the guard alive until the primary publication is durable"]
+pub struct ArtifactGenerationGuard {
+    artifact_path: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+
+impl ArtifactGenerationGuard {
+    pub fn acquire(artifact_path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let path = artifact_path.as_ref();
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("artifact path {} has no filename", path.display()))?;
+        let parent = std::fs::canonicalize(artifact_parent_dir(path))
+            .map_err(|err| format!("resolve artifact directory {}: {err}", path.display()))?;
+        // Hash raw platform bytes, not a lossy UTF-8 representation. A fixed
+        // length sibling also works when the primary uses NAME_MAX bytes.
+        let name_hash = hex::encode(Sha256::digest(name.as_encoded_bytes()));
+        let lock_path = parent.join(format!(".frankenredis-generation-{name_hash}.lock"));
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = match options.open(&lock_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = std::fs::symlink_metadata(&lock_path).map_err(|err| {
+                    format!(
+                        "inspect artifact generation lock {}: {err}",
+                        lock_path.display()
+                    )
+                })?;
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    return Err(format!(
+                        "artifact generation lock {} is not a regular file",
+                        lock_path.display()
+                    ));
+                }
+                options.create_new(false).open(&lock_path).map_err(|err| {
+                    format!(
+                        "open artifact generation lock {}: {err}",
+                        lock_path.display()
+                    )
+                })?
+            }
+            Err(err) => {
+                return Err(format!(
+                    "create artifact generation lock {}: {err}",
+                    lock_path.display()
+                ));
+            }
+        };
+        file.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => {
+                format!("artifact generation is busy for {}", path.display())
+            }
+            std::fs::TryLockError::Error(err) => {
+                format!("lock artifact generation {}: {err}", path.display())
+            }
+        })?;
+        let named = std::fs::symlink_metadata(&lock_path)
+            .map_err(|err| format!("inspect locked artifact {}: {err}", lock_path.display()))?;
+        if !named.is_file() || named.file_type().is_symlink() {
+            return Err(format!(
+                "artifact generation lock {} changed while acquiring it",
+                lock_path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata().map_err(|err| {
+                format!(
+                    "inspect artifact lock handle {}: {err}",
+                    lock_path.display()
+                )
+            })?;
+            if named.dev() != opened.dev() || named.ino() != opened.ino() || named.nlink() != 1 {
+                return Err(format!(
+                    "artifact generation lock {} was replaced or has aliases",
+                    lock_path.display()
+                ));
+            }
+        }
+        Ok(Self {
+            artifact_path: path.to_path_buf(),
+            _lock: file,
+        })
+    }
+
+    /// Revoke older recovery authority while retaining this guard for the
+    /// caller's primary replacement and durability barrier.
+    pub fn commit_primary_generation(
+        &self,
+        primary_sha256: &str,
+        primary_len: u64,
+        fec_enabled: bool,
+        auth_key: &[u8],
+        now_unix_ms: u64,
+    ) -> Result<GenerationRecord, String> {
+        commit_primary_generation_locked(
+            &self.artifact_path,
+            primary_sha256,
+            primary_len,
+            fec_enabled,
+            auth_key,
+            now_unix_ms,
+        )
+    }
+
+    fn ensure_generation_current(
+        &self,
+        expected: &GenerationRecord,
+        auth_key: &[u8],
+    ) -> Result<(), String> {
+        let current = read_generation_record(&self.artifact_path)?;
+        verify_generation_record_mac(&current, auth_key)?;
+        if current != *expected {
+            return Err(format!(
+                "primary generation changed for {}; refusing stale publication or recovery",
+                self.artifact_path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Verified result of authenticating `<artifact>.generation.json` against its
 /// sidecar envelope.
 #[derive(Clone, Debug, PartialEq)]
@@ -1071,10 +1209,26 @@ pub fn commit_primary_generation(
     auth_key: &[u8],
     now_unix_ms: u64,
 ) -> Result<GenerationRecord, String> {
+    ArtifactGenerationGuard::acquire(artifact_path)?.commit_primary_generation(
+        primary_sha256,
+        primary_len,
+        fec_enabled,
+        auth_key,
+        now_unix_ms,
+    )
+}
+
+fn commit_primary_generation_locked(
+    path: &std::path::Path,
+    primary_sha256: &str,
+    primary_len: u64,
+    fec_enabled: bool,
+    auth_key: &[u8],
+    now_unix_ms: u64,
+) -> Result<GenerationRecord, String> {
     if auth_key.len() < 32 {
         return Err("generation auth key must be at least 32 bytes".to_string());
     }
-    let path = artifact_path.as_ref();
     let gen_path = generation_path(path);
     let prev_seq = read_generation_record(path)
         .map(|r| r.generation_seq)
@@ -1135,6 +1289,7 @@ pub fn write_sidecar_chunked(
     options: ChunkedEncodeOptions,
     now_unix_ms: u64,
 ) -> Result<(FecEnvelope, std::path::PathBuf, std::path::PathBuf), String> {
+    let _guard = ArtifactGenerationGuard::acquire(artifact_path.as_ref())?;
     write_sidecar_chunked_inner(
         artifact_path.as_ref(),
         artifact_type,
@@ -1415,6 +1570,7 @@ pub fn write_generation_bound_sidecar(
         return Err("generation auth key must be at least 32 bytes".to_string());
     }
     let path = artifact_path.as_ref();
+    let guard = ArtifactGenerationGuard::acquire(path)?;
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|err| format!("stat source artifact {}: {err}", path.display()))?;
     if metadata.file_type().is_symlink() {
@@ -1447,8 +1603,7 @@ pub fn write_generation_bound_sidecar(
     }
 
     // Phase 1: commit new primary generation with no sidecar bound yet.
-    let mut record = commit_primary_generation(
-        path,
+    let mut record = guard.commit_primary_generation(
         &primary_sha256,
         primary_len,
         true,
@@ -1515,6 +1670,8 @@ pub fn write_generation_bound_sidecar(
     };
 
     let (envelope, envelope_path, symbols_path, envelope_sha256, symbols_sha256) = published;
+    guard.ensure_generation_current(&record, auth_key)?;
+    verify_primary_unchanged(path, &metadata, primary_len, &primary_sha256)?;
     // Phase 2: single atomic commit binding both envelope and symbols to G_new.
     record.sidecar_generation_id = Some(record.generation_id.clone());
     record.sidecar_envelope_sha256 = Some(envelope_sha256);
@@ -1647,6 +1804,7 @@ pub fn retire_superseded_sidecar(
     auth_key: &[u8],
 ) -> Result<RetiredSidecarPaths, String> {
     let path = artifact_path.as_ref();
+    let _guard = ArtifactGenerationGuard::acquire(path)?;
     let record = read_generation_record(path)?;
     verify_generation_record_mac(&record, auth_key)?;
 
@@ -1724,6 +1882,7 @@ pub fn write_sidecar(
     now_unix_ms: u64,
 ) -> Result<(FecEnvelope, std::path::PathBuf, std::path::PathBuf), String> {
     let path = artifact_path.as_ref();
+    let _guard = ArtifactGenerationGuard::acquire(path)?;
     let (envelope_path, symbols_path) = sidecar_paths(path);
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|err| format!("stat source artifact {}: {err}", path.display()))?;
@@ -2242,6 +2401,7 @@ pub fn recover_sidecar_in_place_with_validation(
     use std::io::{BufWriter, Read, Write};
 
     let path = artifact_path.as_ref();
+    let guard = ArtifactGenerationGuard::acquire(path)?;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -2274,6 +2434,10 @@ pub fn recover_sidecar_in_place_with_validation(
         }
     };
     let verified = verify_generation_binding(path, auth_key)?;
+    let primary_file = std::fs::File::open(path)
+        .map_err(|err| format!("open primary artifact {}: {err}", path.display()))?;
+    let (original_primary_len, original_primary_hash) = sha256_reader(primary_file)
+        .map_err(|err| format!("hash primary artifact {}: {err}", path.display()))?;
 
     // Step 1: Decode and verify into an exclusive staging file before touching anything.
     static NEXT_RECOVER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2310,6 +2474,8 @@ pub fn recover_sidecar_in_place_with_validation(
     }
 
     validate(&staging_path)?;
+    guard.ensure_generation_current(&verified.record, auth_key)?;
+    verify_primary_unchanged(path, &meta, original_primary_len, &original_primary_hash)?;
 
     // Step 2: Preserve the existing bad/unsupported primary to a collision-free forensic backup.
     let mut preserved_path = None;
@@ -2391,8 +2557,17 @@ pub fn recover_sidecar_in_place_with_validation(
     #[cfg(unix)]
     sync_recovery_directory(artifact_parent_dir(&preserved_path))?;
     let preserved_corrupt_sha256 = format!("sha256:{}", hex::encode(corrupt_hasher.finalize()));
+    if corrupt_bytes != original_primary_len || preserved_corrupt_sha256 != original_primary_hash {
+        return Err(format!(
+            "primary artifact {} changed during preservation; refusing stale recovery; backup retained at {}",
+            path.display(),
+            preserved_path.display()
+        ));
+    }
 
     // Step 3: Atomically swap verified replacement into place + parent dir fsync.
+    guard.ensure_generation_current(&verified.record, auth_key)?;
+    verify_primary_unchanged(path, &meta, original_primary_len, &original_primary_hash)?;
     std::fs::rename(&staging_path, path).map_err(|err| {
         format!(
             "atomic replace primary {}: {err}; staging retained at {}, corrupt backup at {}",
@@ -2457,6 +2632,54 @@ pub fn recover_sidecar_in_place_with_validation(
     #[cfg(unix)]
     sync_recovery_directory(artifact_parent_dir(&proof_path))?;
     Ok(proof)
+}
+
+/// Detect out-of-band replacements as well as in-place writes. Participating
+/// writers are excluded by the generation guard; these checks also refuse an
+/// observed operator edit instead of replacing it with the decoded snapshot.
+fn verify_primary_unchanged(
+    path: &std::path::Path,
+    expected_metadata: &std::fs::Metadata,
+    expected_len: u64,
+    expected_hash: &str,
+) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("inspect primary before recovery {}: {err}", path.display()))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(format!(
+            "primary artifact {} changed during recovery",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.dev() != expected_metadata.dev() || metadata.ino() != expected_metadata.ino() {
+            return Err(format!(
+                "primary artifact {} was replaced during recovery",
+                path.display()
+            ));
+        }
+    }
+    if metadata.len() != expected_metadata.len()
+        || metadata.modified().ok() != expected_metadata.modified().ok()
+    {
+        return Err(format!(
+            "primary artifact {} changed during recovery",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("open primary before recovery {}: {err}", path.display()))?;
+    let (len, hash) = sha256_reader(file)
+        .map_err(|err| format!("hash primary before recovery {}: {err}", path.display()))?;
+    if len != expected_len || hash != expected_hash {
+        return Err(format!(
+            "primary artifact {} changed during recovery",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_new_path(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
@@ -2584,6 +2807,7 @@ pub fn scrub_sidecar(
     now_unix_ms: u64,
 ) -> Result<ScrubOutcome, String> {
     let path = artifact_path.as_ref();
+    let _guard = ArtifactGenerationGuard::acquire(path)?;
     let mut envelope = read_envelope_only(path)?;
     if envelope.schema_version == CHUNKED_ENVELOPE_SCHEMA_VERSION {
         let mut comparer = PrimaryStreamComparer::new(path)?;

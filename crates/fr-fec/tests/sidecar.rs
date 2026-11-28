@@ -1140,3 +1140,247 @@ fn cli_generation_bound_in_place_recovery_and_retire_superseded() {
     let (env_p, sym_p) = fr_fec::sidecar_paths(&primary);
     assert!(!env_p.exists() && !sym_p.exists());
 }
+
+#[test]
+fn generation_guard_excludes_all_sidecar_mutators_and_allows_independent_artifacts() {
+    let dir = unique_gen_dir("generation-lock");
+    let primary = dir.join("snapshot.rdb");
+    let original = b"committed primary generation";
+    fs::write(&primary, original).expect("write primary");
+    let key = fr_fec::load_or_create_generation_auth_key(&dir).expect("key");
+    fr_fec::write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW)
+        .expect("publish sidecars");
+    let generation_before = fs::read(fr_fec::generation_path(&primary)).expect("read generation");
+    let sidecars_before = sidecar_bytes(&primary);
+    let guard = fr_fec::ArtifactGenerationGuard::acquire(&primary).expect("hold publication lock");
+
+    let attempts = [
+        fr_fec::commit_primary_generation(
+            &primary,
+            &fr_fec::sha256_hex(original),
+            original.len() as u64,
+            false,
+            &key,
+            NOW + 1,
+        )
+        .map(|_| ()),
+        fr_fec::write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW + 1)
+            .map(|_| ()),
+        write_sidecar(&primary, "state", 4, 64, NOW + 1).map(|_| ()),
+        fr_fec::write_sidecar_chunked(
+            &primary,
+            "state",
+            fr_fec::ChunkedEncodeOptions {
+                chunk_size: 16,
+                repair_symbols: 4,
+                symbol_size: 64,
+            },
+            NOW + 1,
+        )
+        .map(|_| ()),
+        scrub_sidecar(&primary, NOW + 1).map(|_| ()),
+        fr_fec::retire_superseded_sidecar(&primary, &key).map(|_| ()),
+        fr_fec::recover_sidecar_in_place(&primary, Some(&key), NOW + 1).map(|_| ()),
+    ];
+    for attempt in attempts {
+        let error = attempt.expect_err("overlapping mutation must be refused");
+        assert!(error.contains("artifact generation is busy"), "{error}");
+    }
+    // Read-only validation remains available while a publisher holds the lock.
+    fr_fec::verify_generation_bound_sidecar_gate(&primary, Some(&key), NOW + 1)
+        .expect("read-only verification");
+    let other = dir.join("independent.rdb");
+    fs::write(&other, b"other dataset").expect("write independent primary");
+    fr_fec::write_generation_bound_sidecar(&other, "state", 4, 64, None, &key, NOW + 1)
+        .expect("independent artifact must not contend");
+    assert_eq!(fs::read(&primary).expect("read primary"), original);
+    assert_eq!(sidecar_bytes(&primary), sidecars_before);
+    assert_eq!(
+        fs::read(fr_fec::generation_path(&primary)).expect("read authority"),
+        generation_before
+    );
+    drop(guard);
+    fr_fec::write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW + 2)
+        .expect("publication succeeds after guard release");
+}
+
+#[test]
+fn in_place_recovery_excludes_another_process_until_validation_and_commit_finish() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = unique_gen_dir("recovery-process-lock");
+    let primary = dir.join("snapshot.rdb");
+    let original = b"recover this authenticated committed snapshot";
+    fs::write(&primary, original).expect("write primary");
+    let key = fr_fec::load_or_create_generation_auth_key(&dir).expect("key");
+    fr_fec::write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW)
+        .expect("publish sidecars");
+    fs::write(&primary, b"damaged primary").expect("damage primary");
+    let (entered, entered_rx) = mpsc::channel();
+    let (resume, resume_rx) = mpsc::channel();
+    let recovering = primary.clone();
+    let worker = std::thread::spawn(move || {
+        fr_fec::recover_sidecar_in_place_with_validation(
+            &recovering,
+            Some(&key),
+            NOW + 1,
+            |candidate| {
+                assert_eq!(fs::read(candidate).expect("read staged recovery"), original);
+                entered.send(()).expect("signal validation");
+                resume_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .map_err(|err| format!("wait for competing process: {err}"))
+            },
+        )
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("recovery reaches validation");
+    let competing = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+        .args(["sidecar", "--generation-bound"])
+        .arg(&primary)
+        .output()
+        .expect("run competing publisher");
+    resume.send(()).expect("resume recovery");
+    let proof = worker
+        .join()
+        .expect("join recovery")
+        .expect("finish repair");
+    assert!(!competing.status.success());
+    let diagnostic = String::from_utf8_lossy(&competing.stderr);
+    assert!(
+        diagnostic.contains("artifact generation is busy"),
+        "{diagnostic}"
+    );
+    assert_eq!(fs::read(&primary).expect("read restored primary"), original);
+    assert_eq!(
+        fs::read(&proof.preserved_corrupt_primary_path).expect("read forensic backup"),
+        b"damaged primary"
+    );
+    let _guard =
+        fr_fec::ArtifactGenerationGuard::acquire(&primary).expect("repair released the lock");
+}
+
+#[test]
+fn recovery_refuses_a_new_authenticated_generation_installed_during_validation() {
+    let dir = unique_gen_dir("recovery-generation-race");
+    let primary = dir.join("snapshot.rdb");
+    let original = b"previous committed snapshot";
+    let replacement = b"newest committed snapshot with additional writes";
+    let key = fr_fec::load_or_create_generation_auth_key(&dir).expect("key");
+    fs::write(&primary, original).expect("write previous primary");
+    fr_fec::write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW)
+        .expect("publish previous generation");
+    let generation_path = fr_fec::generation_path(&primary);
+    let previous_generation = fs::read(&generation_path).expect("previous generation");
+    let previous_sidecars = sidecar_bytes(&primary);
+    fs::write(&primary, replacement).expect("write newer primary");
+    fr_fec::write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW + 1)
+        .expect("publish newer generation");
+    let newer_generation = fs::read(&generation_path).expect("newer generation");
+    let newer_sidecars = sidecar_bytes(&primary);
+    let (envelope_path, symbols_path) = fr_fec::sidecar_paths(&primary);
+
+    // Start repair from the older committed state. The validation hook then
+    // simulates an out-of-band writer restoring a different, valid generation.
+    fs::write(&generation_path, &previous_generation).expect("restore previous authority");
+    fs::write(&envelope_path, &previous_sidecars.0).expect("restore previous envelope");
+    fs::write(&symbols_path, &previous_sidecars.1).expect("restore previous symbols");
+    fs::write(&primary, b"damaged older snapshot").expect("damage older snapshot");
+    let error =
+        fr_fec::recover_sidecar_in_place_with_validation(&primary, Some(&key), NOW + 2, |_| {
+            fs::write(&primary, replacement).expect("install newest primary");
+            fs::write(&envelope_path, &newer_sidecars.0).expect("install newest envelope");
+            fs::write(&symbols_path, &newer_sidecars.1).expect("install newest symbols");
+            fs::write(&generation_path, &newer_generation).expect("install newest authority");
+            Ok(())
+        })
+        .expect_err("a stale decode must not roll back the new generation");
+    assert!(error.contains("primary generation changed"), "{error}");
+    assert_eq!(
+        fs::read(&primary).expect("new primary survives"),
+        replacement
+    );
+    assert_eq!(
+        fs::read(&generation_path).expect("new authority survives"),
+        newer_generation
+    );
+    assert_eq!(sidecar_bytes(&primary), newer_sidecars);
+    assert!(fs::read_dir(&dir).expect("list artifacts").all(|entry| {
+        let name = entry.expect("entry").file_name();
+        let name = name.to_string_lossy();
+        !name.contains(".corrupt.") && !name.contains(".recovery-proof.")
+    }));
+    fr_fec::verify_generation_bound_sidecar_gate(&primary, Some(&key), NOW + 3)
+        .expect("newest generation remains usable");
+}
+
+#[test]
+fn recovery_refuses_primary_changes_even_without_a_generation_update() {
+    for replace_inode in [false, true] {
+        let dir = unique_gen_dir("recovery-primary-race");
+        let primary = dir.join("snapshot.rdb");
+        let original = b"authenticated snapshot";
+        fs::write(&primary, original).expect("write primary");
+        let key = fr_fec::load_or_create_generation_auth_key(&dir).expect("key");
+        fr_fec::write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW)
+            .expect("publish generation");
+        fs::write(&primary, b"broken state").expect("damage primary");
+        let modified = fs::metadata(&primary)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let replacement = b"newest state";
+        let error =
+            fr_fec::recover_sidecar_in_place_with_validation(&primary, Some(&key), NOW + 1, |_| {
+                if replace_inode {
+                    let staged = dir.join("operator-replacement.rdb");
+                    fs::write(&staged, replacement).expect("stage operator replacement");
+                    fs::rename(staged, &primary).expect("replace primary outside lock protocol");
+                } else {
+                    fs::write(&primary, replacement)
+                        .expect("overwrite primary outside lock protocol");
+                }
+                // Equal size and restored mtime force content/identity checks.
+                fs::File::open(&primary)
+                    .expect("open changed primary")
+                    .set_modified(modified)
+                    .expect("restore original mtime");
+                Ok(())
+            })
+            .expect_err("operator changes must survive a stale recovery");
+        assert!(error.contains("during recovery"), "{error}");
+        assert_eq!(fs::read(&primary).expect("read operator data"), replacement);
+        let _guard = fr_fec::ArtifactGenerationGuard::acquire(&primary)
+            .expect("failed repair releases lock");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn generation_guard_uses_canonical_parent_and_distinct_non_utf8_names() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_gen_dir("generation-lock-alias");
+    let real = dir.join("real");
+    let alias = dir.join("alias");
+    fs::create_dir(&real).expect("create real parent");
+    symlink(&real, &alias).expect("create parent alias");
+    let first_name = OsString::from_vec(b"snapshot-\x80.rdb".to_vec());
+    let second_name = OsString::from_vec(b"snapshot-\x81.rdb".to_vec());
+    let first = real.join(&first_name);
+    let first_guard = fr_fec::ArtifactGenerationGuard::acquire(&first).expect("first lock");
+    let error = fr_fec::ArtifactGenerationGuard::acquire(alias.join(&first_name))
+        .expect_err("parent aliases must contend for the same artifact");
+    assert!(error.contains("artifact generation is busy"), "{error}");
+    let _other_guard = fr_fec::ArtifactGenerationGuard::acquire(real.join(second_name))
+        .expect("non-UTF8 names must not collapse to the same lock");
+    let _long_guard = fr_fec::ArtifactGenerationGuard::acquire(real.join("x".repeat(255)))
+        .expect("NAME_MAX primary filenames need short lock names");
+    drop(first_guard);
+    let _alias_guard = fr_fec::ArtifactGenerationGuard::acquire(alias.join(first_name))
+        .expect("aliased path works after release");
+}

@@ -150,6 +150,8 @@ impl AofTailTruncation {
         if self.valid_length >= self.original_length {
             return Err(PersistError::InvalidFrame);
         }
+        let generation_guard = fr_fec::ArtifactGenerationGuard::acquire(&self.path)
+            .map_err(|error| PersistError::Io(std::io::Error::other(error)))?;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -175,6 +177,21 @@ impl AofTailTruncation {
                 "AOF changed after its recovery boundary was validated",
             )));
         }
+        // A truncated legacy/base AOF can already have authenticated sidecars.
+        // Revoke them before shortening it, or a later repair could resurrect
+        // the discarded transaction/torn tail. Hash the prefix only when a
+        // generation record exists, without allocating the entire AOF.
+        invalidate_recovery_generation_before_mutation(&self.path, &generation_guard, || {
+            std::io::Seek::rewind(&mut file)?;
+            let identity = fr_fec::sha256_reader((&mut file).take(self.valid_length))?;
+            if identity.0 != self.valid_length {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "AOF changed before its recovery boundary could be published",
+                ));
+            }
+            Ok(identity)
+        })?;
         file.set_len(self.valid_length)?;
         file.sync_all()?;
         Ok(())
@@ -1904,9 +1921,7 @@ pub fn argv_to_aof_records(commands: Vec<Vec<Vec<u8>>>) -> Vec<AofRecord> {
 /// This prevents corruption if the process crashes mid-write.
 pub fn write_aof_file(path: &Path, records: &[AofRecord]) -> Result<(), PersistError> {
     let encoded = encode_aof_stream(records);
-    write_file_atomically_without_dir_sync(path, &encoded)?;
-    sync_parent_dir(path)?;
-    Ok(())
+    write_rdb_bytes_atomically(path, &encoded)
 }
 
 /// Read and decode AOF records from a file at the given path.
@@ -2899,7 +2914,7 @@ pub fn crc64_redis_slice_table(data: &[u8]) -> u64 {
     crc
 }
 
-fn sync_parent_dir(path: &Path) -> Result<(), PersistError> {
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -8512,13 +8527,53 @@ pub fn recover_rdb_file_in_place_verified(
     })
 }
 
-/// Explicitly repair a corrupted AOF manifest or base artifact in place ONLY
-/// when its RaptorQ sidecar authenticates against `<path>.generation.json`.
+/// Explicitly repair a corrupted AOF artifact in place ONLY when its RaptorQ
+/// sidecar authenticates against `<path>.generation.json` and the staged bytes
+/// pass the corresponding format and transaction-integrity checks. Supported
+/// targets are `.manifest`, `.base.rdb`, and `.aof` files; incremental AOFs
+/// cannot contain an RDB preamble. No truncated frames or unfinished MULTI
+/// transactions are accepted, and validation precedes backup or replacement.
+///
+/// Manifest references are not loaded here, so a damaged manifest and base can
+/// be repaired independently. Command execution semantics remain the runtime's
+/// responsibility when the repaired generation is subsequently replayed.
 pub fn recover_aof_artifact_in_place_verified(
     path: &Path,
     now_unix_ms: u64,
 ) -> Result<fr_fec::InPlaceRecoveryProof, String> {
-    fr_fec::recover_sidecar_in_place(path, None, now_unix_ms)
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("unsupported AOF recovery target: {}", path.display()))?;
+    let manifest = name.ends_with(".manifest");
+    if !manifest && !name.ends_with(".base.rdb") && !name.ends_with(".aof") {
+        return Err(format!(
+            "unsupported AOF recovery target: {}",
+            path.display()
+        ));
+    }
+    let allow_rdb_preamble = !name.ends_with(".incr.aof");
+    fr_fec::recover_sidecar_in_place_with_validation(path, None, now_unix_ms, |candidate| {
+        let data = std::fs::read(candidate)
+            .map_err(|err| format!("read staged AOF {}: {err}", candidate.display()))?;
+        let validation = if manifest {
+            std::str::from_utf8(&data)
+                .map_err(|_| PersistError::InvalidFrame)
+                .and_then(parse_aof_manifest)
+                .map(|_| ())
+        } else {
+            // Base files, including migrated legacy AOFs, detect their format
+            // by content just as read_aof_manifest_dir does. Never trim a
+            // purportedly complete, authenticated replacement into validity.
+            decode_aof_for_recovery(&data, false, allow_rdb_preamble).map(|_| ())
+        };
+        validation.map_err(|err| {
+            format!(
+                "staged AOF {} failed decode verification: {err:?}",
+                candidate.display()
+            )
+        })
+    })
 }
 
 fn write_sidecar_best_effort(path: &Path, bytes: &[u8], now_unix_ms: u64) {
@@ -8547,6 +8602,17 @@ fn write_sidecar_best_effort(path: &Path, bytes: &[u8], now_unix_ms: u64) {
 fn invalidate_recovery_generation_before_publish(
     path: &Path,
     bytes: &[u8],
+    generation_guard: &fr_fec::ArtifactGenerationGuard,
+) -> Result<(), PersistError> {
+    invalidate_recovery_generation_before_mutation(path, generation_guard, || {
+        Ok((bytes.len() as u64, fr_fec::sha256_hex(bytes)))
+    })
+}
+
+fn invalidate_recovery_generation_before_mutation(
+    path: &Path,
+    generation_guard: &fr_fec::ArtifactGenerationGuard,
+    primary_identity: impl FnOnce() -> std::io::Result<(u64, String)>,
 ) -> Result<(), PersistError> {
     // Only an authenticated generation record can authorize in-place recovery.
     // Unversioned sidecars need no key provisioning and must not make an
@@ -8557,6 +8623,7 @@ fn invalidate_recovery_generation_before_publish(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     }
+    let (primary_len, primary_sha256) = primary_identity()?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -8567,15 +8634,9 @@ fn invalidate_recovery_generation_before_publish(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        fr_fec::commit_primary_generation(
-            path,
-            &fr_fec::sha256_hex(bytes),
-            bytes.len() as u64,
-            false,
-            &auth_key,
-            now_ms,
-        )
-        .map(|_| ())
+        generation_guard
+            .commit_primary_generation(&primary_sha256, primary_len, false, &auth_key, now_ms)
+            .map(|_| ())
     };
     invalidate().map_err(|error: String| {
         PersistError::Io(std::io::Error::other(format!(
@@ -8612,12 +8673,19 @@ fn write_file_atomically_with(
     let (tmp_path, mut file) = create_atomic_write_temp(path, &NEXT_TEMP_ID)?;
     write_and_sync(&mut file)?;
     drop(file);
+    // The lock lives on a stable sibling, not the replaceable primary inode.
+    // Recovery and sidecar writers take the same lock, so none can authenticate
+    // the old generation and then overwrite this publication after its rename.
+    // Acquire only after staging: expensive encoding/I/O does not hold the lock,
+    // and failed staging leaves the previous recovery authority untouched.
+    let generation_guard = fr_fec::ArtifactGenerationGuard::acquire(path)
+        .map_err(|error| PersistError::Io(std::io::Error::other(error)))?;
     // Stage and sync first so a failed write keeps the old generation usable.
     // Revocation must itself be durable BEFORE the rename: doing it afterward,
     // even best-effort, leaves a crash window in which old sidecars can replace
     // a newer committed primary. Failure after this barrier conservatively
     // disables recovery rather than making stale data authoritative again.
-    invalidate_recovery_generation_before_publish(path, encoded)?;
+    invalidate_recovery_generation_before_publish(path, encoded, &generation_guard)?;
     publish(&tmp_path, path)?;
     Ok(())
 }
@@ -8659,9 +8727,19 @@ fn create_atomic_write_temp(
 
 /// Durably write RDB bytes to `path` via a temp file + rename + parent fsync.
 fn write_rdb_bytes_atomically(path: &Path, encoded: &[u8]) -> Result<(), PersistError> {
-    write_file_atomically_without_dir_sync(path, encoded)?;
-    sync_parent_dir(path)?;
-    Ok(())
+    write_file_atomically_with(
+        path,
+        encoded,
+        |file| {
+            file.write_all(encoded)?;
+            file.sync_all()
+        },
+        |staged, destination| {
+            std::fs::rename(staged, destination)?;
+            // Keep generation serialization through the durability barrier.
+            sync_parent_dir(destination)
+        },
+    )
 }
 
 /// Read and decode an RDB file. Returns entries and auxiliary metadata.
@@ -8739,6 +8817,42 @@ mod tests {
             bytes[..valid_length]
         );
         crate::read_aof_file_for_replay(&path, false).expect("recovered AOF is complete");
+    }
+
+    #[test]
+    fn aof_tail_truncation_serializes_recovery_and_revokes_discarded_bytes() {
+        let (path, bytes, valid_length) = bound_aof_truncation_fixture("generation-bound");
+        let dir = path.parent().unwrap();
+        let auth_key = fr_fec::load_or_create_generation_auth_key(dir).unwrap();
+        fr_fec::write_generation_bound_sidecar(&path, "state", 8, 512, None, &auth_key, 1)
+            .expect("authenticate the original torn AOF");
+        let plan = crate::read_aof_file_for_replay(&path, true)
+            .expect("stage tail repair")
+            .1
+            .expect("incomplete tail needs truncation");
+
+        let recovery_guard = fr_fec::ArtifactGenerationGuard::acquire(&path).unwrap();
+        let error = plan
+            .apply_truncation()
+            .expect_err("repair is already active");
+        assert!(format!("{error:?}").contains("artifact generation is busy"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(recovery_guard);
+
+        plan.apply_truncation()
+            .expect("truncate after the guard is released");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes[..valid_length]);
+        let generation = fr_fec::read_generation_record(&path).unwrap();
+        assert!(!generation.fec_enabled);
+        assert_eq!(generation.primary_len, valid_length as u64);
+        assert_eq!(
+            generation.primary_sha256,
+            fr_fec::sha256_hex(&bytes[..valid_length])
+        );
+        fr_fec::recover_sidecar_in_place(&path, Some(&auth_key), 2)
+            .expect_err("FEC repair must not restore the discarded tail");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes[..valid_length]);
+        crate::read_aof_file_for_replay(&path, false).expect("repaired stream loads cleanly");
     }
 
     #[test]
@@ -15738,6 +15852,91 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_publication_cannot_overtake_authenticated_recovery() {
+        for with_sidecar in [false, true] {
+            let dir = fec_mitigation_test_dir("recovery-publication-overlap");
+            let path = dir.join("dump.rdb");
+            let previous = encode_rdb(&[], &[("generation", "previous")]);
+            let replacement = encode_rdb(&[], &[("generation", "replacement")]);
+            super::write_rdb_bytes_with_sidecar(&path, &previous, 1)
+                .expect("commit recoverable snapshot");
+            let damaged = b"damaged committed snapshot";
+            std::fs::write(&path, damaged).expect("damage primary");
+
+            let proof =
+                fr_fec::recover_sidecar_in_place_with_validation(&path, None, 2, |candidate| {
+                    assert_eq!(std::fs::read(candidate).unwrap(), previous);
+                    let publish = if with_sidecar {
+                        super::write_rdb_bytes_with_sidecar(&path, &replacement, 3)
+                    } else {
+                        super::write_rdb_bytes(&path, &replacement)
+                    };
+                    let error = publish.expect_err("recovery owns the publication boundary");
+                    assert!(format!("{error:?}").contains("artifact generation is busy"));
+                    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+                    Ok(())
+                })
+                .expect("repair the unchanged committed generation");
+            assert_eq!(
+                std::fs::read(&proof.preserved_corrupt_primary_path).unwrap(),
+                damaged
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), previous);
+
+            // Retrying after the repair releases its lock must publish normally,
+            // revoke the old sidecar, and remain immune to a later stale repair.
+            super::write_rdb_bytes(&path, &replacement).expect("publish after recovery");
+            super::recover_rdb_file_in_place_verified(&path, 4)
+                .expect_err("old recovery authority was revoked");
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        }
+    }
+
+    #[test]
+    fn primary_rename_cannot_reauthorize_or_recover_the_old_generation() {
+        use std::io::Write;
+
+        let dir = fec_mitigation_test_dir("publication-recovery-overlap");
+        let path = dir.join("dump.rdb");
+        let previous = encode_rdb(&[], &[("generation", "previous")]);
+        let replacement = encode_rdb(&[], &[("generation", "replacement")]);
+        super::write_rdb_bytes_with_sidecar(&path, &previous, 1)
+            .expect("commit recoverable snapshot");
+        let auth_key = fr_fec::load_existing_generation_auth_key(&dir).unwrap();
+
+        super::write_file_atomically_with(
+            &path,
+            &replacement,
+            |file| {
+                file.write_all(&replacement)?;
+                file.sync_all()
+            },
+            |staged, destination| {
+                let error = fr_fec::write_generation_bound_sidecar(
+                    destination,
+                    "state",
+                    8,
+                    512,
+                    None,
+                    &auth_key,
+                    2,
+                )
+                .expect_err("old primary must not regain recovery authority before rename");
+                assert!(error.contains("artifact generation is busy"));
+                std::fs::rename(staged, destination)?;
+                let error = super::recover_rdb_file_in_place_verified(destination, 3)
+                    .expect_err("repair cannot interleave with publication");
+                assert!(error.contains("artifact generation is busy"));
+                super::sync_parent_dir(destination)
+            },
+        )
+        .expect("publish replacement under the generation lock");
+        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        super::recover_rdb_file_in_place_verified(&path, 4)
+            .expect_err("completed publication keeps old sidecars revoked");
+    }
+
+    #[test]
     fn failed_primary_staging_preserves_authenticated_recovery() {
         use std::io::Write;
 
@@ -16135,6 +16334,145 @@ mod tests {
                     .exists()
             );
         }
+    }
+
+    #[test]
+    fn authenticated_aof_recovery_rejects_invalid_candidates_before_replacement() {
+        let dir = fec_mitigation_test_dir("invalid-aof-candidate");
+        let auth_key = fr_fec::load_or_create_generation_auth_key(&dir).expect("create key");
+        let rdb = encode_rdb(&[], &[]);
+        let mut trailing_rdb = rdb.clone();
+        trailing_rdb.extend_from_slice(b"invalid RESP tail");
+        let mut unfinished_hybrid = rdb.clone();
+        unfinished_hybrid.extend_from_slice(b"*1\r\n$5\r\nMULTI\r\n");
+        let cases = [
+            ("utf8.aof.manifest", vec![0xff]),
+            (
+                "traversal.aof.manifest",
+                b"file ../outside.rdb seq 1 type b\n".to_vec(),
+            ),
+            (
+                "duplicate.aof.manifest",
+                b"file first.rdb seq 1 type b\nfile second.rdb seq 2 type b\n".to_vec(),
+            ),
+            ("version.1.base.rdb", b"REDIS0099".to_vec()),
+            ("trailing.1.base.rdb", trailing_rdb),
+            ("partial.1.base.aof", b"*1\r\n$3\r\nSE".to_vec()),
+            ("reply.1.base.aof", b"*1\r\n+MULTI\r\n".to_vec()),
+            ("unfinished.1.base.aof", b"*1\r\n$5\r\nMULTI\r\n".to_vec()),
+            (
+                "nested.1.base.aof",
+                b"*1\r\n$5\r\nMULTI\r\n*1\r\n$5\r\nMULTI\r\n*1\r\n$4\r\nEXEC\r\n".to_vec(),
+            ),
+            ("exec.1.base.aof", b"*1\r\n$4\r\nEXEC\r\n".to_vec()),
+            ("discard.1.base.aof", b"*1\r\n$7\r\nDISCARD\r\n".to_vec()),
+            ("preamble.1.incr.aof", rdb),
+            ("unfinished-hybrid.aof", unfinished_hybrid),
+        ];
+        let original = b"damaged primary retained for investigation";
+        for (name, invalid) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, &invalid).expect("write malformed source");
+            fr_fec::write_generation_bound_sidecar(&path, "state", 8, 512, None, &auth_key, 1)
+                .expect("authenticate malformed source for the regression");
+            std::fs::write(&path, original).expect("damage primary");
+            let err = super::recover_aof_artifact_in_place_verified(&path, 2)
+                .expect_err("authenticated bytes must also pass format verification");
+            assert!(err.contains("failed decode verification"), "{name}: {err}");
+            assert_eq!(
+                std::fs::read(&path).expect("read retained primary"),
+                original
+            );
+            for entry in std::fs::read_dir(&dir).expect("list repair artifacts") {
+                let filename = entry.expect("read directory entry").file_name();
+                let filename = filename.to_string_lossy();
+                assert!(
+                    !filename.starts_with(&format!("{name}.corrupt."))
+                        && !filename.starts_with(&format!("{name}.recovery-proof.")),
+                    "format rejection must precede backup and proof: {filename}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_aof_recovery_accepts_complete_formats_and_preserves_primary() {
+        let dir = fec_mitigation_test_dir("valid-aof-candidate");
+        let auth_key = fr_fec::load_or_create_generation_auth_key(&dir).expect("create key");
+        let transaction = encode_aof_stream(&[
+            AofRecord {
+                argv: vec![b"MULTI".to_vec()],
+            },
+            AofRecord {
+                argv: vec![b"SET".to_vec(), b"key".to_vec(), b"value".to_vec()],
+            },
+            AofRecord {
+                argv: vec![b"EXEC".to_vec()],
+            },
+        ]);
+        let rdb = encode_rdb(&[], &[]);
+        let mut hybrid = rdb.clone();
+        hybrid.extend_from_slice(&transaction);
+        let mut annotated = b"#TS:1700000001\r\n".to_vec();
+        annotated.extend_from_slice(&transaction);
+        let cases = [
+            (
+                "appendonly.aof.manifest",
+                // A separately damaged/missing base must not prevent manifest
+                // repair; the generation is checked as a whole during replay.
+                b"file appendonly.aof.1.base.rdb seq 1 type b\n".to_vec(),
+            ),
+            ("rdb.1.base.rdb", rdb),
+            ("resp.1.base.aof", transaction.clone()),
+            ("resp.1.incr.aof", transaction.clone()),
+            ("legacy.aof", transaction),
+            ("hybrid.aof", hybrid.clone()),
+            ("hybrid.1.base.rdb", hybrid),
+            ("annotated.1.base.aof", annotated),
+            ("annotation-only.1.incr.aof", b"#TS:1700000001\r\n".to_vec()),
+        ];
+        let original = b"corrupt primary preserved by the successful repair";
+        for (name, candidate) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, &candidate).expect("write complete source");
+            fr_fec::write_generation_bound_sidecar(&path, "state", 8, 512, None, &auth_key, 1)
+                .expect("authenticate complete source");
+            std::fs::write(&path, original).expect("damage primary");
+            let proof = super::recover_aof_artifact_in_place_verified(&path, 2)
+                .unwrap_or_else(|err| panic!("repair complete {name}: {err}"));
+            assert_eq!(
+                std::fs::read(&path).expect("read repaired artifact"),
+                candidate
+            );
+            assert!(proof.primary_generation_verified);
+            assert_eq!(
+                std::fs::read(&proof.preserved_corrupt_primary_path).expect("read forensic backup"),
+                original
+            );
+            assert!(std::path::Path::new(&proof.proof_path).is_file());
+        }
+    }
+
+    #[test]
+    fn authenticated_aof_recovery_rejects_unknown_target_types() {
+        let dir = fec_mitigation_test_dir("unknown-aof-candidate");
+        let path = dir.join("snapshot.bin");
+        let candidate = encode_aof_stream(&[AofRecord {
+            argv: vec![b"SET".to_vec(), b"key".to_vec(), b"value".to_vec()],
+        }]);
+        let auth_key = fr_fec::load_or_create_generation_auth_key(&dir).expect("create key");
+        std::fs::write(&path, candidate).expect("write valid stream with unknown type");
+        fr_fec::write_generation_bound_sidecar(&path, "state", 8, 512, None, &auth_key, 1)
+            .expect("authenticate source");
+        let original = b"retain this artifact";
+        std::fs::write(&path, original).expect("damage primary");
+        let err = super::recover_aof_artifact_in_place_verified(&path, 2)
+            .expect_err("unknown artifact type must fail closed");
+        assert!(err.contains("unsupported AOF recovery target"), "{err}");
+        assert_eq!(
+            std::fs::read(path).expect("read retained primary"),
+            original
+        );
     }
 
     #[test]
