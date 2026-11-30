@@ -14500,6 +14500,18 @@ impl<'a> LuaState<'a> {
         };
         self.store.dispatch_client_ctx.resp_protocol_version = saved_resp_version;
         self.store.dispatch_client_ctx.in_script = saved_in_script;
+        // The expired RESTORE ... REPLACE branch removes the old key and must
+        // propagate that deletion, even if a later statement fails. Consume its
+        // per-command side channel here so another RESTORE cannot inherit it.
+        let restore_discard_deletions = if self.store.has_restore_discard_deletions()
+            && argv.first().is_some_and(|command| {
+                crate::eq_ascii_command(command, b"RESTORE")
+                    || crate::eq_ascii_command(command, b"RESTORE-ASKING")
+            }) {
+            self.store.take_restore_discard_deletions()
+        } else {
+            Vec::new()
+        };
 
         // (frankenredis-scriptstats, frankenredis-1o8q2) Recorded against the LOGICAL
         // argv, mirroring upstream `scriptCall()` (`script.c:513-573`) + `call()`:
@@ -14555,7 +14567,21 @@ impl<'a> LuaState<'a> {
                     // a script's XADD `*` / SPOP / INCRBYFLOAT (etc.) propagates a
                     // concrete command, not the non-deterministic one — otherwise
                     // replicas/AOF replay regenerate ids/randomness and diverge.
-                    if cfg!(feature = "perf-ab-lua-argv-direct-bypass") {
+                    if !restore_discard_deletions.is_empty() {
+                        let op: &[u8] = if self.store.lazyfree_lazy_server_del {
+                            b"UNLINK"
+                        } else {
+                            b"DEL"
+                        };
+                        self.store
+                            .record_script_propagation_owned(vec![op.to_vec(), argv[1].clone()]);
+                        self.store.notify_keyspace_event(
+                            fr_store::NOTIFY_GENERIC,
+                            "del",
+                            &argv[1],
+                            self.store.dispatch_client_ctx.db_index,
+                        );
+                    } else if cfg!(feature = "perf-ab-lua-argv-direct-bypass") {
                         let effect = crate::rewrite_effect_command_for_propagation(
                             argv,
                             &frame,
@@ -18603,208 +18629,259 @@ pub(crate) fn cjson_reset_config() {
 
 /// Encode a Lua value as JSON the way Redis-bundled cjson does.
 ///
-/// (frankenredis-cjson-encode-depth-zo5ac) The recursion is depth-BOUNDED, and that bound is load-bearing rather
-/// than defensive. `lua_value_to_json` had no depth parameter, so a self-referential table --
-/// `local t = {} t.x = t return cjson.encode(t)` -- had no terminating condition and recursed
-/// until the native stack was exhausted. That is a process death reachable from any EVAL, not a
-/// wrong reply, and upstream's depth limit is exactly what bounds it there.
+/// Traverse containers on the heap. A depth limit alone is insufficient: even
+/// the default 1000 levels exhausted ordinary thread stacks, and Lua can raise
+/// `encode_max_depth`. Keep the configured limit and cyclic-table error without
+/// making the native stack proportional to the input.
 fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
-    // Upstream json_encode seeds the walk at 0 (lua_cjson.c:725); the counter counts TABLES
-    // entered, so a top-level table is depth 1 and the limit admits 1000 of them.
-    lua_value_to_json_at_depth(val, 0)
-}
+    enum Step {
+        Value(LuaValue, u32),
+        Array {
+            values: std::collections::HashMap<i64, LuaValue>,
+            next: i64,
+            last: i64,
+            depth: u32,
+        },
+        Object {
+            pairs: std::vec::IntoIter<(LuaValue, LuaValue)>,
+            first: bool,
+            depth: u32,
+        },
+    }
 
-fn lua_value_to_json_at_depth(val: &LuaValue, current_depth: u32) -> Result<String, String> {
-    match val {
-        LuaValue::Nil => Ok("null".to_string()),
-        LuaValue::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
-        LuaValue::Number(n) => {
-            let config = cjson_config();
-            if !n.is_finite() {
-                // lua_cjson.c json_append_number: refuse (`off`), JavaScript spellings (`on`),
-                // or `null`, per encode_invalid_numbers.
-                return match config.encode_invalid_numbers {
-                    0 => Err("Cannot serialise number: must not be NaN or Inf".to_string()),
-                    1 if n.is_nan() => Ok("NaN".to_string()),
-                    1 if *n < 0.0 => Ok("-Infinity".to_string()),
-                    1 => Ok("Infinity".to_string()),
-                    _ => Ok("null".to_string()),
+    let mut out = String::new();
+    let mut pending = vec![Step::Value(val.clone(), 0)];
+    while let Some(step) = pending.pop() {
+        let (value, current_depth) = match step {
+            Step::Value(value, depth) => (value, depth),
+            Step::Array {
+                mut values,
+                next,
+                last,
+                depth,
+            } => {
+                if next > last {
+                    out.push(']');
+                    continue;
+                }
+                if next > 1 {
+                    out.push(',');
+                }
+                let value = values.remove(&next).unwrap_or(LuaValue::Nil);
+                pending.push(Step::Array {
+                    values,
+                    next: next + 1,
+                    last,
+                    depth,
+                });
+                pending.push(Step::Value(value, depth));
+                continue;
+            }
+            Step::Object {
+                mut pairs,
+                first,
+                depth,
+            } => {
+                let Some((key, value)) = pairs.next() else {
+                    out.push('}');
+                    continue;
                 };
-            }
-            if config.encode_number_precision != 14 {
-                return Ok(format_number_g(
-                    *n,
-                    i32::from(config.encode_number_precision),
-                ));
-            }
-            // (frankenredis-t6bqz) Upstream lua_cjson's
-            // json_append_number routes ALL numbers through
-            // fpconv_g_fmt — essentially printf("%.14g") — so
-            // (a) integers up to 14 significant digits emit as
-            // bare decimals, (b) larger integer-valued doubles get
-            // rounded into scientific notation, and (c) -0.0
-            // preserves its sign. fr's previous integer-cast path
-            // bypassed (b) and (c). lua_number_to_string already
-            // implements %.14g semantics, so reuse it.
-            Ok(lua_number_to_string(*n))
-        }
-        LuaValue::Str(s) => Ok(json_escape_bytes(s)),
-        LuaValue::Table(t) => {
-            // (frankenredis-cjson-encode-depth-zo5ac) Upstream increments on entry and checks immediately
-            // (lua_cjson.c:680-682), so the depth reported in the error is the FAILING one and
-            // a table nested exactly 1000 deep still encodes. Shadowing here is what carries the
-            // incremented value into every recursive call below, matching upstream passing
-            // `current_depth` on to json_append_array / json_append_object.
-            let current_depth = current_depth + 1;
-            if current_depth > cjson_config().encode_max_depth {
-                return Err(format!(
-                    "Cannot serialise, excessive nesting ({current_depth})"
-                ));
-            }
-            // (frankenredis-pt4d4) Mirror Lua-bundled cjson's
-            // lua_array_length: a table encodes as an array iff every
-            // key is a positive integer AND the result isn't "too
-            // sparse" (cjson's defaults: max ≤ encode_sparse_safe=10
-            // OR count ≥ max/encode_sparse_ratio=2). The array form
-            // pads missing indices with null. Boolean/table/function
-            // keys raise "Cannot serialise <type>: table key must be
-            // a number or string".
-            let inner = t.inner.borrow();
-            let array_len = inner.array.len();
-            let hash_pairs = inner.hash_pairs();
-            drop(inner);
-
-            // Validate all keys: numbers/strings allowed; anything
-            // else raises before we even attempt to render.
-            for (k, _) in &hash_pairs {
-                match k {
-                    LuaValue::Str(_) | LuaValue::Number(_) => {}
-                    other => {
-                        return Err(format!(
-                            "Cannot serialise {}: table key must be a number or string",
-                            other.type_name()
-                        ));
-                    }
+                if !first {
+                    out.push(',');
                 }
+                out.push_str(&json_escape_bytes(&key.to_display_string()));
+                out.push(':');
+                pending.push(Step::Object {
+                    pairs,
+                    first: false,
+                    depth,
+                });
+                pending.push(Step::Value(value, depth));
+                continue;
             }
-
-            // Tally positive-integer keys vs total keys.
-            let mut max_int_key: i64 = array_len as i64;
-            let mut int_key_count: i64 = array_len as i64;
-            let mut has_non_int_key = false;
-            for (k, _) in &hash_pairs {
-                match k {
-                    LuaValue::Number(n)
-                        if n.is_finite()
-                            && *n > 0.0
-                            && *n == (*n as i64) as f64
-                            && (*n as i64) <= i64::MAX / 2 =>
-                    {
-                        let i = *n as i64;
-                        if i > max_int_key {
-                            max_int_key = i;
+        };
+        match &value {
+            LuaValue::Nil => out.push_str("null"),
+            LuaValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            LuaValue::Number(n) => {
+                let config = cjson_config();
+                if !n.is_finite() {
+                    // lua_cjson.c json_append_number: refuse (`off`), JavaScript spellings (`on`),
+                    // or `null`, per encode_invalid_numbers.
+                    out.push_str(match config.encode_invalid_numbers {
+                        0 => {
+                            return Err(
+                                "Cannot serialise number: must not be NaN or Inf".to_string()
+                            );
                         }
-                        int_key_count += 1;
-                    }
-                    _ => {
-                        has_non_int_key = true;
-                        break;
+                        1 if n.is_nan() => "NaN",
+                        1 if *n < 0.0 => "-Infinity",
+                        1 => "Infinity",
+                        _ => "null",
+                    });
+                    continue;
+                }
+                if config.encode_number_precision != 14 {
+                    out.push_str(&format_number_g(
+                        *n,
+                        i32::from(config.encode_number_precision),
+                    ));
+                    continue;
+                }
+                // (frankenredis-t6bqz) Upstream lua_cjson's
+                // json_append_number routes ALL numbers through
+                // fpconv_g_fmt — essentially printf("%.14g") — so
+                // (a) integers up to 14 significant digits emit as
+                // bare decimals, (b) larger integer-valued doubles get
+                // rounded into scientific notation, and (c) -0.0
+                // preserves its sign. fr's previous integer-cast path
+                // bypassed (b) and (c). lua_number_to_string already
+                // implements %.14g semantics, so reuse it.
+                out.push_str(&lua_number_to_string(*n));
+            }
+            LuaValue::Str(s) => out.push_str(&json_escape_bytes(s)),
+            LuaValue::Table(t) => {
+                // (frankenredis-cjson-encode-depth-zo5ac) Upstream increments on entry and checks immediately
+                // (lua_cjson.c:680-682), so the depth reported in the error is the FAILING one and
+                // a table nested exactly 1000 deep still encodes. Child traversal
+                // frames carry this incremented depth just as upstream passes it
+                // to json_append_array / json_append_object.
+                let current_depth = current_depth + 1;
+                if current_depth > cjson_config().encode_max_depth {
+                    return Err(format!(
+                        "Cannot serialise, excessive nesting ({current_depth})"
+                    ));
+                }
+                // (frankenredis-pt4d4) Mirror Lua-bundled cjson's
+                // lua_array_length: a table encodes as an array iff every
+                // key is a positive integer AND the result isn't "too
+                // sparse" (cjson's defaults: max ≤ encode_sparse_safe=10
+                // OR count ≥ max/encode_sparse_ratio=2). The array form
+                // pads missing indices with null. Boolean/table/function
+                // keys raise "Cannot serialise <type>: table key must be
+                // a number or string".
+                let inner = t.inner.borrow();
+                let array_len = inner.array.len();
+                let hash_pairs = inner.hash_pairs();
+                drop(inner);
+
+                // Validate all keys: numbers/strings allowed; anything
+                // else raises before we even attempt to render.
+                for (k, _) in &hash_pairs {
+                    match k {
+                        LuaValue::Str(_) | LuaValue::Number(_) => {}
+                        other => {
+                            return Err(format!(
+                                "Cannot serialise {}: table key must be a number or string",
+                                other.type_name()
+                            ));
+                        }
                     }
                 }
-            }
 
-            let candidate_array = !has_non_int_key && (array_len > 0 || !hash_pairs.is_empty());
-            // lua_cjson.c lua_array_length: excessively sparse when
-            // `ratio > 0 && max > safe && max > items * ratio`.
-            let config = cjson_config();
-            let too_sparse = config.encode_sparse_ratio > 0
-                && max_int_key > config.encode_sparse_safe
-                && max_int_key > int_key_count.saturating_mul(config.encode_sparse_ratio);
-            let array_ok = candidate_array && !too_sparse;
+                // Tally positive-integer keys vs total keys.
+                let mut max_int_key: i64 = array_len as i64;
+                let mut int_key_count: i64 = array_len as i64;
+                let mut has_non_int_key = false;
+                for (k, _) in &hash_pairs {
+                    match k {
+                        LuaValue::Number(n)
+                            if n.is_finite()
+                                && *n > 0.0
+                                && *n == (*n as i64) as f64
+                                && (*n as i64) <= i64::MAX / 2 =>
+                        {
+                            let i = *n as i64;
+                            if i > max_int_key {
+                                max_int_key = i;
+                            }
+                            int_key_count += 1;
+                        }
+                        _ => {
+                            has_non_int_key = true;
+                            break;
+                        }
+                    }
+                }
 
-            // (frankenredis-pt4d4) Pure-integer-key tables that fail
-            // the sparse threshold are rejected by Lua-bundled cjson
-            // under its default encode_sparse_convert=false setting,
-            // and encoded as an object when it is on.
-            // Mixed/string-key tables fall through to object form
-            // unchanged.
-            if candidate_array && !array_ok && !config.encode_sparse_convert {
-                return Err("Cannot serialise table: excessively sparse array".to_string());
-            }
+                let candidate_array = !has_non_int_key && (array_len > 0 || !hash_pairs.is_empty());
+                // lua_cjson.c lua_array_length: excessively sparse when
+                // `ratio > 0 && max > safe && max > items * ratio`.
+                let config = cjson_config();
+                let too_sparse = config.encode_sparse_ratio > 0
+                    && max_int_key > config.encode_sparse_safe
+                    && max_int_key > int_key_count.saturating_mul(config.encode_sparse_ratio);
+                let array_ok = candidate_array && !too_sparse;
 
-            if array_ok {
-                // Render as array, gathering values by index.
-                let mut by_idx: std::collections::HashMap<i64, LuaValue> =
-                    std::collections::HashMap::new();
+                // (frankenredis-pt4d4) Pure-integer-key tables that fail
+                // the sparse threshold are rejected by Lua-bundled cjson
+                // under its default encode_sparse_convert=false setting,
+                // and encoded as an object when it is on.
+                // Mixed/string-key tables fall through to object form
+                // unchanged.
+                if candidate_array && !array_ok && !config.encode_sparse_convert {
+                    return Err("Cannot serialise table: excessively sparse array".to_string());
+                }
+
+                if array_ok {
+                    // Render as array, gathering values by index.
+                    let mut by_idx: std::collections::HashMap<i64, LuaValue> =
+                        std::collections::HashMap::new();
+                    let inner = t.inner.borrow();
+                    for (i, v) in inner.array.iter().enumerate() {
+                        by_idx.insert((i + 1) as i64, v.clone());
+                    }
+                    drop(inner);
+                    for (k, v) in &hash_pairs {
+                        if let LuaValue::Number(n) = k {
+                            by_idx.insert(*n as i64, v.clone());
+                        }
+                    }
+                    out.push('[');
+                    pending.push(Step::Array {
+                        values: by_idx,
+                        next: 1,
+                        last: max_int_key,
+                        depth: current_depth,
+                    });
+                    continue;
+                }
+
+                // Object form: every key (array indices + hash) becomes a
+                // string key in the JSON object.
+                if array_len == 0 && hash_pairs.is_empty() {
+                    out.push_str("{}");
+                    continue;
+                }
+                // Preserve array-index keys first, then the existing hash order.
+                // Keep one resumable iterator instead of stacking all siblings.
+                let mut pairs = Vec::with_capacity(array_len + hash_pairs.len());
                 let inner = t.inner.borrow();
                 for (i, v) in inner.array.iter().enumerate() {
-                    by_idx.insert((i + 1) as i64, v.clone());
+                    pairs.push((LuaValue::Str((i + 1).to_string().into_bytes()), v.clone()));
                 }
                 drop(inner);
-                for (k, v) in &hash_pairs {
-                    if let LuaValue::Number(n) = k {
-                        by_idx.insert(*n as i64, v.clone());
-                    }
-                }
-                // (BlackThrush) Render straight into one buffer instead of a Vec<String> + join +
-                // format!("[{}]", …). Byte-identical: `[v1,v2,…]`.
-                let mut out = String::from('[');
-                for i in 1..=max_int_key {
-                    if i > 1 {
-                        out.push(',');
-                    }
-                    match by_idx.get(&i) {
-                        Some(v) => out.push_str(&lua_value_to_json_at_depth(v, current_depth)?),
-                        None => out.push_str("null"),
-                    }
-                }
-                out.push(']');
-                return Ok(out);
+                pairs.extend(hash_pairs);
+                out.push('{');
+                pending.push(Step::Object {
+                    pairs: pairs.into_iter(),
+                    first: true,
+                    depth: current_depth,
+                });
             }
-
-            // Object form: every key (array indices + hash) becomes a
-            // string key in the JSON object.
-            if array_len == 0 && hash_pairs.is_empty() {
-                return Ok("{}".to_string());
+            LuaValue::Function(_) | LuaValue::RustFunction(_) => {
+                return Err("Cannot serialise function: type not supported".to_string());
             }
-            // (BlackThrush) Render straight into one buffer instead of a Vec<String> with a
-            // format!() per pair + join. Byte-identical: `{"1":v,…,"key":v}` (array-index keys first,
-            // then hash keys, comma-separated — the same order the join produced).
-            let mut out = String::from('{');
-            let mut first = true;
-            let inner = t.inner.borrow();
-            for (i, v) in inner.array.iter().enumerate() {
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                let _ = write!(out, "\"{}\":", i + 1);
-                out.push_str(&lua_value_to_json_at_depth(v, current_depth)?);
+            LuaValue::Userdata(LuaUserdata::CjsonNull) => out.push_str("null"),
+            LuaValue::Userdata(LuaUserdata::Proxy(_)) => {
+                return Err("Cannot serialise userdata: type not supported".to_string());
             }
-            drop(inner);
-            for (k, v) in &hash_pairs {
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                out.push_str(&json_escape_bytes(&k.to_display_string()));
-                out.push(':');
-                out.push_str(&lua_value_to_json_at_depth(v, current_depth)?);
+            LuaValue::Coroutine(_) | LuaValue::WrappedCoroutine(_) => {
+                return Err("Cannot serialise thread: type not supported".to_string());
             }
-            out.push('}');
-            Ok(out)
-        }
-        LuaValue::Function(_) | LuaValue::RustFunction(_) => {
-            Err("Cannot serialise function: type not supported".to_string())
-        }
-        LuaValue::Userdata(LuaUserdata::CjsonNull) => Ok("null".to_string()),
-        LuaValue::Userdata(LuaUserdata::Proxy(_)) => {
-            Err("Cannot serialise userdata: type not supported".to_string())
-        }
-        LuaValue::Coroutine(_) | LuaValue::WrappedCoroutine(_) => {
-            Err("Cannot serialise thread: type not supported".to_string())
         }
     }
+    Ok(out)
 }
 
 fn json_to_lua_value(s: &str) -> Result<LuaValue, String> {
@@ -18824,14 +18901,9 @@ fn json_to_lua_value(s: &str) -> Result<LuaValue, String> {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
-    /// Nesting depth of the object/array context currently being parsed.
-    ///
-    /// (frankenredis-cjson-encode-depth-zo5ac) Upstream's `json_parse_t::current_depth`. Without
-    /// it `parse_value` -> `parse_array`/`parse_object` -> `parse_value` had no terminating
-    /// condition and a nested-enough input ran the native stack out.
+    /// Nesting depth of the heap-stacked object/array contexts.
     depth: u32,
-    /// `cjson.decode_max_depth`, read ONCE per decode so the recursive descent's frames stay
-    /// the size they were (a debug-build 1000-deep decode runs close to a 2 MiB test stack).
+    /// `cjson.decode_max_depth`, read once per decode.
     max_depth: u32,
     decode_invalid_numbers: bool,
 }
@@ -18889,21 +18961,118 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<LuaValue, String> {
-        self.skip_ws();
-        match self.bytes.get(self.pos).copied() {
-            Some(b'n') if self.consume_literal(b"null") => {
-                Ok(LuaValue::Userdata(LuaUserdata::CjsonNull))
-            }
-            Some(b't') if self.consume_literal(b"true") => Ok(LuaValue::Bool(true)),
-            Some(b'f') if self.consume_literal(b"false") => Ok(LuaValue::Bool(false)),
-            Some(b'"') => self.parse_string().map(LuaValue::Str),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_object(),
-            Some(b'-' | b'0'..=b'9' | b'+' | b'i' | b'I' | b'n' | b'N') => {
-                self.parse_number().map(LuaValue::Number)
-            }
-            _ => Err(self.expected_value_err()),
+        enum Container {
+            Array(LuaTable),
+            Object(LuaTable, Vec<u8>),
         }
+
+        let mut parents = Vec::new();
+        'next_value: loop {
+            self.skip_ws();
+            let mut value = match self.bytes.get(self.pos).copied() {
+                Some(b'n') if self.consume_literal(b"null") => {
+                    LuaValue::Userdata(LuaUserdata::CjsonNull)
+                }
+                Some(b't') if self.consume_literal(b"true") => LuaValue::Bool(true),
+                Some(b'f') if self.consume_literal(b"false") => LuaValue::Bool(false),
+                Some(b'"') => LuaValue::Str(self.parse_string()?),
+                Some(open @ (b'[' | b'{')) => {
+                    self.pos += 1;
+                    // Match json_decode_descend: count the entered container
+                    // and report the consumed bracket's raw byte offset.
+                    self.depth += 1;
+                    if self.depth > self.max_depth {
+                        return Err(format!(
+                            "Found too many nested data structures ({}) at character {}",
+                            self.depth, self.pos
+                        ));
+                    }
+                    let table = LuaTable::new();
+                    self.skip_ws();
+                    let close = if open == b'[' { b']' } else { b'}' };
+                    if self.bytes.get(self.pos) == Some(&close) {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        LuaValue::Table(table)
+                    } else {
+                        parents.push(if open == b'[' {
+                            Container::Array(table)
+                        } else {
+                            Container::Object(table, self.parse_object_key()?)
+                        });
+                        continue 'next_value;
+                    }
+                }
+                Some(b'-' | b'0'..=b'9' | b'+' | b'i' | b'I' | b'n' | b'N') => {
+                    LuaValue::Number(self.parse_number()?)
+                }
+                _ => return Err(self.expected_value_err()),
+            };
+
+            loop {
+                let Some(parent) = parents.pop() else {
+                    return Ok(value);
+                };
+                let (table, is_array) = match parent {
+                    Container::Array(table) => {
+                        table.inner.borrow_mut().array.push(value);
+                        (table, true)
+                    }
+                    Container::Object(table, key) => {
+                        table.set(LuaValue::Str(key), value);
+                        (table, false)
+                    }
+                };
+                self.skip_ws();
+                let close = if is_array { b']' } else { b'}' };
+                match self.bytes.get(self.pos).copied() {
+                    Some(b',') => {
+                        self.pos += 1;
+                        parents.push(if is_array {
+                            Container::Array(table)
+                        } else {
+                            Container::Object(table, self.parse_object_key()?)
+                        });
+                        continue 'next_value;
+                    }
+                    Some(byte) if byte == close => {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        value = LuaValue::Table(table);
+                    }
+                    _ => {
+                        let kind = if is_array { "array" } else { "object" };
+                        return Err(format!(
+                            "Expected comma or {kind} end but found {} at character {}",
+                            self.token_name_at(self.pos),
+                            self.char_pos()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse_object_key(&mut self) -> Result<Vec<u8>, String> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(format!(
+                "Expected object key string but found {} at character {}",
+                self.token_name_at(self.pos),
+                self.char_pos()
+            ));
+        }
+        let key = self.parse_string()?;
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b':') {
+            return Err(format!(
+                "Expected colon but found {} at character {}",
+                self.token_name_at(self.pos),
+                self.char_pos()
+            ));
+        }
+        self.pos += 1;
+        Ok(key)
     }
 
     fn consume_literal(&mut self, literal: &[u8]) -> bool {
@@ -19044,114 +19213,6 @@ impl<'a> JsonParser<'a> {
         let value = u32::from_str_radix(text, 16).ok()?;
         self.pos = end;
         Some(value)
-    }
-
-    fn parse_array(&mut self) -> Result<LuaValue, String> {
-        self.pos += 1;
-        // (frankenredis-cjson-encode-depth-zo5ac) Upstream json_decode_descend: increment
-        // FIRST, then refuse. The bracket has already been consumed above, so `self.pos` here is
-        // exactly upstream's `json->ptr - json->data` -- and that value is reported RAW, without
-        // the +1 every other error in this parser applies, because upstream's nesting error does
-        // not apply it either (contrast json_throw_parse_error, which documents the +1).
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            return Err(format!(
-                "Found too many nested data structures ({}) at character {}",
-                self.depth, self.pos
-            ));
-        }
-        let table = LuaTable::new();
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b']') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(LuaValue::Table(table));
-        }
-        loop {
-            let value = self.parse_value()?;
-            table.inner.borrow_mut().array.push(value);
-            self.skip_ws();
-            match self.bytes.get(self.pos).copied() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(LuaValue::Table(table));
-                }
-                _ => {
-                    return Err(format!(
-                        "Expected comma or array end but found {} at character {}",
-                        self.token_name_at(self.pos),
-                        self.char_pos()
-                    ));
-                }
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<LuaValue, String> {
-        self.pos += 1;
-        // (frankenredis-cjson-encode-depth-zo5ac) Upstream json_decode_descend: increment
-        // FIRST, then refuse. The bracket has already been consumed above, so `self.pos` here is
-        // exactly upstream's `json->ptr - json->data` -- and that value is reported RAW, without
-        // the +1 every other error in this parser applies, because upstream's nesting error does
-        // not apply it either (contrast json_throw_parse_error, which documents the +1).
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            return Err(format!(
-                "Found too many nested data structures ({}) at character {}",
-                self.depth, self.pos
-            ));
-        }
-        let table = LuaTable::new();
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b'}') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(LuaValue::Table(table));
-        }
-        loop {
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b'"') {
-                return Err(format!(
-                    "Expected object key string but found {} at character {}",
-                    self.token_name_at(self.pos),
-                    self.char_pos()
-                ));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return Err(format!(
-                    "Expected colon but found {} at character {}",
-                    self.token_name_at(self.pos),
-                    self.char_pos()
-                ));
-            }
-            self.pos += 1;
-            let value = self.parse_value()?;
-            table.set(LuaValue::Str(key), value);
-            self.skip_ws();
-            match self.bytes.get(self.pos).copied() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(LuaValue::Table(table));
-                }
-                _ => {
-                    return Err(format!(
-                        "Expected comma or object end but found {} at character {}",
-                        self.token_name_at(self.pos),
-                        self.char_pos()
-                    ));
-                }
-            }
-        }
     }
 
     #[inline(never)]
@@ -27650,59 +27711,121 @@ end
 
     #[test]
     fn cjson_encode_bounds_nesting_at_upstreams_limit_zo5ac() {
-        // (frankenredis-cjson-encode-depth-zo5ac) EXPLICIT STACK, and the size is the finding.
-        // The 1000-deep arm is inside upstream's limit and must encode, but this test aborted the
-        // process -- "has overflowed its stack" -- on libtest's default thread stack, while the
-        // decode and cmsgpack arms passed on the same run. So fr's JSON ENCODE frame is the fat
-        // one, and 1000 of them do not fit where 1000 decode frames do.
-        //
-        // Sizing the stack here keeps the boundary pinned at 1000-ok / 1001-refused. Lowering the
-        // depth instead would make the test pass on any host while pinning nothing, which is the
-        // trade this bead's own notes refused in advance.
-        //
-        // THE FRAME COST IS A SEPARATE, LARGER PROBLEM, tracked on the bead: `stack_size` appears
-        // NOWHERE in this workspace, so every thread fr spawns gets Rust's 2 MiB default. A depth
-        // this side of upstream's limit can therefore still exhaust a real fr thread, which means
-        // matching upstream's limit is necessary but not sufficient here.
-        std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(|| {
-            fn nest(depth: usize) -> LuaValue {
-                let mut v = LuaValue::Number(1.0);
-                for _ in 0..depth {
-                    let t = LuaTable::new();
-                    t.inner.borrow_mut().array.push(v);
-                    v = LuaValue::Table(t);
-                }
-                v
+        // This used to require a 64 MiB test thread to avoid aborting. Exercise
+        // the unchanged upstream limit on the ordinary test-thread stack.
+        let _gc = super::LuaGcScope::enter();
+        super::cjson_reset_config();
+        fn nest(depth: usize) -> LuaValue {
+            let mut v = LuaValue::Number(1.0);
+            for _ in 0..depth {
+                let t = LuaTable::new();
+                t.inner.borrow_mut().array.push(v);
+                v = LuaValue::Table(t);
             }
+            v
+        }
 
-            // 1000 tables deep is exactly upstream's DEFAULT_ENCODE_MAX_DEPTH and must still encode.
-            assert!(
-                lua_value_to_json(&nest(1000)).is_ok(),
-                "1000 deep is within upstream's limit and must not be refused"
-            );
-            assert_eq!(
-                lua_value_to_json(&nest(1001)).unwrap_err(),
-                "Cannot serialise, excessive nesting (1001)",
-                "the reported depth is the FAILING one, as upstream reports it"
-            );
+        assert_eq!(
+            lua_value_to_json(&nest(1000)).unwrap(),
+            "[".repeat(1000) + "1" + &"]".repeat(1000)
+        );
+        assert_eq!(
+            lua_value_to_json(&nest(1001)).unwrap_err(),
+            "Cannot serialise, excessive nesting (1001)"
+        );
 
+        for object_form in [false, true] {
             let cyclic = LuaTable::new();
-            cyclic
-                .inner
-                .borrow_mut()
-                .array
-                .push(LuaValue::Table(cyclic.clone()));
+            if object_form {
+                cyclic.set(
+                    LuaValue::Str(b"self".to_vec()),
+                    LuaValue::Table(cyclic.clone()),
+                );
+            } else {
+                cyclic
+                    .inner
+                    .borrow_mut()
+                    .array
+                    .push(LuaValue::Table(cyclic.clone()));
+            }
             assert_eq!(
                 lua_value_to_json(&LuaValue::Table(cyclic)).unwrap_err(),
-                "Cannot serialise, excessive nesting (1001)",
-                "a self-referential table must terminate at the depth limit, not at the stack floor"
+                "Cannot serialise, excessive nesting (1001)"
             );
-            })
-            .expect("spawn the deep-encode thread")
-            .join()
-            .expect("the deep-encode thread must not panic or abort");
+        }
+    }
+
+    #[test]
+    fn cjson_raised_depth_round_trips_without_native_recursion() {
+        let _gc = super::LuaGcScope::enter();
+        super::cjson_reset_config();
+        let depth = 20_000;
+        super::cjson_update_config(|config| {
+            config.encode_max_depth = depth;
+            config.decode_max_depth = depth;
+        });
+        for (open, close) in [("[", "]"), ("{\"child\":", "}"), ("[{\"child\":", "}]")] {
+            let levels = if open.starts_with("[{") {
+                depth / 2
+            } else {
+                depth
+            };
+            let json = open.repeat(levels as usize) + "1" + &close.repeat(levels as usize);
+            let value = json_to_lua_value(&json).expect("configured nesting is accepted");
+            assert_eq!(lua_value_to_json(&value).unwrap(), json);
+        }
+
+        // Reject at the same configured boundary, including malformed deep
+        // input, without recursion during either parsing or error cleanup.
+        let over_limit = "[".repeat(depth as usize + 1);
+        assert_eq!(
+            json_to_lua_value(&over_limit).unwrap_err(),
+            "Found too many nested data structures (20001) at character 20001"
+        );
+        let missing_value = "{\"child\":".repeat(depth as usize);
+        assert_eq!(
+            json_to_lua_value(&missing_value).unwrap_err(),
+            format!(
+                "Expected value but found T_END at character {}",
+                missing_value.len() + 1
+            )
+        );
+        super::cjson_reset_config();
+    }
+
+    #[test]
+    fn cjson_iterative_decode_preserves_container_error_positions() {
+        super::cjson_reset_config();
+        for (json, expected) in [
+            ("[1,]", "Expected value but found T_ARR_END at character 4"),
+            (
+                "{\"a\":1,}",
+                "Expected object key string but found T_OBJ_END at character 8",
+            ),
+            (
+                "[{\"a\" 1}]",
+                "Expected colon but found T_NUMBER at character 7",
+            ),
+            (
+                "{\"a\":[1 2]}",
+                "Expected comma or array end but found T_NUMBER at character 9",
+            ),
+            (
+                "[{\"a\":1 \"b\":2}]",
+                "Expected comma or object end but found T_STRING at character 9",
+            ),
+            (
+                "[[]]x",
+                "Expected the end but found invalid token at character 5",
+            ),
+        ] {
+            assert_eq!(json_to_lua_value(json).unwrap_err(), expected, "{json}");
+        }
+        let json = "[{\"a\":null},[true,false],{\"a\":1,\"a\":2}]";
+        assert_eq!(
+            lua_value_to_json(&json_to_lua_value(json).unwrap()).unwrap(),
+            "[{\"a\":null},[true,false],{\"a\":2}]"
+        );
     }
 
     /// cjson.decode must STOP at upstream's nesting limit, and must not count siblings as depth.
@@ -27714,8 +27837,8 @@ end
     /// THE SIBLING CASE IS THE ONE THAT CATCHES A HALF-FIX. A guard that increments on entry but
     /// never decrements still stops the crash, so a depth-only test passes with the ascend
     /// missing -- and that version would reject `[[],[],[]...]`, a document two levels deep that
-    /// Redis accepts. Upstream ascends at four sites; fr's equivalents are the four successful
-    /// exits of the two context parsers.
+    /// Redis accepts. Empty containers and completed nonempty containers must both
+    /// release their depth before the next sibling is parsed.
     ///
     /// The reported character is 0-BASED here, unlike every other error this parser emits. That
     /// is upstream's own inconsistency: `json_throw_parse_error` documents "token->index is 0

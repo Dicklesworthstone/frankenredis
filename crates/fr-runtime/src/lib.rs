@@ -62427,6 +62427,19 @@ replica_announced:1\r\n",
             };
             let elapsed_us = self.finish_chained_command(start);
             let dirty_after = self.server.store.dirty;
+            // RESTORE with an elapsed ABSTTL and REPLACE deletes the old key
+            // without installing the payload. Drain its effect at this command
+            // boundary: replay runs with expiry disabled, so propagating the
+            // original RESTORE would recreate a key the primary deleted.
+            let restore_discard_deletions = if self.server.store.has_restore_discard_deletions()
+                && argv.first().is_some_and(|command| {
+                    eq_ascii_token(command, b"RESTORE")
+                        || eq_ascii_token(command, b"RESTORE-ASKING")
+                }) {
+                self.server.store.take_restore_discard_deletions()
+            } else {
+                Vec::new()
+            };
             self.record_slowlog(argv, elapsed_us, now_ms);
             self.server.record_latency_sample(argv, elapsed_us, now_ms);
             // (frankenredis-infosections) Classify the EXEC-queued
@@ -62554,13 +62567,22 @@ replica_announced:1\r\n",
                             // instead of diverging on a replica/AOF replay. The
                             // sub-command reply (e.g. XADD's generated id) already
                             // contains logical key names where required.
-                            let effect = fr_command::rewrite_effect_command_for_propagation(
-                                argv,
-                                &reply,
-                                &self.server.store,
-                                now_ms,
-                            )
-                            .unwrap_or_else(|| argv.clone());
+                            let effect = if !restore_discard_deletions.is_empty() {
+                                let op: &[u8] = if self.server.lazyfree_lazy_server_del_enabled() {
+                                    b"UNLINK"
+                                } else {
+                                    b"DEL"
+                                };
+                                vec![op.to_vec(), argv[1].clone()]
+                            } else {
+                                fr_command::rewrite_effect_command_for_propagation(
+                                    argv,
+                                    &reply,
+                                    &self.server.store,
+                                    now_ms,
+                                )
+                                .unwrap_or_else(|| argv.clone())
+                            };
                             // Only what the stream would carry counts toward the
                             // MULTI/EXEC wrap: SCRIPT LOAD / SCRIPT FLUSH dirty the
                             // server but propagate nothing.
@@ -62591,8 +62613,14 @@ replica_announced:1\r\n",
                                 }
                             }
                             if need_notify {
-                                let event = Self::command_to_keyspace_event(argv);
-                                let event_type = Self::command_to_notify_type(argv);
+                                let (event, event_type) = if restore_discard_deletions.is_empty() {
+                                    (
+                                        Self::command_to_keyspace_event(argv),
+                                        Self::command_to_notify_type(argv),
+                                    )
+                                } else {
+                                    ("del", fr_store::NOTIFY_GENERIC)
+                                };
                                 let db = self.session.selected_db;
                                 for key in &cmd_keys {
                                     self.server
@@ -80802,6 +80830,338 @@ mod tests {
             rt.server.aof_current_seq
         ));
         fr_persist::read_aof_file(&file).expect("read incremental AOF")
+    }
+
+    #[test]
+    fn expired_restore_effects_survive_exec_scripts_aof_and_replication() {
+        for db in [0_usize, 3] {
+            for lazyfree in [false, true] {
+                for restore in [b"RESTORE".as_slice(), b"RESTORE-ASKING"] {
+                    for route in ["direct", "exec", "script", "failed-script", "script-exec"] {
+                        let (mut rt, path) = propagation_test_runtime("expired_restore");
+                        rt.server.replication_runtime_state.ensure_replica(42);
+                        rt.server.store.active_expire_enabled = false;
+                        let db_arg = db.to_string();
+                        let ok = RespFrame::SimpleString("OK".to_string());
+                        assert_eq!(
+                            rt.execute_frame(command(&[b"SELECT", db_arg.as_bytes()]), 0),
+                            ok
+                        );
+                        assert_eq!(
+                            rt.execute_frame(
+                                command(&[
+                                    b"CONFIG",
+                                    b"SET",
+                                    b"lazyfree-lazy-server-del",
+                                    if lazyfree { b"yes" } else { b"no" },
+                                ]),
+                                0,
+                            ),
+                            ok
+                        );
+                        assert_eq!(
+                            rt.execute_frame(command(&[b"SET", b"source", b"41"]), 0),
+                            ok
+                        );
+                        assert_eq!(
+                            rt.execute_frame(command(&[b"SET", b"victim", b"old"]), 0),
+                            ok
+                        );
+                        let RespFrame::BulkString(Some(payload)) =
+                            rt.execute_frame(command(&[b"DUMP", b"source"]), 0)
+                        else {
+                            panic!("source must produce a DUMP payload");
+                        };
+                        rt.flush_aof_for_stop(0).expect("flush initial dataset");
+                        let persisted_before = propagation_incremental_records(&rt, &path).len();
+                        let offset = rt.replication_primary_offset().0;
+                        let generation = rt.server.aof_current_seq;
+                        let restore_frame =
+                            command(&[restore, b"victim", b"1", &payload, b"REPLACE", b"ABSTTL"]);
+                        let script = if route == "failed-script" {
+                            b"redis.call(ARGV[1], KEYS[1], 1, ARGV[2], 'REPLACE', 'ABSTTL'); error('after restore')".as_slice()
+                        } else if route == "script-exec" {
+                            b"return redis.call(ARGV[1], KEYS[1], 1, ARGV[2], 'REPLACE', 'ABSTTL')"
+                                .as_slice()
+                        } else {
+                            b"redis.call(ARGV[1], KEYS[1], 1, ARGV[2], 'REPLACE', 'ABSTTL'); return redis.call('INCR', KEYS[1])".as_slice()
+                        };
+                        match route {
+                            "direct" => {
+                                assert_eq!(rt.execute_frame(restore_frame, 1_000), ok);
+                                assert_eq!(
+                                    rt.execute_frame(command(&[b"INCR", b"victim"]), 1_000),
+                                    RespFrame::Integer(1)
+                                );
+                            }
+                            "exec" | "script-exec" => {
+                                assert_eq!(rt.execute_frame(command(&[b"MULTI"]), 1_000), ok);
+                                let first = if route == "exec" {
+                                    restore_frame
+                                } else {
+                                    command(&[b"EVAL", script, b"1", b"victim", restore, &payload])
+                                };
+                                assert_eq!(
+                                    rt.execute_frame(first, 1_000),
+                                    RespFrame::SimpleString("QUEUED".to_string())
+                                );
+                                rt.execute_frame(command(&[b"INCR", b"victim"]), 1_000);
+                                assert_eq!(
+                                    rt.execute_frame(command(&[b"EXEC"]), 1_000),
+                                    RespFrame::Array(Some(vec![ok.clone(), RespFrame::Integer(1)]))
+                                );
+                            }
+                            "script" | "failed-script" => {
+                                let reply = rt.execute_frame(
+                                    command(&[b"EVAL", script, b"1", b"victim", restore, &payload]),
+                                    1_000,
+                                );
+                                if route == "failed-script" {
+                                    assert!(
+                                        matches!(reply, RespFrame::Error(message) if message.contains("after restore"))
+                                    );
+                                    assert_eq!(
+                                        rt.execute_frame(command(&[b"INCR", b"victim"]), 1_000),
+                                        RespFrame::Integer(1)
+                                    );
+                                } else {
+                                    assert_eq!(reply, RespFrame::Integer(1));
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                        assert!(
+                            !rt.server.store.has_restore_discard_deletions(),
+                            "{route}: a nested RESTORE must consume its own deletion"
+                        );
+                        // A stale deletion must not replace this unrelated,
+                        // successful RESTORE with DEL victim in the journal.
+                        assert_eq!(
+                            rt.execute_frame(command(&[restore, b"fresh", b"0", &payload]), 1_001),
+                            ok
+                        );
+                        let delete_verb: &[u8] = if lazyfree { b"UNLINK" } else { b"DEL" };
+                        let mut expected = propagation_records(&[
+                            &[delete_verb, b"victim"],
+                            &[b"INCR", b"victim"],
+                        ]);
+                        if matches!(route, "exec" | "script" | "script-exec") {
+                            expected.insert(
+                                0,
+                                AofRecord {
+                                    argv: vec![b"MULTI".to_vec()],
+                                },
+                            );
+                            expected.push(AofRecord {
+                                argv: vec![b"EXEC".to_vec()],
+                            });
+                        }
+                        expected.push(AofRecord {
+                            argv: vec![restore.to_vec(), b"fresh".to_vec(), b"0".to_vec(), payload],
+                        });
+                        assert_eq!(
+                            rt.encoded_aof_stream_from_offset(offset),
+                            fr_persist::encode_aof_stream(&expected),
+                            "DB {db}, lazyfree {lazyfree}, {route}: preserve exact effects"
+                        );
+                        rt.flush_aof_for_stop(1_001)
+                            .expect("flush nested RESTORE effects");
+                        assert_eq!(rt.server.aof_current_seq, generation);
+                        let persisted = propagation_incremental_records(&rt, &path);
+                        assert_eq!(&persisted[persisted_before..], expected.as_slice());
+
+                        let mut restarted = Runtime::default_strict();
+                        restarted.set_aof_path(path);
+                        restarted
+                            .load_aof(2_000)
+                            .expect("replay incremental effects");
+                        let mut replica = Runtime::default_strict();
+                        replica.execute_frame(command(&[b"REPLICAOF", b"127.0.0.1", b"6380"]), 0);
+                        replica
+                            .apply_replication_sync_payload(
+                                "CONTINUE",
+                                &rt.encoded_aof_stream_from_offset(0),
+                                2_000,
+                            )
+                            .expect("apply authoritative primary history");
+                        for recovered in [&mut restarted, &mut replica] {
+                            assert_eq!(
+                                recovered
+                                    .execute_frame(command(&[b"SELECT", db_arg.as_bytes()]), 2_001),
+                                ok
+                            );
+                            assert_eq!(
+                                recovered.execute_frame(command(&[b"GET", b"victim"]), 2_001),
+                                RespFrame::BulkString(Some(b"1".to_vec())),
+                                "{route}: replayed INCR must start from the deleted key"
+                            );
+                            assert_eq!(
+                                recovered.execute_frame(command(&[b"PTTL", b"victim"]), 2_001),
+                                RespFrame::Integer(-1)
+                            );
+                            assert_eq!(
+                                recovered.execute_frame(command(&[b"GET", b"fresh"]), 2_001),
+                                RespFrame::BulkString(Some(b"41".to_vec()))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn function_expired_restore_records_delete_before_following_write() {
+        let mut rt = Runtime::default_strict();
+        rt.server.replication_runtime_state.ensure_replica(42);
+        rt.execute_frame(command(&[b"SELECT", b"3"]), 0);
+        rt.execute_frame(command(&[b"SET", b"victim", b"41"]), 0);
+        let RespFrame::BulkString(Some(payload)) =
+            rt.execute_frame(command(&[b"DUMP", b"victim"]), 0)
+        else {
+            panic!("victim must produce a DUMP payload");
+        };
+        let library = b"#!lua name=restore_effects\nredis.register_function('discard_and_increment', function(keys, args) redis.call('RESTORE', keys[1], 1, args[1], 'REPLACE', 'ABSTTL'); return redis.call('INCR', keys[1]) end)";
+        assert_eq!(
+            rt.execute_frame(command(&[b"FUNCTION", b"LOAD", library]), 0),
+            RespFrame::BulkString(Some(b"restore_effects".to_vec()))
+        );
+        let offset = rt.replication_primary_offset().0;
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"FCALL",
+                    b"discard_and_increment",
+                    b"1",
+                    b"victim",
+                    &payload
+                ]),
+                1_000,
+            ),
+            RespFrame::Integer(1)
+        );
+        let expected = propagation_records(&[
+            &[b"MULTI"],
+            &[b"DEL", b"victim"],
+            &[b"INCR", b"victim"],
+            &[b"EXEC"],
+        ]);
+        assert_eq!(
+            rt.encoded_aof_stream_from_offset(offset),
+            fr_persist::encode_aof_stream(&expected)
+        );
+        assert!(!rt.server.store.has_restore_discard_deletions());
+    }
+
+    #[test]
+    fn nested_expired_restore_only_propagates_actual_deletions() {
+        for route in ["exec", "script"] {
+            let mut rt = Runtime::default_strict();
+            rt.server.replication_runtime_state.ensure_replica(42);
+            let ok = RespFrame::SimpleString("OK".to_string());
+            rt.execute_frame(command(&[b"SET", b"source", b"41"]), 0);
+            rt.execute_frame(command(&[b"SET", b"keep", b"original"]), 0);
+            let RespFrame::BulkString(Some(payload)) =
+                rt.execute_frame(command(&[b"DUMP", b"source"]), 0)
+            else {
+                panic!("source must produce a DUMP payload");
+            };
+            let offset = rt.replication_primary_offset().0;
+            if route == "exec" {
+                assert_eq!(rt.execute_frame(command(&[b"MULTI"]), 1_000), ok);
+                rt.execute_frame(
+                    command(&[
+                        b"RESTORE", b"missing", b"1", &payload, b"REPLACE", b"ABSTTL",
+                    ]),
+                    1_000,
+                );
+                rt.execute_frame(
+                    command(&[
+                        b"RESTORE",
+                        b"keep",
+                        b"1",
+                        b"invalid-dump",
+                        b"REPLACE",
+                        b"ABSTTL",
+                    ]),
+                    1_000,
+                );
+                let RespFrame::Array(Some(replies)) = rt.execute_frame(command(&[b"EXEC"]), 1_000)
+                else {
+                    panic!("EXEC must contain both command replies");
+                };
+                assert_eq!(replies[0], ok);
+                assert!(
+                    matches!(&replies[1], RespFrame::Error(message) if message.contains("checksum"))
+                );
+            } else {
+                let script = b"redis.call('RESTORE', 'missing', 1, ARGV[1], 'REPLACE', 'ABSTTL'); return redis.pcall('RESTORE', 'keep', 1, 'invalid-dump', 'REPLACE', 'ABSTTL')";
+                assert!(matches!(
+                    rt.execute_frame(command(&[b"EVAL", script, b"0", &payload]), 1_000),
+                    RespFrame::Error(message) if message.contains("checksum")
+                ));
+            }
+            assert!(!rt.server.store.has_restore_discard_deletions());
+            assert!(rt.encoded_aof_stream_from_offset(offset).is_empty());
+            assert_eq!(
+                rt.execute_frame(command(&[b"GET", b"keep"]), 1_001),
+                RespFrame::BulkString(Some(b"original".to_vec()))
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"GET", b"missing"]), 1_001),
+                RespFrame::BulkString(None)
+            );
+        }
+    }
+
+    #[test]
+    fn nested_expired_restore_delivers_delete_notifications() {
+        for route in ["exec", "script"] {
+            let mut rt = Runtime::default_strict();
+            rt.execute_frame(command(&[b"SELECT", b"3"]), 0);
+            rt.execute_frame(command(&[b"SET", b"victim", b"41"]), 0);
+            let RespFrame::BulkString(Some(payload)) =
+                rt.execute_frame(command(&[b"DUMP", b"victim"]), 0)
+            else {
+                panic!("victim must produce a DUMP payload");
+            };
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"notify-keyspace-events", b"Eg"]),
+                0,
+            );
+            let writer = rt.swap_session(rt.new_session());
+            let channel = b"__keyevent@3__:del";
+            rt.execute_frame(command(&[b"SUBSCRIBE", channel]), 0);
+            let subscriber = rt.swap_session(writer);
+            rt.record_client_session(&subscriber);
+            if route == "exec" {
+                rt.execute_frame(command(&[b"MULTI"]), 1_000);
+                rt.execute_frame(
+                    command(&[b"RESTORE", b"victim", b"1", &payload, b"REPLACE", b"ABSTTL"]),
+                    1_000,
+                );
+                rt.execute_frame(command(&[b"EXEC"]), 1_000);
+            } else {
+                rt.execute_frame(
+                    command(&[
+                        b"EVAL",
+                        b"return redis.call('RESTORE', KEYS[1], 1, ARGV[1], 'REPLACE', 'ABSTTL')",
+                        b"1",
+                        b"victim",
+                        &payload,
+                    ]),
+                    1_000,
+                );
+            }
+            assert_eq!(
+                rt.drain_pubsub_for_client(subscriber.client_id),
+                vec![fr_store::PubSubMessage::Message {
+                    channel: channel.to_vec(),
+                    data: b"victim".to_vec(),
+                }],
+                "{route}: the RESTORE discard is a deletion in the selected DB"
+            );
+        }
     }
 
     #[test]
