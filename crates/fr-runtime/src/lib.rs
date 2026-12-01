@@ -7597,10 +7597,6 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement.lfu_log_factor = original.lfu_log_factor;
     copy_encoding_thresholds(replacement, original);
     replacement.notify_keyspace_events = original.notify_keyspace_events;
-    // (frankenredis-rc-hash-ttl-contract-lhgr6) Boot-only opt-in: without this,
-    // every load-path store swap (RDB load, AOF replay rebuild, replica
-    // full-sync) silently reverted the family to unknown-command.
-    replacement.forward_hash_field_ttl_enabled = original.forward_hash_field_ttl_enabled;
 }
 
 /// Install the configuration needed while rebuilding values, without enabling
@@ -7614,6 +7610,9 @@ fn prepare_store_for_load(replacement: &mut Store, original: &Store) -> Result<(
         .configure_database_count(original.database_count)
         .map_err(|reason| PersistError::Io(std::io::Error::other(reason)))?;
     copy_encoding_thresholds(replacement, original);
+    // Replay resolves commands against the replacement store. Install boot-time
+    // command visibility before dispatching any AOF effects.
+    replacement.forward_hash_field_ttl_enabled = original.forward_hash_field_ttl_enabled;
     let (is_replica, read_only) = original.replica_expiry_policy();
     replacement.set_replica_expiry_policy(is_replica, read_only);
     replacement.set_expiry_deletion_paused(original.expiry_deletion_paused());
@@ -101296,8 +101295,12 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             ]));
 
         let mut restored = Runtime::default_strict();
-        restored.set_forward_hash_field_ttl_enabled(true);
         restored.set_aof_path(path);
+        assert!(
+            matches!(restored.load_aof(5_000), Err(PersistError::InvalidFrame)),
+            "the default 7.2 command table still rejects experimental AOF effects"
+        );
+        restored.set_forward_hash_field_ttl_enabled(true);
         restored
             .load_aof(5_000)
             .expect("replay RDB base and AOF tail");
