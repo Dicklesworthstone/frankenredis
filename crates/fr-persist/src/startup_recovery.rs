@@ -461,6 +461,54 @@ mod tests {
     }
 
     #[test]
+    fn startup_rejects_another_artifacts_authenticated_authority_even_when_disabled() {
+        for disabled in [false, true] {
+            let directory = directory("cross_artifact");
+            let donor = directory.join("other.aof");
+            let target = directory.join("appendonly.aof");
+            let donor_bytes = aof(b"10");
+            let target_bytes = aof(b"90");
+            let key = protect(&donor, &donor_bytes);
+            fs::write(&target, &target_bytes).unwrap();
+            if disabled {
+                fr_fec::commit_primary_generation(
+                    &donor,
+                    &fr_fec::sha256_hex(&donor_bytes),
+                    donor_bytes.len() as u64,
+                    false,
+                    &key,
+                    2,
+                )
+                .unwrap();
+            }
+            let (source_envelope, source_symbols) = fr_fec::sidecar_paths(&donor);
+            let (target_envelope, target_symbols) = fr_fec::sidecar_paths(&target);
+            for (source, destination) in [
+                (
+                    fr_fec::generation_path(&donor),
+                    fr_fec::generation_path(&target),
+                ),
+                (source_envelope, target_envelope),
+                (source_symbols, target_symbols),
+            ] {
+                fs::copy(source, destination).unwrap();
+            }
+            let authority = fs::read(fr_fec::generation_path(&target)).unwrap();
+
+            let error = recover_aof_file_for_startup(&target, 3).unwrap_err();
+
+            assert!(error.contains("cross-artifact authority"), "{error}");
+            assert_eq!(fs::read(&target).unwrap(), target_bytes);
+            assert_eq!(fs::read(&donor).unwrap(), donor_bytes);
+            assert_eq!(
+                fs::read(fr_fec::generation_path(&target)).unwrap(),
+                authority
+            );
+            assert_eq!(receipt_count(&directory), 0);
+        }
+    }
+
+    #[test]
     fn startup_missing_protected_roots_are_never_resurrected() {
         type Preflight = fn(&Path, u64) -> Result<Vec<InPlaceRecoveryProof>, String>;
         for (name, bytes, preflight) in [

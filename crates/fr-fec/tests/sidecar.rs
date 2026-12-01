@@ -848,6 +848,161 @@ fn generation_bound_sidecar_roundtrip_export_and_in_place_recovery() {
 }
 
 #[test]
+fn authenticated_generation_rejects_a_complete_sidecar_trio_from_another_artifact() {
+    for disabled in [false, true] {
+        let dir = unique_gen_dir("cross-artifact-authority");
+        let donor = dir.join("other.rdb");
+        let target = dir.join("dump.rdb");
+        let donor_bytes = b"the other database's authentic committed snapshot";
+        let target_bytes = b"this database's existing bytes must never be replaced";
+        let key = fr_fec::load_or_create_generation_auth_key(&dir).expect("directory key");
+        fs::write(&donor, donor_bytes).expect("write donor");
+        fs::write(&target, target_bytes).expect("write target");
+        fr_fec::write_generation_bound_sidecar(&donor, "state", 4, 64, None, &key, NOW)
+            .expect("protect donor");
+        if disabled {
+            fr_fec::commit_primary_generation(
+                &donor,
+                &fr_fec::sha256_hex(donor_bytes),
+                donor_bytes.len() as u64,
+                false,
+                &key,
+                NOW + 1,
+            )
+            .expect("disable donor recovery");
+        }
+        let (donor_envelope, donor_symbols) = fr_fec::sidecar_paths(&donor);
+        let (target_envelope, target_symbols) = fr_fec::sidecar_paths(&target);
+        for (from, to) in [
+            (
+                fr_fec::generation_path(&donor),
+                fr_fec::generation_path(&target),
+            ),
+            (donor_envelope, target_envelope),
+            (donor_symbols, target_symbols),
+        ] {
+            fs::copy(from, to).expect("transplant authenticated recovery authority");
+        }
+        let authority_before = fs::read(fr_fec::generation_path(&target)).unwrap();
+        let sidecars_before = sidecar_bytes(&target);
+
+        for error in [
+            fr_fec::read_authenticated_generation_record(&target, &key).unwrap_err(),
+            fr_fec::verify_generation_binding(&target, &key).unwrap_err(),
+            fr_fec::verify_generation_bound_sidecar_gate(&target, Some(&key), NOW + 2).unwrap_err(),
+            fr_fec::recover_sidecar_in_place(&target, Some(&key), NOW + 2).unwrap_err(),
+            fr_fec::retire_superseded_sidecar(&target, &key).unwrap_err(),
+        ] {
+            assert!(error.contains("cross-artifact authority"), "{error}");
+        }
+
+        assert_eq!(fs::read(&target).unwrap(), target_bytes);
+        assert_eq!(fs::read(&donor).unwrap(), donor_bytes);
+        assert_eq!(
+            fs::read(fr_fec::generation_path(&target)).unwrap(),
+            authority_before
+        );
+        assert_eq!(sidecar_bytes(&target), sidecars_before);
+        assert!(fs::read_dir(&dir).unwrap().all(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            !name.contains(".corrupt.") && !name.contains(".recovery-proof.")
+        }));
+    }
+}
+
+#[test]
+fn authenticated_generation_survives_directory_relocation_and_parent_path_aliases() {
+    let root = unique_gen_dir("relocated-authority");
+    let original_dir = root.join("original");
+    let moved_dir = root.join("moved");
+    fs::create_dir(&original_dir).expect("create original directory");
+    let original = original_dir.join("dump.rdb");
+    let bytes = b"snapshot whose authority moves with the data directory";
+    fs::write(&original, bytes).expect("write primary");
+    let key = fr_fec::load_or_create_generation_auth_key(&original_dir).expect("key");
+    let (record, ..) =
+        fr_fec::write_generation_bound_sidecar(&original, "state", 4, 64, None, &key, NOW)
+            .expect("protect original");
+
+    fs::rename(&original_dir, &moved_dir).expect("relocate entire directory including key");
+    let moved = moved_dir.join("dump.rdb");
+    let dotted = moved_dir.join(".").join("dump.rdb");
+    let parent_alias = moved_dir.join("..").join("moved").join("dump.rdb");
+    let moved_key = fr_fec::load_existing_generation_auth_key(&moved_dir).expect("relocated key");
+    assert_eq!(moved_key, key);
+    for path in [&moved, &dotted, &parent_alias] {
+        assert_eq!(
+            fr_fec::read_authenticated_generation_record(path, &moved_key).unwrap(),
+            record
+        );
+        fr_fec::verify_generation_bound_sidecar_gate(path, Some(&moved_key), NOW + 1)
+            .expect("same basename remains authenticated after relocation");
+    }
+
+    let damaged = b"damaged relocated primary";
+    fs::write(&moved, damaged).expect("damage relocated primary");
+    let proof = fr_fec::recover_sidecar_in_place(&parent_alias, None, NOW + 2)
+        .expect("repair using relocated authority and an equivalent parent path");
+    assert_eq!(fs::read(&moved).unwrap(), bytes);
+    assert_eq!(
+        fs::read(&proof.preserved_corrupt_primary_path).unwrap(),
+        damaged
+    );
+    assert_eq!(proof.generation_id, record.generation_id);
+}
+
+#[cfg(unix)]
+#[test]
+fn authenticated_generation_rejects_ambiguous_non_utf8_basenames() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = unique_gen_dir("non-utf8-authority");
+    let key = fr_fec::load_or_create_generation_auth_key(&dir).expect("key");
+    let lossy = dir.join("snapshot-\u{fffd}.rdb");
+    fs::write(&lossy, b"valid UTF-8 basename").unwrap();
+    fr_fec::write_generation_bound_sidecar(&lossy, "state", 4, 64, None, &key, NOW)
+        .expect("protect unambiguous UTF-8 target");
+    for byte in [0x80, 0x81] {
+        let mut name = b"snapshot-".to_vec();
+        name.push(byte);
+        name.extend_from_slice(b".rdb");
+        let path = dir.join(OsString::from_vec(name));
+        let bytes = b"distinct raw filename with an ambiguous display name";
+        fs::write(&path, bytes).unwrap();
+        write_sidecar(&path, "state", 4, 64, NOW).expect("unversioned sidecars still work");
+        let sidecars_before = sidecar_bytes(&path);
+        for error in [
+            fr_fec::write_generation_bound_sidecar(&path, "state", 4, 64, None, &key, NOW)
+                .unwrap_err(),
+            fr_fec::commit_primary_generation(
+                &path,
+                &fr_fec::sha256_hex(bytes),
+                bytes.len() as u64,
+                false,
+                &key,
+                NOW,
+            )
+            .unwrap_err(),
+        ] {
+            assert!(error.contains("unambiguous UTF-8 basename"), "{error}");
+        }
+        assert!(!fr_fec::generation_path(&path).exists());
+        assert_eq!(sidecar_bytes(&path), sidecars_before);
+
+        fs::copy(
+            fr_fec::generation_path(&lossy),
+            fr_fec::generation_path(&path),
+        )
+        .expect("transplant authority with colliding display name");
+        let error = fr_fec::read_authenticated_generation_record(&path, &key).unwrap_err();
+        assert!(error.contains("unambiguous UTF-8 basename"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn recovery_proof_path_exhaustion_leaves_the_corrupt_primary_unchanged() {
     let dir = unique_gen_dir("proof-path-exhaustion");
     let primary = dir.join("dump.rdb");

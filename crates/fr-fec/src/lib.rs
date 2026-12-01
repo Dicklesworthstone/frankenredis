@@ -231,8 +231,7 @@ impl ArtifactGenerationGuard {
         expected: &GenerationRecord,
         auth_key: &[u8],
     ) -> Result<(), String> {
-        let current = read_generation_record(&self.artifact_path)?;
-        verify_generation_record_mac(&current, auth_key)?;
+        let current = read_authenticated_generation_record(&self.artifact_path, auth_key)?;
         if current != *expected {
             return Err(format!(
                 "primary generation changed for {}; refusing stale publication or recovery",
@@ -1100,6 +1099,32 @@ fn verify_generation_record_mac(record: &GenerationRecord, auth_key: &[u8]) -> R
     Ok(())
 }
 
+fn authenticated_artifact_basename(path: &std::path::Path) -> Result<&str, String> {
+    path.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| {
+            format!(
+                "authenticated artifact {} requires an unambiguous UTF-8 basename",
+                path.display()
+            )
+        })
+}
+
+fn verify_generation_target(
+    path: &std::path::Path,
+    record: &GenerationRecord,
+) -> Result<(), String> {
+    let expected = authenticated_artifact_basename(path)?;
+    let recorded = authenticated_artifact_basename(std::path::Path::new(&record.artifact_id))?;
+    if recorded != expected {
+        return Err(format!(
+            "authenticated generation for {} belongs to artifact basename {recorded:?}, not {expected:?}; refusing cross-artifact authority",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn envelope_symbol_hashes_digest(envelope: &FecEnvelope) -> String {
     let mut hasher = Sha256::new();
     for h in &envelope.raptorq.symbol_hashes {
@@ -1220,12 +1245,22 @@ pub fn read_generation_record(
 /// This authenticates the primary generation metadata only. Recovery still
 /// requires [`verify_generation_binding`] and validation of the decoded bytes;
 /// callers must never treat an unauthenticated `fec_enabled` flag as policy.
+///
+/// The signed UTF-8 basename identifies the artifact within the auth-key trust
+/// domain. Parent paths are deliberately not identity: an entire data directory
+/// and its key can be relocated, and relative, absolute, or aliased parent paths
+/// remain equivalent. Copying authority to a different basename is rejected,
+/// including disabled-FEC records. The v1 text identity cannot unambiguously
+/// represent non-UTF-8 basenames, so those require explicit migration before
+/// authenticated recovery; unversioned sidecars are unaffected.
 pub fn read_authenticated_generation_record(
     artifact_path: impl AsRef<std::path::Path>,
     auth_key: &[u8],
 ) -> Result<GenerationRecord, String> {
-    let record = read_generation_record(artifact_path)?;
+    let path = artifact_path.as_ref();
+    let record = read_generation_record(path)?;
     verify_generation_record_mac(&record, auth_key)?;
+    verify_generation_target(path, &record)?;
     Ok(record)
 }
 
@@ -1263,6 +1298,9 @@ fn commit_primary_generation_locked(
     if auth_key.len() < 32 {
         return Err("generation auth key must be at least 32 bytes".to_string());
     }
+    // Reject names that v1's signed text identity would collapse before
+    // replacing any existing generation record.
+    authenticated_artifact_basename(path)?;
     let gen_path = generation_path(path);
     let prev_seq = read_generation_record(path)
         .map(|r| r.generation_seq)
@@ -1604,6 +1642,7 @@ pub fn write_generation_bound_sidecar(
         return Err("generation auth key must be at least 32 bytes".to_string());
     }
     let path = artifact_path.as_ref();
+    authenticated_artifact_basename(path)?;
     let guard = ArtifactGenerationGuard::acquire(path)?;
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|err| format!("stat source artifact {}: {err}", path.display()))?;
@@ -1728,8 +1767,7 @@ pub fn verify_generation_binding(
     auth_key: &[u8],
 ) -> Result<VerifiedGenerationBinding, String> {
     let path = artifact_path.as_ref();
-    let record = read_generation_record(path)?;
-    verify_generation_record_mac(&record, auth_key)?;
+    let record = read_authenticated_generation_record(path, auth_key)?;
     if !record.fec_enabled {
         return Err(format!(
             "primary generation {} (seq={}) for {} has FEC disabled; refusing stale sidecar recovery",
@@ -1839,8 +1877,7 @@ pub fn retire_superseded_sidecar(
 ) -> Result<RetiredSidecarPaths, String> {
     let path = artifact_path.as_ref();
     let _guard = ArtifactGenerationGuard::acquire(path)?;
-    let record = read_generation_record(path)?;
-    verify_generation_record_mac(&record, auth_key)?;
+    let record = read_authenticated_generation_record(path, auth_key)?;
 
     if record.fec_enabled
         && record.sidecar_generation_id.as_deref() == Some(&record.generation_id)
