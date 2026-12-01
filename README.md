@@ -1151,6 +1151,8 @@ For explicit offline repair, `fr-fec recover --in-place <artifact>` verifies the
 
 Receipt creation, writing, or syncing failure prevents primary replacement. A failure after replacement explicitly reports that the primary changed and retains the receipt for inspection. Retries reserve a fresh receipt instead of overwriting earlier evidence. File syncs are performed on all supported platforms; directory syncs follow the existing Unix persistence contract.
 
+An active incremental AOF writer retains exclusive generation authority with its cached file descriptor. Reopening a protected incremental revokes its older recovery snapshot before appending; sidecar publication and repair refuse a busy writer. Close the writer before offline recovery. Missing or unexpectedly replaced incremental files trigger a fresh base from the live dataset instead of silently recreating history or acknowledging an obsolete descriptor.
+
 ### Eviction
 
 `maxmemory-policy` covers `noeviction`, `allkeys-lru`, `allkeys-lfu`, `allkeys-random`, `volatile-lru`, `volatile-lfu`, `volatile-random`, `volatile-ttl`. LFU uses the upstream logarithmic counter with `LFU_INIT_VAL = 5` and a `lfu-log-factor` of 10.

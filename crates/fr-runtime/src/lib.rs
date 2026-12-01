@@ -4951,8 +4951,10 @@ pub struct ServerState {
     /// tagged with the `aof_current_seq` it was opened for. Avoids an
     /// open()+close() syscall pair on EVERY `flush_aof_to_disk` tick (redis keeps
     /// the AOF fd open); reopened only when the seq changes (rewrite/rotation) or
-    /// after a write error. Never serialised.
-    aof_incr_file: Option<(u64, std::fs::File)>,
+    /// after a write error. The session also holds exclusive generation
+    /// authority, preventing sidecar publication or recovery while it is live.
+    /// Never serialised.
+    aof_incr_file: Option<(u64, fr_persist::AofAppendSession)>,
     /// Configured AOF target path, preserved even when appendonly is disabled.
     aof_config_path: Option<std::path::PathBuf>,
     /// CONFIG SET appendfsync policy used for WAITAOF local fsync visibility.
@@ -8260,6 +8262,10 @@ impl Runtime {
         // a manifest or replaces the live dataset. Do not launch a queued child
         // at this boundary: it would capture the dataset we are about to replace.
         self.reap_persistence_children_with_clock(|| now_ms)?;
+        // Tail repair takes the same generation guard as the live writer.
+        // Release our cached descriptor before validating/replacing its source;
+        // a successful reload will open a fresh guarded append session.
+        self.server.aof_incr_file = None;
         // Redis keeps loading active across the RDB base and every incremental
         // record. Later recorded mutations may remove or extend an elapsed TTL;
         // expiring that value during replay changes the recovered dataset.
@@ -59328,13 +59334,10 @@ impl Runtime {
             "{basename}.{}.incr.aof",
             self.server.aof_current_seq
         ));
-        let file = match self.server.aof_incr_file.take() {
-            Some((seq, cached)) if seq == self.server.aof_current_seq => Ok(cached),
-            _ => std::fs::OpenOptions::new().append(true).open(incr_path),
-        };
+        let file = self.take_aof_append_session(&incr_path);
         let file = match file {
             Ok(file) => file,
-            Err(error) => return Err(flush_error.unwrap_or_else(|| error.into())),
+            Err(error) => return Err(flush_error.unwrap_or(error)),
         };
         // stopAppendOnly and prepareForShutdown perform an additional sync
         // after the ordinary policy-driven flush. Failure of this final sync
@@ -59344,7 +59347,7 @@ impl Runtime {
         // writes may already be in the file but still await their final sync.
         // It also must not certify the current primary offset, because part of
         // the latest batch may never have reached the file.
-        let result = final_sync(&file);
+        let result = final_sync(file.file());
         if result.is_ok() && flush_error.is_none() {
             self.server.record_aof_fsync(now_ms);
         }
@@ -59355,6 +59358,27 @@ impl Runtime {
             Some(error) => Err(error),
             None => result.map_err(PersistError::from),
         }
+    }
+
+    fn take_aof_append_session(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<fr_persist::AofAppendSession, PersistError> {
+        let result = match self.server.aof_incr_file.take() {
+            Some((seq, session)) if seq == self.server.aof_current_seq => session
+                .verify_current(self.server.aof_last_incr_size)
+                .map(|()| session),
+            _ => fr_persist::AofAppendSession::open(path, self.server.aof_last_incr_size),
+        };
+        if result.is_err() {
+            // Neither an obsolete inode nor an unrevoked recovery generation
+            // can certify further writes. Rebase from the live dataset before
+            // the next recoverable flush rather than append to uncertain data.
+            self.server.aof_base_pending = true;
+            self.server.aof_fsync_pending = true;
+            self.server.replication_ack_state.local_fsync_offset = ReplOffset(0);
+        }
+        result
     }
 
     fn try_flush_aof_to_disk_with_io(
@@ -59391,12 +59415,11 @@ impl Runtime {
             .server
             .aof_disk_flushed_records
             .min(self.server.aof_records.len());
-        let pending = &self.server.aof_records[flushed..];
-        let pending_targets = &self.server.aof_record_targets[flushed..];
+        let has_pending = flushed < self.server.aof_records.len();
         let want_fsync = match self.server.appendfsync_mode {
             AppendFsyncMode::Always => {
                 self.server.aof_fsync_pending
-                    || pending_targets
+                    || self.server.aof_record_targets[flushed..]
                         .iter()
                         .any(|targets| targets.contains(PropagationTargets::AOF))
             }
@@ -59405,7 +59428,7 @@ impl Runtime {
             }
             AppendFsyncMode::No => false,
         };
-        if pending.is_empty() && !want_fsync {
+        if !has_pending && !want_fsync {
             if !self.server.aof_fsync_pending {
                 // Every AOF effect is already durable. Replication-only bytes
                 // after that boundary require no further disk write.
@@ -59414,17 +59437,12 @@ impl Runtime {
             }
             return Ok(());
         }
-        // (CrimsonHawk) Reuse the cached append handle when it is still for the
-        // current incr seq; otherwise open (and cache) it. Saves an open()+close()
-        // per flush tick. On any write/sync error below we leave the cache empty
-        // so the next flush reopens.
-        let mut file = match self.server.aof_incr_file.take() {
-            Some((seq, cached)) if seq == self.server.aof_current_seq => cached,
-            _ => std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&incr_path)?,
-        };
+        // The cached session retains both its descriptor and generation guard.
+        // Validate the named inode before appending or certifying a fsync-only
+        // batch. Failed writes/syncs drop the session before a later retry.
+        let mut file = self.take_aof_append_session(&incr_path)?;
+        let pending = &self.server.aof_records[flushed..];
+        let pending_targets = &self.server.aof_record_targets[flushed..];
         if !pending.is_empty() {
             // Destination membership belongs to each effect, not its command
             // name: a script can request REPL-only SET or AOF-only DEL, and
@@ -59444,13 +59462,13 @@ impl Runtime {
                 encode_aof_stream(&persistable)
             };
             if !bytes.is_empty() {
-                let original_len = file.metadata()?.len();
+                let original_len = file.file().metadata()?.len();
                 self.server.record_aof_incremental_size(original_len);
-                if let Err(error) = append(&mut file, &bytes) {
+                if let Err(error) = append(file.file_mut(), &bytes) {
                     // write_all may have appended a prefix before failing.
                     // Retry the whole batch only after durably restoring its
                     // boundary, including the truncation itself.
-                    if file.set_len(original_len).is_err() || sync(&file).is_err() {
+                    if file.file().set_len(original_len).is_err() || sync(file.file()).is_err() {
                         // A corrupt tail can make the generation unloadable.
                         // Recover from the in-memory dataset via a new base
                         // before reporting another durability acknowledgment.
@@ -59458,7 +59476,7 @@ impl Runtime {
                         self.server.aof_fsync_pending = true;
                         self.server.replication_ack_state.local_fsync_offset = ReplOffset(0);
                     }
-                    if let Ok(metadata) = file.metadata() {
+                    if let Ok(metadata) = file.file().metadata() {
                         self.server.record_aof_incremental_size(metadata.len());
                     }
                     return Err(error.into());
@@ -59471,7 +59489,7 @@ impl Runtime {
             self.server.store.record_aof_write_status(true);
         }
         if want_fsync {
-            sync(&file)?;
+            sync(file.file())?;
             self.server.record_aof_fsync(now_ms);
         } else if !self.server.aof_fsync_pending {
             // This batch contained only replication control/pubsub records;
@@ -83454,6 +83472,269 @@ mod tests {
             parse_aof_history_seq("other.aof.1.base.rdb", "appendonly.aof"),
             None
         );
+    }
+
+    fn authenticated_incremental_runtime(
+        label: &str,
+    ) -> (Runtime, std::path::PathBuf, std::path::PathBuf) {
+        let (mut rt, path) = propagation_test_runtime(label);
+        assert_eq!(
+            rt.execute_frame(command(&[b"INCR", b"counter"]), 1),
+            RespFrame::Integer(1)
+        );
+        rt.try_flush_aof_to_disk_with_io(1, std::io::Write::write_all, std::fs::File::sync_data)
+            .expect("flush original incremental");
+        // A stopped writer can be protected for offline recovery. Reopening
+        // it must revoke this snapshot before accepting any further bytes.
+        rt.server.aof_incr_file = None;
+        let dir = path.parent().unwrap();
+        let incremental = dir.join(format!(
+            "appendonly.aof.{}.incr.aof",
+            rt.server.aof_current_seq
+        ));
+        let key = fr_fec::load_or_create_generation_auth_key(dir).unwrap();
+        fr_fec::write_generation_bound_sidecar(&incremental, "state", 8, 512, None, &key, 2)
+            .expect("authenticate stopped incremental");
+        (rt, path, incremental)
+    }
+
+    #[test]
+    fn aof_append_revokes_recovery_before_writes_and_retains_guard_between_flushes() {
+        let (mut rt, path, incremental) = authenticated_incremental_runtime("guarded_append");
+        let original_generation = fr_fec::read_generation_record(&incremental).unwrap();
+        assert!(original_generation.fec_enabled);
+        rt.server.appendfsync_mode = super::AppendFsyncMode::Always;
+        assert_eq!(
+            rt.execute_frame(command(&[b"INCR", b"counter"]), 3),
+            RespFrame::Integer(2)
+        );
+        rt.try_flush_aof_to_disk_with_io(
+            3,
+            |file, bytes| {
+                let generation = fr_fec::read_generation_record(&incremental).unwrap();
+                assert!(!generation.fec_enabled, "revoke before the first new byte");
+                assert!(generation.generation_seq > original_generation.generation_seq);
+                fr_fec::ArtifactGenerationGuard::acquire(&incremental)
+                    .expect_err("append holds generation authority");
+                std::io::Write::write_all(file, bytes)
+            },
+            |file| {
+                fr_fec::ArtifactGenerationGuard::acquire(&incremental)
+                    .expect_err("keep authority through the durability barrier");
+                file.sync_data()
+            },
+        )
+        .expect("append and sync newer writes");
+        assert_eq!(
+            rt.server.replication_ack_state.local_fsync_offset,
+            rt.replication_primary_offset()
+        );
+        let revoked = fr_fec::read_generation_record(&incremental).unwrap();
+        let error = fr_persist::recover_aof_artifact_in_place_verified(&incremental, 4)
+            .expect_err("recovery cannot replace a live append descriptor");
+        assert!(error.contains("artifact generation is busy"), "{error}");
+        let key = fr_fec::load_existing_generation_auth_key(path.parent().unwrap()).unwrap();
+        fr_fec::write_generation_bound_sidecar(&incremental, "state", 8, 512, None, &key, 4)
+            .expect_err("a live incremental cannot acquire fresh recovery authority");
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"INCR", b"counter"]), 5),
+            RespFrame::Integer(3)
+        );
+        rt.try_flush_aof_to_disk_with_io(5, std::io::Write::write_all, std::fs::File::sync_data)
+            .expect("reuse guarded writer without rewriting generation metadata");
+        assert_eq!(
+            fr_fec::read_generation_record(&incremental).unwrap(),
+            revoked
+        );
+        rt.server.aof_incr_file = None;
+        let committed = std::fs::read(&incremental).unwrap();
+        let error = fr_persist::recover_aof_artifact_in_place_verified(&incremental, 6)
+            .expect_err("closed writer must not restore its older protected snapshot");
+        assert!(error.contains("FEC disabled"), "{error}");
+        assert_eq!(std::fs::read(&incremental).unwrap(), committed);
+        let mut restarted = Runtime::default_strict();
+        restarted.set_aof_path(path);
+        restarted
+            .load_aof(7)
+            .expect("restart from acknowledged writes");
+        assert_eq!(
+            restarted.execute_frame(command(&[b"GET", b"counter"]), 8),
+            RespFrame::BulkString(Some(b"3".to_vec()))
+        );
+    }
+
+    #[test]
+    fn aof_append_refuses_writes_when_generation_revocation_cannot_publish() {
+        let (mut rt, path, incremental) = authenticated_incremental_runtime("revoke_failure");
+        let committed = std::fs::read(&incremental).unwrap();
+        let generation_path = fr_fec::generation_path(&incremental);
+        let retained_generation = path.parent().unwrap().join("retained-generation.json");
+        std::fs::rename(&generation_path, &retained_generation).unwrap();
+        std::fs::create_dir(&generation_path).unwrap();
+        let flushed = rt.server.aof_disk_flushed_records;
+        rt.execute_frame(command(&[b"INCR", b"counter"]), 3);
+        let error = rt
+            .try_flush_aof_to_disk_with_io(
+                3,
+                |_, _| panic!("failed durable revocation must precede append"),
+                |_| panic!("failed revocation cannot certify a new fsync frontier"),
+            )
+            .expect_err("generation destination cannot be replaced");
+        assert!(
+            format!("{error:?}").contains("invalidate recovery generation"),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read(&incremental).unwrap(), committed);
+        assert_eq!(rt.server.aof_disk_flushed_records, flushed);
+        assert!(rt.server.aof_base_pending);
+        assert!(rt.server.aof_fsync_pending);
+        assert_eq!(rt.server.replication_ack_state.local_fsync_offset.0, 0);
+        assert!(rt.server.aof_incr_file.is_none());
+        assert!(retained_generation.is_file());
+    }
+
+    #[test]
+    fn aof_append_refuses_a_generation_held_by_recovery() {
+        let (mut rt, _path, incremental) = authenticated_incremental_runtime("recovery_busy");
+        let committed = std::fs::read(&incremental).unwrap();
+        let guard = fr_fec::ArtifactGenerationGuard::acquire(&incremental).unwrap();
+        rt.execute_frame(command(&[b"INCR", b"counter"]), 3);
+        let error = rt
+            .try_flush_aof_to_disk_with_io(
+                3,
+                |_, _| panic!("cannot append during recovery"),
+                |_| panic!("cannot certify recovery's older generation"),
+            )
+            .expect_err("recovery owns this generation");
+        assert!(format!("{error:?}").contains("artifact generation is busy"));
+        assert_eq!(std::fs::read(&incremental).unwrap(), committed);
+        assert_eq!(rt.server.replication_ack_state.local_fsync_offset.0, 0);
+        assert!(rt.server.aof_base_pending);
+        drop(guard);
+    }
+
+    #[test]
+    fn aof_append_does_not_recreate_missing_committed_incremental() {
+        let (mut rt, path, incremental) = authenticated_incremental_runtime("missing_incremental");
+        let retained = path.parent().unwrap().join("retained-incremental.aof");
+        std::fs::rename(&incremental, &retained).unwrap();
+        rt.execute_frame(command(&[b"INCR", b"counter"]), 3);
+        rt.try_flush_aof_to_disk_with_io(
+            3,
+            |_, _| panic!("missing committed history must not be recreated"),
+            |_| panic!("missing committed history cannot be acknowledged"),
+        )
+        .expect_err("missing incremental fails closed");
+        assert!(!incremental.exists());
+        assert!(retained.is_file());
+        assert!(rt.server.aof_base_pending);
+        assert_eq!(rt.server.replication_ack_state.local_fsync_offset.0, 0);
+
+        let old_seq = rt.server.aof_current_seq;
+        rt.try_flush_aof_to_disk_with_io(
+            4,
+            |_, _| panic!("recovery must publish a complete fresh base"),
+            |_| panic!("the rewrite performs its own durable publication"),
+        )
+        .expect("rebase from intact live dataset");
+        assert!(rt.server.aof_current_seq > old_seq);
+        assert!(!incremental.exists());
+        let mut restarted = Runtime::default_strict();
+        restarted.set_aof_path(path);
+        restarted.load_aof(5).unwrap();
+        assert_eq!(
+            restarted.execute_frame(command(&[b"GET", b"counter"]), 6),
+            RespFrame::BulkString(Some(b"2".to_vec()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aof_cached_inode_replacement_never_appends_or_certifies_an_obsolete_file() {
+        for operation in ["append", "fsync", "stop"] {
+            let (mut rt, path) = propagation_test_runtime(operation);
+            rt.execute_frame(command(&[b"INCR", b"counter"]), 1);
+            rt.flush_aof_for_stop(1)
+                .expect("establish a durable cached writer");
+            let dir = path.parent().unwrap();
+            let incremental = dir.join(format!(
+                "appendonly.aof.{}.incr.aof",
+                rt.server.aof_current_seq
+            ));
+            let retained = dir.join("retained-inode.aof");
+            let bytes = std::fs::read(&incremental).unwrap();
+            std::fs::rename(&incremental, &retained).unwrap();
+            std::fs::write(&incremental, &bytes).unwrap();
+            // A same-length replacement defeats length-only cache checks.
+            if operation == "append" {
+                rt.execute_frame(command(&[b"INCR", b"counter"]), 2);
+            } else if operation == "fsync" {
+                rt.server.appendfsync_mode = super::AppendFsyncMode::Always;
+                rt.server.aof_fsync_pending = true;
+            }
+            let result = if operation == "stop" {
+                rt.flush_aof_for_stop_with_sync(3, |_| {
+                    panic!("final sync must not certify the old inode")
+                })
+            } else {
+                rt.try_flush_aof_to_disk_with_io(
+                    3,
+                    |_, _| panic!("do not append to the old inode"),
+                    |_| panic!("do not fsync the old inode"),
+                )
+            };
+            assert!(result.is_err(), "{operation}");
+            assert_eq!(std::fs::read(&incremental).unwrap(), bytes, "{operation}");
+            assert_eq!(std::fs::read(&retained).unwrap(), bytes, "{operation}");
+            assert!(rt.server.aof_base_pending, "{operation}");
+            assert!(rt.server.aof_fsync_pending, "{operation}");
+            assert!(rt.server.aof_incr_file.is_none(), "{operation}");
+            assert_eq!(rt.server.replication_ack_state.local_fsync_offset.0, 0);
+            rt.try_flush_aof_to_disk_with_io(
+                4,
+                |_, _| panic!("publish a new base instead of appending"),
+                |_| panic!("new base publication syncs its own files"),
+            )
+            .expect("rebase after detecting replacement");
+            let mut restarted = Runtime::default_strict();
+            restarted.set_aof_path(path);
+            restarted.load_aof(5).unwrap();
+            assert_eq!(
+                restarted.execute_frame(command(&[b"GET", b"counter"]), 6),
+                RespFrame::BulkString(Some(if operation == "append" {
+                    b"2".to_vec()
+                } else {
+                    b"1".to_vec()
+                })),
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn aof_online_reload_releases_its_writer_before_tail_repair() {
+        let (mut rt, path) = propagation_test_runtime("guarded_reload");
+        rt.execute_frame(command(&[b"INCR", b"counter"]), 1);
+        rt.flush_aof_for_stop(1).unwrap();
+        let incremental = path.parent().unwrap().join(format!(
+            "appendonly.aof.{}.incr.aof",
+            rt.server.aof_current_seq
+        ));
+        let committed = std::fs::read(&incremental).unwrap();
+        let mut damaged = committed.clone();
+        damaged.extend_from_slice(b"*2\r\n$4\r\nINCR\r\n$7\r\ncoun");
+        std::fs::write(&incremental, damaged).unwrap();
+        rt.load_aof(2)
+            .expect("own cached guard cannot deadlock tail repair");
+        assert_eq!(std::fs::read(&incremental).unwrap(), committed);
+        assert!(rt.server.aof_incr_file.is_none());
+        assert_eq!(
+            rt.execute_frame(command(&[b"INCR", b"counter"]), 3),
+            RespFrame::Integer(2)
+        );
+        rt.flush_aof_for_stop(3)
+            .expect("append after repaired reload");
     }
 
     #[test]

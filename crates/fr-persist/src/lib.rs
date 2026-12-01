@@ -126,6 +126,95 @@ pub struct AofReplayStream {
     pub records: Vec<AofReplayRecord>,
 }
 
+/// A live incremental writer and its exclusive recovery-generation authority.
+///
+/// Keep this session for as long as its append descriptor is cached. Sidecar
+/// publication and in-place recovery must not snapshot or replace an active
+/// incremental between flushes. Acquiring the guard and revoking older recovery
+/// authority happens once per open, not once per command or append batch.
+#[derive(Debug)]
+pub struct AofAppendSession {
+    path: PathBuf,
+    file: std::fs::File,
+    generation_guard: fr_fec::ArtifactGenerationGuard,
+}
+
+impl AofAppendSession {
+    /// Open an existing committed incremental. A missing or replaced file must
+    /// cause the caller to publish a fresh base; recreating it would discard
+    /// writes that its manifest still promises to replay.
+    pub fn open(path: &Path, expected_len: u64) -> Result<Self, PersistError> {
+        let generation_guard = fr_fec::ArtifactGenerationGuard::acquire(path)
+            .map_err(|error| PersistError::Io(std::io::Error::other(error)))?;
+        let named = std::fs::symlink_metadata(path)?;
+        if !named.is_file() || named.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incremental AOF is not a regular file",
+            )
+            .into());
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(path)?;
+        let session = Self {
+            path: path.to_path_buf(),
+            file,
+            generation_guard,
+        };
+        session.verify_current(expected_len)?;
+        // Only a pre-existing generation record needs a hash or durable
+        // revocation. Holding the guard prevents another encoder from binding
+        // a snapshot to this mutable file until the writer is closed.
+        invalidate_recovery_generation_before_mutation(path, &session.generation_guard, || {
+            fr_fec::sha256_reader(&session.file)
+        })?;
+        Ok(session)
+    }
+
+    /// Reject a cached descriptor after an out-of-band replacement or length
+    /// change. In particular, fsync of an unlinked old inode cannot certify the
+    /// current manifest's incremental file.
+    pub fn verify_current(&self, expected_len: u64) -> Result<(), PersistError> {
+        let named = std::fs::symlink_metadata(&self.path)?;
+        let opened = self.file.metadata()?;
+        if !named.is_file()
+            || named.file_type().is_symlink()
+            || !opened.is_file()
+            || named.len() != expected_len
+            || opened.len() != expected_len
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incremental AOF changed while its append writer was active",
+            )
+            .into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if named.dev() != opened.dev() || named.ino() != opened.ino() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "incremental AOF was replaced while its append writer was active",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+
+    pub fn file_mut(&mut self) -> &mut std::fs::File {
+        &mut self.file
+    }
+}
+
 /// A validated EOF recovery boundary, staged separately from replay so callers
 /// can reject semantic command errors before modifying the source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11630,11 +11719,15 @@ mod tests {
             fr_fec::write_generation_bound_sidecar(&orphan, "state", 8, 512, None, &auth_key, 1)
                 .expect("authenticate old generation");
             let (envelope_path, symbols_path) = fr_fec::sidecar_paths(&orphan);
-            let evidence = [fr_fec::generation_path(&orphan), envelope_path, symbols_path]
-                .map(|path| {
-                    let bytes = std::fs::read(&path).expect("recovery evidence");
-                    (path, bytes)
-                });
+            let evidence = [
+                fr_fec::generation_path(&orphan),
+                envelope_path,
+                symbols_path,
+            ]
+            .map(|path| {
+                let bytes = std::fs::read(&path).expect("recovery evidence");
+                (path, bytes)
+            });
             std::fs::rename(&orphan, &retained).expect("retain missing primary's bytes");
 
             let generation = super::rotate_aof_incremental(&dir, "appendonly.aof", 1)
@@ -11658,9 +11751,15 @@ mod tests {
                 .expect_err("missing historical primary stays missing");
             assert!(error.contains("missing primary artifact"), "{error}");
             assert!(!orphan.exists());
-            assert_eq!(std::fs::read(&retained).expect("retained primary"), old_bytes);
+            assert_eq!(
+                std::fs::read(&retained).expect("retained primary"),
+                old_bytes
+            );
             for (path, bytes) in evidence {
-                assert_eq!(std::fs::read(path).expect("retained recovery evidence"), bytes);
+                assert_eq!(
+                    std::fs::read(path).expect("retained recovery evidence"),
+                    bytes
+                );
             }
         }
     }
