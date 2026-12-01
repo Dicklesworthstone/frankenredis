@@ -13,6 +13,7 @@ pub mod listpack;
 #[allow(dead_code)]
 pub(crate) mod rdb_stream;
 pub use rdb_stream::{StreamOut, UpstreamStreamSkeleton};
+pub mod startup_recovery;
 pub mod ziplist;
 
 /// Render `value`'s decimal ASCII RIGHT-aligned into `dst`, returning the start index.
@@ -8587,9 +8588,10 @@ pub fn write_rdb_bytes(path: &Path, bytes: &[u8]) -> Result<(), PersistError> {
 /// Existing recovery authority is revoked before the primary is replaced, so
 /// an interrupted or failed auxiliary update cannot resurrect an older snapshot.
 ///
-/// Startup readers still fail closed and never auto-replace primary files. Operators
-/// can run [`recover_rdb_file_in_place_verified`] (or `fr-fec recover --in-place`)
-/// to perform an authenticated, atomic in-place repair with forensic backup and proof.
+/// Default startup readers fail closed without replacing primary files. Explicit
+/// [`startup_recovery`] preflights verify protected generations before loading;
+/// [`recover_rdb_file_in_place_verified`] performs an operator-requested offline
+/// repair. Both preserve the original primary and publish a durable receipt.
 pub fn write_rdb_bytes_with_sidecar(
     path: &Path,
     bytes: &[u8],

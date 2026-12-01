@@ -1214,6 +1214,21 @@ pub fn read_generation_record(
         .map_err(|err| format!("parse generation record {}: {err}", gen_path.display()))
 }
 
+/// Read a generation record and authenticate its schema and HMAC, including
+/// records that deliberately disable FEC or have no committed sidecar yet.
+///
+/// This authenticates the primary generation metadata only. Recovery still
+/// requires [`verify_generation_binding`] and validation of the decoded bytes;
+/// callers must never treat an unauthenticated `fec_enabled` flag as policy.
+pub fn read_authenticated_generation_record(
+    artifact_path: impl AsRef<std::path::Path>,
+    auth_key: &[u8],
+) -> Result<GenerationRecord, String> {
+    let record = read_generation_record(artifact_path)?;
+    verify_generation_record_mac(&record, auth_key)?;
+    Ok(record)
+}
+
 /// Atomically advance `<artifact>.generation.json` to a new committed primary
 /// generation (`sidecar_generation_id = None`), immediately invalidating any
 /// older sidecars on disk.
