@@ -27,7 +27,7 @@ use sha2::Sha256;
 pub const ENVELOPE_SCHEMA_VERSION: &str = "frankenredis_fec_envelope/v1";
 pub const CHUNKED_ENVELOPE_SCHEMA_VERSION: &str = "frankenredis_fec_envelope/v2";
 pub const GENERATION_SCHEMA_VERSION: &str = "frankenredis_fec_generation/v1";
-pub const IN_PLACE_RECOVERY_SCHEMA_VERSION: &str = "frankenredis_fec_in_place_recovery/v1";
+pub const IN_PLACE_RECOVERY_SCHEMA_VERSION: &str = "frankenredis_fec_in_place_recovery/v2";
 pub const CODEC_ID_RAPTORQ_1_8_1: &str = "raptorq-1.8.1";
 pub const GENERATION_AUTH_SCHEME_HMAC_SHA256: &str = "hmac-sha256-v1";
 pub const DEFAULT_CHUNK_SIZE_BYTES: u64 = 16 * 1024 * 1024;
@@ -252,10 +252,29 @@ pub struct VerifiedGenerationBinding {
     pub symbols_file_intact: bool,
 }
 
-/// Auditable proof written after an atomic `fsync`ed in-place recovery.
+/// Whether an in-place recovery receipt certifies completed publication.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InPlaceRecoveryPublicationState {
+    /// The candidate was decoded and verified, and the corrupt primary was
+    /// preserved. This receipt is synced before replacement, so it can survive
+    /// a crash either before or after the primary rename. It does NOT certify
+    /// publication: inspect the primary and authenticated generation to resolve
+    /// an interrupted attempt.
+    Prepared,
+    /// The verified primary replacement and its directory durability barrier
+    /// completed before this receipt was published. This is historical evidence
+    /// of that repair, not a claim that no later writer changed the primary.
+    Committed,
+}
+
+/// Auditable in-place recovery receipt. Only `publication_state == Committed`
+/// certifies completed publication; a durable `Prepared` receipt may remain
+/// after an interrupted attempt, including one that already replaced the primary.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InPlaceRecoveryProof {
     pub schema_version: String,
+    pub publication_state: InPlaceRecoveryPublicationState,
     pub source_artifact: String,
     pub generation_id: String,
     pub generation_seq: u64,
@@ -2377,9 +2396,15 @@ pub fn recover_sidecar_to_directory(
 /// 3. Preserves the existing bad/corrupt/unsupported primary to a collision-free
 ///    forensic backup (`<artifact>.corrupt.<ts>.<seq>`) and fsyncs it before
 ///    touching the primary path. Never overwrites existing backups.
-/// 4. Atomically renames the verified replacement over `artifact_path` and fsyncs
-///    the parent directory.
-/// 5. Writes and fsyncs an auditable JSON recovery proof artifact.
+/// 4. Exclusively creates a `prepared` recovery receipt and syncs both it and its
+///    parent directory BEFORE replacing the primary. Failure to allocate, write,
+///    or sync this receipt leaves the primary unchanged.
+/// 5. Atomically renames the verified replacement over `artifact_path`, syncs the
+///    parent directory, then atomically promotes the receipt to `committed`.
+///    A later failure reports that replacement occurred and retains the durable
+///    receipt. A `prepared` receipt alone never certifies completed publication.
+///
+/// Directory durability barriers are performed on Unix, as for sidecar writes.
 pub fn recover_sidecar_in_place(
     artifact_path: impl AsRef<std::path::Path>,
     auth_key_override: Option<&[u8]>,
@@ -2398,9 +2423,38 @@ pub fn recover_sidecar_in_place_with_validation(
     now_unix_ms: u64,
     validate: impl FnOnce(&std::path::Path) -> Result<(), String>,
 ) -> Result<InPlaceRecoveryProof, String> {
+    recover_sidecar_in_place_with_publication_hook(
+        artifact_path.as_ref(),
+        auth_key_override,
+        now_unix_ms,
+        validate,
+        |_| Ok(()),
+    )
+}
+
+/// Individual I/O boundaries are injectable so failure tests exercise the real
+/// decoder, generation guard, forensic backup, and receipt publication path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryPublicationStep {
+    PreparedProofWrite,
+    PreparedProofSync,
+    #[cfg(unix)]
+    PreparedDirectorySync,
+    PrimaryRename,
+    #[cfg(unix)]
+    PrimaryDirectorySync,
+    CommittedProofPublication,
+}
+
+fn recover_sidecar_in_place_with_publication_hook(
+    path: &std::path::Path,
+    auth_key_override: Option<&[u8]>,
+    now_unix_ms: u64,
+    validate: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    mut before_step: impl FnMut(RecoveryPublicationStep) -> std::io::Result<()>,
+) -> Result<InPlaceRecoveryProof, String> {
     use std::io::{BufWriter, Read, Write};
 
-    let path = artifact_path.as_ref();
     let guard = ArtifactGenerationGuard::acquire(path)?;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -2565,33 +2619,37 @@ pub fn recover_sidecar_in_place_with_validation(
         ));
     }
 
-    // Step 3: Atomically swap verified replacement into place + parent dir fsync.
-    guard.ensure_generation_current(&verified.record, auth_key)?;
-    verify_primary_unchanged(path, &meta, original_primary_len, &original_primary_hash)?;
-    std::fs::rename(&staging_path, path).map_err(|err| {
-        format!(
-            "atomic replace primary {}: {err}; staging retained at {}, corrupt backup at {}",
-            path.display(),
-            staging_path.display(),
-            preserved_path.display()
-        )
-    })?;
-    #[cfg(unix)]
-    sync_recovery_directory(artifact_parent_dir(path))?;
-
-    // Step 4: Write and fsync auditable recovery proof.
-    let mut proof_path = None;
+    // Step 3: Reserve the receipt atomically, then make the prepared audit
+    // durable before the primary rename. Never overwrite an existing receipt,
+    // follow a symlink, or confuse an inspection error with an available path.
+    let mut proof_file = None;
     for seq in 0..1024_u32 {
         let candidate =
             append_path_suffix(path, &format!(".recovery-proof.{now_unix_ms}.{seq}.json"));
-        if std::fs::symlink_metadata(&candidate).is_err() {
-            proof_path = Some(candidate);
-            break;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                proof_file = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "create prepared recovery proof {}: {err}; primary not replaced",
+                    candidate.display()
+                ));
+            }
         }
     }
-    let proof_path = proof_path.ok_or_else(|| {
+    let (proof_path, mut proof_file) = proof_file.ok_or_else(|| {
         format!(
-            "could not allocate recovery proof path for {}",
+            "could not allocate recovery proof path for {}; primary not replaced",
             path.display()
         )
     })?;
@@ -2608,10 +2666,11 @@ pub fn recover_sidecar_in_place_with_validation(
         recovered_blocks: verified.envelope.raptorq.k,
         proof_hash: stats.source_hash.clone(),
     };
-    let proof = InPlaceRecoveryProof {
+    let mut proof = InPlaceRecoveryProof {
         schema_version: IN_PLACE_RECOVERY_SCHEMA_VERSION.to_string(),
+        publication_state: InPlaceRecoveryPublicationState::Prepared,
         source_artifact: path.to_string_lossy().into_owned(),
-        generation_id: verified.record.generation_id,
+        generation_id: verified.record.generation_id.clone(),
         generation_seq: verified.record.generation_seq,
         primary_generation_verified: true,
         codec_id: verified
@@ -2627,10 +2686,78 @@ pub fn recover_sidecar_in_place_with_validation(
         decode_proof,
     };
     let proof_bytes = serde_json::to_vec_pretty(&proof)
-        .map_err(|err| format!("serialize in-place recovery proof: {err}"))?;
-    write_recovery_file(&proof_path, &proof_bytes)?;
+        .map_err(|err| format!("serialize prepared recovery proof: {err}; primary not replaced"))?;
+    before_step(RecoveryPublicationStep::PreparedProofWrite)
+        .and_then(|()| proof_file.write_all(&proof_bytes))
+        .map_err(|err| {
+            format!(
+                "write prepared recovery proof {}: {err}; primary not replaced",
+                proof_path.display()
+            )
+        })?;
+    before_step(RecoveryPublicationStep::PreparedProofSync)
+        .and_then(|()| proof_file.sync_all())
+        .map_err(|err| {
+            format!(
+                "sync prepared recovery proof {}: {err}; primary not replaced",
+                proof_path.display()
+            )
+        })?;
+    drop(proof_file);
     #[cfg(unix)]
-    sync_recovery_directory(artifact_parent_dir(&proof_path))?;
+    before_step(RecoveryPublicationStep::PreparedDirectorySync)
+        .and_then(|()| std::fs::File::open(artifact_parent_dir(&proof_path))?.sync_all())
+        .map_err(|err| {
+            format!(
+                "sync prepared recovery proof directory {}: {err}; primary not replaced",
+                artifact_parent_dir(&proof_path).display()
+            )
+        })?;
+
+    // Step 4: Only a durable prepared receipt authorizes replacement. The
+    // generation and primary checks remain immediately before the rename.
+    guard.ensure_generation_current(&verified.record, auth_key)?;
+    verify_primary_unchanged(path, &meta, original_primary_len, &original_primary_hash)?;
+    before_step(RecoveryPublicationStep::PrimaryRename)
+        .and_then(|()| std::fs::rename(&staging_path, path))
+        .map_err(|err| {
+            format!(
+                "atomic replace primary {}: {err}; primary not replaced; staging retained at {}, corrupt backup at {}, prepared recovery proof at {}",
+                path.display(),
+                staging_path.display(),
+                preserved_path.display(),
+                proof_path.display()
+            )
+        })?;
+    #[cfg(unix)]
+    before_step(RecoveryPublicationStep::PrimaryDirectorySync)
+        .and_then(|()| std::fs::File::open(artifact_parent_dir(path))?.sync_all())
+        .map_err(|err| {
+            format!(
+                "primary {} was replaced but directory durability is unconfirmed: {err}; prepared recovery proof at {}; inspect the primary and authenticated generation before retrying",
+                path.display(),
+                proof_path.display()
+            )
+        })?;
+
+    // Step 5: A failed promotion leaves the prepared receipt (or, if only its
+    // final directory sync failed, the committed successor) as durable evidence.
+    // Never truncate the prepared record while trying to mark it committed.
+    proof.publication_state = InPlaceRecoveryPublicationState::Committed;
+    let finish_proof = (|| -> Result<(), String> {
+        let proof_bytes = serde_json::to_vec_pretty(&proof)
+            .map_err(|err| format!("serialize committed recovery proof: {err}"))?;
+        before_step(RecoveryPublicationStep::CommittedProofPublication)
+            .map_err(|err| format!("publish committed recovery proof: {err}"))?;
+        write_sidecar_file_atomically(&proof_path, &proof_bytes)
+    })();
+    finish_proof.map_err(|err| {
+        format!(
+            "primary {} replacement completed; recovery receipt finalization failed: {err}; receipt retained at {} with prepared or committed state",
+            path.display(),
+            proof_path.display()
+        )
+    })?;
     Ok(proof)
 }
 
@@ -2981,6 +3108,130 @@ mod sidecar_publication_tests {
         ));
         std::fs::create_dir(&directory).expect("create private test directory");
         directory
+    }
+
+    #[test]
+    fn in_place_recovery_failures_preserve_primary_or_prepared_receipt() {
+        let failures = [
+            RecoveryPublicationStep::PreparedProofWrite,
+            RecoveryPublicationStep::PreparedProofSync,
+            #[cfg(unix)]
+            RecoveryPublicationStep::PreparedDirectorySync,
+            RecoveryPublicationStep::PrimaryRename,
+            #[cfg(unix)]
+            RecoveryPublicationStep::PrimaryDirectorySync,
+            RecoveryPublicationStep::CommittedProofPublication,
+        ];
+        for failure in failures {
+            let dir = directory("recovery-publication-failure");
+            let primary = dir.join("snapshot.rdb");
+            let original = b"authenticated primary recovered through real RaptorQ decoding";
+            let corrupt = b"damaged primary must remain available for forensic inspection";
+            let key = [0x5a_u8; 32];
+            std::fs::write(&primary, original).expect("write authenticated primary");
+            let (generation, _, _, _, _) =
+                write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW)
+                    .expect("publish authenticated generation");
+            std::fs::write(&primary, corrupt).expect("damage primary");
+            let proof_path =
+                append_path_suffix(&primary, &format!(".recovery-proof.{}.0.json", NOW + 1));
+
+            let error = recover_sidecar_in_place_with_publication_hook(
+                &primary,
+                Some(&key),
+                NOW + 1,
+                |_| Ok(()),
+                |step| {
+                    if matches!(
+                        step,
+                        RecoveryPublicationStep::PrimaryRename
+                            | RecoveryPublicationStep::CommittedProofPublication
+                    ) {
+                        let receipt: InPlaceRecoveryProof = serde_json::from_slice(
+                            &std::fs::read(&proof_path).expect("receipt precedes replacement"),
+                        )
+                        .expect("parse complete prepared receipt");
+                        assert_eq!(
+                            receipt.publication_state,
+                            InPlaceRecoveryPublicationState::Prepared
+                        );
+                        assert_eq!(receipt.generation_id, generation.generation_id);
+                        assert_eq!(receipt.recovered_primary_sha256, sha256_hex(original));
+                        assert_eq!(
+                            std::fs::read(&receipt.preserved_corrupt_primary_path)
+                                .expect("read preserved primary before publication"),
+                            corrupt
+                        );
+                    }
+                    if step != failure {
+                        return Ok(());
+                    }
+                    if step == RecoveryPublicationStep::PreparedProofWrite {
+                        // A short write can leave an invalid receipt, but must
+                        // never allow the primary replacement to proceed.
+                        std::fs::write(&proof_path, b"{partial")?;
+                    }
+                    Err(std::io::Error::other(
+                        "injected recovery publication failure",
+                    ))
+                },
+            )
+            .expect_err("injected I/O failure must fail recovery");
+
+            let replaced = failure == RecoveryPublicationStep::CommittedProofPublication;
+            #[cfg(unix)]
+            let replaced = replaced || failure == RecoveryPublicationStep::PrimaryDirectorySync;
+            assert_eq!(
+                std::fs::read(&primary).expect("read primary after failure"),
+                if replaced {
+                    original.as_slice()
+                } else {
+                    corrupt
+                },
+                "publication state after {failure:?}: {error}"
+            );
+            if replaced {
+                assert!(
+                    error.contains("was replaced") || error.contains("replacement completed"),
+                    "a post-rename failure must disclose the replaced primary: {error}"
+                );
+            } else {
+                assert!(error.contains("primary not replaced"), "{error}");
+            }
+            let retained = std::fs::read(&proof_path).expect("read failed-attempt receipt");
+            if failure == RecoveryPublicationStep::PreparedProofWrite {
+                assert_eq!(retained, b"{partial");
+            } else {
+                let receipt: InPlaceRecoveryProof =
+                    serde_json::from_slice(&retained).expect("read complete prepared receipt");
+                assert_eq!(
+                    receipt.publication_state,
+                    InPlaceRecoveryPublicationState::Prepared,
+                    "an incomplete attempt cannot certify committed publication"
+                );
+                assert_eq!(
+                    receipt.preserved_corrupt_primary_sha256,
+                    sha256_hex(corrupt)
+                );
+            }
+            assert_eq!(
+                read_generation_record(&primary).expect("generation remains intact"),
+                generation
+            );
+
+            let committed = recover_sidecar_in_place(&primary, Some(&key), NOW + 1)
+                .expect("retry with the same timestamp must reserve a different receipt");
+            assert_eq!(
+                committed.publication_state,
+                InPlaceRecoveryPublicationState::Committed
+            );
+            assert_ne!(std::path::Path::new(&committed.proof_path), proof_path);
+            assert_eq!(
+                std::fs::read(&proof_path).expect("earlier attempt remains auditable"),
+                retained
+            );
+            assert_eq!(std::fs::read(&primary).expect("repaired primary"), original);
+        }
     }
 
     #[test]

@@ -812,6 +812,14 @@ fn generation_bound_sidecar_roundtrip_export_and_in_place_recovery() {
     // Atomic in-place recovery preserves the corrupt primary, repairs atomically, and emits proof.
     let proof = fr_fec::recover_sidecar_in_place(&primary, Some(&key), NOW + 40)
         .expect("atomic in-place recovery");
+    assert_eq!(
+        proof.schema_version,
+        fr_fec::IN_PLACE_RECOVERY_SCHEMA_VERSION
+    );
+    assert_eq!(
+        proof.publication_state,
+        fr_fec::InPlaceRecoveryPublicationState::Committed
+    );
     assert!(proof.primary_generation_verified);
     assert_eq!(proof.generation_id, record.generation_id);
     assert_eq!(proof.generation_seq, 1);
@@ -837,6 +845,104 @@ fn generation_bound_sidecar_roundtrip_export_and_in_place_recovery() {
     // Post-repair verification gate passes again.
     fr_fec::verify_generation_bound_sidecar_gate(&primary, Some(&key), NOW + 50)
         .expect("gate passes after verified in-place recovery");
+}
+
+#[test]
+fn recovery_proof_path_exhaustion_leaves_the_corrupt_primary_unchanged() {
+    let dir = unique_gen_dir("proof-path-exhaustion");
+    let primary = dir.join("dump.rdb");
+    let original = b"authenticated snapshot available from the sidecar";
+    let corrupt = b"operator's damaged primary must not change without an audit";
+    let key = [0x4b_u8; 32];
+    fs::write(&primary, original).expect("write primary");
+    fr_fec::write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW)
+        .expect("write sidecars");
+    fs::write(&primary, corrupt).expect("damage primary");
+    let before = sidecar_bytes(&primary);
+    let existing = b"previous recovery proof must remain byte-for-byte intact";
+    for seq in 0..1024_u32 {
+        fs::write(
+            dir.join(format!("dump.rdb.recovery-proof.{}.{seq}.json", NOW + 1)),
+            existing,
+        )
+        .expect("occupy recovery proof path");
+    }
+
+    let error = fr_fec::recover_sidecar_in_place(&primary, Some(&key), NOW + 1)
+        .expect_err("all exclusive proof paths are occupied");
+
+    assert!(
+        error.contains("could not allocate recovery proof path"),
+        "{error}"
+    );
+    assert!(error.contains("primary not replaced"), "{error}");
+    assert_eq!(fs::read(&primary).expect("read unchanged primary"), corrupt);
+    assert_eq!(sidecar_bytes(&primary), before);
+    for seq in 0..1024_u32 {
+        assert_eq!(
+            fs::read(dir.join(format!("dump.rdb.recovery-proof.{}.{seq}.json", NOW + 1)))
+                .expect("read existing proof"),
+            existing
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn recovery_proof_reservation_preserves_files_directories_and_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = unique_gen_dir("proof-path-collisions");
+    let primary = dir.join("dump.rdb");
+    let original = b"authenticated primary for proof path collision checks";
+    let key = [0x2a_u8; 32];
+    fs::write(&primary, original).expect("write primary");
+    fr_fec::write_generation_bound_sidecar(&primary, "state", 4, 64, None, &key, NOW)
+        .expect("write sidecars");
+    fs::write(&primary, b"corrupt bytes").expect("damage primary");
+    let candidate = |seq| dir.join(format!("dump.rdb.recovery-proof.{}.{seq}.json", NOW + 1));
+    let previous = b"previous operator audit";
+    let operator_file = dir.join("operator-audit.json");
+    fs::write(&operator_file, previous).expect("write operator audit");
+    fs::hard_link(&operator_file, candidate(0)).expect("existing proof hard link");
+    fs::create_dir(candidate(1)).expect("existing proof directory");
+    fs::write(candidate(1).join("retain"), previous).expect("retain directory contents");
+    symlink(&operator_file, candidate(2)).expect("existing proof symlink");
+
+    let proof = fr_fec::recover_sidecar_in_place(&primary, Some(&key), NOW + 1)
+        .expect("reserve the first actually unused proof name");
+
+    assert_eq!(std::path::Path::new(&proof.proof_path), candidate(3));
+    assert_eq!(
+        proof.publication_state,
+        fr_fec::InPlaceRecoveryPublicationState::Committed
+    );
+    assert_eq!(fs::read(&primary).expect("read repaired primary"), original);
+    assert_eq!(
+        fs::read(&operator_file).expect("read operator audit"),
+        previous
+    );
+    assert_eq!(
+        fs::read(candidate(0)).expect("existing proof file"),
+        previous
+    );
+    assert_eq!(
+        fs::read(candidate(1).join("retain")).expect("existing directory"),
+        previous
+    );
+    assert!(
+        fs::symlink_metadata(candidate(2))
+            .expect("existing symlink")
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::metadata(&proof.proof_path)
+            .expect("proof metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
 }
 
 #[test]
