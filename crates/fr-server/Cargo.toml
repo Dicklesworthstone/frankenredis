@@ -25,6 +25,7 @@ fr-eventloop = { path = "../fr-eventloop" }
 fr-uring = { path = "../fr-uring", optional = true }
 foldhash = "0.2"
 mio.workspace = true
+serde_json.workspace = true
 tikv-jemallocator = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 

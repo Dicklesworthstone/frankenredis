@@ -545,6 +545,7 @@ dependencies = [
  "fr-uring",
  "mimalloc",
  "mio",
+ "serde_json",
  "tikv-jemallocator",
 ]
 

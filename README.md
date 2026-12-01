@@ -1144,7 +1144,18 @@ All 241 Redis 7.2 base commands are implemented and exposed. The Redis 7.4 `HEXP
 
 RaptorQ persistence sidecars are experimental and opt-in (`rdb-fec yes`; default `no`). They are written best-effort after the primary data commits and bound to authenticated `.generation.json` records. Startup loads and validates committed RDB/AOF primary files without automatic sidecar replacement; invalid primaries fail without modification. Recovery hardening remains tracked in [issue #1](https://github.com/Dicklesworthstone/frankenredis/issues/1).
 
-For explicit offline repair, `fr-fec recover --in-place <artifact>` verifies the authenticated generation and decoded length/hash, preserves the damaged primary in a collision-free forensic backup, and publishes the repaired bytes atomically. Its v2 JSON receipt has a `publication_state`:
+Use the server binary for format-validated offline persistence repair:
+
+```bash
+frankenredis --repair-rdb /data/dump.rdb
+frankenredis --repair-aof /data/appendonlydir/appendonly.aof.manifest
+frankenredis --repair-aof /data/appendonlydir/appendonly.aof.1.base.rdb
+frankenredis --repair-aof /data/appendonlydir/appendonly.aof.1.incr.aof
+```
+
+Each repair option runs alone and exits without loading server configuration or starting a listener. It verifies the authenticated generation and decoded length/hash, then validates a complete RDB or the appropriate AOF format before preserving or replacing the primary. AOF validation rejects incomplete frames, unfinished transactions, and RDB preambles in incremental files. A successful command prints the persisted recovery receipt as JSON; a failure exits nonzero with the repair error. Missing primaries are never recreated.
+
+The generic `fr-fec recover --in-place <artifact>` command remains available for artifacts whose format is not RDB/AOF. In-place repair preserves the damaged primary in a collision-free forensic backup and publishes the repaired bytes atomically. Its v2 JSON receipt has a `publication_state`:
 
 - `prepared`: the verified candidate and preserved primary have been recorded before replacement. An interrupted attempt can leave this state either before or after the rename; inspect the primary and authenticated generation before deciding whether the repair completed.
 - `committed`: primary replacement and its directory durability barrier completed before the receipt was promoted. This records that repair, not subsequent changes to the file.

@@ -9,6 +9,8 @@
 // shapes easy to audit against benchmarked offsets.
 #![allow(clippy::question_mark)]
 
+mod repair;
+
 #[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
 compile_error!("features \"jemalloc\" and \"mimalloc\" are mutually exclusive");
 
@@ -5117,7 +5119,13 @@ fn now_ms() -> u64 {
 fn server_help_text() -> String {
     format!(
         "frankenredis — FrankenRedis server\n\n\
-USAGE: frankenredis [OPTIONS]\n\n\
+USAGE: frankenredis [OPTIONS]\n\
+       frankenredis --repair-rdb <PATH>\n\
+       frankenredis --repair-aof <PATH>\n\n\
+OFFLINE REPAIR (use alone; no server is started):\n\
+  --repair-rdb <PATH>        Repair an RDB snapshot from authenticated sidecars\n\
+  --repair-aof <PATH>        Repair an AOF manifest, base, or incremental artifact\n\
+                            Validate the recovered format and print the recovery receipt as JSON\n\n\
 OPTIONS:\n\
   --bind <ADDR>              Listen address (default: 127.0.0.1)\n\
   --port <PORT>              Listen port (default: {DEFAULT_PORT})\n\
@@ -5435,6 +5443,19 @@ fn config_directive_error(directive: &fr_config::ParsedConfigDirective, message:
 }
 
 fn main() -> ExitCode {
+    let repair_args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(result) = repair::run(&repair_args, now_ms()) {
+        return match result {
+            Ok(receipt) => {
+                println!("{receipt}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let args: Vec<String> = std::env::args().collect();
 
     let mut port = DEFAULT_PORT;
@@ -5659,6 +5680,12 @@ fn main() -> ExitCode {
                     }
                 };
                 key_sharded_set_get_workers = Some(workers);
+            }
+            "--repair-rdb" | "--repair-aof" => {
+                eprintln!(
+                    "error: offline repair must be used alone: frankenredis --repair-rdb <PATH> or frankenredis --repair-aof <PATH>"
+                );
+                return ExitCode::from(1);
             }
             "--help" | "-h" => {
                 print!("{}", server_help_text());
@@ -55118,6 +55145,9 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         let help = server_help_text();
 
         assert!(help.contains("USAGE: frankenredis [OPTIONS]"));
+        assert!(help.contains("--repair-rdb <PATH>"));
+        assert!(help.contains("--repair-aof <PATH>"));
+        assert!(help.contains("use alone; no server is started"));
         assert!(help.contains("--bind <ADDR>"));
         assert!(help.contains("--port <PORT>"));
         assert!(help.contains("--mode <MODE>"));
