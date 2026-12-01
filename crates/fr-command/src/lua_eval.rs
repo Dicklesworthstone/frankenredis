@@ -13852,7 +13852,7 @@ impl<'a> LuaState<'a> {
                         e
                     }
                 })?;
-                Ok(vec![LuaValue::Str(json.into_bytes())])
+                Ok(vec![LuaValue::Str(json)])
             }
             "cjson.encode_max_depth"
             | "cjson.decode_max_depth"
@@ -14048,7 +14048,7 @@ impl<'a> LuaState<'a> {
                 // (frankenredis-u4mn6) Route bad-argument errors through
                 // lua_format_argerror for dual direct/pcall shape.
                 let inv = self.current_invocation_name.as_deref();
-                if args.is_empty() {
+                if args.len() != 1 {
                     return Err(lua_format_argerror(inv, "decode", 1, "expected 1 argument"));
                 }
                 let data = match args.first() {
@@ -14072,46 +14072,13 @@ impl<'a> LuaState<'a> {
                         ));
                     }
                 };
-                let s = String::from_utf8_lossy(&data).to_string();
-                // (frankenredis-pt4d4) Reject an empty buffer the same
-                // way upstream's json_next_token does.
-                if s.trim().is_empty() {
-                    let msg = "Expected value but found T_END at character 1";
-                    return Err(if inv.is_some() {
-                        format!("user_script:1: {msg}")
+                let val = json_to_lua_value(&data).map_err(|e| {
+                    if inv.is_some() {
+                        format!("user_script:1: {e}")
                     } else {
-                        msg.to_string()
-                    });
-                }
-                // (frankenredis-9pvke) Map fr's generic `invalid JSON:`
-                // fallback onto upstream lua_cjson's parse-failure shape
-                // `Expected value but found invalid token at character N`.
-                // The character offset is best-effort — fr's recursive
-                // parser doesn't track byte position through nested
-                // splits, so we use the offset of the first non-
-                // whitespace byte in the original input.
-                let val = match json_to_lua_value(&s) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let base = if let Some(rest) = e.strip_prefix("invalid JSON: ") {
-                            let offset = s
-                                .as_bytes()
-                                .windows(rest.len().min(s.len()))
-                                .position(|w| w == rest.as_bytes())
-                                .map(|p| p + 1)
-                                .unwrap_or(1);
-                            format!("Expected value but found invalid token at character {offset}")
-                        } else {
-                            e
-                        };
-                        let mapped = if inv.is_some() && !base.starts_with("user_script:") {
-                            format!("user_script:1: {base}")
-                        } else {
-                            base
-                        };
-                        return Err(mapped);
+                        e
                     }
-                };
+                })?;
                 Ok(vec![val])
             }
             "cmsgpack.pack" => {
@@ -17930,31 +17897,28 @@ impl<'a> MsgpackCursor<'a> {
     }
 }
 
-fn json_escape_bytes(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    let mut out = String::from('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            // (frankenredis-t6bqz) Upstream lua_cjson always escapes
-            // forward slash to "\/" (the table in lua_cjson.c marks
-            // 0x2F as needing escape). The JSON RFC permits but does
-            // not require this, but bundled lua_cjson does it for
-            // HTML/script-safe embedding. fr previously emitted '/'
-            // unescaped.
-            '/' => out.push_str("\\/"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c <= '\u{1F}' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            _ => out.push(c),
+fn json_append_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    for &b in bytes {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'/' => out.extend_from_slice(b"\\/"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x00..=0x1f | 0x7f => {
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[usize::from(b >> 4)]);
+                out.push(HEX[usize::from(b & 0xf)]);
+            }
+            _ => out.push(b),
         }
     }
-    out.push('"');
-    out
+    out.push(b'"');
 }
 
 /// (frankenredis-u5qgq) Format a Lua Number as Lua 5.1 does via
@@ -18633,7 +18597,7 @@ pub(crate) fn cjson_reset_config() {
 /// the default 1000 levels exhausted ordinary thread stacks, and Lua can raise
 /// `encode_max_depth`. Keep the configured limit and cyclic-table error without
 /// making the native stack proportional to the input.
-fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
+fn lua_value_to_json(val: &LuaValue) -> Result<Vec<u8>, String> {
     enum Step {
         Value(LuaValue, u32),
         Array {
@@ -18649,7 +18613,7 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
         },
     }
 
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut pending = vec![Step::Value(val.clone(), 0)];
     while let Some(step) = pending.pop() {
         let (value, current_depth) = match step {
@@ -18661,11 +18625,11 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
                 depth,
             } => {
                 if next > last {
-                    out.push(']');
+                    out.push(b']');
                     continue;
                 }
                 if next > 1 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 let value = values.remove(&next).unwrap_or(LuaValue::Nil);
                 pending.push(Step::Array {
@@ -18683,14 +18647,14 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
                 depth,
             } => {
                 let Some((key, value)) = pairs.next() else {
-                    out.push('}');
+                    out.push(b'}');
                     continue;
                 };
                 if !first {
-                    out.push(',');
+                    out.push(b',');
                 }
-                out.push_str(&json_escape_bytes(&key.to_display_string()));
-                out.push(':');
+                json_append_string(&mut out, &key.to_display_string());
+                out.push(b':');
                 pending.push(Step::Object {
                     pairs,
                     first: false,
@@ -18701,31 +18665,30 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
             }
         };
         match &value {
-            LuaValue::Nil => out.push_str("null"),
-            LuaValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            LuaValue::Nil => out.extend_from_slice(b"null"),
+            LuaValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
             LuaValue::Number(n) => {
                 let config = cjson_config();
                 if !n.is_finite() {
                     // lua_cjson.c json_append_number: refuse (`off`), JavaScript spellings (`on`),
                     // or `null`, per encode_invalid_numbers.
-                    out.push_str(match config.encode_invalid_numbers {
+                    out.extend_from_slice(match config.encode_invalid_numbers {
                         0 => {
                             return Err(
                                 "Cannot serialise number: must not be NaN or Inf".to_string()
                             );
                         }
-                        1 if n.is_nan() => "NaN",
-                        1 if *n < 0.0 => "-Infinity",
-                        1 => "Infinity",
-                        _ => "null",
+                        1 if n.is_nan() => b"NaN",
+                        1 if *n < 0.0 => b"-Infinity",
+                        1 => b"Infinity",
+                        _ => b"null",
                     });
                     continue;
                 }
                 if config.encode_number_precision != 14 {
-                    out.push_str(&format_number_g(
-                        *n,
-                        i32::from(config.encode_number_precision),
-                    ));
+                    out.extend_from_slice(
+                        format_number_g(*n, i32::from(config.encode_number_precision)).as_bytes(),
+                    );
                     continue;
                 }
                 // (frankenredis-t6bqz) Upstream lua_cjson's
@@ -18737,9 +18700,9 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
                 // preserves its sign. fr's previous integer-cast path
                 // bypassed (b) and (c). lua_number_to_string already
                 // implements %.14g semantics, so reuse it.
-                out.push_str(&lua_number_to_string(*n));
+                out.extend_from_slice(lua_number_to_string(*n).as_bytes());
             }
-            LuaValue::Str(s) => out.push_str(&json_escape_bytes(s)),
+            LuaValue::Str(s) => json_append_string(&mut out, s),
             LuaValue::Table(t) => {
                 // (frankenredis-cjson-encode-depth-zo5ac) Upstream increments on entry and checks immediately
                 // (lua_cjson.c:680-682), so the depth reported in the error is the FAILING one and
@@ -18837,7 +18800,7 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
                             by_idx.insert(*n as i64, v.clone());
                         }
                     }
-                    out.push('[');
+                    out.push(b'[');
                     pending.push(Step::Array {
                         values: by_idx,
                         next: 1,
@@ -18850,7 +18813,7 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
                 // Object form: every key (array indices + hash) becomes a
                 // string key in the JSON object.
                 if array_len == 0 && hash_pairs.is_empty() {
-                    out.push_str("{}");
+                    out.extend_from_slice(b"{}");
                     continue;
                 }
                 // Preserve array-index keys first, then the existing hash order.
@@ -18862,7 +18825,7 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
                 }
                 drop(inner);
                 pairs.extend(hash_pairs);
-                out.push('{');
+                out.push(b'{');
                 pending.push(Step::Object {
                     pairs: pairs.into_iter(),
                     first: true,
@@ -18872,7 +18835,7 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
             LuaValue::Function(_) | LuaValue::RustFunction(_) => {
                 return Err("Cannot serialise function: type not supported".to_string());
             }
-            LuaValue::Userdata(LuaUserdata::CjsonNull) => out.push_str("null"),
+            LuaValue::Userdata(LuaUserdata::CjsonNull) => out.extend_from_slice(b"null"),
             LuaValue::Userdata(LuaUserdata::Proxy(_)) => {
                 return Err("Cannot serialise userdata: type not supported".to_string());
             }
@@ -18884,8 +18847,8 @@ fn lua_value_to_json(val: &LuaValue) -> Result<String, String> {
     Ok(out)
 }
 
-fn json_to_lua_value(s: &str) -> Result<LuaValue, String> {
-    let mut parser = JsonParser::new(s);
+fn json_to_lua_value(bytes: &[u8]) -> Result<LuaValue, String> {
+    let mut parser = JsonParser::new(bytes);
     let value = parser.parse_value()?;
     parser.skip_ws();
     if !parser.is_eof() {
@@ -18909,10 +18872,10 @@ struct JsonParser<'a> {
 }
 
 impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
+    fn new(bytes: &'a [u8]) -> Self {
         let cfg = cjson_config();
         Self {
-            bytes: input.as_bytes(),
+            bytes,
             pos: 0,
             depth: 0,
             max_depth: cfg.decode_max_depth,
@@ -18975,7 +18938,7 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b't') if self.consume_literal(b"true") => LuaValue::Bool(true),
                 Some(b'f') if self.consume_literal(b"false") => LuaValue::Bool(false),
-                Some(b'"') => LuaValue::Str(self.parse_string()?),
+                Some(b'"') => LuaValue::Str(self.parse_string("value")?),
                 Some(open @ (b'[' | b'{')) => {
                     self.pos += 1;
                     // Match json_decode_descend: count the entered container
@@ -19062,7 +19025,7 @@ impl<'a> JsonParser<'a> {
                 self.char_pos()
             ));
         }
-        let key = self.parse_string()?;
+        let key = self.parse_string("object key string")?;
         self.skip_ws();
         if self.bytes.get(self.pos) != Some(&b':') {
             return Err(format!(
@@ -19126,7 +19089,7 @@ impl<'a> JsonParser<'a> {
         None
     }
 
-    fn parse_string(&mut self) -> Result<Vec<u8>, String> {
+    fn parse_string(&mut self, expected: &str) -> Result<Vec<u8>, String> {
         self.pos += 1;
         let mut result = Vec::new();
         while let Some(b) = self.bytes.get(self.pos).copied() {
@@ -19134,36 +19097,39 @@ impl<'a> JsonParser<'a> {
             match b {
                 b'"' => return Ok(result),
                 b'\\' => {
-                    let Some(esc) = self.bytes.get(self.pos).copied() else {
-                        return Err(format!(
-                            "Expected value but found unexpected end of string at character {}",
-                            self.char_pos()
-                        ));
+                    // cjson reports the opening backslash's one-based position.
+                    let index = self.pos;
+                    let error = |kind: &str| {
+                        format!("Expected {expected} but found {kind} at character {index}")
                     };
-                    self.pos += 1;
-                    match esc {
-                        b'"' => result.push(b'"'),
-                        b'\\' => result.push(b'\\'),
-                        // (frankenredis-4h221) lua_cjson unescapes `\/`
-                        // to `/`, matching its encode-side slash escape.
-                        b'/' => result.push(b'/'),
-                        b'b' => result.push(0x08),
-                        b'f' => result.push(0x0C),
-                        b'n' => result.push(b'\n'),
-                        b'r' => result.push(b'\r'),
-                        b't' => result.push(b'\t'),
-                        b'u' => self.push_unicode_escape(&mut result)?,
-                        _ => {
-                            return Err(format!(
-                                "Expected value but found invalid escape character at character {}",
-                                self.pos
-                            ));
+                    match self.bytes.get(self.pos).copied() {
+                        Some(b'u') => {
+                            self.pos += 1;
+                            let decoded = self
+                                .parse_unicode_escape()
+                                .ok_or_else(|| error("invalid unicode escape code"))?;
+                            let mut utf8 = [0; 4];
+                            result.extend_from_slice(decoded.encode_utf8(&mut utf8).as_bytes());
                         }
+                        Some(esc) => {
+                            let byte = match esc {
+                                b'"' | b'\\' | b'/' => esc,
+                                b'b' => 0x08,
+                                b'f' => 0x0c,
+                                b'n' => b'\n',
+                                b'r' => b'\r',
+                                b't' => b'\t',
+                                _ => return Err(error("invalid escape code")),
+                            };
+                            result.push(byte);
+                            self.pos += 1;
+                        }
+                        None => return Err(error("invalid escape code")),
                     }
                 }
-                0x00..=0x1f => {
+                0 => {
                     return Err(format!(
-                        "Expected value but found invalid string character at character {}",
+                        "Expected {expected} but found unexpected end of string at character {}",
                         self.pos
                     ));
                 }
@@ -19171,46 +19137,34 @@ impl<'a> JsonParser<'a> {
             }
         }
         Err(format!(
-            "Expected value but found unexpected end of string at character {}",
+            "Expected {expected} but found unexpected end of string at character {}",
             self.bytes.len() + 1
         ))
     }
 
-    fn push_unicode_escape(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
-        let Some(mut codepoint) = self.parse_hex4() else {
-            return Err(format!(
-                "Expected value but found invalid unicode escape at character {}",
-                self.char_pos()
-            ));
-        };
-        if (0xD800..=0xDBFF).contains(&codepoint)
-            && self.bytes.get(self.pos) == Some(&b'\\')
-            && self.bytes.get(self.pos + 1) == Some(&b'u')
-        {
-            let saved = self.pos;
-            self.pos += 2;
-            if let Some(low) = self.parse_hex4() {
-                if (0xDC00..=0xDFFF).contains(&low) {
-                    codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00);
-                } else {
-                    self.pos = saved;
-                }
-            } else {
-                self.pos = saved;
-            }
+    fn parse_unicode_escape(&mut self) -> Option<char> {
+        let high = self.parse_hex4()?;
+        if !(0xd800..=0xdbff).contains(&high) {
+            return char::from_u32(high); // Reject a lone low surrogate.
         }
-        if let Some(decoded) = char::from_u32(codepoint) {
-            let mut utf8 = [0u8; 4];
-            out.extend_from_slice(decoded.encode_utf8(&mut utf8).as_bytes());
+        if !self.bytes[self.pos..].starts_with(b"\\u") {
+            return None;
         }
-        Ok(())
+        self.pos += 2;
+        let low = self.parse_hex4()?;
+        if !(0xdc00..=0xdfff).contains(&low) {
+            return None;
+        }
+        char::from_u32(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00))
     }
 
     fn parse_hex4(&mut self) -> Option<u32> {
         let end = self.pos.checked_add(4)?;
-        let slice = self.bytes.get(self.pos..end)?;
-        let text = std::str::from_utf8(slice).ok()?;
-        let value = u32::from_str_radix(text, 16).ok()?;
+        let digits = self.bytes.get(self.pos..end)?;
+        let mut value = 0;
+        for &digit in digits {
+            value = (value << 4) | char::from(digit).to_digit(16)?;
+        }
         self.pos = end;
         Some(value)
     }
@@ -26027,7 +25981,7 @@ end
 
         assert_eq!(
             lua_value_to_json(&LuaValue::Table(table)).expect("encode"),
-            "{\"say\\\"hi\\\\there\\n\":1}"
+            b"{\"say\\\"hi\\\\there\\n\":1}"
         );
     }
 
@@ -26506,7 +26460,7 @@ end
 
         assert_eq!(
             lua_value_to_json(&LuaValue::Table(table)).expect("encode"),
-            "{\"a\":2,\"z\":1}"
+            b"{\"a\":2,\"z\":1}"
         );
     }
 
@@ -26514,7 +26468,7 @@ end
     fn cjson_encode_escapes_all_json_control_characters() {
         assert_eq!(
             lua_value_to_json(&LuaValue::Str(b"\x08\x0c\x01".to_vec())).expect("encode"),
-            "\"\\b\\f\\u0001\""
+            b"\"\\b\\f\\u0001\""
         );
     }
 
@@ -26600,7 +26554,7 @@ end
             cases.push(10i64.pow(p).to_string());
         }
         for s in &cases {
-            let got = match json_to_lua_value(s) {
+            let got = match json_to_lua_value(s.as_bytes()) {
                 Ok(LuaValue::Number(n)) => n,
                 other => panic!("decode {s} did not yield a number: {other:?}"),
             };
@@ -26614,6 +26568,48 @@ end
     }
 
     #[test]
+    fn cjson_preserves_binary_strings_and_distinct_object_keys() {
+        let mut store = Store::new();
+        let raw = b"\xff\x80/\x7f\x00".to_vec();
+        let encoded = b"\"\xff\x80\\/\\u007f\\u0000\"".to_vec();
+        assert_eq!(
+            eval_script(
+                b"return cjson.encode(ARGV[1])",
+                &[],
+                std::slice::from_ref(&raw),
+                &mut store,
+                0,
+            )
+            .expect("encode binary value"),
+            RespFrame::BulkString(Some(encoded.clone()))
+        );
+        assert_eq!(
+            eval_script(
+                b"return cjson.decode(ARGV[1])",
+                &[],
+                &[encoded],
+                &mut store,
+                0,
+            )
+            .expect("decode binary value"),
+            RespFrame::BulkString(Some(raw))
+        );
+        let script = br"
+            local t = {[ARGV[1]] = 'a', [ARGV[2]] = 'b'}
+            local decoded = cjson.decode(cjson.encode(t))
+            return {decoded[ARGV[1]], decoded[ARGV[2]]}
+        ";
+        assert_eq!(
+            eval_script(script, &[], &[vec![0xfe], vec![0xff]], &mut store, 0)
+                .expect("round-trip distinct keys"),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"a".to_vec())),
+                RespFrame::BulkString(Some(b"b".to_vec())),
+            ]))
+        );
+    }
+
+    #[test]
     fn cjson_encode_matches_upstream_number_and_slash_t6bqz() {
         // (frankenredis-t6bqz) cjson.encode must:
         // 1. Preserve -0 sign (upstream routes through %.14g).
@@ -26622,38 +26618,38 @@ end
         // 3. Escape forward slash as \\/.
         assert_eq!(
             lua_value_to_json(&LuaValue::Number(-0.0)).expect("neg zero"),
-            "-0"
+            b"-0"
         );
         assert_eq!(
             lua_value_to_json(&LuaValue::Number(0.0)).expect("pos zero"),
-            "0"
+            b"0"
         );
         // 2^53 = 9_007_199_254_740_992. %.14g rounds the trailing
         // digits and switches to scientific notation.
         assert_eq!(
             lua_value_to_json(&LuaValue::Number((1u64 << 53) as f64)).expect("2^53"),
-            "9.007199254741e+15"
+            b"9.007199254741e+15"
         );
         // 2^53+1 is not exactly representable as f64 — it rounds to
         // 2^53, so the encoded value is the same.
         assert_eq!(
             lua_value_to_json(&LuaValue::Number(((1u64 << 53) + 1) as f64)).expect("2^53+1"),
-            "9.007199254741e+15"
+            b"9.007199254741e+15"
         );
         // Small integers still emit as bare decimals (matching %.14g).
-        assert_eq!(lua_value_to_json(&LuaValue::Number(1.0)).expect("one"), "1");
+        assert_eq!(lua_value_to_json(&LuaValue::Number(1.0)).expect("one"), b"1");
         assert_eq!(
             lua_value_to_json(&LuaValue::Number(123.0)).expect("123"),
-            "123"
+            b"123"
         );
         // Forward slash escape inside strings.
         assert_eq!(
             lua_value_to_json(&LuaValue::Str(b"hello /world".to_vec())).expect("slash"),
-            "\"hello \\/world\""
+            b"\"hello \\/world\""
         );
         assert_eq!(
             lua_value_to_json(&LuaValue::Str(b"//".to_vec())).expect("dbl slash"),
-            "\"\\/\\/\""
+            b"\"\\/\\/\""
         );
     }
 
@@ -27258,13 +27254,13 @@ end
         // Finite numbers, strings, booleans, nil must still encode.
         assert_eq!(
             lua_value_to_json(&LuaValue::Number(1.5)).expect("finite"),
-            "1.5"
+            b"1.5"
         );
         assert_eq!(
             lua_value_to_json(&LuaValue::Bool(true)).expect("bool"),
-            "true"
+            b"true"
         );
-        assert_eq!(lua_value_to_json(&LuaValue::Nil).expect("nil"), "null");
+        assert_eq!(lua_value_to_json(&LuaValue::Nil).expect("nil"), b"null");
     }
 
     /// cjson.encode must STOP at upstream's nesting limit rather than recurse to the stack floor.
@@ -27727,7 +27723,7 @@ end
 
         assert_eq!(
             lua_value_to_json(&nest(1000)).unwrap(),
-            "[".repeat(1000) + "1" + &"]".repeat(1000)
+            ("[".repeat(1000) + "1" + &"]".repeat(1000)).into_bytes()
         );
         assert_eq!(
             lua_value_to_json(&nest(1001)).unwrap_err(),
@@ -27771,20 +27767,20 @@ end
                 depth
             };
             let json = open.repeat(levels as usize) + "1" + &close.repeat(levels as usize);
-            let value = json_to_lua_value(&json).expect("configured nesting is accepted");
-            assert_eq!(lua_value_to_json(&value).unwrap(), json);
+            let value = json_to_lua_value(json.as_bytes()).expect("configured nesting is accepted");
+            assert_eq!(lua_value_to_json(&value).unwrap(), json.as_bytes());
         }
 
         // Reject at the same configured boundary, including malformed deep
         // input, without recursion during either parsing or error cleanup.
         let over_limit = "[".repeat(depth as usize + 1);
         assert_eq!(
-            json_to_lua_value(&over_limit).unwrap_err(),
+            json_to_lua_value(over_limit.as_bytes()).unwrap_err(),
             "Found too many nested data structures (20001) at character 20001"
         );
         let missing_value = "{\"child\":".repeat(depth as usize);
         assert_eq!(
-            json_to_lua_value(&missing_value).unwrap_err(),
+            json_to_lua_value(missing_value.as_bytes()).unwrap_err(),
             format!(
                 "Expected value but found T_END at character {}",
                 missing_value.len() + 1
@@ -27819,12 +27815,16 @@ end
                 "Expected the end but found invalid token at character 5",
             ),
         ] {
-            assert_eq!(json_to_lua_value(json).unwrap_err(), expected, "{json}");
+            assert_eq!(
+                json_to_lua_value(json.as_bytes()).unwrap_err(),
+                expected,
+                "{json}"
+            );
         }
         let json = "[{\"a\":null},[true,false],{\"a\":1,\"a\":2}]";
         assert_eq!(
-            lua_value_to_json(&json_to_lua_value(json).unwrap()).unwrap(),
-            "[{\"a\":null},[true,false],{\"a\":2}]"
+            lua_value_to_json(&json_to_lua_value(json.as_bytes()).unwrap()).unwrap(),
+            b"[{\"a\":null},[true,false],{\"a\":2}]"
         );
     }
 
@@ -27849,13 +27849,13 @@ end
     fn cjson_decode_bounds_nesting_at_upstreams_limit_zo5ac() {
         let ok = "[".repeat(1000) + &"]".repeat(1000);
         assert!(
-            json_to_lua_value(&ok).is_ok(),
+            json_to_lua_value(ok.as_bytes()).is_ok(),
             "1000 deep is within upstream's limit and must not be refused"
         );
 
         let too_deep = "[".repeat(1001) + &"]".repeat(1001);
         assert_eq!(
-            json_to_lua_value(&too_deep).unwrap_err(),
+            json_to_lua_value(too_deep.as_bytes()).unwrap_err(),
             "Found too many nested data structures (1001) at character 1001",
             "depth and character are both upstream's, and the character is NOT 1-based here"
         );
@@ -27863,7 +27863,7 @@ end
         // Objects descend through the same guard.
         let deep_obj = "{\"a\":".repeat(1001) + "1" + &"}".repeat(1001);
         assert!(
-            json_to_lua_value(&deep_obj)
+            json_to_lua_value(deep_obj.as_bytes())
                 .unwrap_err()
                 .starts_with("Found too many nested data structures (1001)"),
             "object contexts must descend too, not just arrays"
@@ -27872,7 +27872,7 @@ end
         // Siblings are not nesting: 2000 of them are still depth 2.
         let wide = format!("[{}]", vec!["[]"; 2000].join(","));
         assert!(
-            json_to_lua_value(&wide).is_ok(),
+            json_to_lua_value(wide.as_bytes()).is_ok(),
             "sibling arrays must not accumulate depth -- this fails if the ascend is missing"
         );
     }
@@ -28752,7 +28752,7 @@ end
 
     #[test]
     fn cjson_decode_understands_control_character_escapes() {
-        match json_to_lua_value("\"\\b\\f\\u0001\"") {
+        match json_to_lua_value(b"\"\\b\\f\\u0001\"") {
             Ok(LuaValue::Str(bytes)) => assert_eq!(bytes, vec![0x08, 0x0C, 0x01]),
             other => unreachable!("unexpected decode result: {other:?}"),
         }
@@ -30128,6 +30128,37 @@ end
         )
         .expect_err("invalid capture");
         assert_eq!(err, "user_script:1: invalid pattern capture");
+    }
+
+    #[test]
+    fn cjson_refuses_invalid_unicode_escapes_without_losing_bytes() {
+        let mut store = Store::new();
+        for escape in [r"\uD800", r"\uDC00", r"\uD800\u0041", r"\u+041", r"\u12"] {
+            let value = format!(r#""a{escape}""#);
+            let key = format!(r#"{{"a{escape}":0}}"#);
+            for (input, message) in [
+                (
+                    value,
+                    "Expected value but found invalid unicode escape code at character 3",
+                ),
+                (
+                    key,
+                    "Expected object key string but found invalid unicode escape code at character 4",
+                ),
+            ] {
+                assert_eq!(
+                    eval_script(
+                        b"local ok, err = pcall(cjson.decode, ARGV[1]); return err",
+                        &[],
+                        &[input.into_bytes()],
+                        &mut store,
+                        0,
+                    )
+                    .expect("pcall"),
+                    RespFrame::BulkString(Some(message.as_bytes().to_vec()))
+                );
+            }
+        }
     }
 
     #[test]
@@ -33328,6 +33359,10 @@ end
             ),
             (
                 b"local ok,e=pcall(cjson.decode); return tostring(e)",
+                "bad argument #1 to '?' (expected 1 argument)",
+            ),
+            (
+                b"local ok,e=pcall(cjson.decode,'1','2'); return tostring(e)",
                 "bad argument #1 to '?' (expected 1 argument)",
             ),
             (
