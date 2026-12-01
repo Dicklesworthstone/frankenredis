@@ -740,19 +740,23 @@ pub fn rotate_aof_incremental(
         .ok_or_else(sequence_overflow)?
         .max(minimum_sequence);
     loop {
-        // A base left by a failed child also reserves its sequence, even if
-        // the incremental file was never committed to a manifest.
-        let mut base_exists = false;
-        for suffix in ["rdb", "aof"] {
-            match std::fs::symlink_metadata(
-                dir.join(format!("{basename}.{sequence}.base.{suffix}")),
-            ) {
-                Ok(_) => base_exists = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+        // Orphan data and recovery metadata both reserve their sequence. A
+        // missing primary can still have authenticated sidecars: recreating an
+        // empty incremental at that path would make the old stream recoverable
+        // again before the first append revokes its authority.
+        let mut generation_exists = false;
+        for suffix in ["base.rdb", "base.aof", "incr.aof"] {
+            let artifact_path = dir.join(format!("{basename}.{sequence}.{suffix}"));
+            let generation_path = fr_fec::generation_path(&artifact_path);
+            for occupied_path in [artifact_path, generation_path] {
+                match std::fs::symlink_metadata(occupied_path) {
+                    Ok(_) => generation_exists = true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
-        if base_exists {
+        if generation_exists {
             sequence = sequence.checked_add(1).ok_or_else(sequence_overflow)?;
             continue;
         }
@@ -11597,6 +11601,90 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&manifest_path).expect("unchanged exhausted manifest"),
             manifest,
+        );
+    }
+
+    #[test]
+    fn background_aof_rewrite_preserves_orphaned_recovery_generations() {
+        for suffix in ["base.rdb", "base.aof", "incr.aof"] {
+            let dir = fec_mitigation_test_dir(&format!("rewrite-recovery-orphan-{suffix}"));
+            let orphan = dir.join(format!("appendonly.aof.1.{suffix}"));
+            let retained = dir.join("retained-primary");
+            let old_bytes = if suffix == "base.rdb" {
+                encode_rdb(
+                    &[RdbEntry {
+                        db: 0,
+                        key: b"old".to_vec(),
+                        value: RdbValue::String(b"generation".to_vec()),
+                        expire_ms: None,
+                    }],
+                    &[],
+                )
+            } else {
+                encode_aof_stream(&[AofRecord {
+                    argv: vec![b"SET".to_vec(), b"old".to_vec(), b"generation".to_vec()],
+                }])
+            };
+            std::fs::write(&orphan, &old_bytes).expect("old primary");
+            let auth_key = fr_fec::load_or_create_generation_auth_key(&dir).expect("auth key");
+            fr_fec::write_generation_bound_sidecar(&orphan, "state", 8, 512, None, &auth_key, 1)
+                .expect("authenticate old generation");
+            let (envelope_path, symbols_path) = fr_fec::sidecar_paths(&orphan);
+            let evidence = [fr_fec::generation_path(&orphan), envelope_path, symbols_path]
+                .map(|path| {
+                    let bytes = std::fs::read(&path).expect("recovery evidence");
+                    (path, bytes)
+                });
+            std::fs::rename(&orphan, &retained).expect("retain missing primary's bytes");
+
+            let generation = super::rotate_aof_incremental(&dir, "appendonly.aof", 1)
+                .expect("reserve a fresh sequence without reviving old authority");
+            assert_eq!(generation.sequence, 2, "orphaned {suffix} authority");
+            assert_eq!(
+                std::fs::read(generation.incremental_path()).expect("new incremental"),
+                Vec::<u8>::new(),
+            );
+            generation
+                .write_base(super::AofBase::Resp(&[]), false, 2)
+                .expect("write empty current dataset");
+            generation
+                .complete(false, false, 3)
+                .expect("publish current generation");
+            let loaded = super::read_aof_manifest_dir(&dir.join("appendonly.aof.manifest"))
+                .expect("reload current generation");
+            assert!(loaded.records.is_empty());
+            assert!(loaded.base_rdb_entries.is_empty());
+            let error = super::recover_aof_artifact_in_place_verified(&orphan, 4)
+                .expect_err("missing historical primary stays missing");
+            assert!(error.contains("missing primary artifact"), "{error}");
+            assert!(!orphan.exists());
+            assert_eq!(std::fs::read(&retained).expect("retained primary"), old_bytes);
+            for (path, bytes) in evidence {
+                assert_eq!(std::fs::read(path).expect("retained recovery evidence"), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn background_aof_rewrite_does_not_reuse_exhausted_recovery_sequence() {
+        let dir = fec_mitigation_test_dir("rewrite-recovery-exhausted");
+        let orphan = dir.join(format!("appendonly.aof.{}.incr.aof", u64::MAX));
+        let generation_path = fr_fec::generation_path(&orphan);
+        // Unreadable or incomplete metadata still reserves the name. Parsing it
+        // is unnecessary and must not turn corrupt evidence into a free slot.
+        let evidence = b"incomplete generation record";
+        std::fs::write(&generation_path, evidence).expect("retain generation metadata");
+        let error = super::rotate_aof_incremental(&dir, "appendonly.aof", u64::MAX)
+            .expect_err("occupied maximum sequence must not wrap or be reused");
+        assert!(matches!(
+            error,
+            PersistError::Io(error) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert!(!orphan.exists());
+        assert!(!dir.join("appendonly.aof.manifest").exists());
+        assert_eq!(
+            std::fs::read(generation_path).expect("unchanged generation evidence"),
+            evidence,
         );
     }
 
