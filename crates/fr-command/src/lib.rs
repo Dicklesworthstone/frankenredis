@@ -17732,16 +17732,6 @@ fn lcs(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, Co
         .map_err(map_type_err)?
         .unwrap_or_default();
 
-    // (census of t_string.c error literals) Placed HERE, right after both strings are read and
-    // before any option parsing or DP sizing, because that is where upstream puts it --
-    // t_string.c:791, ahead of the transient-memory check at :812. Order is the point: putting
-    // it after would answer the memory error for an input the incumbent answers this one for.
-    if lcs_string_too_long(a.len(), b.len()) {
-        return Err(CommandError::Custom(
-            "ERR String too long for LCS".to_string(),
-        ));
-    }
-
     let mut len_only = false;
     let mut idx_mode = false;
     let mut min_match_len: usize = 0;
@@ -17785,6 +17775,8 @@ fn lcs(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, Co
             "ERR If you want both the length and indexes, please just use IDX.".to_string(),
         ));
     }
+
+    validate_lcs_size(a.len(), b.len(), store.proto_max_bulk_len)?;
 
     if len_only {
         return Ok(RespFrame::Integer(compute_lcs_len(&a, &b) as i64));
@@ -17849,8 +17841,6 @@ struct LcsMatch {
     b_end: usize,
     len: usize,
 }
-
-const LCS_MAX_DP_SIZE: usize = 16 * 1024 * 1024; // 16M entries = 64MB
 
 fn compute_lcs_len(a: &[u8], b: &[u8]) -> usize {
     // `a` is the shorter string (the inner / pattern dimension).
@@ -18073,10 +18063,24 @@ impl LcsDp {
     }
 }
 
+fn lcs_allocation_error() -> CommandError {
+    CommandError::Custom(
+        "ERR Insufficient memory, failed allocating transient memory for LCS".into(),
+    )
+}
+
+fn reserve_lcs_history(words: usize) -> Result<Vec<u64>, CommandError> {
+    let mut history = Vec::new();
+    history
+        .try_reserve_exact(words)
+        .map_err(|_| lcs_allocation_error())?;
+    Ok(history)
+}
+
 /// Build the LCS DP oracle for `a` (rows) x `b` (columns), preferring the
 /// bit-parallel representation whenever either string fits a machine word.
 /// Callers must already have handled the empty-input case. (frankenredis-mug2e)
-fn build_lcs_dp(a: &[u8], b: &[u8]) -> LcsDp {
+fn build_lcs_dp(a: &[u8], b: &[u8]) -> Result<LcsDp, CommandError> {
     // (frankenredis-p98mw) The pattern axis is now chosen by which string is SHORTER, not
     // by which one happens to fit a machine word, and the O(n*m) matrix arm is gone from
     // production. Work is O(outer * ceil(pattern/64)) and memory O(outer * ceil(pattern/64))
@@ -18099,7 +18103,7 @@ fn build_lcs_dp(a: &[u8], b: &[u8]) -> LcsDp {
                 pm[c as usize] |= 1u64 << idx;
             }
             let full = lcs_low_mask(m);
-            let mut v = Vec::with_capacity(n + 1);
+            let mut v = reserve_lcs_history(n + 1)?;
             let mut cur = full;
             v.push(cur);
             for &c in b {
@@ -18107,11 +18111,13 @@ fn build_lcs_dp(a: &[u8], b: &[u8]) -> LcsDp {
                 cur = (cur.wrapping_add(u) | cur.wrapping_sub(u)) & full;
                 v.push(cur);
             }
-            return LcsDp::ColBits { v };
+            return Ok(LcsDp::ColBits { v });
         }
         let words = lcs_words_for(m);
         let (pm, full) = lcs_build_masks(a, words);
-        let mut v = vec![0u64; (n + 1) * words];
+        let cells = (n + 1) * words;
+        let mut v = reserve_lcs_history(cells)?;
+        v.resize(cells, 0);
         let mut cur = full.clone();
         v[..words].copy_from_slice(&cur);
         let mut u = vec![0u64; words];
@@ -18124,7 +18130,7 @@ fn build_lcs_dp(a: &[u8], b: &[u8]) -> LcsDp {
             lcs_step_wide(&mut cur, &u, &full, &mut sum);
             v[(j + 1) * words..(j + 2) * words].copy_from_slice(&cur);
         }
-        LcsDp::ColBitsWide { v, words }
+        Ok(LcsDp::ColBitsWide { v, words })
     } else {
         if n <= 64 {
             let mut pm = [0u64; 256];
@@ -18132,7 +18138,7 @@ fn build_lcs_dp(a: &[u8], b: &[u8]) -> LcsDp {
                 pm[c as usize] |= 1u64 << idx;
             }
             let full = lcs_low_mask(n);
-            let mut v = Vec::with_capacity(m + 1);
+            let mut v = reserve_lcs_history(m + 1)?;
             let mut cur = full;
             v.push(cur);
             for &c in a {
@@ -18140,11 +18146,13 @@ fn build_lcs_dp(a: &[u8], b: &[u8]) -> LcsDp {
                 cur = (cur.wrapping_add(u) | cur.wrapping_sub(u)) & full;
                 v.push(cur);
             }
-            return LcsDp::RowBits { v };
+            return Ok(LcsDp::RowBits { v });
         }
         let words = lcs_words_for(n);
         let (pm, full) = lcs_build_masks(b, words);
-        let mut v = vec![0u64; (m + 1) * words];
+        let cells = (m + 1) * words;
+        let mut v = reserve_lcs_history(cells)?;
+        v.resize(cells, 0);
         let mut cur = full.clone();
         v[..words].copy_from_slice(&cur);
         let mut u = vec![0u64; words];
@@ -18157,7 +18165,7 @@ fn build_lcs_dp(a: &[u8], b: &[u8]) -> LcsDp {
             lcs_step_wide(&mut cur, &u, &full, &mut sum);
             v[(i + 1) * words..(i + 2) * words].copy_from_slice(&cur);
         }
-        LcsDp::RowBitsWide { v, words }
+        Ok(LcsDp::RowBitsWide { v, words })
     }
 }
 
@@ -18206,22 +18214,31 @@ fn lcs_string_too_long(len_a: usize, len_b: usize) -> bool {
     len_a >= LCS_MAX_STRING_LEN || len_b >= LCS_MAX_STRING_LEN
 }
 
+/// Redis charges every reply mode for the full u32 matrix, including the
+/// zero-length prefixes, even though our bit-parallel representation uses less.
+fn validate_lcs_size(m: usize, n: usize, max_bytes: usize) -> Result<(), CommandError> {
+    if lcs_string_too_long(m, n) {
+        return Err(CommandError::Custom("ERR String too long for LCS".into()));
+    }
+    let bytes = (m + 1)
+        .checked_mul(n + 1)
+        .and_then(|cells| cells.checked_mul(std::mem::size_of::<u32>()))
+        .ok_or_else(lcs_allocation_error)?;
+    if bytes > max_bytes {
+        return Err(CommandError::Custom(
+            "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn compute_lcs(a: &[u8], b: &[u8]) -> Result<Vec<u8>, CommandError> {
     let m = a.len();
     let n = b.len();
     if m == 0 || n == 0 {
         return Ok(Vec::new());
     }
-    if m.saturating_mul(n) > LCS_MAX_DP_SIZE {
-        // (frankenredis-ruc5t) Match upstream t_string.c line 812
-        // wording. fr's prior 'too long without LEN flag' message
-        // was invented and didn't match any upstream addReplyError.
-        return Err(CommandError::Custom(
-            "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len"
-                .to_string(),
-        ));
-    }
-    let dp = build_lcs_dp(a, b);
+    let dp = build_lcs_dp(a, b)?;
     // Backtrack (identical tie-break to the scalar matrix version).
     let mut result = Vec::with_capacity(dp.get(m, n) as usize);
     let (mut i, mut j) = (m, n);
@@ -18250,16 +18267,7 @@ fn compute_lcs_matches(
     if m == 0 || n == 0 {
         return Ok(Vec::new());
     }
-    if m.saturating_mul(n) > LCS_MAX_DP_SIZE {
-        // (frankenredis-ruc5t) Match upstream t_string.c line 812
-        // wording. fr's prior 'too long without LEN flag' message
-        // was invented and didn't match any upstream addReplyError.
-        return Err(CommandError::Custom(
-            "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len"
-                .to_string(),
-        ));
-    }
-    let dp = build_lcs_dp(a, b);
+    let dp = build_lcs_dp(a, b)?;
     // Backtrack to find matching segments (identical tie-break to scalar).
     let mut segments = Vec::new();
     let (mut i, mut j) = (m, n);
@@ -34244,7 +34252,7 @@ mod tests {
         }
 
         for (a, b) in cases {
-            let matches = compute_lcs_matches(&a, &b, 0).expect("within LCS_MAX_DP_SIZE");
+            let matches = compute_lcs_matches(&a, &b, 0).expect("test matrix");
 
             // 1. Every reported span must be a REAL common substring of both inputs, with a
             //    length that agrees with its own endpoints. A DP that reports a phantom
@@ -34279,7 +34287,7 @@ mod tests {
             }
             assert_eq!(
                 joined,
-                compute_lcs(&a, &b).expect("within LCS_MAX_DP_SIZE"),
+                compute_lcs(&a, &b).expect("test matrix"),
                 "IDX spans do not reconstitute the LCS"
             );
 
@@ -34331,7 +34339,7 @@ mod tests {
                     if a.is_empty() || b.is_empty() {
                         continue;
                     }
-                    let wide = build_lcs_dp(&a, &b);
+                    let wide = build_lcs_dp(&a, &b).expect("test matrix");
                     let full = build_lcs_dp_full(&a, &b);
                     for i in 0..=a.len() {
                         for j in 0..=b.len() {
@@ -34354,7 +34362,7 @@ mod tests {
         let disjoint_a = vec![b'p'; 130];
         let disjoint_b = vec![b'q'; 130];
         for (a, b) in [(&equal_a, &equal_b), (&disjoint_a, &disjoint_b)] {
-            let wide = build_lcs_dp(a, b);
+            let wide = build_lcs_dp(a, b).expect("test matrix");
             let full = build_lcs_dp_full(a, b);
             for i in 0..=a.len() {
                 for j in 0..=b.len() {
@@ -34386,7 +34394,7 @@ mod tests {
             let a: Vec<u8> = (0..la).map(|_| b'a' + (next() % alphabet) as u8).collect();
             let b: Vec<u8> = (0..lb).map(|_| b'a' + (next() % alphabet) as u8).collect();
 
-            let got = compute_lcs(&a, &b).expect("within LCS_MAX_DP_SIZE");
+            let got = compute_lcs(&a, &b).expect("test matrix");
 
             // Independent oracle: the classic matrix plus the same backtrack rule.
             let (m, n) = (a.len(), b.len());
@@ -57117,54 +57125,53 @@ mod tests {
     }
 
     #[test]
-    fn lcs_oversize_emits_upstream_proto_max_bulk_len_wording() {
-        // (frankenredis-ruc5t) Upstream t_string.c:812 emits
-        // 'Insufficient memory, transient memory for LCS exceeds
-        // proto-max-bulk-len' when the DP table size exceeds the
-        // proto_max_bulk_len cap. fr was inventing a 'too long without
-        // LEN flag' message that doesn't appear in upstream sources.
-        // Reproduce by passing two strings whose len-product exceeds
-        // LCS_MAX_DP_SIZE (16M entries) — the early bail-out fires
-        // BEFORE any DP allocation, so 4097-byte strings are enough.
+    fn lcs_uses_configured_matrix_budget_for_every_reply_mode() {
         let mut store = Store::new();
-        let big_a = vec![b'a'; 4097];
-        let big_b = vec![b'b'; 4097];
-        dispatch_argv(&[b"SET".to_vec(), b"k1".to_vec(), big_a], &mut store, 0).expect("set k1");
-        dispatch_argv(&[b"SET".to_vec(), b"k2".to_vec(), big_b], &mut store, 0).expect("set k2");
-
-        // Plain LCS path → compute_lcs.
-        let err = dispatch_argv(
-            &[b"LCS".to_vec(), b"k1".to_vec(), b"k2".to_vec()],
+        let size = 4097;
+        let value = vec![b'a'; size];
+        dispatch_argv(
+            &[b"SET".to_vec(), b"k".to_vec(), value.clone()],
             &mut store,
             0,
         )
-        .expect_err("oversize plain LCS should error");
+        .expect("seed");
+        let cmd = [b"LCS".to_vec(), b"k".to_vec(), b"k".to_vec()];
+        // The default 512 MiB accepts this pair above the old 16M-cell cutoff.
         assert_eq!(
-            err,
-            CommandError::Custom(
-                "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len"
-                    .to_string()
-            )
+            dispatch_argv(&cmd, &mut store, 0).expect("default budget"),
+            RespFrame::BulkString(Some(value))
         );
-
-        // IDX path → compute_lcs_matches.
-        let err = dispatch_argv(
-            &[
-                b"LCS".to_vec(),
-                b"k1".to_vec(),
-                b"k2".to_vec(),
-                b"IDX".to_vec(),
-            ],
-            &mut store,
-            0,
-        )
-        .expect_err("oversize IDX LCS should error");
+        let bytes = (size + 1) * (size + 1) * 4;
+        let over_budget = CommandError::Custom(
+            "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len".into(),
+        );
+        for option in [None, Some(b"LEN".as_slice()), Some(b"IDX".as_slice())] {
+            let mut argv = cmd.to_vec();
+            argv.extend(option.map(<[u8]>::to_vec));
+            store.proto_max_bulk_len = bytes;
+            dispatch_argv(&argv, &mut store, 0).expect("exact budget");
+            store.proto_max_bulk_len = bytes - 1;
+            assert_eq!(
+                dispatch_argv(&argv, &mut store, 0),
+                Err(over_budget.clone())
+            );
+        }
+        // Invalid options take precedence over the memory refusal.
+        let mut invalid = cmd.to_vec();
+        invalid.push(b"bad-option".to_vec());
         assert_eq!(
-            err,
-            CommandError::Custom(
-                "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len"
-                    .to_string()
-            )
+            dispatch_argv(&invalid, &mut store, 0),
+            Err(CommandError::SyntaxError)
+        );
+        // A missing key still contributes a row for the empty prefix.
+        store.proto_max_bulk_len = size * 4;
+        assert_eq!(
+            dispatch_argv(
+                &[b"LCS".to_vec(), b"k".to_vec(), b"absent".to_vec()],
+                &mut store,
+                0,
+            ),
+            Err(over_budget)
         );
     }
 
