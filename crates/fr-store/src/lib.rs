@@ -8715,6 +8715,8 @@ pub struct Store {
     pub stat_expired_keys: u64,
     /// Total keys removed due to maxmemory eviction.
     pub stat_evicted_keys: u64,
+    /// Total clients disconnected by the maxmemory-clients budget.
+    pub stat_evicted_clients: u64,
     /// Percentage of expired keys found during active-expire sampling.
     pub stat_expired_stale_perc: u64,
     /// Cumulative CPU time spent in active-expire cycles.
@@ -9228,6 +9230,7 @@ impl Default for Store {
             stat_total_writes_processed: 0,
             stat_expired_keys: 0,
             stat_evicted_keys: 0,
+            stat_evicted_clients: 0,
             stat_expired_stale_perc: 0,
             stat_expire_cycle_cpu_milliseconds: 0,
             slowlog: VecDeque::new(),
@@ -10472,6 +10475,7 @@ impl Store {
         self.stat_total_writes_processed = 0;
         self.stat_expired_keys = 0;
         self.stat_evicted_keys = 0;
+        self.stat_evicted_clients = 0;
         self.stat_expired_stale_perc = 0;
         self.stat_expire_cycle_cpu_milliseconds = 0;
         self.stat_keyspace_hits = 0;

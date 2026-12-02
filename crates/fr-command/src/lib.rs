@@ -19260,7 +19260,7 @@ fn info(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, C
             store.stat_expire_cycle_cpu_milliseconds
         );
         let _ = write!(info, "evicted_keys:{}\r\n", store.stat_evicted_keys);
-        info.push_str("evicted_clients:0\r\n");
+        let _ = write!(info, "evicted_clients:{}\r\n", store.stat_evicted_clients);
         // (frankenredis-gpseq) Upstream server.c::genRedisInfoString
         // emits the eviction-time pair contiguously with the eviction
         // counters block (right after evicted_clients), not at the end

@@ -5091,6 +5091,9 @@ pub struct ServerState {
     pending_client_unblocks: Vec<(u64, ClientUnblockMode)>,
     /// Pending CLIENT KILL requests (client IDs) to be processed by the standalone server.
     pub pending_client_kills: Vec<u64>,
+    /// Pending kills caused specifically by maxmemory-clients. The event loop
+    /// consumes this marker when it aborts the socket and credits the counter.
+    pending_client_memory_evictions: HashSet<u64>,
     /// Flag set when REPLICAOF/SLAVEOF changes should force the event loop
     /// to reset replica sync state (drop primary connection and reconnect).
     replica_reconfigure_requested: bool,
@@ -5271,6 +5274,7 @@ impl Default for ServerState {
             client_sessions: BTreeMap::new(),
             pending_client_unblocks: Vec::new(),
             pending_client_kills: Vec::new(),
+            pending_client_memory_evictions: HashSet::new(),
             replica_reconfigure_requested: false,
             pending_port_change: None,
             bind_addr: String::new(),
@@ -10435,11 +10439,227 @@ impl Runtime {
     /// Remove a disconnected session from the CLIENT LIST registry.
     pub fn remove_client_session(&mut self, client_id: u64) {
         self.server.client_sessions.remove(&client_id);
+        self.server
+            .pending_client_memory_evictions
+            .remove(&client_id);
         self.server.client_tracking_bcast_clients.remove(&client_id);
         self.remove_client_tracking_observer(client_id);
         // (frankenredis-zfu61 perf) The dropped client's contribution is picked
         // up by the lazy refresh at the next MEMORY STATS / INFO memory read
         // (see record_client_session); no eager O(live-clients) re-sum here.
+    }
+
+    /// Effective client-memory budget, with Redis's 128 KiB minimum. A zero
+    /// setting, or a percentage without a dataset maxmemory, disables eviction.
+    #[must_use]
+    pub fn client_eviction_limit_bytes(&self) -> usize {
+        let Some(value) = self.server.config_overrides.get("maxmemory-clients") else {
+            return 0;
+        };
+        let limit = if let Some(percent) = value.strip_suffix('%') {
+            let Ok(percent) = percent.parse::<u64>() else {
+                return 0;
+            };
+            if percent == 0 || self.server.maxmemory_bytes == 0 {
+                return 0;
+            }
+            // The product can exceed usize even though the final percentage
+            // cannot. CONFIG SET constrains percentages to at most 100.
+            ((self.server.maxmemory_bytes as u128) * u128::from(percent) / 100)
+                .min(usize::MAX as u128) as usize
+        } else {
+            let Ok(bytes) = value.parse::<usize>() else {
+                return 0;
+            };
+            if bytes == 0 {
+                return 0;
+            }
+            bytes
+        };
+        limit.max(128 * 1024)
+    }
+
+    /// Select the largest ordinary/pubsub clients until their combined memory
+    /// is below the configured budget. The caller supplies live transport
+    /// allocations: input/output buffers, in-flight writes and parsed requests.
+    /// No socket is closed here; count an eviction only when it is performed.
+    ///
+    /// NO-EVICT clients still consume the budget, but cannot be selected.
+    /// Replication links do not consume this budget. MONITOR remains an ordinary
+    /// client, matching Redis's getClientType/clientEvictionAllowed distinction.
+    #[must_use]
+    pub fn select_clients_for_memory_eviction<'a>(
+        &self,
+        clients: impl IntoIterator<Item = (&'a ClientSession, usize)>,
+    ) -> Vec<u64> {
+        let limit = self.client_eviction_limit_bytes();
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut total = 0_u128;
+        let mut candidates = Vec::new();
+        for (session, transport_bytes) in clients {
+            let id = session.client_id;
+            if self.server.pending_client_kills.contains(&id)
+                || (self.is_replica(id) && !self.server.monitor_clients.contains(&id))
+            {
+                continue;
+            }
+            let bytes = self.client_memory_usage_bytes(session, transport_bytes);
+            total = total.saturating_add(bytes as u128);
+            if !session.client_no_evict {
+                candidates.push((bytes, id));
+            }
+        }
+        if total < limit as u128 {
+            return Vec::new();
+        }
+        candidates.sort_unstable_by(|left, right| {
+            right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1))
+        });
+        let mut selected = Vec::new();
+        for (bytes, id) in candidates {
+            if total < limit as u128 {
+                break;
+            }
+            selected.push(id);
+            total = total.saturating_sub(bytes as u128);
+        }
+        selected
+    }
+
+    /// Pre-dispatch counterpart of the live-connection sweep. Replace the
+    /// current client's registry sample with its actual transport allocations
+    /// so an oversized request can be disconnected before executing it.
+    #[must_use]
+    pub fn select_registered_clients_for_memory_eviction(
+        &self,
+        current: &ClientSession,
+        current_transport_bytes: usize,
+    ) -> Vec<u64> {
+        let peers = self
+            .server
+            .client_sessions
+            .values()
+            .filter(|session| session.client_id != current.client_id)
+            .map(|session| {
+                let transport_bytes = session
+                    .qbuf_bytes
+                    .saturating_add(session.qbuf_free_bytes)
+                    .saturating_add(session.reply_buffer_size.max(session.output_buffer_bytes));
+                (session, transport_bytes)
+            });
+        self.select_clients_for_memory_eviction(
+            peers.chain(std::iter::once((current, current_transport_bytes))),
+        )
+    }
+
+    fn client_memory_usage_bytes(&self, session: &ClientSession, transport_bytes: usize) -> usize {
+        use std::mem::size_of;
+
+        let state = &session.transaction_state;
+        let mut bytes = size_of::<ClientSession>().saturating_add(transport_bytes);
+        bytes = bytes.saturating_add(
+            state
+                .command_queue
+                .capacity()
+                .saturating_mul(size_of::<QueuedTransactionCommand>()),
+        );
+        for command in &state.command_queue {
+            bytes =
+                bytes.saturating_add(command.argv.capacity().saturating_mul(size_of::<Vec<u8>>()));
+            for argument in &command.argv {
+                bytes = bytes.saturating_add(argument.capacity());
+            }
+        }
+        bytes = bytes.saturating_add(
+            state
+                .command_queue_spare
+                .capacity()
+                .saturating_mul(size_of::<Vec<Vec<u8>>>()),
+        );
+        for argv in &state.command_queue_spare {
+            bytes = bytes.saturating_add(argv.capacity().saturating_mul(size_of::<Vec<u8>>()));
+            for argument in argv {
+                bytes = bytes.saturating_add(argument.capacity());
+            }
+        }
+        bytes = bytes.saturating_add(state.watched_keys.capacity().saturating_mul(size_of::<(
+            usize,
+            Vec<u8>,
+            u64,
+            u64,
+            u64,
+        )>()));
+        for (_, key, _, _, _) in &state.watched_keys {
+            bytes = bytes.saturating_add(key.capacity());
+        }
+        for subscriptions in [
+            &self.server.pubsub_client_channels,
+            &self.server.pubsub_client_patterns,
+            &self.server.pubsub_client_shard_channels,
+        ] {
+            if let Some(values) = subscriptions.get(&session.client_id) {
+                bytes =
+                    bytes.saturating_add(values.capacity().saturating_mul(size_of::<Vec<u8>>()));
+                for value in values {
+                    bytes = bytes.saturating_add(value.capacity());
+                }
+            }
+        }
+        for prefix in &session.client_tracking.prefixes {
+            // BTreeSet does not expose its node allocations; count the owned
+            // string and an entry's key/pointer overhead without traversing
+            // allocator internals.
+            bytes = bytes
+                .saturating_add(prefix.capacity())
+                .saturating_add(size_of::<Vec<u8>>())
+                .saturating_add(2 * size_of::<usize>());
+        }
+        bytes = bytes.saturating_add(session.dispatch_peer_addr_cache.capacity());
+        if let Some(name) = &session.client_name {
+            bytes = bytes.saturating_add(name.capacity());
+        }
+        if let Some(name) = &session.client_lib_name {
+            bytes = bytes.saturating_add(name.capacity());
+        }
+        if let Some(version) = &session.client_lib_ver {
+            bytes = bytes.saturating_add(version.capacity());
+        }
+        bytes
+    }
+
+    /// Record an actual socket eviction, not an advisory selection or another
+    /// disconnect cause such as CLIENT KILL or an output-buffer limit.
+    pub fn record_client_eviction(&mut self) {
+        self.server.store.stat_evicted_clients =
+            self.server.store.stat_evicted_clients.saturating_add(1);
+    }
+
+    /// Queue a peer selected before dispatch for immediate socket retirement.
+    /// An existing disconnect request keeps its original cause and is not
+    /// counted again as a client-memory eviction.
+    pub fn queue_client_memory_eviction(&mut self, client_id: u64) -> bool {
+        if self.server.pending_client_kills.contains(&client_id) {
+            return false;
+        }
+        if !self
+            .server
+            .pending_client_memory_evictions
+            .insert(client_id)
+        {
+            return false;
+        }
+        self.server.pending_client_kills.push(client_id);
+        true
+    }
+
+    /// Consume an eviction's cause marker. This does not increment statistics:
+    /// the event loop may find that the client has already disconnected.
+    pub fn take_client_memory_eviction(&mut self, client_id: u64) -> bool {
+        self.server
+            .pending_client_memory_evictions
+            .remove(&client_id)
     }
 
     /// Track a new client connection for INFO stats.
@@ -54860,7 +55080,13 @@ impl Runtime {
             )));
             entries.push(RespFrame::BulkString(Some(b"10".to_vec())));
             entries.push(RespFrame::BulkString(Some(b"maxmemory-clients".to_vec())));
-            entries.push(RespFrame::BulkString(Some(b"0".to_vec())));
+            entries.push(RespFrame::BulkString(Some(
+                self.server
+                    .config_overrides
+                    .get("maxmemory-clients")
+                    .map_or_else(|| b"0".as_slice(), String::as_bytes)
+                    .to_vec(),
+            )));
             entries.push(RespFrame::BulkString(Some(b"maxmemory-policy".to_vec())));
             entries.push(RespFrame::BulkString(Some(
                 self.server
@@ -56509,38 +56735,34 @@ impl Runtime {
                 continue;
             }
             if parameter.eq_ignore_ascii_case("maxmemory-clients") {
-                // (frankenredis-ap2eo) Upstream config.c declares
-                // maxmemory-clients with a special validator that
-                // accepts memory sizes (e.g. '1g', '100mb') OR
-                // percentages of total memory (e.g. '50%'). Invalid
-                // forms surface 'argument must be a memory or percent
-                // value'. fr previously had no validator and silently
-                // stored arbitrary strings into config_overrides.
-                let value_str = match std::str::from_utf8(&pair[1]) {
-                    Ok(v) => v,
-                    Err(_) => return CommandError::InvalidUtf8Argument.to_resp(),
-                };
-                let trimmed = value_str.trim();
-                let is_percent = trimmed.ends_with('%');
-                let canonical = if is_percent {
-                    let body = &trimmed[..trimmed.len() - 1];
-                    if body.is_empty() || body.parse::<i64>().map(|v| v < 0).unwrap_or(true) {
-                        return config_set_failed(
-                            "maxmemory-clients",
-                            "argument must be a memory or percent value",
-                        );
-                    }
-                    trimmed.to_string()
-                } else {
-                    match parse_memory_size_arg(trimmed.as_bytes()) {
-                        Ok(value) => value.to_string(),
-                        Err(()) => {
+                // Redis stores percentages as negative signed values and bytes
+                // as positive ones. Parse memory first, then canonical percent,
+                // and apply the same -100 lower bound as numericConfigSet.
+                let parsed = match parse_memory_size_arg(&pair[1]) {
+                    Ok(bytes) => bytes as i64,
+                    Err(()) => match pair[1]
+                        .strip_suffix(b"%")
+                        .and_then(|value| parse_i64_arg(value).ok())
+                    {
+                        Some(percent) if percent >= 0 => -percent,
+                        _ => {
                             return config_set_failed(
                                 "maxmemory-clients",
                                 "argument must be a memory or percent value",
                             );
                         }
-                    }
+                    },
+                };
+                if parsed < -100 {
+                    return config_set_failed(
+                        "maxmemory-clients",
+                        "percentage argument must be less or equal to 100",
+                    );
+                }
+                let canonical = if parsed < 0 {
+                    format!("{}%", -parsed)
+                } else {
+                    parsed.to_string()
                 };
                 static_override_updates.push(("maxmemory-clients".to_string(), canonical));
                 continue;
@@ -98416,6 +98638,227 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
                 String::from_utf8_lossy(good),
             );
         }
+    }
+
+    #[test]
+    fn client_eviction_budget_resolves_bytes_percent_floor_and_disabled_states() {
+        let mut rt = Runtime::default_strict();
+        assert_eq!(rt.client_eviction_limit_bytes(), 0);
+        for (setting, expected) in [("1", 128 * 1024), ("2mb", 2 * 1024 * 1024), ("0", 0)] {
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[b"CONFIG", b"SET", b"maxmemory-clients", setting.as_bytes()]),
+                    0,
+                ),
+                RespFrame::SimpleString("OK".to_string()),
+            );
+            assert_eq!(rt.client_eviction_limit_bytes(), expected);
+        }
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"10%"]),
+                0,
+            ),
+            RespFrame::SimpleString("OK".to_string()),
+        );
+        assert_eq!(
+            rt.client_eviction_limit_bytes(),
+            0,
+            "percentage needs maxmemory",
+        );
+        rt.execute_frame(command(&[b"CONFIG", b"SET", b"maxmemory", b"2mb"]), 0);
+        assert_eq!(rt.client_eviction_limit_bytes(), 209_715);
+        rt.execute_frame(command(&[b"CONFIG", b"SET", b"maxmemory", b"1mb"]), 0);
+        assert_eq!(rt.client_eviction_limit_bytes(), 128 * 1024);
+        rt.execute_frame(command(&[b"CONFIG", b"SET", b"maxmemory", b"0"]), 0);
+        assert_eq!(rt.client_eviction_limit_bytes(), 0);
+
+        let reply = rt.execute_frame(command(&[b"CONFIG", b"GET", b"maxmemory*"]), 0);
+        let RespFrame::Array(Some(values)) = reply else {
+            panic!("CONFIG GET must return key/value pairs");
+        };
+        assert!(values.chunks_exact(2).any(|pair| {
+            pair[0] == RespFrame::BulkString(Some(b"maxmemory-clients".to_vec()))
+                && pair[1] == RespFrame::BulkString(Some(b"10%".to_vec()))
+        }));
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"101%"]),
+                0,
+            ),
+            config_set_failed(
+                "maxmemory-clients",
+                "percentage argument must be less or equal to 100",
+            ),
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"maxmemory-clients"]), 0),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"maxmemory-clients".to_vec())),
+                RespFrame::BulkString(Some(b"10%".to_vec())),
+            ])),
+        );
+        rt.execute_frame(
+            command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"0%"]),
+            0,
+        );
+        assert_eq!(rt.client_eviction_limit_bytes(), 0);
+        assert_eq!(rt.server.config_overrides["maxmemory-clients"], "0");
+    }
+
+    #[test]
+    fn client_eviction_selects_largest_clients_and_treats_equality_as_pressure() {
+        let mut rt = Runtime::default_strict();
+        let small = ClientSession::new_for_server(&rt.server);
+        let middle = ClientSession::new_for_server(&rt.server);
+        let large = ClientSession::new_for_server(&rt.server);
+        rt.execute_frame(
+            command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"256kb"]),
+            0,
+        );
+        assert_eq!(
+            rt.select_clients_for_memory_eviction([
+                (&small, 50 * 1024),
+                (&large, 200 * 1024),
+                (&middle, 100 * 1024),
+            ]),
+            vec![large.client_id],
+        );
+        let exact_total = rt
+            .client_memory_usage_bytes(&small, 64 * 1024)
+            .saturating_add(rt.client_memory_usage_bytes(&middle, 64 * 1024));
+        rt.execute_frame(
+            command(&[
+                b"CONFIG",
+                b"SET",
+                b"maxmemory-clients",
+                exact_total.to_string().as_bytes(),
+            ]),
+            0,
+        );
+        assert_eq!(
+            rt.select_clients_for_memory_eviction([(&middle, 64 * 1024), (&small, 64 * 1024),]),
+            vec![small.client_id.min(middle.client_id)],
+            "equal-sized clients use a stable ID tie-breaker and total == limit evicts",
+        );
+    }
+
+    #[test]
+    fn client_eviction_counts_protected_clients_but_excludes_replication_links() {
+        let mut rt = Runtime::default_strict();
+        rt.execute_frame(
+            command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"128kb"]),
+            0,
+        );
+        let normal = ClientSession::new_for_server(&rt.server);
+        let mut protected = ClientSession::new_for_server(&rt.server);
+        protected.client_no_evict = true;
+        let replica = ClientSession::new_for_server(&rt.server);
+        rt.server
+            .replication_runtime_state
+            .ensure_replica(replica.client_id);
+        assert!(
+            rt.select_clients_for_memory_eviction([(&normal, 1024), (&replica, 2 * 1024 * 1024),])
+                .is_empty()
+        );
+        assert_eq!(
+            rt.select_clients_for_memory_eviction([
+                (&normal, 1024),
+                (&protected, 2 * 1024 * 1024),
+                (&replica, 4 * 1024 * 1024),
+            ]),
+            vec![normal.client_id],
+            "NO-EVICT remains in the budget even when all victims cannot recover it",
+        );
+        rt.server.monitor_clients.insert(replica.client_id);
+        assert_eq!(
+            rt.select_clients_for_memory_eviction([(&normal, 1024), (&replica, 2 * 1024 * 1024),]),
+            vec![replica.client_id],
+            "MONITOR follows the normal client class",
+        );
+    }
+
+    #[test]
+    fn client_eviction_accounts_for_multi_watch_subscriptions_and_tracking_prefixes() {
+        let large = vec![b'x'; 192 * 1024];
+        for setup in [
+            vec![command(&[b"MULTI"]), command(&[b"ECHO", &large])],
+            vec![command(&[b"WATCH", &large])],
+            vec![command(&[b"SUBSCRIBE", &large])],
+            vec![command(&[b"PSUBSCRIBE", &large])],
+            vec![command(&[b"SSUBSCRIBE", &large])],
+            vec![command(&[
+                b"CLIENT",
+                b"TRACKING",
+                b"ON",
+                b"BCAST",
+                b"PREFIX",
+                &large,
+            ])],
+        ] {
+            let mut rt = Runtime::default_strict();
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"128kb"]),
+                0,
+            );
+            for frame in setup {
+                let reply = rt.execute_frame(frame, 0);
+                assert!(
+                    !matches!(reply, RespFrame::Error(_)),
+                    "setup failed: {reply:?}",
+                );
+            }
+            assert_eq!(
+                rt.select_clients_for_memory_eviction([(rt.client_session(), 0)]),
+                vec![rt.client_id()],
+                "retained command state must count even with empty transport buffers",
+            );
+        }
+    }
+
+    #[test]
+    fn client_eviction_pre_dispatch_uses_current_buffers_and_deduplicates_pending_kills() {
+        let mut rt = Runtime::default_strict();
+        rt.execute_frame(
+            command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"128kb"]),
+            0,
+        );
+        let current = ClientSession::new_for_server(&rt.server);
+        let peer = ClientSession::new_for_server(&rt.server);
+        rt.record_client_session(&current);
+        rt.record_client_session(&peer);
+        assert_eq!(
+            rt.select_registered_clients_for_memory_eviction(&current, 192 * 1024),
+            vec![current.client_id],
+        );
+        assert!(rt.queue_client_memory_eviction(current.client_id));
+        assert!(!rt.queue_client_memory_eviction(current.client_id));
+        assert!(
+            rt.select_registered_clients_for_memory_eviction(&current, 192 * 1024)
+                .is_empty()
+        );
+        assert_eq!(
+            rt.server.store.stat_evicted_clients, 0,
+            "selection is not a disconnect",
+        );
+        assert!(rt.take_client_memory_eviction(current.client_id));
+        assert!(!rt.take_client_memory_eviction(current.client_id));
+        rt.record_client_eviction();
+        rt.server.pending_client_kills.push(peer.client_id);
+        assert!(!rt.queue_client_memory_eviction(peer.client_id));
+        assert!(!rt.take_client_memory_eviction(peer.client_id));
+
+        let RespFrame::BulkString(Some(info)) = rt.execute_frame(command(&[b"INFO", b"stats"]), 0)
+        else {
+            panic!("INFO stats must return a bulk string");
+        };
+        assert!(
+            String::from_utf8(info)
+                .unwrap()
+                .contains("evicted_clients:1\r\n")
+        );
+        rt.execute_frame(command(&[b"CONFIG", b"RESETSTAT"]), 0);
+        assert_eq!(rt.server.store.stat_evicted_clients, 0);
     }
 
     #[test]

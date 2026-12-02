@@ -1137,6 +1137,46 @@ impl ClientConnection {
             .saturating_add(self.uring_in_flight_bytes)
     }
 
+    /// Retained transport allocations, including input moved out of read_buf
+    /// by the large-SET path. Session-owned state is charged by the runtime.
+    fn client_transport_memory_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_sub(std::mem::size_of::<ClientSession>())
+            .saturating_add(self.read_buf.capacity())
+            .saturating_add(self.write_buf.capacity())
+            .saturating_add(self.writer_in_flight_bytes)
+            .saturating_add(self.uring_in_flight_bytes)
+            .saturating_add(self.shared_nothing_route_tag.capacity())
+            .saturating_add(
+                self.owned_plain_sets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<OwnedPlainSetCommand>()),
+            );
+        if let Some(state) = &self.large_set_read {
+            bytes = bytes
+                .saturating_add(state.key.capacity())
+                .saturating_add(state.value.capacity());
+        }
+        for command in &self.owned_plain_sets {
+            bytes = bytes
+                .saturating_add(command.key.capacity())
+                .saturating_add(command.value.capacity());
+        }
+        if let Some((argv, _)) = &self.blocked_command {
+            bytes = bytes.saturating_add(
+                argv.capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+            );
+            for arg in argv {
+                bytes = bytes.saturating_add(arg.capacity());
+            }
+        }
+        for reply in self.sharded_replies.pending.values() {
+            bytes = bytes.saturating_add(reply.capacity());
+        }
+        bytes
+    }
+
     fn output_limit_bytes(&self) -> usize {
         // Redis transfers a full-sync RDB outside its ordinary output buffer.
         // Our transport queues both in order, so exclude only the unsent
@@ -6635,6 +6675,10 @@ fn main() -> ExitCode {
             writer_pool.as_ref(),
         );
 
+        // Apply client pressure before key eviction and blocked/paused work
+        // resumes. Closed output-limit offenders do not consume this budget.
+        enforce_client_memory_limit(&mut clients, &mut runtime, &mut closing_tokens, ts);
+
         // (frankenredis-w1djx) Bracket the periodic maintenance so INFO's `# Debug` can report
         // `eventloop_duration_cron_sum` from real data. Upstream times ONE function,
         // `serverCron`; fr has no such function and spreads the same work across the three
@@ -6736,8 +6780,15 @@ fn main() -> ExitCode {
             if let Some(&token) = client_id_to_token.get(&target_id)
                 && let Some(conn) = clients.get_mut(&token)
             {
-                conn.closing = true;
-                closing_tokens.insert(token);
+                if runtime.take_client_memory_eviction(target_id) {
+                    if !conn.write_failed {
+                        runtime.record_client_eviction();
+                    }
+                    abort_client_output(token, conn, &mut closing_tokens);
+                } else {
+                    conn.closing = true;
+                    closing_tokens.insert(token);
+                }
             }
         }
 
@@ -6842,6 +6893,9 @@ fn main() -> ExitCode {
         }
 
         maintain_downstream_replica_links(&mut clients, &mut runtime, &mut closing_tokens, ts);
+
+        // Pub/Sub and MONITOR may have grown output without a client command.
+        enforce_client_memory_limit(&mut clients, &mut runtime, &mut closing_tokens, ts);
 
         // Clean up clients marked for closing whose write buffers are drained.
         let to_remove: Vec<Token> = closing_tokens
@@ -8433,8 +8487,15 @@ fn handle_readable(
         .pending_client_kills
         .contains(&conn.session.client_id)
     {
-        conn.closing = true;
-        closing_tokens.insert(token);
+        if runtime.take_client_memory_eviction(conn.session.client_id) {
+            if !conn.write_failed {
+                runtime.record_client_eviction();
+            }
+            abort_client_output(token, conn, closing_tokens);
+        } else {
+            conn.closing = true;
+            closing_tokens.insert(token);
+        }
         clear_disconnected_client_blocking(
             token,
             conn,
@@ -8687,6 +8748,25 @@ fn handle_readable(
         runtime.note_read_event();
     }
 
+    // Charge incomplete input and owned large-SET payloads before a command
+    // can mutate the keyspace. End the current map borrow for victim selection.
+    enforce_client_memory_limit(clients, runtime, closing_tokens, ts);
+    let Some(conn) = clients.get_mut(&token) else {
+        return;
+    };
+    if conn.closing {
+        clear_disconnected_client_blocking(
+            token,
+            conn,
+            runtime,
+            blocked_tokens,
+            blocked_wake_index,
+            paused_tokens,
+            deferred_tokens,
+        );
+        return;
+    }
+
     // If the client is blocked (BLPOP/BRPOP/etc.), don't process new
     // commands. We still read data above (to detect disconnection and
     // prevent kernel buffer overflow), and if the peer closed its write end
@@ -8897,8 +8977,15 @@ fn process_buffered_frames(
             .pending_client_kills
             .contains(&runtime.client_id())
         {
-            conn.closing = true;
-            closing_tokens.insert(token);
+            if runtime.take_client_memory_eviction(runtime.client_id()) {
+                if !conn.write_failed {
+                    runtime.record_client_eviction();
+                }
+                abort_client_output(token, conn, closing_tokens);
+            } else {
+                conn.closing = true;
+                closing_tokens.insert(token);
+            }
         }
         if conn.closing {
             break;
@@ -8935,6 +9022,15 @@ fn process_buffered_frames(
                 abort_client_output(token, conn, closing_tokens);
                 break;
             }
+        }
+
+        // A previous frame may have grown MULTI/WATCH/subscription state or
+        // disabled NO-EVICT. Check before popping owned input or executing any
+        // borrowed route; the active session currently lives in the runtime.
+        if (!conn.owned_plain_sets.is_empty() || consumed_total < conn.read_buf.len())
+            && enforce_current_client_memory_limit(token, conn, runtime, closing_tokens)
+        {
+            break;
         }
 
         if let Some(cmd) = conn.owned_plain_sets.pop_front() {
@@ -40354,6 +40450,74 @@ fn disconnect_if_output_limit_exceeded(
     false
 }
 
+/// Check the live connection map after reads and asynchronous output. Existing
+/// output-limit failures are retired first so they cannot evict innocent peers.
+fn enforce_client_memory_limit(
+    clients: &mut ClientMap,
+    runtime: &mut Runtime,
+    closing_tokens: &mut TokenSet,
+    now_ms: u64,
+) {
+    if runtime.client_eviction_limit_bytes() == 0 {
+        return;
+    }
+    enforce_output_soft_limits(clients, runtime, closing_tokens, now_ms);
+    for (&token, conn) in clients.iter_mut() {
+        if !conn.closing
+            && conn.output_limit_bytes()
+                > runtime.effective_output_hard_limit(conn.session.client_id)
+        {
+            abort_client_output(token, conn, closing_tokens);
+        }
+    }
+    let victims = runtime.select_clients_for_memory_eviction(
+        clients
+            .values()
+            .filter(|conn| !conn.closing)
+            .map(|conn| (&conn.session, conn.client_transport_memory_bytes())),
+    );
+    if victims.is_empty() {
+        return;
+    }
+    let victims: HashSet<u64> = victims.into_iter().collect();
+    for (&token, conn) in clients.iter_mut() {
+        if !conn.closing && victims.contains(&conn.session.client_id) {
+            // A pre-command check may already have requested this disconnect.
+            runtime.take_client_memory_eviction(conn.session.client_id);
+            runtime.record_client_eviction();
+            abort_client_output(token, conn, closing_tokens);
+        }
+    }
+}
+
+/// The full map is borrowed by the dispatcher, so peer victims are queued for
+/// the event loop. The executing client must be stopped immediately, before its
+/// command has effects. Registered peer samples are refreshed by normal I/O;
+/// the live-map sweep also catches output that grew without a client command.
+fn enforce_current_client_memory_limit(
+    token: Token,
+    conn: &mut ClientConnection,
+    runtime: &mut Runtime,
+    closing_tokens: &mut TokenSet,
+) -> bool {
+    if runtime.client_eviction_limit_bytes() == 0 {
+        return false;
+    }
+    let victims = runtime.select_registered_clients_for_memory_eviction(
+        runtime.client_session(),
+        conn.client_transport_memory_bytes(),
+    );
+    for client_id in victims {
+        runtime.queue_client_memory_eviction(client_id);
+    }
+    if runtime.take_client_memory_eviction(runtime.client_id()) {
+        runtime.record_client_eviction();
+        abort_client_output(token, conn, closing_tokens);
+        return true;
+    }
+    false
+}
+
 /// Output limits request an immediate disconnect, not a graceful reply drain.
 /// Otherwise a peer that never reads retains the oversized allocation forever.
 fn abort_client_output(token: Token, conn: &mut ClientConnection, closing_tokens: &mut TokenSet) {
@@ -64929,6 +65093,169 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
                 check_subscription_mode_gate(&[allowed.to_vec()], true).is_none(),
                 "{} must be allowed in subscribe context",
                 String::from_utf8_lossy(allowed)
+            );
+        }
+    }
+
+    #[test]
+    fn client_memory_eviction_prevents_wire_and_owned_writes() {
+        use std::io::Read as _;
+        use std::time::Duration;
+
+        for (owned, protected, release_protection) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let mut runtime = Runtime::default_strict();
+            let ts = 1_000_u64;
+            assert_eq!(
+                runtime.execute_frame(
+                    replica_handshake_frame(&[b"CONFIG", b"SET", b"maxmemory-clients", b"128kb"]),
+                    ts,
+                ),
+                RespFrame::SimpleString("OK".to_string()),
+            );
+            let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut conn = crate::ClientConnection::new(
+                mio::net::TcpStream::from_std(stream),
+                runtime.new_session(),
+                ts,
+            );
+            let previous = runtime.swap_session(std::mem::take(&mut conn.session));
+            if protected {
+                assert_eq!(
+                    runtime.execute_frame(
+                        replica_handshake_frame(&[b"CLIENT", b"NO-EVICT", b"ON"]),
+                        ts,
+                    ),
+                    RespFrame::SimpleString("OK".to_string()),
+                );
+            }
+            if release_protection {
+                conn.read_buf.extend_from_slice(
+                    &replica_handshake_frame(&[b"CLIENT", b"NO-EVICT", b"OFF"]).to_bytes(),
+                );
+            }
+            let value = vec![b'x'; 256 * 1024];
+            if owned {
+                conn.owned_plain_sets
+                    .push_back(crate::OwnedPlainSetCommand {
+                        key: b"budget-target".to_vec(),
+                        value: value.clone(),
+                    });
+            } else {
+                conn.read_buf.extend_from_slice(
+                    &replica_handshake_frame(&[b"SET", b"budget-target", &value]).to_bytes(),
+                );
+            }
+            let mut blocked = crate::TokenSet::default();
+            let mut wake_index = crate::BlockedWakeIndex::default();
+            let mut closing = crate::TokenSet::default();
+            let mut writing = crate::TokenSet::default();
+            let mut paused = crate::PausedClients::default();
+            process_buffered_frames(
+                Token(1),
+                &mut conn,
+                &mut runtime,
+                &mut blocked,
+                &mut wake_index,
+                &mut closing,
+                &mut writing,
+                &mut paused,
+                ts,
+                ts * 1_000,
+            );
+            conn.session = runtime.swap_session(previous);
+
+            let should_evict = !protected || release_protection;
+            assert_eq!(conn.closing, should_evict);
+            assert_eq!(conn.write_failed, should_evict);
+            assert_eq!(closing.contains(&Token(1)), should_evict);
+            if should_evict {
+                assert_eq!(
+                    runtime.server.store_mut().get(b"budget-target", ts),
+                    Ok(None)
+                );
+                assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+                assert_eq!(runtime.server.store().stat_evicted_clients, 1);
+            } else {
+                assert_eq!(
+                    runtime
+                        .server
+                        .store_mut()
+                        .get(b"budget-target", ts)
+                        .unwrap()
+                        .map(|v| v.len()),
+                    Some(value.len()),
+                );
+                assert_eq!(runtime.server.store().stat_evicted_clients, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn client_memory_sweep_counts_partial_large_input_and_honors_output_limits() {
+        for output_limited in [false, true] {
+            let mut runtime = Runtime::default_strict();
+            assert_eq!(
+                runtime.execute_frame(
+                    replica_handshake_frame(&[b"CONFIG", b"SET", b"maxmemory-clients", b"128kb"]),
+                    0,
+                ),
+                RespFrame::SimpleString("OK".to_string()),
+            );
+            let mut clients = crate::ClientMap::default();
+            let mut peers = Vec::new();
+            for index in 1..=2 {
+                let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+                let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (peer, _) = listener.accept().unwrap();
+                peers.push(peer);
+                let mut conn = crate::ClientConnection::new(
+                    mio::net::TcpStream::from_std(stream),
+                    runtime.new_session(),
+                    0,
+                );
+                if index == 1 {
+                    if output_limited {
+                        runtime.server.client_output_buffer_limits.normal.hard = 256 * 1024;
+                        conn.write_buf.resize(512 * 1024, b'x');
+                    } else {
+                        conn.large_set_read = Some(crate::LargeSetReadState {
+                            key: b"incomplete".to_vec(),
+                            value: Vec::with_capacity(256 * 1024),
+                            remaining_value: 256 * 1024,
+                            trailer: [0; 2],
+                            trailer_len: 0,
+                            query_bytes_seen: 32,
+                        });
+                    }
+                } else {
+                    conn.read_buf.reserve_exact(16 * 1024);
+                }
+                clients.insert(Token(index), conn);
+            }
+            let mut closing = crate::TokenSet::default();
+            crate::enforce_client_memory_limit(&mut clients, &mut runtime, &mut closing, 0);
+            assert!(clients[&Token(1)].write_failed);
+            assert!(closing.contains(&Token(1)));
+            assert!(
+                !clients[&Token(2)].closing,
+                "small peer must remain connected"
+            );
+            assert_eq!(
+                runtime.server.store().stat_evicted_clients,
+                u64::from(!output_limited)
+            );
+            crate::enforce_client_memory_limit(&mut clients, &mut runtime, &mut closing, 1);
+            assert_eq!(
+                runtime.server.store().stat_evicted_clients,
+                u64::from(!output_limited)
             );
         }
     }
