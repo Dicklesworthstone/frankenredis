@@ -7077,6 +7077,17 @@ impl ClientSession {
         self.transaction_state.in_transaction
     }
 
+    #[must_use]
+    pub fn is_cluster_asking(&self) -> bool {
+        self.cluster_state.asking
+    }
+
+    /// Preserve ASKING while a socket command is parked, or consume it when
+    /// that connection's blocked invocation actually completes.
+    pub fn set_cluster_asking(&mut self, asking: bool) {
+        self.cluster_state.asking = asking;
+    }
+
     pub fn apply_busy_script_transaction_op(&mut self, op: BusyScriptTransactionOp) {
         let state = &mut self.transaction_state;
         match op {
@@ -7612,6 +7623,12 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement
         .cluster_assigned_slots
         .clone_from(&original.cluster_assigned_slots);
+    replacement
+        .cluster_migrating_slots_to
+        .clone_from(&original.cluster_migrating_slots_to);
+    replacement
+        .cluster_importing_slots_from
+        .clone_from(&original.cluster_importing_slots_from);
     replacement.cluster_peers.clone_from(&original.cluster_peers);
     replacement
         .cluster_node_ip
@@ -12065,7 +12082,7 @@ impl Runtime {
 
     #[must_use]
     pub fn is_cluster_asking(&self) -> bool {
-        self.session.cluster_state.asking
+        self.session.is_cluster_asking()
     }
 
     #[cfg(test)]
@@ -49982,7 +49999,9 @@ impl Runtime {
                 blocked_outcome,
             )
         });
-        self.server.store.cluster_command_slot = None;
+        self.complete_cluster_command(
+            resolved_meta.is_some_and(|meta| meta.canonical == Some("asking")),
+        );
         if !self.server.serving_blocked_client
             && let RespFrame::Error(msg) = &reply
         {
@@ -50006,6 +50025,21 @@ impl Runtime {
             }
         }
         reply
+    }
+
+    fn complete_cluster_command(&mut self, asking_command: bool) {
+        self.server.store.cluster_command_slot = None;
+        self.server.store.cluster_command_asking = false;
+        // Redis resetClient retains ASKING for ASKING itself (even an arity
+        // error), and throughout MULTI. Socket parking is decided after the
+        // initial dispatch; the server restores the saved flag if it blocks.
+        // Ready-key retries keep it until the server completes that invocation.
+        if !asking_command
+            && !self.session.transaction_state.in_transaction
+            && !self.server.serving_blocked_client
+        {
+            self.session.cluster_state.asking = false;
+        }
     }
 
     fn with_execution_source<T>(
@@ -50333,6 +50367,7 @@ impl Runtime {
         argv: &[Vec<u8>],
         special_command: Option<RuntimeSpecialCommand>,
         resolved_meta: Option<fr_command::ResolvedCommandMeta>,
+        now_ms: u64,
     ) -> Option<RespFrame> {
         if !self.server.store.cluster_enabled
             || self.execution_source != ExecutionSource::Client
@@ -50343,6 +50378,18 @@ impl Runtime {
         let resolved_meta = resolved_meta.unwrap_or_else(|| fr_command::resolve_command_meta(argv));
         let _ = resolved_meta.canonical?;
         let mut first_slot = None;
+        let mut first_key: Option<Vec<u8>> = None;
+        let mut migrating_slot = false;
+        let mut importing_slot = false;
+        let mut multiple_keys = false;
+        let mut missing_keys = false;
+        let mut existing_keys = false;
+        let shard_pubsub = matches!(
+            special_command,
+            Some(RuntimeSpecialCommand::Ssubscribe)
+                | Some(RuntimeSpecialCommand::Sunsubscribe)
+                | Some(RuntimeSpecialCommand::Spublish)
+        );
         let mut inspect_command = |command: &[Vec<u8>]| {
             for index in fr_command::command_cluster_key_indexes(command) {
                 let Some(key) = command.get(index) else {
@@ -50353,11 +50400,39 @@ impl Runtime {
                     if previous != slot {
                         return Some("CROSSSLOT Keys in request don't hash to the same slot");
                     }
+                    if importing_slot && first_key.as_deref() != Some(key.as_slice()) {
+                        multiple_keys = true;
+                    }
                 } else {
                     if self.server.store.cluster_slot_owner(slot).is_none() {
                         return Some("CLUSTERDOWN Hash slot not served");
                     }
                     first_slot = Some(slot);
+                    migrating_slot = self.server.store.cluster_assigned_slots.contains(&slot)
+                        && self
+                            .server
+                            .store
+                            .cluster_migrating_slots_to
+                            .contains_key(&slot);
+                    importing_slot = !migrating_slot
+                        && self
+                            .server
+                            .store
+                            .cluster_importing_slots_from
+                            .contains_key(&slot);
+                    if importing_slot {
+                        first_key = Some(key.clone());
+                    }
+                }
+                // Routing must neither expire keys nor affect lookup statistics
+                // or LRU. Shard channels stay with the source until NODE closes
+                // the slot, and therefore do not participate in key presence.
+                if (migrating_slot || importing_slot) && !shard_pubsub {
+                    if self.server.store.peek_value_type(key, now_ms).is_some() {
+                        existing_keys = true;
+                    } else {
+                        missing_keys = true;
+                    }
                 }
             }
             None
@@ -50381,12 +50456,6 @@ impl Runtime {
         // Keyless commands remain available to inspect and repair a cluster.
         let slot = first_slot?;
         if self.server.store.cluster_is_down() {
-            let shard_pubsub = matches!(
-                special_command,
-                Some(RuntimeSpecialCommand::Ssubscribe)
-                    | Some(RuntimeSpecialCommand::Sunsubscribe)
-                    | Some(RuntimeSpecialCommand::Spublish)
-            );
             let message = if shard_pubsub {
                 (!self.server.cluster_allow_pubsubshard_when_down)
                     .then_some("CLUSTERDOWN The cluster is down")
@@ -50401,6 +50470,34 @@ impl Runtime {
                 return Some(RespFrame::Error(message.to_string()));
             }
         }
+        // An open slot must permit moving any locally present subset of keys.
+        // EXEC does not inherit this exception from a queued MIGRATE command.
+        if (migrating_slot || importing_slot) && resolved_meta.canonical == Some("migrate") {
+            return None;
+        }
+        if migrating_slot && missing_keys {
+            if existing_keys {
+                return Some(RespFrame::Error(
+                    "TRYAGAIN Multiple keys request during rehashing of slot".to_string(),
+                ));
+            }
+            let target = self.server.store.cluster_migrating_slots_to.get(&slot)?;
+            if target == &self.server.store.cluster_node_id {
+                return None;
+            }
+            return self.cluster_redirect_reply(slot, target, "ASK");
+        }
+        if importing_slot
+            && (self.session.cluster_state.asking
+                || resolved_meta.canonical == Some("restore-asking"))
+        {
+            if multiple_keys && missing_keys {
+                return Some(RespFrame::Error(
+                    "TRYAGAIN Multiple keys request during rehashing of slot".to_string(),
+                ));
+            }
+            return None;
+        }
         // A known remote owner is redirected only after checking every key
         // and the cluster-down policy. Allowed reads while down still redirect.
         self.cluster_moved_reply(slot)
@@ -50408,20 +50505,29 @@ impl Runtime {
 
     fn cluster_moved_reply(&self, slot: u16) -> Option<RespFrame> {
         let owner = self.server.store.cluster_slot_owner(slot)?;
-        let peer = self.server.store.cluster_peers.get(owner)?;
-        let endpoint = match self.server.store.cluster_preferred_endpoint_type.as_str() {
-            "hostname" => peer
-                .hostname
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .unwrap_or("?"),
-            "unknown-endpoint" => "",
-            _ => &peer.ip,
+        if owner == self.server.store.cluster_node_id {
+            return None;
+        }
+        self.cluster_redirect_reply(slot, owner, "MOVED")
+    }
+
+    fn cluster_redirect_reply(&self, slot: u16, node_id: &str, kind: &str) -> Option<RespFrame> {
+        let (ip, hostname, port) = if node_id == self.server.store.cluster_node_id {
+            (
+                self.server.store.cluster_node_ip.as_str(),
+                self.server.store.cluster_node_hostname.as_deref(),
+                self.server.store.server_port,
+            )
+        } else {
+            let peer = self.server.store.cluster_peers.get(node_id)?;
+            (peer.ip.as_str(), peer.hostname.as_deref(), peer.port)
         };
-        Some(RespFrame::Error(format!(
-            "MOVED {slot} {endpoint}:{}",
-            peer.port
-        )))
+        let endpoint = match self.server.store.cluster_preferred_endpoint_type.as_str() {
+            "hostname" => hostname.filter(|value| !value.is_empty()).unwrap_or("?"),
+            "unknown-endpoint" => "",
+            _ => ip,
+        };
+        Some(RespFrame::Error(format!("{kind} {slot} {endpoint}:{port}")))
     }
 
     /// Recheck blocked key operations after an ownership change. A down
@@ -50438,6 +50544,14 @@ impl Runtime {
             ));
         }
         let slot = fr_store::crc16_slot(keys.first()?);
+        if self
+            .server
+            .store
+            .cluster_importing_slots_from
+            .contains_key(&slot)
+        {
+            return None;
+        }
         if self.server.store.cluster_slot_owner(slot).is_none() {
             return Some(RespFrame::Error(
                 "CLUSTERDOWN Hash slot not served".to_string(),
@@ -50580,6 +50694,7 @@ impl Runtime {
         mut blocked_outcome: Option<&mut BlockedCommandOutcome>,
     ) -> RespFrame {
         self.server.store.cluster_command_slot = None;
+        self.server.store.cluster_command_asking = self.session.cluster_state.asking;
         self.server.refresh_expiry_deletion_pause(now_ms);
         let resolved_arity_ok = resolved_meta.map(|m| m.arity_ok);
         let resolved_parent_arity_ok = resolved_meta.map(|m| m.parent_arity_ok);
@@ -50822,7 +50937,8 @@ impl Runtime {
             resolved_arity_ok.unwrap_or_else(|| fr_command::check_full_command_arity(argv).is_ok())
         });
         if command_arity_ok
-            && let Some(reply) = self.cluster_admission_error(argv, special_command, resolved_meta)
+            && let Some(reply) =
+                self.cluster_admission_error(argv, special_command, resolved_meta, now_ms)
         {
             self.server
                 .record_command_rejected(argv, resolved_canonical);
@@ -52644,7 +52760,10 @@ impl Runtime {
                     None,
                     None,
                 );
-                self.server.store.cluster_command_slot = None;
+                self.complete_cluster_command(argv_result.as_ref().is_ok_and(|argv| {
+                    argv.first()
+                        .is_some_and(|name| eq_ascii_token(name, b"ASKING"))
+                }));
                 let mut out = Vec::new();
                 if argv_result.as_ref().is_ok_and(|argv| {
                     argv.first()
@@ -61524,7 +61643,74 @@ replica_announced:1\r\n",
         RespFrame::BulkString(Some(info.into_bytes()))
     }
 
+    fn remove_cluster_shard_channel(&mut self, channel: &[u8]) {
+        let Some(clients) = self.server.pubsub_shard_subs.remove(channel) else {
+            return;
+        };
+        for client_id in clients {
+            let count = self
+                .server
+                .pubsub_client_shard_channels
+                .get_mut(&client_id)
+                .map_or(0, |channels| {
+                    channels.remove(channel);
+                    channels.len()
+                });
+            if count == 0 {
+                self.server.pubsub_client_shard_channels.remove(&client_id);
+            }
+            self.server
+                .pubsub_outbox
+                .entry(client_id)
+                .or_default()
+                .push(fr_store::PubSubMessage::SUnsubscribe {
+                    channel: channel.to_vec(),
+                    count,
+                });
+        }
+        self.server.store.sunsubscribe(channel);
+    }
+
     fn handle_cluster_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
+        let subcommand = argv.get(1);
+        let changes_configuration = subcommand.is_some_and(|subcommand| {
+            [
+                b"ADDSLOTS".as_slice(),
+                b"DELSLOTS".as_slice(),
+                b"ADDSLOTSRANGE".as_slice(),
+                b"DELSLOTSRANGE".as_slice(),
+                b"FLUSHSLOTS".as_slice(),
+                b"SETSLOT".as_slice(),
+                b"BUMPEPOCH".as_slice(),
+                b"SET-CONFIG-EPOCH".as_slice(),
+                b"RESET".as_slice(),
+                b"FORGET".as_slice(),
+            ]
+            .iter()
+            .any(|name| subcommand.eq_ignore_ascii_case(name))
+        });
+        // clusterDelSlot removes shard-channel subscriptions when ownership is
+        // deleted, including the delete/add pair in SETSLOT NODE. Opening a
+        // migration leaves the authoritative owner and subscriptions intact.
+        let shard_owners = if changes_configuration && !self.server.pubsub_shard_subs.is_empty() {
+            self.server
+                .pubsub_shard_subs
+                .keys()
+                .map(|channel| {
+                    let slot = fr_store::crc16_slot(channel);
+                    (
+                        channel.clone(),
+                        slot,
+                        self.server
+                            .store
+                            .cluster_slot_owner(slot)
+                            .map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let reply = match self.dispatch_with_client_context(argv, None, now_ms) {
             Ok(reply) => reply,
             Err(err) => err.to_resp(),
@@ -61532,9 +61718,28 @@ replica_announced:1\r\n",
         if matches!(&reply, RespFrame::Error(_)) {
             return reply;
         }
-        let Some(subcommand) = argv.get(1) else {
+        let Some(subcommand) = subcommand else {
             return reply;
         };
+        let reassigned_slot = if subcommand.eq_ignore_ascii_case(b"SETSLOT")
+            && argv
+                .get(3)
+                .is_some_and(|action| action.eq_ignore_ascii_case(b"NODE"))
+        {
+            argv.get(2)
+                .and_then(|value| parse_i64_arg(value).ok())
+                .and_then(|slot| u16::try_from(slot).ok())
+        } else {
+            None
+        };
+        for (channel, slot, owner) in shard_owners {
+            if owner.is_some()
+                && (self.server.store.cluster_slot_owner(slot) != owner.as_deref()
+                    || reassigned_slot == Some(slot))
+            {
+                self.remove_cluster_shard_channel(&channel);
+            }
+        }
         if subcommand.eq_ignore_ascii_case(b"RESET")
             && argv
                 .get(2)
@@ -61543,20 +61748,6 @@ replica_announced:1\r\n",
             self.server.cluster_last_vote_epoch = 0;
         }
         let explicit_save = subcommand.eq_ignore_ascii_case(b"SAVECONFIG");
-        let changes_configuration = [
-            b"ADDSLOTS".as_slice(),
-            b"DELSLOTS".as_slice(),
-            b"ADDSLOTSRANGE".as_slice(),
-            b"DELSLOTSRANGE".as_slice(),
-            b"FLUSHSLOTS".as_slice(),
-            b"SETSLOT".as_slice(),
-            b"BUMPEPOCH".as_slice(),
-            b"SET-CONFIG-EPOCH".as_slice(),
-            b"RESET".as_slice(),
-            b"FORGET".as_slice(),
-        ]
-        .iter()
-        .any(|name| subcommand.eq_ignore_ascii_case(name));
         if changes_configuration {
             // The command has already changed live ownership. Even if file
             // publication fails, blocked clients must follow that live state.
@@ -62704,6 +62895,7 @@ replica_announced:1\r\n",
             // DEBUG RELOAD can replace Store between commands. The EXEC routing
             // decision belongs to this execution unit, not the replacement store.
             self.server.store.cluster_command_slot = cluster_slot;
+            self.server.store.cluster_command_asking = self.session.cluster_state.asking;
             let queued_meta = entry.meta;
             if let Some(permission_error) =
                 self.acl_permission_error(argv, Some(queued_meta.parent_arity_ok))
@@ -105504,6 +105696,15 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         rt.server.store.cluster_current_epoch = 5;
         rt.server.store.cluster_my_config_epoch = 4;
         let node_id = rt.server.store.cluster_node_id.clone();
+        rt.server
+            .store
+            .cluster_migrating_slots_to
+            .insert(42, node_id.clone());
+        rt.server
+            .store
+            .cluster_importing_slots_from
+            .insert(43, node_id.clone());
+        rt.server.store.cluster_command_asking = true;
         let run_id = rt.server.store.server_run_id.clone();
         rt.set_aof_path(aof_path);
 
@@ -105514,6 +105715,9 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert!(rt.server.store.sentinel_mode);
         assert!(rt.server.store.cluster_enabled);
         assert!(rt.server.store.cluster_assigned_slots.contains(&42));
+        assert_eq!(rt.server.store.cluster_migrating_slots_to[&42], node_id);
+        assert_eq!(rt.server.store.cluster_importing_slots_from[&43], node_id);
+        assert!(!rt.server.store.cluster_command_asking);
         assert_eq!(rt.server.store.cluster_current_epoch, 5);
         assert_eq!(rt.server.store.cluster_my_config_epoch, 4);
 

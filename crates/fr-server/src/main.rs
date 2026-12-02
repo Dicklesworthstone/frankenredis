@@ -1349,6 +1349,8 @@ struct BusyHookClient {
     ops: Vec<fr_runtime::BusyScriptTransactionOp>,
     /// The transaction state as the hook has advanced it during this script.
     in_multi: bool,
+    /// A completed command consumed ASKING before control returns to the runtime.
+    clear_asking: bool,
     /// The hook met a command it cannot answer: nothing more is read until the script ends.
     held: bool,
     eof: bool,
@@ -1406,6 +1408,7 @@ fn register_busy_hook_client(conn: &mut ClientConnection, token: Token) {
                 unsent: Vec::new(),
                 ops: Vec::new(),
                 in_multi: false,
+                clear_asking: false,
                 held: false,
                 eof: false,
                 bytes_in: 0,
@@ -1519,6 +1522,11 @@ fn serve_clients_during_busy_script(busy: &mut fr_store::BusyScriptState<'_>) {
                 }
                 match answer_during_busy_script(&argv, busy, client, resp3) {
                     BusyHookAnswer::Reply(reply) => {
+                        // This reply bypasses Runtime's command-completion path.
+                        // Match resetClient after the hook updates MULTI state;
+                        // a rejected ASKING itself still preserves the flag.
+                        client.clear_asking |=
+                            !client.in_multi && !argv[0].eq_ignore_ascii_case(b"ASKING");
                         reply.encode_into(&mut replies);
                         consumed += used;
                     }
@@ -1800,20 +1808,24 @@ fn settle_busy_hook_clients(
                 client.eof,
                 std::mem::take(&mut client.bytes_in),
                 std::mem::take(&mut client.bytes_out),
+                std::mem::take(&mut client.clear_asking),
             ));
             client.touched = false;
             client.held = false;
         }
     });
-    for (token, ops, unread, unsent, eof, bytes_in, bytes_out) in settled {
+    for (token, ops, unread, unsent, eof, bytes_in, bytes_out, clear_asking) in settled {
         let Some(conn) = clients.get_mut(&token) else {
             continue;
         };
         runtime.track_net_input_bytes(bytes_in);
         runtime.track_net_output_bytes(bytes_out);
-        if !ops.is_empty() {
+        if !ops.is_empty() || clear_asking {
             for op in ops {
                 conn.session.apply_busy_script_transaction_op(op);
+            }
+            if clear_asking {
+                conn.session.set_cluster_asking(false);
             }
             runtime.record_client_session(&conn.session);
         }
@@ -7733,6 +7745,9 @@ fn resume_postponed_key_command(
         return;
     }
 
+    // The resumed invocation finished; a nil that starts another wait returned
+    // above. Consume ASKING before this connection's pipeline can resume.
+    runtime.client_session_mut().set_cluster_asking(false);
     if let Some((original_argv, blocked_since_ms)) = conn.blocked_command.take() {
         let blocked_us = ts.saturating_sub(blocked_since_ms).saturating_mul(1_000);
         runtime.record_unblocked_command_completion(&original_argv, blocked_us, ts, &response);
@@ -8420,6 +8435,7 @@ fn clear_disconnected_client_blocking(
     let had_blocked = conn.blocked.take().is_some();
     let had_postponed = conn.postponed_blocked_command.take().is_some();
     if had_blocked || had_postponed {
+        conn.session.set_cluster_asking(false);
         conn.blocked_command = None;
         conn.blocked_reply_suppressed = false;
         blocked_tokens.remove(&token);
@@ -40158,6 +40174,9 @@ fn process_argv_frame(
         && fr_command::check_full_command_arity(argv).is_ok()
         && let Some(reject) = check_subscription_mode_gate(argv, true)
     {
+        if !runtime.client_session().in_transaction() && !argv[0].eq_ignore_ascii_case(b"ASKING") {
+            runtime.client_session_mut().set_cluster_asking(false);
+        }
         reject.encode_into(&mut conn.write_buf);
         return ProcessArgvAction::Continue;
     }
@@ -40213,6 +40232,7 @@ fn process_argv_frame(
     // The owned fallback still moves argv out of the parsed frame; the hot
     // multibulk path reuses a per-pass scratch arena. (frankenredis-8yfmt,
     // frankenredis-08d0x)
+    let asking_before_command = runtime.client_session().is_cluster_asking();
     let response = execute_with_busy_script_barrier(runtime, argv, ts, ts_us);
     let legacy_sync_accepted = argv
         .first()
@@ -40300,6 +40320,11 @@ fn process_argv_frame(
         if let BlockingOp::Shutdown { generation } = &mut blocked.op {
             *generation = runtime.server.shutdown_generation;
         }
+        // Runtime returns the nil/count before the transport decides to park
+        // this request. Its ASKING permission belongs to the unfinished command.
+        runtime
+            .client_session_mut()
+            .set_cluster_asking(asking_before_command);
         conn.blocked_reply_suppressed = runtime.suppress_current_network_reply();
         conn.blocked = Some(blocked);
         // Upstream call() skips SLOWLOG for a command that blocked; it is logged
@@ -42928,6 +42953,8 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
                 runtime.set_serving_blocked_client(true);
                 let timeout_response = blocked_timeout_response(&blocked.op, runtime, serve_ts);
                 runtime.set_serving_blocked_client(false);
+                // This branch has not swapped the connection into Runtime.
+                conn.session.set_cluster_asking(false);
                 if let Some((original_argv, blocked_since_ms)) = conn.blocked_command.take() {
                     let blocked_us = serve_ts
                         .saturating_sub(blocked_since_ms)
@@ -43023,6 +43050,7 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
             }
 
             if let BlockedFulfillment::Complete(response) = result {
+                runtime.client_session_mut().set_cluster_asking(false);
                 if let Some((original_argv, blocked_since_ms)) = conn.blocked_command.take() {
                     let blocked_us = serve_ts
                         .saturating_sub(blocked_since_ms)
@@ -43149,6 +43177,9 @@ fn apply_pending_client_unblocks(ctx: PendingClientUnblocksContext<'_>) {
                     .to_string(),
             ),
         };
+        // CLIENT UNBLOCK and role-change completion run with another client's
+        // session active in Runtime. Only this connection loses ASKING.
+        conn.session.set_cluster_asking(false);
         if let Some((original_argv, blocked_since_ms)) = conn.blocked_command.take() {
             let blocked_us = ts.saturating_sub(blocked_since_ms).saturating_mul(1000);
             runtime.record_unblocked_command_completion(&original_argv, blocked_us, ts, &response);

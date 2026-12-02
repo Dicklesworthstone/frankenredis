@@ -2528,18 +2528,28 @@ pub fn dispatch_argv(
 }
 
 /// Mirror script.c::scriptVerifyClusterState for calls that bypass runtime
-/// dispatch: validate local ownership and each command's slot before applying
-/// the enclosing script's declared or first dynamically accessed slot.
+/// dispatch, including open-slot routing and the caller's ASKING permission.
 fn script_cluster_admission_error(
     argv: &[Vec<u8>],
     meta: ResolvedCommandMeta,
     store: &mut Store,
+    now_ms: u64,
 ) -> Option<CommandError> {
     if meta.canonical.is_none() || !meta.arity_ok {
         return None;
     }
     let nonlocal = "ERR Script attempted to access a non local key in a cluster node";
     let mut command_slot = None;
+    let mut first_key: Option<&[u8]> = None;
+    let mut local_slot = false;
+    let mut migrating_slot = false;
+    let mut importing_slot = false;
+    let mut multiple_keys = false;
+    let mut missing_keys = false;
+    let mut existing_keys = false;
+    let shard_pubsub = argv[0].eq_ignore_ascii_case(b"SPUBLISH")
+        || argv[0].eq_ignore_ascii_case(b"SSUBSCRIBE")
+        || argv[0].eq_ignore_ascii_case(b"SUNSUBSCRIBE");
     for index in command_cluster_key_indexes(argv) {
         let Some(key) = argv.get(index) else {
             continue;
@@ -2549,18 +2559,30 @@ fn script_cluster_admission_error(
             if previous != slot {
                 return Some(CommandError::Custom(nonlocal.to_string()));
             }
+            if importing_slot && first_key != Some(key.as_slice()) {
+                multiple_keys = true;
+            }
         } else {
-            if !store.cluster_assigned_slots.contains(&slot) {
+            if store.cluster_slot_owner(slot).is_none() {
                 return Some(CommandError::Custom(nonlocal.to_string()));
             }
             command_slot = Some(slot);
+            local_slot = store.cluster_assigned_slots.contains(&slot);
+            migrating_slot = local_slot && store.cluster_migrating_slots_to.contains_key(&slot);
+            importing_slot =
+                !migrating_slot && store.cluster_importing_slots_from.contains_key(&slot);
+            first_key = Some(key);
+        }
+        if (migrating_slot || importing_slot) && !shard_pubsub {
+            if store.peek_value_type(key, now_ms).is_some() {
+                existing_keys = true;
+            } else {
+                missing_keys = true;
+            }
         }
     }
     let slot = command_slot?;
     if store.cluster_is_down() {
-        let shard_pubsub = argv[0].eq_ignore_ascii_case(b"SPUBLISH")
-            || argv[0].eq_ignore_ascii_case(b"SSUBSCRIBE")
-            || argv[0].eq_ignore_ascii_case(b"SUNSUBSCRIBE");
         let error = if shard_pubsub {
             (!store.cluster_allow_pubsubshard_when_down)
                 .then_some("ERR Script attempted to execute a command while the cluster is down")
@@ -2576,6 +2598,22 @@ fn script_cluster_admission_error(
         if let Some(error) = error {
             return Some(CommandError::Custom(error.to_string()));
         }
+    }
+    // The script client inherits ASKING for each inner call. Every redirect or
+    // unstable multikey request maps to the script's nonlocal-key error.
+    let open_slot_migrate = (migrating_slot || importing_slot) && meta.canonical == Some("migrate");
+    let importing_allowed = importing_slot
+        && (store.cluster_command_asking || meta.canonical == Some("restore-asking"));
+    let migrating_redirect = migrating_slot
+        && missing_keys
+        && (existing_keys
+            || store.cluster_migrating_slots_to.get(&slot) != Some(&store.cluster_node_id));
+    if !open_slot_migrate
+        && (migrating_redirect
+            || (importing_allowed && multiple_keys && missing_keys)
+            || (!local_slot && !importing_allowed))
+    {
+        return Some(CommandError::Custom(nonlocal.to_string()));
     }
     if !store.script_allow_cross_slot {
         if let Some(previous) = store.script_cluster_slot {
@@ -2871,6 +2909,7 @@ pub fn dispatch_argv_with_meta(
             argv,
             pre_resolved_meta.unwrap_or_else(|| resolve_command_meta(argv)),
             store,
+            now_ms,
         )
     {
         return Err(error);
@@ -13302,6 +13341,21 @@ fn cluster_shards_reply(store: &Store) -> RespFrame {
 
 // ── CLUSTER ─────────────────────────────────────────────────────────
 
+fn cluster_bump_config_epoch_without_consensus(store: &mut Store) -> bool {
+    let max_epoch = store.cluster_peers.values().fold(
+        store
+            .cluster_current_epoch
+            .max(store.cluster_my_config_epoch),
+        |epoch, peer| epoch.max(peer.config_epoch),
+    );
+    let bumped = store.cluster_my_config_epoch == 0 || store.cluster_my_config_epoch != max_epoch;
+    if bumped {
+        store.cluster_current_epoch = max_epoch.saturating_add(1);
+        store.cluster_my_config_epoch = store.cluster_current_epoch;
+    }
+    bumped
+}
+
 fn cluster_cmd(
     argv: &[Vec<u8>],
     store: &mut Store,
@@ -13476,6 +13530,21 @@ fn cluster_cmd(
                     }
                 }
             }
+            if node.local {
+                let open_slots: BTreeSet<u16> = store
+                    .cluster_migrating_slots_to
+                    .keys()
+                    .chain(store.cluster_importing_slots_from.keys())
+                    .copied()
+                    .collect();
+                for slot in open_slots {
+                    if let Some(target) = store.cluster_migrating_slots_to.get(&slot) {
+                        let _ = write!(description, " [{slot}->-{target}]");
+                    } else if let Some(source) = store.cluster_importing_slots_from.get(&slot) {
+                        let _ = write!(description, " [{slot}-<-{source}]");
+                    }
+                }
+            }
             description.push('\n');
         }
         return Ok(RespFrame::BulkString(Some(description.into_bytes())));
@@ -13625,6 +13694,8 @@ fn cluster_cmd(
         }
         store.cluster_assigned_slots.clear();
         store.cluster_peers.clear();
+        store.cluster_migrating_slots_to.clear();
+        store.cluster_importing_slots_from.clear();
         if hard_reset {
             store.cluster_node_id = fr_store::generate_run_id_hex();
             store.cluster_shard_id = fr_store::generate_run_id_hex();
@@ -13696,6 +13767,12 @@ fn cluster_cmd(
         if store.cluster_peers.contains_key(node_id) {
             if sub.eq_ignore_ascii_case("FORGET") {
                 store.cluster_peers.remove(node_id);
+                store
+                    .cluster_migrating_slots_to
+                    .retain(|_, target| target.as_str() != node_id);
+                store
+                    .cluster_importing_slots_from
+                    .retain(|_, source| source.as_str() != node_id);
                 return Ok(RespFrame::SimpleString("OK".to_string()));
             }
             if !store.cluster_assigned_slots.is_empty()
@@ -13778,12 +13855,14 @@ fn cluster_cmd(
             let slots =
                 cluster_collect_explicit_slots_for_update(&argv[2..], &assigned_slots, false)?;
             for slot in slots {
+                store.cluster_importing_slots_from.remove(&slot);
                 store.cluster_assigned_slots.insert(slot);
             }
         } else {
             let slots =
                 cluster_collect_explicit_slots_for_update(&argv[2..], &assigned_slots, true)?;
             for slot in slots {
+                store.cluster_importing_slots_from.remove(&slot);
                 store.cluster_unassign_slot(slot);
             }
         }
@@ -13809,11 +13888,13 @@ fn cluster_cmd(
         if sub.eq_ignore_ascii_case("ADDSLOTSRANGE") {
             let slots = cluster_collect_slot_ranges_for_update(&argv[2..], &assigned_slots, false)?;
             for slot in slots {
+                store.cluster_importing_slots_from.remove(&slot);
                 store.cluster_assigned_slots.insert(slot);
             }
         } else {
             let slots = cluster_collect_slot_ranges_for_update(&argv[2..], &assigned_slots, true)?;
             for slot in slots {
+                store.cluster_importing_slots_from.remove(&slot);
                 store.cluster_unassign_slot(slot);
             }
         }
@@ -13853,18 +13934,7 @@ fn cluster_cmd(
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
         }
-        let max_epoch = store.cluster_peers.values().fold(
-            store
-                .cluster_current_epoch
-                .max(store.cluster_my_config_epoch),
-            |epoch, peer| epoch.max(peer.config_epoch),
-        );
-        let bumped =
-            store.cluster_my_config_epoch == 0 || store.cluster_my_config_epoch != max_epoch;
-        if bumped {
-            store.cluster_current_epoch = max_epoch.saturating_add(1);
-            store.cluster_my_config_epoch = store.cluster_current_epoch;
-        }
+        let bumped = cluster_bump_config_epoch_without_consensus(store);
         let verb = if bumped { "BUMPED" } else { "STILL" };
         return Ok(RespFrame::SimpleString(format!(
             "{verb} {}",
@@ -13923,8 +13993,7 @@ fn cluster_cmd(
         // CLUSTER SETSLOT <slot> NODE <node-id>
         // CLUSTER SETSLOT <slot> MIGRATING <node-id>
         // CLUSTER SETSLOT <slot> IMPORTING <node-id>
-        // Static NODE reassignment is supported. Import/migration transitions
-        // remain explicit errors until their ASK/TRYAGAIN state machine exists.
+        // Open-slot transitions retain authoritative ownership until NODE.
         //
         // (frankenredis-0pnd6) Upstream's top-level guard is `c->argc
         // >= 4` (loose); the exact arity per action (STABLE=4, others=5)
@@ -13949,7 +14018,8 @@ fn cluster_cmd(
             if argv.len() != 4 {
                 return Err(cluster_invalid_setslot_action_error());
             }
-            // No migration state can be created or loaded by this topology.
+            store.cluster_migrating_slots_to.remove(&(slot as u16));
+            store.cluster_importing_slots_from.remove(&(slot as u16));
             return Ok(RespFrame::SimpleString("OK".to_string()));
         }
         if action.eq_ignore_ascii_case("MIGRATING")
@@ -13987,9 +14057,10 @@ fn cluster_cmd(
                 return Err(CommandError::Custom(msg));
             }
             if action.eq_ignore_ascii_case("NODE") {
+                let key_count = store.count_keys_in_slot(slot, now_ms);
                 if node_id != store.cluster_node_id && store.cluster_assigned_slots.contains(&slot)
                 {
-                    if store.count_keys_in_slot(slot, now_ms) != 0 {
+                    if key_count != 0 {
                         return Err(CommandError::Custom(format!(
                             "ERR Can't assign hashslot {slot} to a different node while I still hold keys for this hash slot."
                         )));
@@ -14002,12 +14073,27 @@ fn cluster_cmd(
                         ));
                     }
                 }
+                if key_count == 0 {
+                    store.cluster_migrating_slots_to.remove(&slot);
+                }
                 store.cluster_reassign_slot(slot, node_id);
+                if node_id == store.cluster_node_id
+                    && store.cluster_importing_slots_from.remove(&slot).is_some()
+                {
+                    cluster_bump_config_epoch_without_consensus(store);
+                }
                 return Ok(RespFrame::SimpleString("OK".to_string()));
             }
-            return Err(CommandError::Custom(
-                "ERR Cluster slot migration is not supported yet".to_string(),
-            ));
+            if action.eq_ignore_ascii_case("MIGRATING") {
+                store
+                    .cluster_migrating_slots_to
+                    .insert(slot, node_id.to_string());
+            } else {
+                store
+                    .cluster_importing_slots_from
+                    .insert(slot, node_id.to_string());
+            }
+            return Ok(RespFrame::SimpleString("OK".to_string()));
         }
         return Err(cluster_invalid_setslot_action_error());
     }
@@ -16926,13 +17012,18 @@ pub fn execute_migrate(
         migrate_build_command(&[b"SELECT", destination_db.as_bytes()]),
     )?;
 
+    let restore_command: &[u8] = if store.cluster_enabled {
+        b"RESTORE-ASKING"
+    } else {
+        b"RESTORE"
+    };
     for (key, ttl_ms, payload) in &payloads {
         let ttl_string = ttl_ms.to_string();
         if request.replace {
             migrate_write_frame(
                 &mut stream,
                 migrate_build_command(&[
-                    b"RESTORE",
+                    restore_command,
                     key.target_key.as_slice(),
                     ttl_string.as_bytes(),
                     payload.as_slice(),
@@ -16943,7 +17034,7 @@ pub fn execute_migrate(
             migrate_write_frame(
                 &mut stream,
                 migrate_build_command(&[
-                    b"RESTORE",
+                    restore_command,
                     key.target_key.as_slice(),
                     ttl_string.as_bytes(),
                     payload.as_slice(),
@@ -27566,6 +27657,11 @@ pub fn pubsub_message_to_frame(msg: PubSubMessage) -> RespFrame {
             RespFrame::BulkString(Some(channel)),
             RespFrame::BulkString(Some(data)),
         ])),
+        PubSubMessage::SUnsubscribe { channel, count } => RespFrame::Array(Some(vec![
+            RespFrame::BulkString(Some(b"sunsubscribe".to_vec())),
+            RespFrame::BulkString(Some(channel)),
+            RespFrame::Integer(count as i64),
+        ])),
         PubSubMessage::Invalidate { keys } => {
             // (frankenredis-o90ga) An empty key set is the flush-all sentinel:
             // upstream's FLUSHALL/FLUSHDB invalidation is `invalidate` + a NULL
@@ -27653,6 +27749,12 @@ pub fn encode_pubsub_message_for_protocol_into(
             encode_bulk_string_slice(Some(b"smessage"), false, out);
             encode_bulk_string_slice(Some(&channel), false, out);
             encode_bulk_string_slice(Some(&data), false, out);
+        }
+        PubSubMessage::SUnsubscribe { channel, count } => {
+            out.extend_from_slice(if resp3 { b">3\r\n" } else { b"*3\r\n" });
+            encode_bulk_string_slice(Some(b"sunsubscribe"), false, out);
+            encode_bulk_string_slice(Some(&channel), false, out);
+            RespFrame::Integer(count as i64).encode_into(out);
         }
         PubSubMessage::Invalidate { keys } => {
             // RESP3: `>2 invalidate <keys>` push. RESP2 (a REDIRECT target in
@@ -59611,6 +59713,10 @@ mod tests {
             fr_store::PubSubMessage::SMessage {
                 channel: b"shard".to_vec(),
                 data: b"hello".to_vec(),
+            },
+            fr_store::PubSubMessage::SUnsubscribe {
+                channel: b"shard".to_vec(),
+                count: 0,
             },
             fr_store::PubSubMessage::Invalidate {
                 keys: vec![b"foo:1".to_vec(), b"foo:2".to_vec()],

@@ -1,8 +1,9 @@
 //! Durable Redis Cluster identity and static primary slot ownership.
 //!
 //! Healthy primary records from Redis 7.2 nodes.conf form a static topology.
-//! Replica, failure and in-flight migration records remain rejected rather than
-//! silently losing state that requires the cluster bus and failover machinery.
+//! Local importing/migrating slots survive restarts alongside static ownership.
+//! Replica and failure records remain rejected rather than silently losing state
+//! that requires the cluster bus and failover machinery.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,6 +31,8 @@ pub(super) struct ClusterConfig {
     pub(super) last_vote_epoch: u64,
     slots: BTreeSet<u16>,
     peers: BTreeMap<String, ClusterPeer>,
+    migrating_slots_to: BTreeMap<u16, String>,
+    importing_slots_from: BTreeMap<u16, String>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -190,7 +193,6 @@ fn encode_node(
             end = value;
         }
     }
-    out.push('\n');
 }
 
 impl ClusterConfig {
@@ -206,6 +208,8 @@ impl ClusterConfig {
             last_vote_epoch,
             slots: store.cluster_assigned_slots.clone(),
             peers: store.cluster_peers.clone(),
+            migrating_slots_to: store.cluster_migrating_slots_to.clone(),
+            importing_slots_from: store.cluster_importing_slots_from.clone(),
         }
     }
 
@@ -219,6 +223,12 @@ impl ClusterConfig {
         store.cluster_my_config_epoch = self.config_epoch;
         store.cluster_assigned_slots.clone_from(&self.slots);
         store.cluster_peers.clone_from(&self.peers);
+        store
+            .cluster_migrating_slots_to
+            .clone_from(&self.migrating_slots_to);
+        store
+            .cluster_importing_slots_from
+            .clone_from(&self.importing_slots_from);
     }
 
     pub(super) fn parse(input: &str) -> io::Result<Self> {
@@ -235,6 +245,8 @@ impl ClusterConfig {
         let mut node_ids = BTreeSet::new();
         let mut shard_ids = BTreeSet::new();
         let mut assigned_slots = BTreeSet::new();
+        let mut migrating_slots_to = BTreeMap::new();
+        let mut importing_slots_from = BTreeMap::new();
         let mut highest_config_epoch = 0_u64;
         let mut current_epoch = None;
         let mut last_vote_epoch = None;
@@ -303,9 +315,30 @@ impl ClusterConfig {
             let mut slots = BTreeSet::new();
             for range in &fields[8..] {
                 if range.starts_with('[') {
-                    return Err(invalid(
-                        "cluster slot migration configurations are not supported yet",
-                    ));
+                    if !is_local {
+                        return Err(invalid(
+                            "cluster slot handoffs must belong to the local node",
+                        ));
+                    }
+                    let marker = range
+                        .strip_prefix('[')
+                        .and_then(|value| value.strip_suffix(']'))
+                        .ok_or_else(|| invalid("invalid cluster slot handoff marker"))?;
+                    let (raw_slot, target, destination) =
+                        if let Some((raw_slot, target)) = marker.split_once("->-") {
+                            (raw_slot, target, &mut migrating_slots_to)
+                        } else if let Some((raw_slot, target)) = marker.split_once("-<-") {
+                            (raw_slot, target, &mut importing_slots_from)
+                        } else {
+                            return Err(invalid("invalid cluster slot handoff direction"));
+                        };
+                    if destination
+                        .insert(slot(raw_slot)?, node_id(target)?)
+                        .is_some()
+                    {
+                        return Err(invalid("duplicate cluster slot handoff marker"));
+                    }
+                    continue;
                 }
                 let (first, last) = range.split_once('-').unwrap_or((range, range));
                 let first = slot(first)?;
@@ -332,6 +365,8 @@ impl ClusterConfig {
                     last_vote_epoch: 0,
                     slots,
                     peers: BTreeMap::new(),
+                    migrating_slots_to: BTreeMap::new(),
+                    importing_slots_from: BTreeMap::new(),
                 });
             } else {
                 node.slots = slots;
@@ -343,6 +378,18 @@ impl ClusterConfig {
         local.current_epoch = current_epoch.unwrap_or(0).max(highest_config_epoch);
         local.last_vote_epoch = last_vote_epoch.unwrap_or(0);
         local.peers = peers;
+        // A valid target may occur after the local row. Ownership is separate:
+        // DELSLOTS intentionally leaves migration state on an unassigned slot.
+        for target in migrating_slots_to
+            .values()
+            .chain(importing_slots_from.values())
+        {
+            if !node_ids.contains(target) {
+                return Err(invalid("cluster slot handoff references an unknown node"));
+            }
+        }
+        local.migrating_slots_to = migrating_slots_to;
+        local.importing_slots_from = importing_slots_from;
         if local.last_vote_epoch > local.current_epoch {
             return Err(invalid("cluster lastVoteEpoch exceeds currentEpoch"));
         }
@@ -372,6 +419,23 @@ impl ClusterConfig {
             self.config_epoch,
             &self.slots,
         );
+        let handoff_slots: BTreeSet<_> = self
+            .migrating_slots_to
+            .keys()
+            .chain(self.importing_slots_from.keys())
+            .copied()
+            .collect();
+        for slot in handoff_slots {
+            if let Some(target) = self.migrating_slots_to.get(&slot) {
+                let _ = write!(out, " [{slot}->-{target}]");
+            }
+            if let Some(source) = self.importing_slots_from.get(&slot) {
+                // Both directions can coexist after DELSLOTS then IMPORTING.
+                // Persist both accepted markers so a restart loses no state.
+                let _ = write!(out, " [{slot}-<-{source}]");
+            }
+        }
+        out.push('\n');
         for peer in self.peers.values() {
             encode_node(
                 &mut out,
@@ -388,6 +452,7 @@ impl ClusterConfig {
                 peer.config_epoch,
                 &peer.slots,
             );
+            out.push('\n');
         }
         let _ = write!(
             out,
@@ -644,6 +709,144 @@ mod tests {
         assert_eq!(store.cluster_slot_owner(8192), Some(PEER));
         assert_eq!(store.cluster_slot_owner(16383), Some(other_id));
         assert_eq!(ClusterConfig::from_store(&store, 8), state);
+    }
+
+    #[test]
+    fn cluster_config_roundtrips_local_slot_handoffs_without_losing_either_direction() {
+        let local = fixture(&format!(
+            "0-41 43-8191 [8192-<-{PEER}] [42-<-{PEER}] [43->-{NODE}] [42->-{}]",
+            PEER.to_ascii_uppercase()
+        ));
+        let state =
+            ClusterConfig::parse(&format!("{local}{}", peer_fixture("8192-16383"))).unwrap();
+        assert_eq!(state.migrating_slots_to[&42], PEER);
+        assert_eq!(state.importing_slots_from[&42], PEER);
+        assert_eq!(state.migrating_slots_to[&43], NODE);
+        assert_eq!(state.importing_slots_from[&8192], PEER);
+        assert!(!state.slots.contains(&42));
+        let encoded = state.encode(6379, 16379);
+        assert!(encoded.contains(&format!(
+            " [42->-{PEER}] [42-<-{PEER}] [43->-{NODE}] [8192-<-{PEER}]\n"
+        )));
+        assert_eq!(ClusterConfig::parse(&encoded).unwrap(), state);
+        assert!(!encoded.lines().nth(1).unwrap().contains('['));
+
+        let mut store = fr_store::Store::new();
+        state.apply(&mut store);
+        assert_eq!(store.cluster_migrating_slots_to, state.migrating_slots_to);
+        assert_eq!(
+            store.cluster_importing_slots_from,
+            state.importing_slots_from
+        );
+        assert_eq!(
+            ClusterConfig::from_store(&store, state.last_vote_epoch),
+            state
+        );
+    }
+
+    #[test]
+    fn cluster_config_rejects_malformed_or_unknown_slot_handoffs() {
+        let unknown = "dddddddddddddddddddddddddddddddddddddddd";
+        for markers in [
+            format!("[42->-{PEER}] [42->-{PEER}]"),
+            format!("[42-<-{PEER}] [42-<-{PEER}]"),
+            format!("[16384->-{PEER}]"),
+            format!("[-1-<-{PEER}]"),
+            format!("[42->-{unknown}]"),
+            "[42->-short]".to_string(),
+            "[42-<-]".to_string(),
+            format!("[42->{PEER}]"),
+            format!("[42-{PEER}]"),
+            format!("[42->-{PEER}"),
+            format!("[42-<-{PEER}]suffix"),
+        ] {
+            let input = format!(
+                "{}{}",
+                fixture(&format!("0-8191 {markers}")),
+                peer_fixture("8192-16383")
+            );
+            assert!(
+                ClusterConfig::parse(&input).is_err(),
+                "accepted {markers:?}"
+            );
+        }
+        let remote_marker = format!(
+            "{}{}",
+            fixture("0-8191"),
+            peer_fixture(&format!("8192-16383 [8192->-{NODE}]"))
+        );
+        assert!(ClusterConfig::parse(&remote_marker).is_err());
+    }
+
+    #[test]
+    fn slot_handoff_commands_persist_both_directions_and_stable_clears_them() {
+        let directory = directory("handoff_restart");
+        let path = directory.join("nodes.conf");
+        std::fs::write(
+            &path,
+            format!("{}{}", fixture("0-8191"), peer_fixture("8192-16383")),
+        )
+        .unwrap();
+        let mut first = runtime(&directory);
+        let ok = RespFrame::SimpleString("OK".to_string());
+        assert_eq!(
+            command(
+                &mut first,
+                &[b"CLUSTER", b"SETSLOT", b"42", b"MIGRATING", PEER.as_bytes()]
+            ),
+            ok
+        );
+        assert_eq!(command(&mut first, &[b"CLUSTER", b"DELSLOTS", b"42"]), ok);
+        assert_eq!(
+            command(
+                &mut first,
+                &[b"CLUSTER", b"SETSLOT", b"42", b"IMPORTING", PEER.as_bytes()]
+            ),
+            ok
+        );
+        assert_eq!(
+            command(
+                &mut first,
+                &[
+                    b"CLUSTER",
+                    b"SETSLOT",
+                    b"8192",
+                    b"IMPORTING",
+                    PEER.as_bytes()
+                ]
+            ),
+            ok
+        );
+        let persisted = ClusterConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted.migrating_slots_to[&42], PEER);
+        assert_eq!(persisted.importing_slots_from[&42], PEER);
+        assert_eq!(persisted.importing_slots_from[&8192], PEER);
+        drop(first);
+
+        let mut second = runtime(&directory);
+        assert_eq!(
+            second.server.store.cluster_migrating_slots_to,
+            persisted.migrating_slots_to
+        );
+        assert_eq!(
+            second.server.store.cluster_importing_slots_from,
+            persisted.importing_slots_from
+        );
+        assert_eq!(
+            command(&mut second, &[b"CLUSTER", b"SETSLOT", b"42", b"STABLE"]),
+            ok
+        );
+        drop(second);
+        let third = runtime(&directory);
+        assert!(third.server.store.cluster_migrating_slots_to.is_empty());
+        assert!(
+            !third
+                .server
+                .store
+                .cluster_importing_slots_from
+                .contains_key(&42)
+        );
+        assert_eq!(third.server.store.cluster_importing_slots_from[&8192], PEER);
     }
 
     #[test]

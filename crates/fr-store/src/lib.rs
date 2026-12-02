@@ -559,6 +559,8 @@ pub enum PubSubMessage {
     },
     /// Shard-channel subscription match: `["smessage", channel, data]`.
     SMessage { channel: Vec<u8>, data: Vec<u8> },
+    /// A shard subscription removed after its slot moves away from this node.
+    SUnsubscribe { channel: Vec<u8>, count: usize },
     /// Client-side caching invalidation: `["invalidate", [keys...]]`.
     Invalidate { keys: Vec<Vec<u8>> },
 }
@@ -8297,6 +8299,9 @@ pub struct Store {
     pub cluster_assigned_slots: BTreeSet<u16>,
     /// Remote primary identity, endpoint and disjoint slot ownership.
     pub cluster_peers: BTreeMap<String, ClusterPeer>,
+    /// Local in-flight slot handoffs, persisted independently of ownership.
+    pub cluster_migrating_slots_to: BTreeMap<u16, String>,
+    pub cluster_importing_slots_from: BTreeMap<u16, String>,
     /// Advertised local endpoint loaded from nodes.conf. Empty IP retains the
     /// existing client-address fallback until the operator configures one.
     pub cluster_node_ip: String,
@@ -8310,6 +8315,8 @@ pub struct Store {
     /// Slot selected by runtime admission for the current request or EXEC unit.
     /// A script with no declared keys still inherits an enclosing transaction's slot.
     pub cluster_command_slot: Option<u16>,
+    /// Ephemeral ASKING permission inherited by nested script/EXEC requests.
+    pub cluster_command_asking: bool,
     /// Cluster-down policies shared by client and nested script admission.
     pub cluster_allow_reads_when_down: bool,
     pub cluster_allow_pubsubshard_when_down: bool,
@@ -9114,6 +9121,8 @@ impl Default for Store {
             cluster_enabled: false,
             cluster_assigned_slots: BTreeSet::new(),
             cluster_peers: BTreeMap::new(),
+            cluster_migrating_slots_to: BTreeMap::new(),
+            cluster_importing_slots_from: BTreeMap::new(),
             cluster_node_ip: String::new(),
             cluster_node_hostname: None,
             cluster_node_auxiliary: BTreeMap::new(),
@@ -9122,6 +9131,7 @@ impl Default for Store {
             cluster_preferred_endpoint_type: "ip".to_string(),
             cluster_require_full_coverage: true,
             cluster_command_slot: None,
+            cluster_command_asking: false,
             cluster_allow_reads_when_down: false,
             cluster_allow_pubsubshard_when_down: true,
             cluster_current_epoch: 0,

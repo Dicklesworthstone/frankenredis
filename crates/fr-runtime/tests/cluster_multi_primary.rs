@@ -721,3 +721,344 @@ fn malformed_topology_preserves_the_file_and_live_identity_until_a_valid_retry()
         );
     }
 }
+
+fn begin_slot_migration(nodes: &mut [Runtime; 2]) {
+    assert_eq!(
+        run(
+            &mut nodes[1],
+            &[
+                b"CLUSTER",
+                b"SETSLOT",
+                b"5061",
+                b"IMPORTING",
+                IDS[0].as_bytes()
+            ],
+        ),
+        ok()
+    );
+    assert_eq!(
+        run(
+            &mut nodes[0],
+            &[
+                b"CLUSTER",
+                b"SETSLOT",
+                b"5061",
+                b"MIGRATING",
+                IDS[1].as_bytes()
+            ],
+        ),
+        ok()
+    );
+}
+
+fn ask(owner: usize) -> RespFrame {
+    error(&format!("ASK {LEFT_SLOT} {}", ENDPOINTS[owner]))
+}
+
+fn run_bytes(runtime: &mut Runtime, parts: &[&[u8]]) -> RespFrame {
+    let request = RespFrame::Array(Some(parts.iter().map(|part| bulk(part)).collect()));
+    let reply = runtime.execute_bytes(&request.to_bytes(), 1);
+    fr_protocol::parse_frame_with_config(&reply, &fr_protocol::ParserConfig::default())
+        .unwrap()
+        .frame
+}
+
+#[test]
+fn migrating_requests_use_ask_or_tryagain_without_partial_writes() {
+    let (_, mut nodes) = two_primaries();
+    let missing: &[u8] = b"{bar}:missing";
+    let another: &[u8] = b"{bar}:another";
+    assert_eq!(run(&mut nodes[0], &[b"SET", LEFT, b"original"]), ok());
+    begin_slot_migration(&mut nodes);
+
+    assert_eq!(run(&mut nodes[0], &[b"GET", LEFT]), bulk(b"original"));
+    assert_eq!(run(&mut nodes[0], &[b"GET", missing]), ask(1));
+    assert_eq!(run(&mut nodes[0], &[b"MGET", missing, another]), ask(1));
+    assert_eq!(
+        run(&mut nodes[0], &[b"MGET", LEFT, missing]),
+        error("TRYAGAIN Multiple keys request during rehashing of slot")
+    );
+    assert_eq!(
+        run(
+            &mut nodes[0],
+            &[b"MSET", LEFT, b"changed", missing, b"created"]
+        ),
+        error("TRYAGAIN Multiple keys request during rehashing of slot")
+    );
+    assert_eq!(
+        run(&mut nodes[0], &[b"MGET", missing, RIGHT]),
+        error(CROSSSLOT)
+    );
+    assert_eq!(run(&mut nodes[0], &[b"GET", LEFT]), bulk(b"original"));
+    assert_eq!(run(&mut nodes[0], &[b"DBSIZE"]), RespFrame::Integer(1));
+
+    // MIGRATE's destination command carries its own ASKING permission.
+    let RespFrame::BulkString(Some(payload)) = run(&mut nodes[0], &[b"DUMP", LEFT]) else {
+        panic!("existing key must have a DUMP payload");
+    };
+    assert_eq!(
+        run(&mut nodes[1], &[b"RESTORE-ASKING", LEFT, b"0", &payload]),
+        ok()
+    );
+    assert!(!nodes[1].is_cluster_asking());
+    assert_eq!(run(&mut nodes[1], &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+    assert_eq!(run(&mut nodes[0], &[b"DEL", LEFT]), RespFrame::Integer(1));
+    assert_eq!(run(&mut nodes[0], &[b"GET", LEFT]), ask(1));
+    assert_eq!(run(&mut nodes[1], &[b"ASKING"]), ok());
+    assert_eq!(run(&mut nodes[1], &[b"GET", LEFT]), bulk(b"original"));
+    assert_eq!(run(&mut nodes[1], &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+}
+
+#[test]
+fn importing_requests_distinguish_duplicate_keys_from_split_multikey_access() {
+    let (_, mut nodes) = two_primaries();
+    begin_slot_migration(&mut nodes);
+    let runtime = &mut nodes[1];
+    let first: &[u8] = b"{bar}:first";
+    let second: &[u8] = b"{bar}:second";
+
+    assert_eq!(
+        run(runtime, &[b"SET", first, b"unasked"]),
+        moved(LEFT_SLOT, 0)
+    );
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(
+        run(runtime, &[b"MSET", first, b"one", second, b"two"]),
+        error("TRYAGAIN Multiple keys request during rehashing of slot")
+    );
+    assert!(!runtime.is_cluster_asking());
+    assert_eq!(run(runtime, &[b"DBSIZE"]), RespFrame::Integer(0));
+
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(
+        run(runtime, &[b"MGET", first, first]),
+        RespFrame::Array(Some(vec![
+            RespFrame::BulkString(None),
+            RespFrame::BulkString(None)
+        ]))
+    );
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(
+        run(runtime, &[b"MSET", first, b"one", first, b"last"]),
+        ok()
+    );
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(
+        run(runtime, &[b"MGET", first, second]),
+        error("TRYAGAIN Multiple keys request during rehashing of slot")
+    );
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(run(runtime, &[b"SET", second, b"two"]), ok());
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(
+        run(runtime, &[b"MGET", first, second]),
+        RespFrame::Array(Some(vec![bulk(b"last"), bulk(b"two")]))
+    );
+    assert_eq!(run(runtime, &[b"GET", first]), moved(LEFT_SLOT, 0));
+}
+
+#[test]
+fn asking_is_one_shot_in_both_dispatch_paths_and_isolated_between_sessions() {
+    for use_bytes in [false, true] {
+        let (_, mut nodes) = two_primaries();
+        begin_slot_migration(&mut nodes);
+        let runtime = &mut nodes[1];
+        let invoke = |runtime: &mut Runtime, parts: &[&[u8]]| {
+            if use_bytes {
+                run_bytes(runtime, parts)
+            } else {
+                run(runtime, parts)
+            }
+        };
+        assert_eq!(invoke(runtime, &[b"ASKING"]), ok());
+        assert_eq!(
+            invoke(runtime, &[b"PING"]),
+            RespFrame::SimpleString("PONG".to_owned())
+        );
+        assert!(!runtime.is_cluster_asking());
+        assert_eq!(invoke(runtime, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+
+        assert_eq!(invoke(runtime, &[b"ASKING"]), ok());
+        assert_eq!(invoke(runtime, &[b"ASKING"]), ok());
+        assert!(matches!(
+            invoke(runtime, &[b"ASKING", b"extra"]),
+            RespFrame::Error(_)
+        ));
+        assert!(runtime.is_cluster_asking());
+        assert_eq!(
+            invoke(runtime, &[b"GET", LEFT]),
+            RespFrame::BulkString(None)
+        );
+        assert!(!runtime.is_cluster_asking());
+
+        assert_eq!(invoke(runtime, &[b"ASKING"]), ok());
+        assert!(matches!(invoke(runtime, &[b"GET"]), RespFrame::Error(_)));
+        assert!(!runtime.is_cluster_asking());
+        assert_eq!(invoke(runtime, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+
+        assert_eq!(invoke(runtime, &[b"ASKING"]), ok());
+        let other = runtime.new_session();
+        let asking_client = runtime.swap_session(other);
+        assert!(asking_client.is_cluster_asking());
+        assert_eq!(invoke(runtime, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+        let ordinary_client = runtime.swap_session(asking_client);
+        assert!(!ordinary_client.is_cluster_asking());
+        assert_eq!(
+            invoke(runtime, &[b"GET", LEFT]),
+            RespFrame::BulkString(None)
+        );
+        assert_eq!(invoke(runtime, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+    }
+}
+
+#[test]
+fn asking_covers_one_transaction_and_exec_checks_the_complete_imported_keyset() {
+    let (_, mut nodes) = two_primaries();
+    begin_slot_migration(&mut nodes);
+    let runtime = &mut nodes[1];
+    let queued = RespFrame::SimpleString("QUEUED".to_owned());
+
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(run(runtime, &[b"MULTI"]), ok());
+    assert_eq!(run(runtime, &[b"SET", LEFT, b"committed"]), queued);
+    assert_eq!(run(runtime, &[b"GET", LEFT]), queued);
+    assert!(runtime.is_cluster_asking());
+    assert_eq!(
+        run(runtime, &[b"EXEC"]),
+        RespFrame::Array(Some(vec![ok(), bulk(b"committed")]))
+    );
+    assert!(!runtime.is_cluster_asking());
+    assert_eq!(run(runtime, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+
+    // Individually these commands are legal; the whole unit spans two distinct
+    // imported keys, one of which has not arrived, so neither write may run.
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(run(runtime, &[b"MULTI"]), ok());
+    assert_eq!(run(runtime, &[b"SET", LEFT, b"wrong"]), queued);
+    assert_eq!(
+        run(runtime, &[b"SET", b"{bar}:not-arrived", b"wrong"]),
+        queued
+    );
+    assert_eq!(
+        run(runtime, &[b"EXEC"]),
+        error("TRYAGAIN Multiple keys request during rehashing of slot")
+    );
+    assert!(!runtime.is_cluster_asking());
+    assert_eq!(run(runtime, &[b"EXEC"]), error("ERR EXEC without MULTI"));
+    assert_eq!(run(runtime, &[b"DBSIZE"]), RespFrame::Integer(1));
+
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(run(runtime, &[b"MULTI"]), ok());
+    assert_eq!(run(runtime, &[b"SET", LEFT, b"wrong"]), queued);
+    assert_eq!(run(runtime, &[b"SET", RIGHT, b"wrong"]), queued);
+    assert_eq!(run(runtime, &[b"EXEC"]), error(CROSSSLOT));
+    assert!(!runtime.is_cluster_asking());
+    assert_eq!(run(runtime, &[b"GET", RIGHT]), RespFrame::BulkString(None));
+
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(run(runtime, &[b"MULTI"]), ok());
+    assert_eq!(run(runtime, &[b"GET", LEFT]), queued);
+    assert_eq!(run(runtime, &[b"DISCARD"]), ok());
+    assert!(!runtime.is_cluster_asking());
+    assert_eq!(run(runtime, &[b"ASKING"]), ok());
+    assert_eq!(run(runtime, &[b"GET", LEFT]), bulk(b"committed"));
+}
+
+#[test]
+fn scripts_inherit_asking_and_reject_unstable_dynamic_keys_before_effects() {
+    let (_, mut nodes) = two_primaries();
+    begin_slot_migration(&mut nodes);
+    let script = b"redis.call('SET',KEYS[1],ARGV[1]); return redis.call('GET',KEYS[1])";
+    assert_eq!(run(&mut nodes[1], &[b"ASKING"]), ok());
+    assert_eq!(
+        run(
+            &mut nodes[1],
+            &[b"EVAL", script, b"1", LEFT, b"script-value"]
+        ),
+        bulk(b"script-value")
+    );
+    assert!(!nodes[1].is_cluster_asking());
+    assert_eq!(
+        run(&mut nodes[1], &[b"EVAL", script, b"1", LEFT, b"wrong"]),
+        moved(LEFT_SLOT, 0)
+    );
+    assert_eq!(run(&mut nodes[1], &[b"ASKING"]), ok());
+    assert_eq!(
+        run(
+            &mut nodes[1],
+            &[b"EVAL", script, b"2", LEFT, b"{bar}:missing", b"wrong"]
+        ),
+        error("TRYAGAIN Multiple keys request during rehashing of slot")
+    );
+    assert_eq!(run(&mut nodes[1], &[b"ASKING"]), ok());
+    assert_eq!(
+        run(
+            &mut nodes[1],
+            &[
+                b"EVAL",
+                b"local r=redis.pcall('MGET',ARGV[1],ARGV[2]); return r.err",
+                b"0",
+                LEFT,
+                b"{bar}:missing"
+            ],
+        ),
+        bulk(b"ERR Script attempted to access a non local key in a cluster node")
+    );
+    assert_eq!(
+        run(
+            &mut nodes[0],
+            &[
+                b"EVAL",
+                b"local r=redis.pcall('SET',ARGV[1],'wrong'); return r.err",
+                b"0",
+                LEFT
+            ],
+        ),
+        bulk(b"ERR Script attempted to access a non local key in a cluster node")
+    );
+    assert_eq!(run(&mut nodes[0], &[b"DBSIZE"]), RespFrame::Integer(0));
+    assert_eq!(run(&mut nodes[1], &[b"ASKING"]), ok());
+    assert_eq!(run(&mut nodes[1], &[b"GET", LEFT]), bulk(b"script-value"));
+}
+
+#[test]
+fn open_migration_survives_restart_and_final_ownership_clears_transient_routing() {
+    let (directories, mut nodes) = two_primaries();
+    begin_slot_migration(&mut nodes);
+    drop(nodes);
+    let mut nodes = [
+        open_runtime(&directories[0], 0),
+        open_runtime(&directories[1], 1),
+    ];
+    assert_eq!(run(&mut nodes[0], &[b"GET", LEFT]), ask(1));
+    assert_eq!(run(&mut nodes[1], &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+    assert_eq!(run(&mut nodes[1], &[b"ASKING"]), ok());
+    assert_eq!(run(&mut nodes[1], &[b"SET", LEFT, b"received"]), ok());
+    // Complete the receiving side first, as redis-cli's reshard flow does.
+    for owner in [1, 0] {
+        assert_eq!(
+            run(
+                &mut nodes[owner],
+                &[b"CLUSTER", b"SETSLOT", b"5061", b"NODE", IDS[1].as_bytes()]
+            ),
+            ok()
+        );
+        let description = run(&mut nodes[owner], &[b"CLUSTER", b"NODES"]);
+        assert!(!text(&description).contains("[5061"));
+    }
+    assert_eq!(run(&mut nodes[0], &[b"GET", LEFT]), moved(LEFT_SLOT, 1));
+    assert_eq!(run(&mut nodes[1], &[b"GET", LEFT]), bulk(b"received"));
+    drop(nodes);
+    let mut reopened = [
+        open_runtime(&directories[0], 0),
+        open_runtime(&directories[1], 1),
+    ];
+    assert_eq!(
+        follow_redirect(&mut reopened, 0, &[b"SET", LEFT, b"after-finalization"]),
+        (1, LEFT_SLOT, ok())
+    );
+    assert_eq!(
+        run(&mut reopened[1], &[b"GET", LEFT]),
+        bulk(b"after-finalization")
+    );
+}

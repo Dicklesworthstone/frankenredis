@@ -4514,6 +4514,415 @@ fn static_cluster_routes_two_primaries_and_persists_slot_handoffs() {
     assert_eq!(b.send_command(&[b"DBSIZE"]), RespFrame::Integer(2));
 }
 
+const MIGRATION_NODE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MIGRATION_NODE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn spawn_cluster_migration_pair() -> (ManagedChild, ManagedChild, u16, u16, PathBuf, PathBuf) {
+    let a_port = reserve_cluster_port();
+    let b_port = reserve_cluster_port();
+    let a_dir = unique_temp_dir("frankenredis-migration-a");
+    let b_dir = unique_temp_dir("frankenredis-migration-b");
+    let a_config = a_dir.join("frankenredis.conf");
+    let b_config = b_dir.join("frankenredis.conf");
+    for (directory, config, local_id) in [
+        (&a_dir, &a_config, MIGRATION_NODE_A),
+        (&b_dir, &b_config, MIGRATION_NODE_B),
+    ] {
+        std::fs::write(
+            config,
+            format!(
+                "cluster-enabled yes\ncluster-config-file nodes.conf\nsave \"\"\ndir {}\n",
+                directory.display()
+            ),
+        )
+        .unwrap();
+        let mut nodes = String::new();
+        for (id, shard, port, slots) in [
+            (
+                MIGRATION_NODE_A,
+                "cccccccccccccccccccccccccccccccccccccccc",
+                a_port,
+                "0-8191",
+            ),
+            (
+                MIGRATION_NODE_B,
+                "dddddddddddddddddddddddddddddddddddddddd",
+                b_port,
+                "8192-16383",
+            ),
+        ] {
+            let flags = if id == local_id {
+                "myself,master"
+            } else {
+                "master"
+            };
+            nodes.push_str(&format!(
+                "{id} 127.0.0.1:{port}@{},,shard-id={shard} {flags} - 0 0 1 connected {slots}\n",
+                port + 10_000
+            ));
+        }
+        nodes.push_str("vars currentEpoch 1 lastVoteEpoch 0\n");
+        std::fs::write(directory.join("nodes.conf"), nodes).unwrap();
+    }
+    let a_server = spawn_frankenredis_with_config(a_port, a_config.to_str().unwrap());
+    let b_server = spawn_frankenredis_with_config(b_port, b_config.to_str().unwrap());
+    (a_server, b_server, a_port, b_port, a_config, b_config)
+}
+
+fn begin_cluster_slot_migration(a: &mut BufferedTcpClient, b: &mut BufferedTcpClient, slot: u16) {
+    let slot = slot.to_string();
+    let ok = RespFrame::SimpleString("OK".to_string());
+    assert_eq!(
+        b.send_command(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            slot.as_bytes(),
+            b"IMPORTING",
+            MIGRATION_NODE_A.as_bytes(),
+        ]),
+        ok
+    );
+    assert_eq!(
+        a.send_command(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            slot.as_bytes(),
+            b"MIGRATING",
+            MIGRATION_NODE_B.as_bytes(),
+        ]),
+        ok
+    );
+}
+
+#[test]
+fn cluster_migrate_transfers_keys_and_ttl_with_restartable_slot_handoff() {
+    let (a_server, b_server, a_port, b_port, a_config, b_config) = spawn_cluster_migration_pair();
+    let mut a = BufferedTcpClient::connect(a_port);
+    let mut b = BufferedTcpClient::connect(b_port);
+    let first = b"{bar}:first";
+    let second = b"{bar}:second";
+    let absent = b"{bar}:absent";
+    let channel = b"{bar}:events";
+    let slot = fr_store::crc16_slot(first);
+    assert!(slot < 8192);
+    let slot_text = slot.to_string();
+    let target_port = b_port.to_string();
+    let ok = RespFrame::SimpleString("OK".to_string());
+    let ask = RespFrame::Error(format!("ASK {slot} 127.0.0.1:{b_port}"));
+    let moved_to_source = RespFrame::Error(format!("MOVED {slot} 127.0.0.1:{a_port}"));
+    let moved_to_target = RespFrame::Error(format!("MOVED {slot} 127.0.0.1:{b_port}"));
+    let first_value = RespFrame::BulkString(Some(b"first\0value".to_vec()));
+    let second_value = RespFrame::BulkString(Some(b"second-value".to_vec()));
+
+    assert_eq!(
+        a.send_command(&[b"SET", first, b"first\0value", b"PX", b"600000"]),
+        ok
+    );
+    assert_eq!(a.send_command(&[b"SET", second, b"second-value"]), ok);
+    begin_cluster_slot_migration(&mut a, &mut b, slot);
+    assert_eq!(a.send_command(&[b"GET", first]), first_value);
+    assert_eq!(a.send_command(&[b"GET", absent]), ask);
+    assert_eq!(b.send_command(&[b"GET", first]), moved_to_source);
+    assert_eq!(b.send_command(&[b"ASKING"]), ok);
+    assert_eq!(
+        b.send_command(&[b"GET", first]),
+        RespFrame::BulkString(None)
+    );
+    assert_eq!(b.send_command(&[b"GET", first]), moved_to_source);
+    assert!(matches!(
+        a.send_command(&[
+            b"CLUSTER", b"SETSLOT", slot_text.as_bytes(), b"NODE", MIGRATION_NODE_B.as_bytes(),
+        ]),
+        RespFrame::Error(error) if error.contains("keys")
+    ));
+
+    // Both network transfer branches must use RESTORE-ASKING. A destination
+    // refusal must leave the source value intact; REPLACE can then complete.
+    assert_eq!(b.send_command(&[b"ASKING"]), ok);
+    assert_eq!(b.send_command(&[b"SET", first, b"stale-value"]), ok);
+    assert!(matches!(
+        a.send_command(&[
+            b"MIGRATE", b"127.0.0.1", target_port.as_bytes(), first, b"0", b"5000",
+        ]),
+        RespFrame::Error(error) if error.contains("BUSYKEY")
+    ));
+    assert_eq!(a.send_command(&[b"GET", first]), first_value);
+    assert_eq!(b.send_command(&[b"ASKING"]), ok);
+    assert_eq!(
+        b.send_command(&[b"GET", first]),
+        RespFrame::BulkString(Some(b"stale-value".to_vec()))
+    );
+    assert_eq!(
+        a.send_command(&[
+            b"MIGRATE",
+            b"127.0.0.1",
+            target_port.as_bytes(),
+            first,
+            b"0",
+            b"5000",
+            b"REPLACE",
+        ]),
+        ok
+    );
+    assert_eq!(a.send_command(&[b"GET", first]), ask);
+    assert_eq!(b.send_command(&[b"ASKING"]), ok);
+    assert_eq!(b.send_command(&[b"GET", first]), first_value);
+    assert_eq!(b.send_command(&[b"ASKING"]), ok);
+    assert!(matches!(
+        b.send_command(&[b"PTTL", first]),
+        RespFrame::Integer(ttl) if ttl > 0 && ttl <= 600_000
+    ));
+
+    for argv in [
+        vec![b"MGET".as_slice(), first.as_slice(), second.as_slice()],
+        vec![
+            b"MSET".as_slice(),
+            first.as_slice(),
+            b"wrong-first",
+            second.as_slice(),
+            b"wrong-second",
+        ],
+    ] {
+        assert!(matches!(
+            a.send_command(&argv),
+            RespFrame::Error(error) if error.starts_with("TRYAGAIN ")
+        ));
+    }
+    assert_eq!(a.send_command(&[b"GET", second]), second_value);
+    assert_eq!(b.send_command(&[b"ASKING"]), ok);
+    assert_eq!(b.send_command(&[b"GET", first]), first_value);
+
+    assert_eq!(a.send_command(&[b"MULTI"]), ok);
+    assert_eq!(
+        a.send_command(&[b"SET", second, b"must-not-commit"]),
+        RespFrame::SimpleString("QUEUED".to_string())
+    );
+    assert_eq!(
+        a.send_command(&[b"GET", first]),
+        RespFrame::SimpleString("QUEUED".to_string())
+    );
+    assert!(matches!(
+        a.send_command(&[b"EXEC"]),
+        RespFrame::Error(error) if error.starts_with("TRYAGAIN ")
+    ));
+    assert_eq!(a.send_command(&[b"GET", second]), second_value);
+
+    // MIGRATE's open-slot exception permits existing and absent keys together.
+    assert_eq!(
+        a.send_command(&[
+            b"MIGRATE",
+            b"127.0.0.1",
+            target_port.as_bytes(),
+            b"",
+            b"0",
+            b"5000",
+            b"KEYS",
+            second,
+            absent,
+        ]),
+        ok
+    );
+    assert_eq!(a.send_command(&[b"GET", second]), ask);
+    for client in [&mut a, &mut b] {
+        assert_eq!(client.send_command(&[b"SAVE"]), ok);
+    }
+    let a_nodes = a_config.parent().unwrap().join("nodes.conf");
+    let b_nodes = b_config.parent().unwrap().join("nodes.conf");
+    assert!(
+        std::fs::read_to_string(&a_nodes)
+            .unwrap()
+            .contains(&format!("[{slot}->-{MIGRATION_NODE_B}]"))
+    );
+    assert!(
+        std::fs::read_to_string(&b_nodes)
+            .unwrap()
+            .contains(&format!("[{slot}-<-{MIGRATION_NODE_A}]"))
+    );
+    drop(a);
+    drop(b);
+    drop(a_server);
+    drop(b_server);
+
+    // A restart during the handoff must preserve both data and admission state.
+    let _a_restarted = spawn_frankenredis_with_config(a_port, a_config.to_str().unwrap());
+    let _b_restarted = spawn_frankenredis_with_config(b_port, b_config.to_str().unwrap());
+    let mut a = BufferedTcpClient::connect(a_port);
+    let mut b = BufferedTcpClient::connect(b_port);
+    assert_eq!(a.send_command(&[b"GET", first]), ask);
+    assert_eq!(b.send_command(&[b"GET", first]), moved_to_source);
+    assert_eq!(b.send_command(&[b"ASKING"]), ok);
+    assert_eq!(b.send_command(&[b"GET", first]), first_value);
+    assert_eq!(b.send_command(&[b"ASKING"]), ok);
+    assert_eq!(b.send_command(&[b"GET", second]), second_value);
+
+    let mut subscriber = BufferedTcpClient::connect(a_port);
+    assert_eq!(
+        subscriber.send_command(&[b"SSUBSCRIBE", channel]),
+        RespFrame::Array(Some(vec![
+            RespFrame::BulkString(Some(b"ssubscribe".to_vec())),
+            RespFrame::BulkString(Some(channel.to_vec())),
+            RespFrame::Integer(1),
+        ]))
+    );
+    for client in [&mut b, &mut a] {
+        assert_eq!(
+            client.send_command(&[
+                b"CLUSTER",
+                b"SETSLOT",
+                slot_text.as_bytes(),
+                b"NODE",
+                MIGRATION_NODE_B.as_bytes(),
+            ]),
+            ok
+        );
+    }
+    assert_eq!(
+        subscriber.read_response(),
+        RespFrame::Array(Some(vec![
+            RespFrame::BulkString(Some(b"sunsubscribe".to_vec())),
+            RespFrame::BulkString(Some(channel.to_vec())),
+            RespFrame::Integer(0),
+        ]))
+    );
+    assert_eq!(a.send_command(&[b"GET", first]), moved_to_target);
+    assert_eq!(b.send_command(&[b"GET", first]), first_value);
+    assert_eq!(b.send_command(&[b"GET", second]), second_value);
+    assert!(matches!(
+        b.send_command(&[b"PTTL", first]),
+        RespFrame::Integer(ttl) if ttl > 0 && ttl <= 600_000
+    ));
+    for nodes_path in [&a_nodes, &b_nodes] {
+        assert!(
+            !std::fs::read_to_string(nodes_path)
+                .unwrap()
+                .contains(&format!("[{slot}"))
+        );
+    }
+}
+
+#[test]
+fn cluster_asking_survives_blocking_and_expires_on_completion() {
+    let (_a_server, _b_server, a_port, b_port, _a_config, _b_config) =
+        spawn_cluster_migration_pair();
+    let mut a = BufferedTcpClient::connect(a_port);
+    let mut b = BufferedTcpClient::connect(b_port);
+    let slot = fr_store::crc16_slot(b"{bar}:wait");
+    let slot_text = slot.to_string();
+    let ok = RespFrame::SimpleString("OK".to_string());
+    let ask = RespFrame::Error(format!("ASK {slot} 127.0.0.1:{b_port}"));
+    let moved_to_source = RespFrame::Error(format!("MOVED {slot} 127.0.0.1:{a_port}"));
+    let moved_to_target = RespFrame::Error(format!("MOVED {slot} 127.0.0.1:{b_port}"));
+
+    // Starting migration must not eject a waiter that predates the transition.
+    let mut source_waiter = BufferedTcpClient::connect(a_port);
+    let source_id = blocked_wakeup_client_id(&mut source_waiter);
+    source_waiter.write_all(&encode_command(&[b"BLPOP", b"{bar}:source-wait", b"0"]));
+    wait_for_blocked_wakeup_client(&mut a, source_id);
+    begin_cluster_slot_migration(&mut a, &mut b, slot);
+    assert_blocked_wakeup_has_no_reply(&mut source_waiter, Duration::from_millis(40));
+    let mut new_source_waiter = BufferedTcpClient::connect(a_port);
+    assert_eq!(
+        new_source_waiter.send_command(&[b"BLPOP", b"{bar}:new-wait", b"0"]),
+        ask
+    );
+
+    // The initial nil dispatch parks the command, so ASKING must remain set.
+    // Once the pop succeeds, the already-buffered GET must lose that permission.
+    let mut importer = BufferedTcpClient::connect(b_port);
+    let importer_id = blocked_wakeup_client_id(&mut importer);
+    assert_eq!(importer.send_command(&[b"ASKING"]), ok);
+    let mut pipeline = encode_command(&[b"BLPOP", b"{bar}:wait", b"0"]);
+    pipeline.extend(encode_command(&[b"GET", b"{bar}:wait"]));
+    importer.write_all(&pipeline);
+    wait_for_blocked_wakeup_client(&mut b, importer_id);
+    assert_eq!(b.send_command(&[b"ASKING"]), ok);
+    assert_eq!(
+        b.send_command(&[b"LPUSH", b"{bar}:wait", b"delivered"]),
+        RespFrame::Integer(1)
+    );
+    assert_eq!(
+        importer.read_responses(2),
+        vec![
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"{bar}:wait".to_vec())),
+                RespFrame::BulkString(Some(b"delivered".to_vec())),
+            ])),
+            moved_to_source.clone(),
+        ]
+    );
+
+    // Timeouts complete the blocked command without a normal runtime dispatch.
+    let mut timed = BufferedTcpClient::connect(b_port);
+    assert_eq!(timed.send_command(&[b"ASKING"]), ok);
+    let mut pipeline = encode_command(&[b"BLPOP", b"{bar}:timeout", b"0.05"]);
+    pipeline.extend(encode_command(&[b"GET", b"{bar}:timeout"]));
+    timed.write_all(&pipeline);
+    assert_eq!(
+        timed.read_responses(2),
+        vec![RespFrame::Array(None), moved_to_source.clone()]
+    );
+
+    // CLIENT UNBLOCK has the same completion boundary and must affect only the
+    // blocked session, even while a different admin session is in the runtime.
+    let mut cancelled = BufferedTcpClient::connect(b_port);
+    let cancelled_id = blocked_wakeup_client_id(&mut cancelled);
+    assert_eq!(cancelled.send_command(&[b"ASKING"]), ok);
+    let mut pipeline = encode_command(&[b"BLPOP", b"{bar}:cancelled", b"0"]);
+    pipeline.extend(encode_command(&[b"GET", b"{bar}:cancelled"]));
+    cancelled.write_all(&pipeline);
+    wait_for_blocked_wakeup_client(&mut b, cancelled_id);
+    assert_eq!(
+        b.send_command(&[
+            b"CLIENT",
+            b"UNBLOCK",
+            cancelled_id.to_string().as_bytes(),
+            b"TIMEOUT",
+        ]),
+        RespFrame::Integer(1)
+    );
+    assert_eq!(
+        cancelled.read_responses(2),
+        vec![RespFrame::Array(None), moved_to_source.clone()]
+    );
+
+    // Removing IMPORTING revokes the exception and immediately redirects a
+    // parked importer, without requiring an unrelated key-ready notification.
+    let mut revoked = BufferedTcpClient::connect(b_port);
+    let revoked_id = blocked_wakeup_client_id(&mut revoked);
+    assert_eq!(revoked.send_command(&[b"ASKING"]), ok);
+    let mut pipeline = encode_command(&[b"BLPOP", b"{bar}:revoked", b"0"]);
+    pipeline.extend(encode_command(&[b"GET", b"{bar}:revoked"]));
+    revoked.write_all(&pipeline);
+    wait_for_blocked_wakeup_client(&mut b, revoked_id);
+    assert_eq!(
+        b.send_command(&[b"CLUSTER", b"SETSLOT", slot_text.as_bytes(), b"STABLE"]),
+        ok
+    );
+    assert_eq!(
+        revoked.read_responses(2),
+        vec![moved_to_source.clone(), moved_to_source]
+    );
+    assert_blocked_wakeup_has_no_reply(&mut source_waiter, Duration::from_millis(40));
+
+    for client in [&mut b, &mut a] {
+        assert_eq!(
+            client.send_command(&[
+                b"CLUSTER",
+                b"SETSLOT",
+                slot_text.as_bytes(),
+                b"NODE",
+                MIGRATION_NODE_B.as_bytes(),
+            ]),
+            ok
+        );
+    }
+    assert_eq!(source_waiter.read_response(), moved_to_target);
+    assert_eq!(
+        source_waiter.send_command(&[b"PING"]),
+        RespFrame::SimpleString("PONG".to_string())
+    );
+}
+
 #[test]
 fn cluster_configuration_survives_restart_and_rdb_reload() {
     let port = reserve_cluster_port();

@@ -1530,6 +1530,11 @@ fn pubsub_message_to_frame(msg: &fr_store::PubSubMessage) -> RespFrame {
             RespFrame::BulkString(Some(channel.clone())),
             RespFrame::BulkString(Some(data.clone())),
         ])),
+        fr_store::PubSubMessage::SUnsubscribe { channel, count } => RespFrame::Array(Some(vec![
+            RespFrame::BulkString(Some(b"sunsubscribe".to_vec())),
+            RespFrame::BulkString(Some(channel.clone())),
+            RespFrame::Integer(*count as i64),
+        ])),
         fr_store::PubSubMessage::Invalidate { keys } => {
             // (frankenredis-o90ga) Empty key set = flush-all invalidation → NULL payload.
             let payload = if keys.is_empty() {
