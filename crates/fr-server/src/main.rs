@@ -10,6 +10,7 @@
 #![allow(clippy::question_mark)]
 
 mod repair;
+mod sentinel_io;
 
 #[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
 compile_error!("features \"jemalloc\" and \"mimalloc\" are mutually exclusive");
@@ -6379,15 +6380,7 @@ fn main() -> ExitCode {
     // timeout, so behavior is unchanged.
     let mut last_idle_scan_ms: u64 = now_ms();
     let mut last_soft_limit_scan_ms: u64 = now_ms();
-    // (frankenredis-pkdgs) Last wall-clock ms a sentinel-mode INFO/PING probe of
-    // the monitored masters ran. 0 = never, so the first tick probes immediately.
-    let mut last_sentinel_probe_ms: u64 = 0;
-    // (frankenredis-pkdgs) Per-master persistent __sentinel__:hello subscriptions
-    // (sentinel mode only), drained each iteration to discover peer sentinels.
-    let mut sentinel_hello_subs: HashMap<String, SentinelHelloSub> = HashMap::new();
-    // (frankenredis-rc-sentinel-peer-votes) Persistent links to peer sentinels
-    // carrying IS-MASTER-DOWN-BY-ADDR questions; replies drained each iteration.
-    let mut sentinel_peer_links: HashMap<String, SentinelPeerLink> = HashMap::new();
+    let mut sentinel_io = SentinelIoState::default();
 
     loop {
         // Bytes a busy script's hook read and could not answer wait in `deferred_tokens`,
@@ -6449,6 +6442,7 @@ fn main() -> ExitCode {
         {
             Some(std::time::Duration::from_millis(0))
         } else if replica_sync.handshake.is_some()
+            || sentinel_io.has_pending_io()
             || (runtime.is_failover_in_progress() && !replica_sync.failover_reply_uncertain)
         {
             // The upstream socket advances without blocking the client event loop.
@@ -6796,13 +6790,7 @@ fn main() -> ExitCode {
         // monitored masters so their runid / flags / ping & info-refresh times
         // fill in (otherwise SENTINEL MASTER reports an empty,
         // "master,disconnected" instance forever).
-        run_sentinel_monitoring_tick(
-            &mut runtime,
-            ts,
-            &mut last_sentinel_probe_ms,
-            &mut sentinel_hello_subs,
-            &mut sentinel_peer_links,
-        );
+        run_sentinel_monitoring_tick(&mut runtime, ts, &mut sentinel_io);
 
         // Deliver pending replication writes to connected replicas.
         propagate_writes_to_replicas(
@@ -40610,151 +40598,136 @@ use fr_server::{InlineParseResult, should_try_inline_parsing, try_parse_inline};
 /// ping/info-refresh times, discovered replicas) fresh without two schedules.
 const SENTINEL_PROBE_INTERVAL_MS: u64 = 1000;
 
-/// (frankenredis-pkdgs) Blocking PING + INFO of one monitored master. Returns
-/// the INFO payload on success; any connect / IO / protocol failure is an `Err`
-/// the caller folds into a link disconnect. Short timeouts stop a dead master
-/// from stalling the event loop.
-/// Authenticate an outbound Sentinel TCP link when `auth` (`(user, pass)`) is
-/// configured (`sentinel auth-pass` / `auth-user` or `sentinel sentinel-pass` /
-/// `sentinel-user`).
-fn send_sentinel_auth(
-    stream: &mut StdTcpStream,
-    auth: Option<(Option<&str>, &str)>,
-    read_buf: &mut Vec<u8>,
-    parser_config: &ParserConfig,
-    query_buffer_limit: usize,
-) -> io::Result<()> {
-    let Some((user, pass)) = auth else {
-        return Ok(());
-    };
-    let frame = match user {
-        Some(user) => replica_handshake_frame(&[b"AUTH", user.as_bytes(), pass.as_bytes()]),
-        None => replica_handshake_frame(&[b"AUTH", pass.as_bytes()]),
-    };
-    stream.write_all(&frame.to_bytes())?;
-    let reply = read_frame_from_stream(stream, read_buf, parser_config, query_buffer_limit)?;
-    if matches!(&reply, RespFrame::SimpleString(s) if s.eq_ignore_ascii_case("OK")) {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "sentinel outbound AUTH rejected",
-        ))
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SentinelTargetKey {
+    master_name: String,
+    replica_key: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SentinelTarget {
+    key: SentinelTargetKey,
+    endpoint: sentinel_io::Endpoint,
+    config_epoch: u64,
+}
+
+impl SentinelTarget {
+    fn current(runtime: &Runtime, key: SentinelTargetKey) -> Option<Self> {
+        let master = runtime
+            .server_state()
+            .store()
+            .sentinel_state
+            .masters
+            .get(&key.master_name)?;
+        let instance = match key.replica_key.as_deref() {
+            Some(replica_key) => master.slaves.get(replica_key)?,
+            None => master,
+        };
+        Some(Self {
+            endpoint: sentinel_io::Endpoint {
+                ip: instance.addr.ip.clone(),
+                port: instance.addr.port,
+                auth: runtime.sentinel_master_auth(&key.master_name),
+            },
+            config_epoch: master.config_epoch,
+            key,
+        })
+    }
+
+    fn is_current(&self, runtime: &Runtime) -> bool {
+        Self::current(runtime, self.key.clone()).as_ref() == Some(self)
+    }
+
+    fn apply_probe_result(&self, runtime: &mut Runtime, now_ms: u64, info: Option<&str>) {
+        match self.key.replica_key.as_deref() {
+            Some(replica_key) => runtime.apply_sentinel_replica_probe_result(
+                &self.key.master_name,
+                replica_key,
+                now_ms,
+                info,
+            ),
+            None => runtime.apply_sentinel_probe_result(&self.key.master_name, now_ms, info),
+        }
     }
 }
 
-fn probe_sentinel_master(
-    ip: &str,
-    port: u16,
-    parser_config: &ParserConfig,
-    query_buffer_limit: usize,
-    hello: Option<&str>,
-    auth: Option<(Option<&str>, &str)>,
-) -> io::Result<String> {
-    let addr: std::net::SocketAddr = format!("{ip}:{port}")
-        .parse()
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "bad master addr"))?;
-    let mut stream = StdTcpStream::connect_timeout(&addr, Duration::from_millis(200))?;
-    let _ = stream.set_nodelay(true);
-    stream.set_read_timeout(Some(Duration::from_millis(300)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(300)))?;
-    let mut read_buf = Vec::new();
+struct SentinelProbe {
+    target: SentinelTarget,
+    link: sentinel_io::Link,
+    started_ms: u64,
+    reply_index: usize,
+    publishes_hello: bool,
+}
 
-    send_sentinel_auth(
-        &mut stream,
-        auth,
-        &mut read_buf,
-        parser_config,
-        query_buffer_limit,
-    )?;
-
-    stream.write_all(&replica_handshake_frame(&[b"PING"]).to_bytes())?;
-    let pong = read_frame_from_stream(
-        &mut stream,
-        &mut read_buf,
-        parser_config,
-        query_buffer_limit,
-    )?;
-    if !matches!(&pong, RespFrame::SimpleString(s) if s.eq_ignore_ascii_case("PONG")) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "master did not PONG",
-        ));
+impl SentinelProbe {
+    fn open(target: SentinelTarget, hello: Option<&str>, now_ms: u64) -> io::Result<Self> {
+        let mut link = sentinel_io::Link::connect(&target.endpoint, now_ms)?;
+        link.queue(&[b"PING"]);
+        if let Some(hello) = hello {
+            link.queue(&[b"PUBLISH", b"__sentinel__:hello", hello.as_bytes()]);
+        }
+        link.queue(&[b"INFO"]);
+        Ok(Self {
+            target,
+            link,
+            started_ms: now_ms,
+            reply_index: 0,
+            publishes_hello: hello.is_some(),
+        })
     }
 
-    // (frankenredis-pkdgs) Gossip our hello on the master's pub/sub channel so
-    // peer sentinels discover us. Best-effort: the integer reply is drained but
-    // a failure here still lets the INFO below decide link liveness.
-    if let Some(hello) = hello {
-        stream.write_all(
-            &replica_handshake_frame(&[b"PUBLISH", b"__sentinel__:hello", hello.as_bytes()])
-                .to_bytes(),
-        )?;
-        let _ = read_frame_from_stream(
-            &mut stream,
-            &mut read_buf,
-            parser_config,
-            query_buffer_limit,
-        )?;
-    }
-
-    stream.write_all(&replica_handshake_frame(&[b"INFO"]).to_bytes())?;
-    let info = read_frame_from_stream(
-        &mut stream,
-        &mut read_buf,
-        parser_config,
-        query_buffer_limit,
-    )?;
-    match info {
-        RespFrame::BulkString(Some(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-        _ => Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "master INFO not a bulk string",
-        )),
+    fn advance(
+        &mut self,
+        parser: &ParserConfig,
+        limit: usize,
+        now_ms: u64,
+    ) -> io::Result<Option<String>> {
+        let info_index = if self.publishes_hello { 2 } else { 1 };
+        for frame in self.link.advance(parser, limit, now_ms)? {
+            if self.reply_index == 0 {
+                if !matches!(frame, RespFrame::SimpleString(ref reply) if reply.eq_ignore_ascii_case("PONG"))
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Sentinel target did not PONG",
+                    ));
+                }
+            } else if self.reply_index == info_index {
+                return match frame {
+                    RespFrame::BulkString(Some(info)) => {
+                        Ok(Some(String::from_utf8_lossy(&info).into_owned()))
+                    }
+                    _ => Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Sentinel target INFO is not a bulk string",
+                    )),
+                };
+            }
+            self.reply_index += 1;
+        }
+        if now_ms.saturating_sub(self.started_ms) >= sentinel_io::RESPONSE_TIMEOUT_MS {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "Sentinel probe timed out",
+            ));
+        }
+        Ok(None)
     }
 }
 
-/// (frankenredis-pkdgs) Once per `SENTINEL_PROBE_INTERVAL_MS`, PING + INFO every
-/// monitored master and fold the result into the sentinel state (runid, role,
-/// link liveness, discovered replicas) via the fr-store/fr-sentinel primitives.
-/// Without this, a sentinel registers a master but never contacts it, so
-/// SENTINEL MASTER reports an empty "master,disconnected" instance forever.
-/// (frankenredis-pkdgs) A persistent connection SUBSCRIBEd to a monitored
-/// master's `__sentinel__:hello` channel, drained non-blocking each iteration to
-/// receive peer sentinels' hello announcements.
+/// Persistent gossip subscription, including the endpoint/authentication epoch
+/// that created it. A topology or credential change retires the old socket.
 struct SentinelHelloSub {
-    stream: StdTcpStream,
-    buf: Vec<u8>,
+    target: SentinelTarget,
+    link: sentinel_io::Link,
 }
 
 /// Open + authenticate (if configured) + SUBSCRIBE + switch to non-blocking.
 /// None on any connect/AUTH/IO failure (the caller retries next tick).
-fn open_sentinel_hello_sub(
-    ip: &str,
-    port: u16,
-    auth: Option<(Option<&str>, &str)>,
-    parser_config: &ParserConfig,
-    query_buffer_limit: usize,
-) -> Option<SentinelHelloSub> {
-    let addr: SocketAddr = format!("{ip}:{port}").parse().ok()?;
-    let mut stream = StdTcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-    let mut buf = Vec::new();
-    send_sentinel_auth(
-        &mut stream,
-        auth,
-        &mut buf,
-        parser_config,
-        query_buffer_limit,
-    )
-    .ok()?;
-    stream
-        .write_all(&replica_handshake_frame(&[b"SUBSCRIBE", b"__sentinel__:hello"]).to_bytes())
-        .ok()?;
-    stream.set_nonblocking(true).ok()?;
-    Some(SentinelHelloSub { stream, buf })
+fn open_sentinel_hello_sub(target: SentinelTarget, now_ms: u64) -> io::Result<SentinelHelloSub> {
+    let mut link = sentinel_io::Link::connect(&target.endpoint, now_ms)?;
+    link.queue(&[b"SUBSCRIBE", b"__sentinel__:hello"]);
+    Ok(SentinelHelloSub { target, link })
 }
 
 /// Non-blocking drain of pending bytes, parsing pub/sub `message` frames on
@@ -40766,29 +40739,12 @@ fn drain_sentinel_hello_sub(
     parser_config: &ParserConfig,
     now_ms: u64,
 ) -> io::Result<()> {
-    let mut tmp = [0u8; 8192];
-    loop {
-        match sub.stream.read(&mut tmp) {
-            Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "hello sub closed")),
-            Ok(n) => sub.buf.extend_from_slice(&tmp[..n]),
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+    let limit = runtime.server.query_buffer_limit.min(1 << 20);
+    for frame in sub.link.advance(parser_config, limit, now_ms)? {
+        if !sub.target.is_current(runtime) {
+            break;
         }
-        // Cap the buffer to avoid unbounded growth on a chatty channel.
-        if sub.buf.len() > 1 << 20 {
-            return Err(io::Error::new(ErrorKind::InvalidData, "hello sub overflow"));
-        }
-    }
-    loop {
-        match fr_protocol::parse_frame_with_config(&sub.buf, parser_config) {
-            Ok(parsed) => {
-                handle_sentinel_hello_frame(&parsed.frame, runtime, now_ms);
-                sub.buf.drain(..parsed.consumed);
-            }
-            Err(RespParseError::Incomplete) => break,
-            Err(_) => return Err(io::Error::new(ErrorKind::InvalidData, "bad hello frame")),
-        }
+        handle_sentinel_hello_frame(&frame, runtime, now_ms);
     }
     Ok(())
 }
@@ -40820,11 +40776,11 @@ fn handle_sentinel_hello_frame(frame: &RespFrame, runtime: &mut Runtime, now_ms:
 /// its own read timeout instead of answering the others, no answer ever came
 /// back, and a quorum above 1 never reached O_DOWN.
 struct SentinelPeerLink {
-    stream: StdTcpStream,
-    buf: Vec<u8>,
-    /// (master name, sentinel key, sent-at ms) of each question awaiting its
-    /// reply, oldest first.
-    pending: VecDeque<(String, String, u64)>,
+    endpoint: sentinel_io::Endpoint,
+    link: sentinel_io::Link,
+    /// Retain the master and peer identity with each ordered reply, so a late
+    /// vote about the old primary cannot affect an adopted topology.
+    pending: VecDeque<(fr_store::SentinelPeerAsk, u64, u64)>,
 }
 
 /// Questions a peer may leave unanswered on one link before we stop asking.
@@ -40832,61 +40788,56 @@ const SENTINEL_PEER_LINK_MAX_PENDING: usize = 8;
 /// A reply older than this is not coming: drop the link and reopen next period.
 const SENTINEL_PEER_REPLY_TIMEOUT_MS: u64 = 5_000;
 
-fn open_sentinel_peer_link(
-    ip: &str,
-    port: u16,
-    auth: Option<(Option<&str>, &str)>,
-    parser_config: &ParserConfig,
-    query_buffer_limit: usize,
-) -> Option<SentinelPeerLink> {
-    let addr: SocketAddr = format!("{ip}:{port}").parse().ok()?;
-    let mut stream = StdTcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-    let mut buf = Vec::new();
-    send_sentinel_auth(
-        &mut stream,
-        auth,
-        &mut buf,
-        parser_config,
-        query_buffer_limit,
-    )
-    .ok()?;
-    stream.set_nonblocking(true).ok()?;
-    Some(SentinelPeerLink {
-        stream,
-        buf,
-        pending: VecDeque::new(),
-    })
-}
-
 /// Put one question to a peer on its link, opening the link when needed. A
 /// write failure drops the link; the next ask period reopens it.
 fn send_sentinel_peer_ask(
-    links: &mut HashMap<String, SentinelPeerLink>,
+    links: &mut HashMap<SocketAddr, SentinelPeerLink>,
     ask: &fr_store::SentinelPeerAsk,
-    auth: Option<(Option<&str>, &str)>,
-    parser_config: &ParserConfig,
-    query_buffer_limit: usize,
+    runtime: &Runtime,
     now_ms: u64,
 ) {
-    let link_key = format!("{}:{}", ask.ip, ask.port);
-    if !links.contains_key(&link_key)
-        && let Some(link) =
-            open_sentinel_peer_link(&ask.ip, ask.port, auth, parser_config, query_buffer_limit)
-    {
-        links.insert(link_key.clone(), link);
-    }
-    let Some(link) = links.get_mut(&link_key) else {
+    let endpoint = sentinel_io::Endpoint {
+        ip: ask.ip.clone(),
+        port: ask.port,
+        auth: runtime.sentinel_peer_auth(),
+    };
+    let Ok(link_key) = endpoint.socket_addr() else {
         return;
     };
+    let Some(master) = runtime
+        .server_state()
+        .store()
+        .sentinel_state
+        .masters
+        .get(&ask.master_name)
+    else {
+        return;
+    };
+    if links
+        .get(&link_key)
+        .is_some_and(|link| link.endpoint != endpoint)
+    {
+        links.remove(&link_key);
+    }
+    if let std::collections::hash_map::Entry::Vacant(entry) = links.entry(link_key) {
+        let Ok(link) = sentinel_io::Link::connect(&endpoint, now_ms) else {
+            return;
+        };
+        entry.insert(SentinelPeerLink {
+            endpoint,
+            link,
+            pending: VecDeque::new(),
+        });
+    }
+    let link = links
+        .get_mut(&link_key)
+        .expect("inserted Sentinel peer link");
     if link.pending.len() >= SENTINEL_PEER_LINK_MAX_PENDING {
         return;
     }
     let epoch = ask.current_epoch.to_string();
     let master_port = ask.master_port.to_string();
-    let frame = replica_handshake_frame(&[
+    link.link.queue(&[
         b"SENTINEL",
         b"IS-MASTER-DOWN-BY-ADDR",
         ask.master_ip.as_bytes(),
@@ -40894,12 +40845,8 @@ fn send_sentinel_peer_ask(
         epoch.as_bytes(),
         ask.runid_arg.as_bytes(),
     ]);
-    if link.stream.write_all(&frame.to_bytes()).is_err() {
-        links.remove(&link_key);
-        return;
-    }
     link.pending
-        .push_back((ask.master_name.clone(), ask.sentinel_key.clone(), now_ms));
+        .push_back((ask.clone(), master.config_epoch, now_ms));
 }
 
 /// Non-blocking drain of a peer link: every complete reply answers the oldest
@@ -40911,30 +40858,32 @@ fn drain_sentinel_peer_link(
     parser_config: &ParserConfig,
     now_ms: u64,
 ) -> io::Result<()> {
-    let mut tmp = [0u8; 4096];
-    loop {
-        match link.stream.read(&mut tmp) {
-            Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "peer link closed")),
-            Ok(n) => link.buf.extend_from_slice(&tmp[..n]),
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-        if link.buf.len() > 1 << 16 {
-            return Err(io::Error::new(ErrorKind::InvalidData, "peer link overflow"));
-        }
-    }
-    loop {
-        match fr_protocol::parse_frame_with_config(&link.buf, parser_config) {
-            Ok(parsed) => {
-                if let Some((master_name, sentinel_key, _)) = link.pending.pop_front() {
-                    let reply = parse_is_master_down_reply(&parsed.frame);
-                    runtime.sentinel_apply_peer_reply(&master_name, &sentinel_key, reply, now_ms);
-                }
-                link.buf.drain(..parsed.consumed);
+    let limit = runtime.server.query_buffer_limit.min(1 << 16);
+    for frame in link.link.advance(parser_config, limit, now_ms)? {
+        if let Some((ask, config_epoch, _)) = link.pending.pop_front() {
+            let current = runtime
+                .server_state()
+                .store()
+                .sentinel_state
+                .masters
+                .get(&ask.master_name)
+                .is_some_and(|master| {
+                    master.config_epoch == config_epoch
+                        && master.addr.ip == ask.master_ip
+                        && master.addr.port == ask.master_port
+                        && master.sentinels.get(&ask.sentinel_key).is_some_and(|peer| {
+                            peer.addr.ip == ask.ip && peer.addr.port == ask.port
+                        })
+                });
+            if current {
+                let reply = parse_is_master_down_reply(&frame);
+                runtime.sentinel_apply_peer_reply(
+                    &ask.master_name,
+                    &ask.sentinel_key,
+                    reply,
+                    now_ms,
+                );
             }
-            Err(RespParseError::Incomplete) => break,
-            Err(_) => return Err(io::Error::new(ErrorKind::InvalidData, "bad peer reply")),
         }
     }
     if let Some((_, _, sent_at)) = link.pending.front()
@@ -40945,195 +40894,255 @@ fn drain_sentinel_peer_link(
     Ok(())
 }
 
-fn run_sentinel_monitoring_tick(
-    runtime: &mut Runtime,
-    now_ms: u64,
-    last_probe_ms: &mut u64,
-    hello_subs: &mut HashMap<String, SentinelHelloSub>,
-    peer_links: &mut HashMap<String, SentinelPeerLink>,
-) {
+struct SentinelFailoverCommand {
+    io: fr_store::SentinelFailoverIo,
+    target: SentinelTarget,
+    failover_epoch: u64,
+    state_change_ms: u64,
+    started_ms: u64,
+    link: sentinel_io::Link,
+}
+
+impl SentinelFailoverCommand {
+    fn open(runtime: &Runtime, io: fr_store::SentinelFailoverIo, now_ms: u64) -> io::Result<Self> {
+        let (master_name, replica_key, ip, port) = match &io {
+            fr_store::SentinelFailoverIo::PromoteReplica {
+                master_name,
+                replica_key,
+                ip,
+                port,
+            }
+            | fr_store::SentinelFailoverIo::ReconfigureReplica {
+                master_name,
+                replica_key,
+                ip,
+                port,
+                ..
+            } => (master_name, replica_key, ip, *port),
+        };
+        let target = SentinelTarget::current(
+            runtime,
+            SentinelTargetKey {
+                master_name: master_name.clone(),
+                replica_key: Some(replica_key.clone()),
+            },
+        )
+        .filter(|target| target.endpoint.ip == *ip && target.endpoint.port == port)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "stale Sentinel failover target"))?;
+        let master = &runtime.server_state().store().sentinel_state.masters[master_name];
+        let mut link = sentinel_io::Link::connect(&target.endpoint, now_ms)?;
+        match &io {
+            fr_store::SentinelFailoverIo::PromoteReplica { .. } => {
+                link.queue(&[b"SLAVEOF", b"NO", b"ONE"])
+            }
+            fr_store::SentinelFailoverIo::ReconfigureReplica {
+                new_ip, new_port, ..
+            } => {
+                link.queue(&[
+                    b"SLAVEOF",
+                    new_ip.as_bytes(),
+                    new_port.to_string().as_bytes(),
+                ]);
+            }
+        }
+        Ok(Self {
+            io,
+            target,
+            failover_epoch: master.failover_epoch,
+            state_change_ms: master.failover_state_change_time,
+            started_ms: now_ms,
+            link,
+        })
+    }
+
+    fn is_current(&self, runtime: &Runtime) -> bool {
+        !runtime.server_state().store().sentinel_state.tilt
+            && self.target.is_current(runtime)
+            && runtime
+                .server_state()
+                .store()
+                .sentinel_state
+                .masters
+                .get(&self.target.key.master_name)
+                .is_some_and(|master| {
+                    master.failover_epoch == self.failover_epoch
+                        && master.failover_state_change_time == self.state_change_ms
+                })
+    }
+}
+
+#[derive(Default)]
+struct SentinelIoState {
+    last_probe_ms: u64,
+    hello_subs: HashMap<SentinelTargetKey, SentinelHelloSub>,
+    peer_links: HashMap<SocketAddr, SentinelPeerLink>,
+    probes: HashMap<SentinelTargetKey, SentinelProbe>,
+    commands: Vec<SentinelFailoverCommand>,
+}
+
+impl SentinelIoState {
+    fn has_pending_io(&self) -> bool {
+        !self.probes.is_empty()
+            || !self.commands.is_empty()
+            || self
+                .hello_subs
+                .values()
+                .any(|sub| sub.link.has_pending_output())
+            || self
+                .peer_links
+                .values()
+                .any(|peer| peer.link.has_pending_output() || !peer.pending.is_empty())
+    }
+
+    fn advance(&mut self, runtime: &mut Runtime, now_ms: u64) {
+        let parser = runtime.internal_link_parser_config();
+        let limit = runtime.server.query_buffer_limit;
+        self.hello_subs.retain(|_, sub| {
+            sub.target.is_current(runtime)
+                && drain_sentinel_hello_sub(sub, runtime, &parser, now_ms).is_ok()
+        });
+        self.peer_links.retain(|_, peer| {
+            let current = peer.endpoint.auth == runtime.sentinel_peer_auth()
+                && runtime
+                    .server_state()
+                    .store()
+                    .sentinel_state
+                    .masters
+                    .values()
+                    .any(|master| {
+                        master.sentinels.values().any(|instance| {
+                            instance.addr.ip == peer.endpoint.ip
+                                && instance.addr.port == peer.endpoint.port
+                        })
+                    });
+            current && drain_sentinel_peer_link(peer, runtime, &parser, now_ms).is_ok()
+        });
+        self.probes.retain(|_, probe| {
+            if !probe.target.is_current(runtime) {
+                return false;
+            }
+            match probe.advance(&parser, limit, now_ms) {
+                Ok(None) => true,
+                Ok(Some(info)) => {
+                    probe
+                        .target
+                        .apply_probe_result(runtime, now_ms, Some(&info));
+                    false
+                }
+                Err(_) => {
+                    probe.target.apply_probe_result(runtime, now_ms, None);
+                    false
+                }
+            }
+        });
+        self.commands.retain_mut(|command| {
+            // Validate before any socket progress, not only before consuming a
+            // reply: a queued SLAVEOF must not be sent after topology changes.
+            if !command.is_current(runtime) {
+                return false;
+            }
+            match command.link.advance(&parser, limit, now_ms) {
+                Ok(frames) if !frames.is_empty() => {
+                    let ok = matches!(&frames[0], RespFrame::SimpleString(reply) if reply.eq_ignore_ascii_case("OK"));
+                    runtime.sentinel_apply_failover_io_result(&command.io, ok, now_ms);
+                    false
+                }
+                Ok(_) if now_ms.saturating_sub(command.started_ms) < sentinel_io::RESPONSE_TIMEOUT_MS => true,
+                _ => {
+                    runtime.sentinel_apply_failover_io_result(&command.io, false, now_ms);
+                    false
+                }
+            }
+        });
+    }
+}
+
+fn run_sentinel_monitoring_tick(runtime: &mut Runtime, now_ms: u64, state: &mut SentinelIoState) {
     if !runtime.sentinel_mode() {
         return;
     }
-    // Advance the sentinel clock on EVERY event-loop iteration (cheap tilt
-    // check), not just on a probe tick: SENTINEL MASTER/SLAVES render their
-    // "ms-ago" delta fields as (previous_time - last_event_time). Advancing it
-    // only once per probe pinned those fields to ~0; tracking real now makes
-    // them report the true elapsed time since the last ping/info (0..interval),
-    // matching redis's mstime()-based deltas.
     runtime.sentinel_begin_tick(now_ms);
-
-    let parser_config = runtime.internal_link_parser_config();
-    let query_buffer_limit = runtime.server.query_buffer_limit;
-    // Snapshot (name, ip, port) so the blocking probes hold no borrow of the
-    // sentinel state across the network IO.
-    let targets = runtime.sentinel_monitor_targets();
-
-    // Receive half of gossip (every iteration): keep a hello subscription per
-    // monitored master and drain it so peer sentinels' hellos are ingested as
-    // they arrive. Reconcile against the current master set first.
-    {
-        // (frankenredis-rc-sentinel-peer-votes) Subscribe on every discovered
-        // replica as well as the master, as redis-sentinel does: after a peer
-        // completes a failover it announces the new master (with a higher
-        // config epoch) on the promoted replica's channel, and a sentinel that
-        // only listened on the dead master would never learn about it.
-        let mut sub_targets: Vec<(String, String, String, u16)> = targets
-            .iter()
-            .map(|(n, ip, port)| (n.clone(), n.clone(), ip.clone(), *port))
-            .collect();
-        for (master_name, _, ip, port) in runtime.sentinel_replica_targets() {
-            let sub_key = format!("{master_name}@{ip}:{port}");
-            sub_targets.push((sub_key, master_name, ip, port));
-        }
-        let current: HashSet<&str> = sub_targets.iter().map(|(k, _, _, _)| k.as_str()).collect();
-        hello_subs.retain(|name, _| current.contains(name.as_str()));
-        for (sub_key, master_name, ip, port) in &sub_targets {
-            if !hello_subs.contains_key(sub_key) {
-                let auth_owned = runtime.sentinel_master_auth(master_name);
-                let auth_ref = auth_owned.as_ref().map(|(u, p)| (u.as_deref(), p.as_str()));
-                if let Some(conn) =
-                    open_sentinel_hello_sub(ip, *port, auth_ref, &parser_config, query_buffer_limit)
-                {
-                    hello_subs.insert(sub_key.clone(), conn);
-                }
-            }
-            if let Some(conn) = hello_subs.get_mut(sub_key)
-                && drain_sentinel_hello_sub(conn, runtime, &parser_config, now_ms).is_err()
-            {
-                hello_subs.remove(sub_key);
-            }
-        }
-    }
-
-    // Receive half of the peer questions (every iteration): fold each reply
-    // into the sentinel it came from; a dead or silent link is dropped and
-    // reopened by the next ask.
-    peer_links
-        .retain(|_, link| drain_sentinel_peer_link(link, runtime, &parser_config, now_ms).is_ok());
-
-    // Probe half (network IO) stays throttled.
-    if now_ms.saturating_sub(*last_probe_ms) < SENTINEL_PROBE_INTERVAL_MS {
+    // Existing traffic advances every tick. No connect, authentication, read
+    // or write in this path waits for a remote peer.
+    state.advance(runtime, now_ms);
+    if now_ms.saturating_sub(state.last_probe_ms) < SENTINEL_PROBE_INTERVAL_MS {
         return;
     }
-    *last_probe_ms = now_ms;
-    // A received hello can replace a master's address during this tick. Probe
-    // that current address, so an old primary's reply cannot overwrite it.
-    let targets = runtime.sentinel_monitor_targets();
+    state.last_probe_ms = now_ms;
+
+    // Act on observations completed above before snapshotting the next round.
+    // A topology finalized here must not leave a newly opened probe pointing
+    // at the previous role/address only to cancel it later in the same tick.
+    let failover_io = runtime.sentinel_failover_step(now_ms);
+
+    // Refresh after gossip: a hello consumed above can replace the primary.
+    let mut keys: Vec<_> = runtime
+        .sentinel_monitor_targets()
+        .into_iter()
+        .map(|(master_name, _, _)| SentinelTargetKey {
+            master_name,
+            replica_key: None,
+        })
+        .collect();
+    keys.extend(runtime.sentinel_replica_targets().into_iter().map(
+        |(master_name, replica_key, _, _)| SentinelTargetKey {
+            master_name,
+            replica_key: Some(replica_key),
+        },
+    ));
+    let targets: Vec<_> = keys
+        .into_iter()
+        .filter_map(|key| SentinelTarget::current(runtime, key))
+        .collect();
+    // Reconnects share the probe cadence. Previously failed hello connects
+    // retried on every event-loop turn, before the probe throttle.
+    for target in &targets {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            state.hello_subs.entry(target.key.clone())
+            && let Ok(sub) = open_sentinel_hello_sub(target.clone(), now_ms)
+        {
+            entry.insert(sub);
+        }
+    }
     let mut hellos_by_master = HashMap::new();
-    for (name, ip, port) in &targets {
-        // Decide once per master when gossip is due, then send the same payload
-        // through its master and replicas, including a newly promoted replica.
-        let hello = runtime.sentinel_take_hello_to_publish(name, now_ms);
-        let auth_owned = runtime.sentinel_master_auth(name);
-        let auth_ref = auth_owned.as_ref().map(|(u, p)| (u.as_deref(), p.as_str()));
-        let info = probe_sentinel_master(
-            ip,
-            *port,
-            &parser_config,
-            query_buffer_limit,
-            hello.as_deref(),
-            auth_ref,
-        )
-        .ok();
-        runtime.apply_sentinel_probe_result(name, now_ms, info.as_deref());
-        if let Some(hello) = hello {
-            hellos_by_master.insert(name.clone(), hello);
+    for target in targets
+        .iter()
+        .filter(|target| target.key.replica_key.is_none())
+    {
+        if let Some(hello) = runtime.sentinel_take_hello_to_publish(&target.key.master_name, now_ms)
+        {
+            hellos_by_master.insert(target.key.master_name.clone(), hello);
+        }
+    }
+    for target in targets {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            state.probes.entry(target.key.clone())
+        {
+            let hello = hellos_by_master
+                .get(&target.key.master_name)
+                .map(String::as_str);
+            match SentinelProbe::open(target.clone(), hello, now_ms) {
+                Ok(probe) => {
+                    entry.insert(probe);
+                }
+                Err(_) => target.apply_probe_result(runtime, now_ms, None),
+            }
         }
     }
 
-    // (frankenredis-rc-sentinel-failover) Probe every discovered replica too.
-    // Until this ran, replicas were discovered from the master's INFO and never
-    // contacted, so `link.disconnected` stayed true and every one of them was
-    // ineligible for promotion: `SENTINEL FAILOVER` answered NOGOODSLAVE against
-    // a healthy replica, and an O_DOWN master was never replaced.
-    for (master_name, replica_key, ip, port) in runtime.sentinel_replica_targets() {
-        let auth_owned = runtime.sentinel_master_auth(&master_name);
-        let auth_ref = auth_owned.as_ref().map(|(u, p)| (u.as_deref(), p.as_str()));
-        let info = probe_sentinel_master(
-            &ip,
-            port,
-            &parser_config,
-            query_buffer_limit,
-            hellos_by_master.get(&master_name).map(String::as_str),
-            auth_ref,
-        )
-        .ok();
-        runtime.apply_sentinel_replica_probe_result(
-            &master_name,
-            &replica_key,
-            now_ms,
-            info.as_deref(),
-        );
+    // The pure failover machine still runs on the runtime thread, and its
+    // writes remain ordered with authenticated results and INFO observations.
+    for io in failover_io {
+        if !state.commands.iter().any(|command| command.io == io)
+            && let Ok(command) = SentinelFailoverCommand::open(runtime, io, now_ms)
+        {
+            state.commands.push(command);
+        }
     }
-
-    // Drive the failover state machine and perform the `SLAVEOF` writes it asks
-    // for. The machine itself lives in fr-sentinel and is pure; this is the only
-    // place a sentinel decision reaches a socket.
-    for io in runtime.sentinel_failover_step(now_ms) {
-        let ok = match &io {
-            fr_store::SentinelFailoverIo::PromoteReplica {
-                master_name,
-                ip,
-                port,
-                ..
-            } => {
-                let auth_owned = runtime.sentinel_master_auth(master_name);
-                let auth_ref = auth_owned.as_ref().map(|(u, p)| (u.as_deref(), p.as_str()));
-                send_sentinel_command_ok(
-                    ip,
-                    *port,
-                    &[b"SLAVEOF", b"NO", b"ONE"],
-                    auth_ref,
-                    &parser_config,
-                    query_buffer_limit,
-                )
-            }
-            fr_store::SentinelFailoverIo::ReconfigureReplica {
-                master_name,
-                ip,
-                port,
-                new_ip,
-                new_port,
-                ..
-            } => {
-                let auth_owned = runtime.sentinel_master_auth(master_name);
-                let auth_ref = auth_owned.as_ref().map(|(u, p)| (u.as_deref(), p.as_str()));
-                let new_port = new_port.to_string();
-                send_sentinel_command_ok(
-                    ip,
-                    *port,
-                    &[b"SLAVEOF", new_ip.as_bytes(), new_port.as_bytes()],
-                    auth_ref,
-                    &parser_config,
-                    query_buffer_limit,
-                )
-            }
-        };
-        runtime.sentinel_apply_failover_io_result(&io, ok, now_ms);
-    }
-
-    // (frankenredis-rc-sentinel-peer-votes) Ask the peer sentinels we know
-    // about whether they also see a down master, and for their vote while a
-    // failover of ours is in flight. This runs after the state machine, as
-    // sentinelHandleRedisInstance orders it, so a failover that just started
-    // sends its vote request in this very tick (upstream's SENTINEL_ASK_FORCED)
-    // rather than a full period later, by when the peers may have voted for
-    // themselves. The replies arrive on the links drained above.
-    let peer_auth_owned = runtime.sentinel_peer_auth();
-    let peer_auth_ref = peer_auth_owned
-        .as_ref()
-        .map(|(u, p)| (u.as_deref(), p.as_str()));
     for ask in runtime.sentinel_peer_asks(now_ms) {
-        send_sentinel_peer_ask(
-            peer_links,
-            &ask,
-            peer_auth_ref,
-            &parser_config,
-            query_buffer_limit,
-            now_ms,
-        );
+        send_sentinel_peer_ask(&mut state.peer_links, &ask, runtime, now_ms);
     }
+    state.advance(runtime, now_ms);
 }
 
 /// `[is_down, leader_runid | "*", leader_epoch]`, as both redis-sentinel and
@@ -41156,52 +41165,6 @@ fn parse_is_master_down_reply(frame: &RespFrame) -> Option<fr_store::SentinelPee
         leader: (leader != "*").then_some(leader),
         leader_epoch: u64::try_from(*epoch).unwrap_or(0),
     })
-}
-
-/// (frankenredis-rc-sentinel-failover) Blocking one-shot command to a monitored
-/// instance, true when it answered `+OK`. Short timeouts keep a wedged instance
-/// from stalling the sentinel's event loop; a false is simply retried by the
-/// state machine on the next tick.
-fn send_sentinel_command_ok(
-    ip: &str,
-    port: u16,
-    args: &[&[u8]],
-    auth: Option<(Option<&str>, &str)>,
-    parser_config: &ParserConfig,
-    query_buffer_limit: usize,
-) -> bool {
-    let Ok(addr) = format!("{ip}:{port}").parse::<SocketAddr>() else {
-        return false;
-    };
-    let Ok(mut stream) = StdTcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
-        return false;
-    };
-    let _ = stream.set_nodelay(true);
-    let mut read_buf = Vec::new();
-    if stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .is_err()
-        || stream
-            .set_write_timeout(Some(Duration::from_millis(500)))
-            .is_err()
-        || send_sentinel_auth(
-            &mut stream,
-            auth,
-            &mut read_buf,
-            parser_config,
-            query_buffer_limit,
-        )
-        .is_err()
-        || stream
-            .write_all(&replica_handshake_frame(args).to_bytes())
-            .is_err()
-    {
-        return false;
-    }
-    matches!(
-        read_frame_from_stream(&mut stream, &mut read_buf, parser_config, query_buffer_limit),
-        Ok(RespFrame::SimpleString(reply)) if reply.eq_ignore_ascii_case("OK")
-    )
 }
 
 fn replica_handshake_frame(args: &[&[u8]]) -> RespFrame {
@@ -41262,6 +41225,7 @@ fn drain_leading_replication_keepalive_bytes(read_buf: &mut Vec<u8>) {
     }
 }
 
+#[cfg(test)]
 fn read_more_replication_bytes(
     stream: &mut StdTcpStream,
     read_buf: &mut Vec<u8>,
@@ -41303,6 +41267,7 @@ fn read_more_replication_bytes(
     }
 }
 
+#[cfg(test)]
 fn read_frame_from_stream(
     stream: &mut StdTcpStream,
     read_buf: &mut Vec<u8>,
@@ -55754,6 +55719,192 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         }
     }
 
+    fn monitor_test_sentinel_target(
+        runtime: &mut Runtime,
+        name: &str,
+        address: std::net::SocketAddr,
+    ) {
+        runtime.set_sentinel_mode(true);
+        runtime.sentinel_begin_tick(1_000);
+        assert_eq!(
+            runtime.execute_frame(
+                replica_handshake_frame(&[
+                    b"SENTINEL",
+                    b"MONITOR",
+                    name.as_bytes(),
+                    address.ip().to_string().as_bytes(),
+                    address.port().to_string().as_bytes(),
+                    b"1",
+                ]),
+                1_000
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+    }
+
+    #[test]
+    fn silent_sentinel_targets_leave_the_client_loop_and_votes_responsive() {
+        let listeners: Vec<_> = (0..4)
+            .map(|_| StdTcpListener::bind(("127.0.0.1", 0)).unwrap())
+            .collect();
+        let mut runtime = Runtime::default_strict();
+        for (index, listener) in listeners.iter().enumerate() {
+            let name = format!("master-{index}");
+            monitor_test_sentinel_target(&mut runtime, &name, listener.local_addr().unwrap());
+            let master = runtime
+                .server_state_mut()
+                .store_mut()
+                .sentinel_state
+                .masters
+                .get_mut(&name)
+                .unwrap();
+            master.down_after_period = 50;
+            if index % 2 == 0 {
+                master.auth_pass = Some("outbound-secret".to_string());
+            }
+        }
+        let mut state = crate::SentinelIoState::default();
+        let started = std::time::Instant::now();
+        crate::run_sentinel_monitoring_tick(&mut runtime, 1_000, &mut state);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "silent targets must not accumulate their read timeouts on the event-loop thread"
+        );
+        assert_eq!(state.probes.len(), 4);
+        assert_eq!(state.hello_subs.len(), 4);
+        assert_eq!(
+            runtime.execute_frame(replica_handshake_frame(&[b"PING"]), 1_001),
+            RespFrame::SimpleString("PONG".to_string())
+        );
+        let address = listeners[0].local_addr().unwrap();
+        let vote = runtime.execute_frame(
+            replica_handshake_frame(&[
+                b"SENTINEL",
+                b"IS-MASTER-DOWN-BY-ADDR",
+                b"127.0.0.1",
+                address.port().to_string().as_bytes(),
+                b"1",
+                b"*",
+            ]),
+            1_001,
+        );
+        assert!(matches!(vote, RespFrame::Array(Some(fields)) if fields.len() == 3));
+        // Poll the same attempts instead of opening another batch of hello
+        // connections while the original endpoints are silent.
+        crate::run_sentinel_monitoring_tick(&mut runtime, 1_100, &mut state);
+        assert_eq!(state.probes.len(), 4);
+        assert_eq!(state.hello_subs.len(), 4);
+        crate::run_sentinel_monitoring_tick(&mut runtime, 2_001, &mut state);
+        for master in runtime
+            .server_state()
+            .store()
+            .sentinel_state
+            .masters
+            .values()
+        {
+            assert!(
+                master.is_s_down(),
+                "asynchronous timeouts must still drive failure detection"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_sentinel_probe_cannot_restore_an_old_topology_or_credentials() {
+        for replace_auth in [false, true] {
+            let listener = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut runtime = Runtime::default_strict();
+            monitor_test_sentinel_target(&mut runtime, "mymaster", listener.local_addr().unwrap());
+            let key = crate::SentinelTargetKey {
+                master_name: "mymaster".to_string(),
+                replica_key: None,
+            };
+            let target = crate::SentinelTarget::current(&runtime, key.clone()).unwrap();
+            let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (_peer, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let mut replies = b"+PONG\r\n".to_vec();
+            RespFrame::BulkString(Some(b"role:master\r\nrun_id:obsolete-primary\r\n".to_vec()))
+                .encode_into(&mut replies);
+            let mut state = crate::SentinelIoState::default();
+            state.probes.insert(
+                key,
+                crate::SentinelProbe {
+                    target,
+                    link: crate::sentinel_io::Link::from_connected(stream, replies, 1_000),
+                    started_ms: 1_000,
+                    reply_index: 0,
+                    publishes_hello: false,
+                },
+            );
+            let master = runtime
+                .server_state_mut()
+                .store_mut()
+                .sentinel_state
+                .masters
+                .get_mut("mymaster")
+                .unwrap();
+            if replace_auth {
+                master.auth_pass = Some("replacement-secret".to_string());
+            } else {
+                master.config_epoch += 1;
+            }
+            state.advance(&mut runtime, 1_001);
+            assert!(state.probes.is_empty());
+            let master = &runtime.server_state().store().sentinel_state.masters["mymaster"];
+            assert_eq!(master.runid, None);
+            assert_eq!(
+                master.info_refresh, 0,
+                "obsolete INFO must not refresh the current master's health"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_sentinel_promotion_is_canceled_before_any_command_is_sent() {
+        use std::io::Read as _;
+        let listener = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut runtime = Runtime::default_strict();
+        monitor_test_sentinel_target(&mut runtime, "mymaster", "127.0.0.1:6379".parse().unwrap());
+        runtime.apply_sentinel_probe_result(
+            "mymaster",
+            1_000,
+            Some(&format!(
+                "role:master\r\nslave0:ip=127.0.0.1,port={},state=online,offset=100,lag=0\r\n",
+                address.port()
+            )),
+        );
+        let io = fr_store::SentinelFailoverIo::PromoteReplica {
+            master_name: "mymaster".to_string(),
+            replica_key: format!("127.0.0.1:{}", address.port()),
+            ip: "127.0.0.1".to_string(),
+            port: address.port(),
+        };
+        let mut state = crate::SentinelIoState::default();
+        state
+            .commands
+            .push(crate::SentinelFailoverCommand::open(&runtime, io, 1_000).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        runtime
+            .server_state_mut()
+            .store_mut()
+            .sentinel_state
+            .masters
+            .get_mut("mymaster")
+            .unwrap()
+            .failover_epoch += 1;
+        state.advance(&mut runtime, 1_001);
+        assert!(state.commands.is_empty());
+        assert_eq!(
+            peer.read(&mut [0; 1]).unwrap(),
+            0,
+            "superseded promotion must close without sending SLAVEOF"
+        );
+    }
+
     #[test]
     fn sentinel_publishes_confirmed_promotion_on_replica_when_old_primary_is_unavailable() {
         // Keep the old address reserved but unresponsive, so no other test can
@@ -55861,17 +56012,22 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         });
 
         runtime.sentinel_begin_tick(2_000);
-        let mut last_probe_ms = 0;
-        let mut hello_subs = Default::default();
-        let mut peer_links = Default::default();
+        let mut state = crate::SentinelIoState::default();
         for now in [3_001, 4_001] {
-            crate::run_sentinel_monitoring_tick(
-                &mut runtime,
-                now,
-                &mut last_probe_ms,
-                &mut hello_subs,
-                &mut peer_links,
-            );
+            crate::run_sentinel_monitoring_tick(&mut runtime, now, &mut state);
+            let started = std::time::Instant::now();
+            while state
+                .probes
+                .values()
+                .any(|probe| probe.target.endpoint.port.to_string() == replica_port)
+            {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(3),
+                    "replica probe did not complete"
+                );
+                crate::run_sentinel_monitoring_tick(&mut runtime, now, &mut state);
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
             if now == 3_001 {
                 assert_eq!(
                     runtime.sentinel_monitor_targets()[0].2.to_string(),
@@ -55949,26 +56105,37 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
             "127.0.0.1,{old_port},{},5,mymaster,127.0.0.1,{new_port},5",
             "c".repeat(40)
         );
-        let mut hello_subs = std::collections::HashMap::new();
-        hello_subs.insert(
-            "mymaster".to_string(),
+        let mut state = crate::SentinelIoState::default();
+        let key = crate::SentinelTargetKey {
+            master_name: "mymaster".to_string(),
+            replica_key: None,
+        };
+        state.hello_subs.insert(
+            key.clone(),
             crate::SentinelHelloSub {
-                stream: subscription,
-                buf: replica_handshake_frame(&[
-                    b"message",
-                    b"__sentinel__:hello",
-                    hello.as_bytes(),
-                ])
-                .to_bytes(),
+                target: crate::SentinelTarget::current(&runtime, key).unwrap(),
+                link: crate::sentinel_io::Link::from_connected(
+                    subscription,
+                    replica_handshake_frame(&[b"message", b"__sentinel__:hello", hello.as_bytes()])
+                        .to_bytes(),
+                    1_000,
+                ),
             },
         );
-        crate::run_sentinel_monitoring_tick(
-            &mut runtime,
-            2_000,
-            &mut 0,
-            &mut hello_subs,
-            &mut Default::default(),
-        );
+        crate::run_sentinel_monitoring_tick(&mut runtime, 2_000, &mut state);
+        let started = std::time::Instant::now();
+        while runtime.server_state().store().sentinel_state.masters["mymaster"]
+            .runid
+            .as_deref()
+            != Some(new_runid)
+        {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "adopted primary probe did not complete"
+            );
+            crate::run_sentinel_monitoring_tick(&mut runtime, 2_000, &mut state);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
         peer.join().expect("new primary peer");
         let fields = test_argv(runtime.execute_frame(
             replica_handshake_frame(&[b"SENTINEL", b"MASTER", b"mymaster"]),
