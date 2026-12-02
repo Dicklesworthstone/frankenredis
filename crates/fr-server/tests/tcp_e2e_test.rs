@@ -4283,6 +4283,238 @@ fn cluster_key_admission_and_transactions_match_legacy_redis() {
 }
 
 #[test]
+fn static_cluster_routes_two_primaries_and_persists_slot_handoffs() {
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const A_SHARD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const B_SHARD: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+    fn key_in_half(prefix: &str, upper: bool, except: Option<u16>) -> Vec<u8> {
+        (0..10_000)
+            .map(|number| format!("{{{prefix}-{number}}}:value").into_bytes())
+            .find(|key| {
+                let slot = fr_store::crc16_slot(key);
+                (slot >= 8192) == upper && Some(slot) != except
+            })
+            .expect("find a key in the requested half of the slot map")
+    }
+
+    let a_port = reserve_cluster_port();
+    let b_port = reserve_cluster_port();
+    let a_dir = unique_temp_dir("frankenredis-static-cluster-a");
+    let b_dir = unique_temp_dir("frankenredis-static-cluster-b");
+    let a_config = a_dir.join("frankenredis.conf");
+    let b_config = b_dir.join("frankenredis.conf");
+    for (directory, config, local_id) in [(&a_dir, &a_config, A), (&b_dir, &b_config, B)] {
+        std::fs::write(
+            config,
+            format!(
+                "cluster-enabled yes\ncluster-config-file nodes.conf\nsave \"\"\ndir {}\n",
+                directory.display()
+            ),
+        )
+        .unwrap();
+        let mut nodes = String::new();
+        for (id, shard, port, hostname, slots) in [
+            (A, A_SHARD, a_port, "a.example", "0-8191"),
+            (B, B_SHARD, b_port, "b.example", "8192-16383"),
+        ] {
+            let flags = if id == local_id {
+                "myself,master"
+            } else {
+                "master"
+            };
+            nodes.push_str(&format!(
+                "{id} 127.0.0.1:{port}@{},{hostname},shard-id={shard} {flags} - 0 0 1 connected {slots}\n",
+                port + 10_000
+            ));
+        }
+        nodes.push_str("vars currentEpoch 1 lastVoteEpoch 0\n");
+        std::fs::write(directory.join("nodes.conf"), nodes).unwrap();
+    }
+
+    let a_server = spawn_frankenredis_with_config(a_port, a_config.to_str().unwrap());
+    let b_server = spawn_frankenredis_with_config(b_port, b_config.to_str().unwrap());
+    let mut a = BufferedTcpClient::connect(a_port);
+    let mut b = BufferedTcpClient::connect(b_port);
+    let ok = RespFrame::SimpleString("OK".to_string());
+    let local_key = key_in_half("local", false, None);
+    let remote_key = key_in_half("remote", true, None);
+    let remote_slot = fr_store::crc16_slot(&remote_key);
+    let remote_moved = RespFrame::Error(format!("MOVED {remote_slot} 127.0.0.1:{b_port}"));
+    let crossslot =
+        RespFrame::Error("CROSSSLOT Keys in request don't hash to the same slot".to_string());
+
+    for client in [&mut a, &mut b] {
+        let info = parse_field_block(&client.send_command(&[b"CLUSTER", b"INFO"]));
+        for (field, expected) in [
+            ("cluster_state", "ok"),
+            ("cluster_known_nodes", "2"),
+            ("cluster_size", "2"),
+            ("cluster_slots_assigned", "16384"),
+        ] {
+            assert_eq!(info.get(field).map(String::as_str), Some(expected));
+        }
+        let RespFrame::Array(Some(ranges)) = client.send_command(&[b"CLUSTER", b"SLOTS"]) else {
+            panic!("CLUSTER SLOTS must expose both primary ranges");
+        };
+        assert_eq!(ranges.len(), 2);
+        for (row, start, end, port, id) in [
+            (&ranges[0], 0, 8191, a_port, A),
+            (&ranges[1], 8192, 16383, b_port, B),
+        ] {
+            let RespFrame::Array(Some(row)) = row else {
+                panic!("slot range must be an array");
+            };
+            assert_eq!(row[0], RespFrame::Integer(start));
+            assert_eq!(row[1], RespFrame::Integer(end));
+            let RespFrame::Array(Some(primary)) = &row[2] else {
+                panic!("slot range must name its primary");
+            };
+            assert_eq!(
+                primary[0],
+                RespFrame::BulkString(Some(b"127.0.0.1".to_vec()))
+            );
+            assert_eq!(primary[1], RespFrame::Integer(i64::from(port)));
+            assert_eq!(
+                primary[2],
+                RespFrame::BulkString(Some(id.as_bytes().to_vec()))
+            );
+        }
+    }
+
+    // One TCP read can contain local and remote requests. Every optimized
+    // command path must still route before touching its local store.
+    let mut pipeline = Vec::new();
+    for argv in [
+        vec![b"SET".as_slice(), &local_key, b"local-value"],
+        vec![b"SET".as_slice(), &remote_key, b"must-not-be-written"],
+        vec![b"GET".as_slice(), &local_key],
+        vec![b"GET".as_slice(), &remote_key],
+        vec![b"MGET".as_slice(), &remote_key, &local_key],
+    ] {
+        pipeline.extend(encode_command(&argv));
+    }
+    a.write_all(&pipeline);
+    assert_eq!(
+        a.read_responses(5),
+        vec![
+            ok.clone(),
+            remote_moved.clone(),
+            RespFrame::BulkString(Some(b"local-value".to_vec())),
+            remote_moved.clone(),
+            crossslot.clone(),
+        ]
+    );
+    assert_eq!(a.send_command(&[b"DBSIZE"]), RespFrame::Integer(1));
+    assert_eq!(b.send_command(&[b"DBSIZE"]), RespFrame::Integer(0));
+    assert_eq!(b.send_command(&[b"SET", &remote_key, b"remote-value"]), ok);
+    assert_eq!(a.send_command(&[b"GET", &remote_key]), remote_moved);
+    assert_eq!(
+        b.send_command(&[b"GET", &remote_key]),
+        RespFrame::BulkString(Some(b"remote-value".to_vec()))
+    );
+
+    assert_eq!(
+        a.send_command(&[
+            b"CONFIG",
+            b"SET",
+            b"cluster-preferred-endpoint-type",
+            b"hostname"
+        ]),
+        ok
+    );
+    assert_eq!(
+        a.send_command(&[b"GET", &remote_key]),
+        RespFrame::Error(format!("MOVED {remote_slot} b.example:{b_port}"))
+    );
+    assert_eq!(
+        a.send_command(&[b"CONFIG", b"SET", b"cluster-preferred-endpoint-type", b"ip"]),
+        ok
+    );
+
+    // Reject a cross-shard EXEC as a whole; even its first local write must
+    // not replace the value that was already committed above.
+    assert_eq!(a.send_command(&[b"MULTI"]), ok);
+    for key in [&local_key, &remote_key] {
+        assert_eq!(
+            a.send_command(&[b"SET", key, b"must-not-commit"]),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+    }
+    assert_eq!(a.send_command(&[b"EXEC"]), crossslot);
+    assert_eq!(
+        a.send_command(&[b"GET", &local_key]),
+        RespFrame::BulkString(Some(b"local-value".to_vec()))
+    );
+    assert_eq!(
+        b.send_command(&[b"GET", &remote_key]),
+        RespFrame::BulkString(Some(b"remote-value".to_vec()))
+    );
+
+    // Reassign an empty slot on both configured primaries. Successful
+    // SETSLOT must persist automatically, without a later SAVECONFIG.
+    let handoff_key = key_in_half("handoff", false, Some(fr_store::crc16_slot(&local_key)));
+    let handoff_slot = fr_store::crc16_slot(&handoff_key);
+    let slot_text = handoff_slot.to_string();
+    let mut waiter = BufferedTcpClient::connect(a_port);
+    let waiter_id = blocked_wakeup_client_id(&mut waiter);
+    waiter.write_all(&encode_command(&[b"BLPOP", &handoff_key, b"0"]));
+    wait_for_blocked_wakeup_client(&mut a, waiter_id);
+    for client in [&mut a, &mut b] {
+        assert_eq!(
+            client.send_command(&[
+                b"CLUSTER",
+                b"SETSLOT",
+                slot_text.as_bytes(),
+                b"NODE",
+                B.as_bytes()
+            ]),
+            ok
+        );
+    }
+    let handoff_moved = RespFrame::Error(format!("MOVED {handoff_slot} 127.0.0.1:{b_port}"));
+    assert_eq!(waiter.read_response(), handoff_moved);
+    assert_eq!(
+        waiter.send_command(&[b"PING"]),
+        RespFrame::SimpleString("PONG".to_string())
+    );
+    drop(waiter);
+    assert_eq!(
+        a.send_command(&[b"SET", &handoff_key, b"must-not-be-written"]),
+        handoff_moved
+    );
+    assert_eq!(b.send_command(&[b"SET", &handoff_key, b"moved-value"]), ok);
+    assert_eq!(a.send_command(&[b"SAVE"]), ok);
+    assert_eq!(b.send_command(&[b"SAVE"]), ok);
+    drop(a);
+    drop(b);
+    drop(a_server);
+    drop(b_server);
+
+    let _a_restarted = spawn_frankenredis_with_config(a_port, a_config.to_str().unwrap());
+    let _b_restarted = spawn_frankenredis_with_config(b_port, b_config.to_str().unwrap());
+    let mut a = BufferedTcpClient::connect(a_port);
+    let mut b = BufferedTcpClient::connect(b_port);
+    assert_eq!(
+        a.send_command(&[b"CLUSTER", b"MYID"]),
+        RespFrame::BulkString(Some(A.as_bytes().to_vec()))
+    );
+    assert_eq!(
+        b.send_command(&[b"CLUSTER", b"MYID"]),
+        RespFrame::BulkString(Some(B.as_bytes().to_vec()))
+    );
+    assert_eq!(a.send_command(&[b"GET", &handoff_key]), handoff_moved);
+    assert_eq!(
+        b.send_command(&[b"GET", &handoff_key]),
+        RespFrame::BulkString(Some(b"moved-value".to_vec()))
+    );
+    assert_eq!(a.send_command(&[b"GET", &remote_key]), remote_moved);
+    assert_eq!(a.send_command(&[b"DBSIZE"]), RespFrame::Integer(1));
+    assert_eq!(b.send_command(&[b"DBSIZE"]), RespFrame::Integer(2));
+}
+
+#[test]
 fn cluster_configuration_survives_restart_and_rdb_reload() {
     let port = reserve_cluster_port();
     let directory = unique_temp_dir("frankenredis-cluster-restart");

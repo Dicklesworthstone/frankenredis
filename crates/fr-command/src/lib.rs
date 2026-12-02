@@ -13164,65 +13164,140 @@ fn cluster_slot_range_frames(slots: &BTreeSet<u16>) -> Vec<RespFrame> {
     frames
 }
 
+struct ClusterPrimaryView<'a> {
+    node_id: &'a str,
+    ip: &'a str,
+    port: u16,
+    bus_port: u32,
+    hostname: Option<&'a str>,
+    auxiliary: &'a std::collections::BTreeMap<String, String>,
+    config_epoch: u64,
+    slots: &'a BTreeSet<u16>,
+    local: bool,
+}
+
+fn cluster_primary_views(store: &Store) -> impl Iterator<Item = ClusterPrimaryView<'_>> {
+    let local = ClusterPrimaryView {
+        node_id: &store.cluster_node_id,
+        ip: &store.cluster_node_ip,
+        port: store.server_port,
+        bus_port: store
+            .cluster_bus_port
+            .map(u32::from)
+            .unwrap_or_else(|| u32::from(store.server_port) + 10_000),
+        hostname: store.cluster_node_hostname.as_deref(),
+        auxiliary: &store.cluster_node_auxiliary,
+        config_epoch: store.cluster_my_config_epoch,
+        slots: &store.cluster_assigned_slots,
+        local: true,
+    };
+    std::iter::once(local).chain(store.cluster_peers.values().map(|peer| ClusterPrimaryView {
+        node_id: &peer.node_id,
+        ip: &peer.ip,
+        port: peer.port,
+        bus_port: u32::from(peer.bus_port),
+        hostname: peer.hostname.as_deref(),
+        auxiliary: &peer.auxiliary,
+        config_epoch: peer.config_epoch,
+        slots: &peer.slots,
+        local: false,
+    }))
+}
+
+fn cluster_primary_endpoint<'a>(store: &Store, node: &ClusterPrimaryView<'a>) -> &'a str {
+    match store.cluster_preferred_endpoint_type.as_str() {
+        "hostname" => node
+            .hostname
+            .filter(|value| !value.is_empty())
+            .unwrap_or("?"),
+        "unknown-endpoint" => "",
+        _ => node.ip,
+    }
+}
+
+fn cluster_map_reply(fields: Vec<(RespFrame, RespFrame)>, resp3: bool) -> RespFrame {
+    if resp3 {
+        RespFrame::Map(Some(fields))
+    } else {
+        RespFrame::Array(Some(
+            fields
+                .into_iter()
+                .flat_map(|(key, value)| [key, value])
+                .collect(),
+        ))
+    }
+}
+
+fn cluster_slot_node_reply(store: &Store, node: &ClusterPrimaryView<'_>) -> RespFrame {
+    // Redis 7.2 appends a metadata map even when no secondary endpoint exists.
+    let endpoint = if store.cluster_preferred_endpoint_type == "unknown-endpoint" {
+        RespFrame::BulkString(None)
+    } else {
+        hello_bulk(cluster_primary_endpoint(store, node))
+    };
+    let mut metadata = Vec::new();
+    if store.cluster_preferred_endpoint_type != "ip" {
+        metadata.push((hello_bulk("ip"), hello_bulk(node.ip)));
+    }
+    if store.cluster_preferred_endpoint_type != "hostname"
+        && let Some(hostname) = node.hostname.filter(|value| !value.is_empty())
+    {
+        metadata.push((hello_bulk("hostname"), hello_bulk(hostname)));
+    }
+    RespFrame::Array(Some(vec![
+        endpoint,
+        RespFrame::Integer(i64::from(node.port)),
+        hello_bulk(node.node_id),
+        cluster_map_reply(
+            metadata,
+            store.dispatch_client_ctx.resp_protocol_version == 3,
+        ),
+    ]))
+}
+
 fn cluster_shards_reply(store: &Store) -> RespFrame {
-    // Mirror upstream cluster.c — addShardReplyForClusterShards uses
-    // addReplyMapLen(c, 2) for the per-shard wrapper and addNodeToNodeReply
-    // uses addReplyMapLen(c, length) for the per-node frame. Under RESP3
-    // both must be Maps; RESP2 keeps the existing flat Array shape.
-    // (frankenredis-ec2rf)
     let resp3 = store.dispatch_client_ctx.resp_protocol_version == 3;
-    let node = if resp3 {
-        RespFrame::Map(Some(vec![
-            (
-                hello_bulk("id"),
-                RespFrame::BulkString(Some(store.cluster_node_id.as_bytes().to_vec())),
-            ),
-            (
-                hello_bulk("port"),
-                RespFrame::Integer(i64::from(store.server_port)),
-            ),
-            (hello_bulk("ip"), hello_bulk("")),
-            (hello_bulk("endpoint"), hello_bulk("")),
-            (hello_bulk("role"), hello_bulk("master")),
-            (hello_bulk("replication-offset"), RespFrame::Integer(0)),
-            (hello_bulk("health"), hello_bulk("online")),
-        ]))
-    } else {
-        RespFrame::Array(Some(vec![
-            hello_bulk("id"),
-            RespFrame::BulkString(Some(store.cluster_node_id.as_bytes().to_vec())),
-            hello_bulk("port"),
-            RespFrame::Integer(i64::from(store.server_port)),
-            hello_bulk("ip"),
-            hello_bulk(""),
-            hello_bulk("endpoint"),
-            hello_bulk(""),
-            hello_bulk("role"),
-            hello_bulk("master"),
-            hello_bulk("replication-offset"),
-            RespFrame::Integer(0),
-            hello_bulk("health"),
-            hello_bulk("online"),
-        ]))
-    };
-    let slots_frame = RespFrame::Array(Some(cluster_slot_range_frames(
-        &store.cluster_assigned_slots,
-    )));
-    let nodes_frame = RespFrame::Array(Some(vec![node]));
-    let shard = if resp3 {
-        RespFrame::Map(Some(vec![
-            (hello_bulk("slots"), slots_frame),
-            (hello_bulk("nodes"), nodes_frame),
-        ]))
-    } else {
-        RespFrame::Array(Some(vec![
-            hello_bulk("slots"),
-            slots_frame,
-            hello_bulk("nodes"),
-            nodes_frame,
-        ]))
-    };
-    RespFrame::Array(Some(vec![shard]))
+    let shards = cluster_primary_views(store)
+        .map(|node| {
+            let mut fields = vec![(hello_bulk("id"), hello_bulk(node.node_id))];
+            if node.port != 0 {
+                fields.push((hello_bulk("port"), RespFrame::Integer(i64::from(node.port))));
+            }
+            if let Some(port) = node
+                .auxiliary
+                .get("tls-port")
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|port| *port != 0)
+            {
+                fields.push((hello_bulk("tls-port"), RespFrame::Integer(i64::from(port))));
+            }
+            fields.push((hello_bulk("ip"), hello_bulk(node.ip)));
+            fields.push((
+                hello_bulk("endpoint"),
+                hello_bulk(cluster_primary_endpoint(store, &node)),
+            ));
+            if let Some(hostname) = node.hostname.filter(|value| !value.is_empty()) {
+                fields.push((hello_bulk("hostname"), hello_bulk(hostname)));
+            }
+            fields.push((hello_bulk("role"), hello_bulk("master")));
+            fields.push((hello_bulk("replication-offset"), RespFrame::Integer(0)));
+            fields.push((hello_bulk("health"), hello_bulk("online")));
+            cluster_map_reply(
+                vec![
+                    (
+                        hello_bulk("slots"),
+                        RespFrame::Array(Some(cluster_slot_range_frames(node.slots))),
+                    ),
+                    (
+                        hello_bulk("nodes"),
+                        RespFrame::Array(Some(vec![cluster_map_reply(fields, resp3)])),
+                    ),
+                ],
+                resp3,
+            )
+        })
+        .collect();
+    RespFrame::Array(Some(shards))
 }
 
 // ── CLUSTER ─────────────────────────────────────────────────────────
@@ -13329,20 +13404,16 @@ fn cluster_cmd(
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
         }
-        // Mirror upstream cluster.c::genClusterInfoString:5806-5881.
-        // fr models a single self node with no peers and no failure
-        // tracking; epoch fields are still stateful because CLUSTER
-        // BUMPEPOCH / SET-CONFIG-EPOCH expose them. Availability uses the
-        // same slot coverage policy as command admission, including
-        // cluster-require-full-coverage=no.
-        // (frankenredis-39rkv)
-        let slots_assigned = store.cluster_assigned_slots.len();
+        // Static primary ownership is shared by discovery and admission. Bus
+        // traffic/failure counters stay zero until those protocols exist.
+        let slots_assigned = store.cluster_assigned_slot_count();
         let cluster_state = if store.cluster_is_down() {
             "fail"
         } else {
             "ok"
         };
-        let cluster_size = if slots_assigned > 0 { 1 } else { 0 };
+        let cluster_size = store.cluster_primary_count();
+        let cluster_known_nodes = store.cluster_peers.len() + 1;
         let cluster_current_epoch = store.cluster_current_epoch;
         let cluster_my_epoch = store.cluster_my_config_epoch;
         let info = format!(
@@ -13351,7 +13422,7 @@ fn cluster_cmd(
              cluster_slots_ok:{slots_assigned}\r\n\
              cluster_slots_pfail:0\r\n\
              cluster_slots_fail:0\r\n\
-             cluster_known_nodes:1\r\n\
+             cluster_known_nodes:{cluster_known_nodes}\r\n\
              cluster_size:{cluster_size}\r\n\
              cluster_current_epoch:{cluster_current_epoch}\r\n\
              cluster_my_epoch:{cluster_my_epoch}\r\n\
@@ -13368,45 +13439,46 @@ fn cluster_cmd(
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
         }
-        // Mirror upstream cluster.c::clusterGenNodeDescription:5251-5328
-        // for the single self node:
-        //   <id> <ip:port@cport> myself,master - 0 0 <epoch> connected <slot ranges>
-        // The cluster bus port follows upstream's default offset
-        // convention (port + 10000). (frankenredis-bdokn)
-        let cport = u32::from(store.server_port).saturating_add(10000);
-        let mut line = format!(
-            "{id} 127.0.0.1:{port}@{cport} myself,master - 0 0 {epoch} connected",
-            id = store.cluster_node_id,
-            port = store.server_port,
-            epoch = store.cluster_my_config_epoch,
-        );
-        // Emit assigned slot ranges (single slot prints as a single
-        // integer; contiguous runs print as start-end, matching
-        // upstream's representation).
-        let mut iter = store.cluster_assigned_slots.iter().copied();
-        if let Some(mut start) = iter.next() {
-            let mut end = start;
-            for slot in iter {
-                if end.checked_add(1) == Some(slot) {
-                    end = slot;
-                } else {
+        let mut description = String::new();
+        for node in cluster_primary_views(store) {
+            let ip = if node.local && node.ip.is_empty() {
+                "127.0.0.1"
+            } else {
+                node.ip
+            };
+            let _ = write!(
+                description,
+                "{} {ip}:{}@{}",
+                node.node_id, node.port, node.bus_port
+            );
+            if let Some(hostname) = node.hostname.filter(|value| !value.is_empty()) {
+                let _ = write!(description, ",{hostname}");
+            }
+            let flags = if node.local {
+                "myself,master"
+            } else {
+                "master"
+            };
+            // Importing a topology does not establish a cluster-bus link.
+            let link = if node.local {
+                "connected"
+            } else {
+                "disconnected"
+            };
+            let _ = write!(description, " {flags} - 0 0 {} {link}", node.config_epoch);
+            let ranges = cluster_slot_range_frames(node.slots);
+            for pair in ranges.chunks_exact(2) {
+                if let [RespFrame::Integer(start), RespFrame::Integer(end)] = pair {
                     if start == end {
-                        line.push_str(&format!(" {start}"));
+                        let _ = write!(description, " {start}");
                     } else {
-                        line.push_str(&format!(" {start}-{end}"));
+                        let _ = write!(description, " {start}-{end}");
                     }
-                    start = slot;
-                    end = slot;
                 }
             }
-            if start == end {
-                line.push_str(&format!(" {start}"));
-            } else {
-                line.push_str(&format!(" {start}-{end}"));
-            }
+            description.push('\n');
         }
-        line.push('\n');
-        return Ok(RespFrame::BulkString(Some(line.into_bytes())));
+        return Ok(RespFrame::BulkString(Some(description.into_bytes())));
     }
     if sub.eq_ignore_ascii_case("SLOTS") {
         if argv.len() != 2 {
@@ -13415,25 +13487,26 @@ fn cluster_cmd(
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
         }
-        // Upstream cluster.c::clusterReplyShards-style entries: each
-        // assigned slot range becomes [start, end, [primary_ip,
-        // primary_port, primary_id]]. fr models a single self node
-        // with no peer replicas. (frankenredis-u5he7)
-        let slot_pairs = cluster_slot_range_frames(&store.cluster_assigned_slots);
         let mut entries = Vec::new();
-        let mut i = 0;
-        while i + 1 < slot_pairs.len() {
-            let start = slot_pairs[i].clone();
-            let end = slot_pairs[i + 1].clone();
-            let primary = RespFrame::Array(Some(vec![
-                RespFrame::BulkString(Some(b"".to_vec())),
-                RespFrame::Integer(i64::from(store.server_port)),
-                RespFrame::BulkString(Some(store.cluster_node_id.as_bytes().to_vec())),
-            ]));
-            entries.push(RespFrame::Array(Some(vec![start, end, primary])));
-            i += 2;
+        for node in cluster_primary_views(store) {
+            let ranges = cluster_slot_range_frames(node.slots);
+            for pair in ranges.chunks_exact(2) {
+                if let [RespFrame::Integer(start), RespFrame::Integer(end)] = pair {
+                    entries.push((
+                        *start,
+                        RespFrame::Array(Some(vec![
+                            RespFrame::Integer(*start),
+                            RespFrame::Integer(*end),
+                            cluster_slot_node_reply(store, &node),
+                        ])),
+                    ));
+                }
+            }
         }
-        return Ok(RespFrame::Array(Some(entries)));
+        entries.sort_unstable_by_key(|(start, _)| *start);
+        return Ok(RespFrame::Array(Some(
+            entries.into_iter().map(|(_, entry)| entry).collect(),
+        )));
     }
     if sub.eq_ignore_ascii_case("LINKS") {
         if argv.len() != 2 {
@@ -13551,6 +13624,7 @@ fn cluster_cmd(
             return Err(cluster_reset_with_keys_error());
         }
         store.cluster_assigned_slots.clear();
+        store.cluster_peers.clear();
         if hard_reset {
             store.cluster_node_id = fr_store::generate_run_id_hex();
             store.cluster_shard_id = fr_store::generate_run_id_hex();
@@ -13559,17 +13633,8 @@ fn cluster_cmd(
         }
         return Ok(RespFrame::SimpleString("OK".to_string()));
     }
-    // ── CLUSTER admin subcommands (first-pass per br-frankenredis-jsr7) ──
-    //
-    // Upstream cluster.c::clusterCommand wires each of these with distinct
-    // validation + reply semantics. We implement arity + syntax validation
-    // against the upstream shape; for commands that need a real node map
-    // (which fr-repl does not yet expose), we accept-OK for no-op admin
-    // flows and surface upstream-matching specific errors ("Unknown node X",
-    // "DB must be empty ...", etc.) rather than the blanket "cluster
-    // support disabled" string. Commands still punted to that blanket
-    // error because they need a slot map / config epoch / node registry:
-    //   SET-CONFIG-EPOCH, SLOTSTATE.
+    // Static topology administration. Peer discovery and replica state changes
+    // require the cluster bus and must not report success without performing them.
     if sub.eq_ignore_ascii_case("MEET") {
         // CLUSTER MEET <host> <port> [cluster-bus-port]
         // Upstream commands.def declares arity -4 (min 4, no max),
@@ -13604,9 +13669,9 @@ fn cluster_cmd(
                 return Err(cluster_invalid_node_address(host, port));
             }
         }
-        // Accept but do not yet actually start a cluster handshake — a real
-        // node registry is a separate work item.
-        return Ok(RespFrame::SimpleString("OK".to_string()));
+        return Err(CommandError::Custom(
+            "ERR CLUSTER MEET requires cluster-bus discovery, which is not supported yet; configure peers in cluster-config-file".to_string(),
+        ));
     }
     if sub.eq_ignore_ascii_case("FORGET") || sub.eq_ignore_ascii_case("REPLICATE") {
         // CLUSTER FORGET <node-id> / CLUSTER REPLICATE <node-id>
@@ -13628,6 +13693,23 @@ fn cluster_cmd(
                 "ERR Can't replicate myself".to_string(),
             ));
         }
+        if store.cluster_peers.contains_key(node_id) {
+            if sub.eq_ignore_ascii_case("FORGET") {
+                store.cluster_peers.remove(node_id);
+                return Ok(RespFrame::SimpleString("OK".to_string()));
+            }
+            if !store.cluster_assigned_slots.is_empty()
+                || store.dbsize_in_db(store.dispatch_client_ctx.db_index) != 0
+            {
+                return Err(CommandError::Custom(
+                    "ERR To set a master the node must be empty and without assigned slots."
+                        .to_string(),
+                ));
+            }
+            return Err(CommandError::Custom(
+                "ERR Cluster replica configuration is not supported yet".to_string(),
+            ));
+        }
         return Err(CommandError::Custom(format!("ERR Unknown node {node_id}")));
     }
     if sub.eq_ignore_ascii_case("REPLICAS") || sub.eq_ignore_ascii_case("SLAVES") {
@@ -13644,7 +13726,7 @@ fn cluster_cmd(
         }
         let node_id =
             std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-        if node_id == store.cluster_node_id {
+        if store.cluster_known_node(node_id) {
             return Ok(RespFrame::Array(Some(vec![])));
         }
         return Err(CommandError::Custom(
@@ -13691,23 +13773,18 @@ fn cluster_cmd(
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
         }
+        let assigned_slots = store.cluster_all_assigned_slots();
         if sub.eq_ignore_ascii_case("ADDSLOTS") {
-            let slots = cluster_collect_explicit_slots_for_update(
-                &argv[2..],
-                &store.cluster_assigned_slots,
-                false,
-            )?;
+            let slots =
+                cluster_collect_explicit_slots_for_update(&argv[2..], &assigned_slots, false)?;
             for slot in slots {
                 store.cluster_assigned_slots.insert(slot);
             }
         } else {
-            let slots = cluster_collect_explicit_slots_for_update(
-                &argv[2..],
-                &store.cluster_assigned_slots,
-                true,
-            )?;
+            let slots =
+                cluster_collect_explicit_slots_for_update(&argv[2..], &assigned_slots, true)?;
             for slot in slots {
-                store.cluster_assigned_slots.remove(&slot);
+                store.cluster_unassign_slot(slot);
             }
         }
         return Ok(RespFrame::SimpleString("OK".to_string()));
@@ -13728,23 +13805,16 @@ fn cluster_cmd(
         if !argv.len().is_multiple_of(2) {
             return Err(cluster_wrong_subcommand_arity(sub));
         }
+        let assigned_slots = store.cluster_all_assigned_slots();
         if sub.eq_ignore_ascii_case("ADDSLOTSRANGE") {
-            let slots = cluster_collect_slot_ranges_for_update(
-                &argv[2..],
-                &store.cluster_assigned_slots,
-                false,
-            )?;
+            let slots = cluster_collect_slot_ranges_for_update(&argv[2..], &assigned_slots, false)?;
             for slot in slots {
                 store.cluster_assigned_slots.insert(slot);
             }
         } else {
-            let slots = cluster_collect_slot_ranges_for_update(
-                &argv[2..],
-                &store.cluster_assigned_slots,
-                true,
-            )?;
+            let slots = cluster_collect_slot_ranges_for_update(&argv[2..], &assigned_slots, true)?;
             for slot in slots {
-                store.cluster_assigned_slots.remove(&slot);
+                store.cluster_unassign_slot(slot);
             }
         }
         return Ok(RespFrame::SimpleString("OK".to_string()));
@@ -13783,13 +13853,16 @@ fn cluster_cmd(
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
         }
-        let max_epoch = store
-            .cluster_current_epoch
-            .max(store.cluster_my_config_epoch);
+        let max_epoch = store.cluster_peers.values().fold(
+            store
+                .cluster_current_epoch
+                .max(store.cluster_my_config_epoch),
+            |epoch, peer| epoch.max(peer.config_epoch),
+        );
         let bumped =
             store.cluster_my_config_epoch == 0 || store.cluster_my_config_epoch != max_epoch;
         if bumped {
-            store.cluster_current_epoch = store.cluster_current_epoch.saturating_add(1);
+            store.cluster_current_epoch = max_epoch.saturating_add(1);
             store.cluster_my_config_epoch = store.cluster_current_epoch;
         }
         let verb = if bumped { "BUMPED" } else { "STILL" };
@@ -13821,6 +13894,11 @@ fn cluster_cmd(
                 "ERR Invalid config epoch specified: {epoch}"
             )));
         }
+        if !store.cluster_peers.is_empty() {
+            return Err(CommandError::Custom(
+                "ERR The user can assign a config epoch only when the node does not know any other node.".to_string(),
+            ));
+        }
         if store.cluster_my_config_epoch != 0 {
             return Err(CommandError::Custom(
                 "ERR Node config epoch is already non-zero".to_string(),
@@ -13845,11 +13923,8 @@ fn cluster_cmd(
         // CLUSTER SETSLOT <slot> NODE <node-id>
         // CLUSTER SETSLOT <slot> MIGRATING <node-id>
         // CLUSTER SETSLOT <slot> IMPORTING <node-id>
-        // Mirror upstream cluster.c::clusterCommand:6073-6132 arg
-        // validation. fr does not yet model peer nodes / migration
-        // state, so any node-id other than self is unknown and the
-        // STABLE / NODE paths accept-and-OK. (br-frankenredis-nzaw,
-        // frankenredis-t1s3f)
+        // Static NODE reassignment is supported. Import/migration transitions
+        // remain explicit errors until their ASK/TRYAGAIN state machine exists.
         //
         // (frankenredis-0pnd6) Upstream's top-level guard is `c->argc
         // >= 4` (loose); the exact arity per action (STABLE=4, others=5)
@@ -13874,7 +13949,7 @@ fn cluster_cmd(
             if argv.len() != 4 {
                 return Err(cluster_invalid_setslot_action_error());
             }
-            // STABLE clears any migration state — no-op in fr's stub.
+            // No migration state can be created or loaded by this topology.
             return Ok(RespFrame::SimpleString("OK".to_string()));
         }
         if action.eq_ignore_ascii_case("MIGRATING")
@@ -13901,10 +13976,9 @@ fn cluster_cmd(
                     "ERR I'm already the owner of hash slot {slot}"
                 )));
             }
-            // fr models a single self node; any other id is unknown.
             // Upstream's NODE branch emits "Unknown node <id>", while
             // MIGRATING / IMPORTING emit "I don't know about node <id>".
-            if node_id != store.cluster_node_id {
+            if !store.cluster_known_node(node_id) {
                 let msg = if action.eq_ignore_ascii_case("NODE") {
                     format!("ERR Unknown node {node_id}")
                 } else {
@@ -13913,10 +13987,27 @@ fn cluster_cmd(
                 return Err(CommandError::Custom(msg));
             }
             if action.eq_ignore_ascii_case("NODE") {
-                store.cluster_assigned_slots.insert(slot);
+                if node_id != store.cluster_node_id && store.cluster_assigned_slots.contains(&slot)
+                {
+                    if store.count_keys_in_slot(slot, now_ms) != 0 {
+                        return Err(CommandError::Custom(format!(
+                            "ERR Can't assign hashslot {slot} to a different node while I still hold keys for this hash slot."
+                        )));
+                    }
+                    if store.cluster_assigned_slots.len() == 1
+                        && store.cluster_allow_replica_migration
+                    {
+                        return Err(CommandError::Custom(
+                            "ERR Automatic cluster replica conversion is not supported yet; set cluster-allow-replica-migration to no to retain an empty primary".to_string(),
+                        ));
+                    }
+                }
+                store.cluster_reassign_slot(slot, node_id);
+                return Ok(RespFrame::SimpleString("OK".to_string()));
             }
-            // Self MIGRATING/IMPORTING is accepted; fr has no migration state yet.
-            return Ok(RespFrame::SimpleString("OK".to_string()));
+            return Err(CommandError::Custom(
+                "ERR Cluster slot migration is not supported yet".to_string(),
+            ));
         }
         return Err(cluster_invalid_setslot_action_error());
     }
@@ -13934,7 +14025,7 @@ fn cluster_cmd(
         }
         let node_id =
             std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-        if node_id == store.cluster_node_id {
+        if store.cluster_known_node(node_id) {
             return Ok(RespFrame::Integer(0));
         }
         return Err(CommandError::Custom(format!("ERR Unknown node {node_id}")));
@@ -72481,7 +72572,7 @@ mod tests {
         let mut store = Store::new();
         store.cluster_enabled = true;
 
-        // MEET accepts host + numeric port (+ optional bus port).
+        // Valid MEET syntax must not pretend a cluster-bus handshake occurred.
         assert_eq!(
             dispatch_argv(
                 &[
@@ -72493,8 +72584,10 @@ mod tests {
                 &mut store,
                 0,
             )
-            .unwrap(),
-            RespFrame::SimpleString("OK".to_string())
+            .unwrap_err(),
+            CommandError::Custom(
+                "ERR CLUSTER MEET requires cluster-bus discovery, which is not supported yet; configure peers in cluster-config-file".to_string()
+            )
         );
         assert_eq!(
             dispatch_argv(
@@ -72508,8 +72601,10 @@ mod tests {
                 &mut store,
                 0,
             )
-            .unwrap(),
-            RespFrame::SimpleString("OK".to_string())
+            .unwrap_err(),
+            CommandError::Custom(
+                "ERR CLUSTER MEET requires cluster-bus discovery, which is not supported yet; configure peers in cluster-config-file".to_string()
+            )
         );
 
         assert_eq!(

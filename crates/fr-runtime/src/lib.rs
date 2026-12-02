@@ -5007,6 +5007,8 @@ pub struct ServerState {
     /// Durable local cluster identity, slot ownership and epoch configuration.
     cluster_config: Option<cluster_config::ClusterConfigFile>,
     cluster_last_vote_epoch: u64,
+    /// Ask the event loop to reconsider blocked keys after routing changes.
+    pending_cluster_topology_change: bool,
     /// Path for ACL SAVE/LOAD persistence file.
     acl_file_path: Option<std::path::PathBuf>,
     /// Dynamically overridden CONFIG parameters (set via CONFIG SET, returned by CONFIG GET).
@@ -5251,6 +5253,7 @@ impl Default for ServerState {
             config_file_path: None,
             cluster_config: None,
             cluster_last_vote_epoch: 0,
+            pending_cluster_topology_change: false,
             acl_file_path: None,
             config_overrides: HashMap::default(),
             startup_config_application: false,
@@ -7609,6 +7612,21 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement
         .cluster_assigned_slots
         .clone_from(&original.cluster_assigned_slots);
+    replacement.cluster_peers.clone_from(&original.cluster_peers);
+    replacement
+        .cluster_node_ip
+        .clone_from(&original.cluster_node_ip);
+    replacement
+        .cluster_node_hostname
+        .clone_from(&original.cluster_node_hostname);
+    replacement
+        .cluster_node_auxiliary
+        .clone_from(&original.cluster_node_auxiliary);
+    replacement.cluster_bus_port = original.cluster_bus_port;
+    replacement.cluster_allow_replica_migration = original.cluster_allow_replica_migration;
+    replacement
+        .cluster_preferred_endpoint_type
+        .clone_from(&original.cluster_preferred_endpoint_type);
     replacement
         .server_run_id
         .clone_from(&original.server_run_id);
@@ -8021,8 +8039,10 @@ impl Runtime {
         });
         file.publish(state.encode(port, bus_port).as_bytes())?;
         state.apply(&mut self.server.store);
+        self.server.store.cluster_bus_port = Some(bus_port);
         self.server.cluster_last_vote_epoch = state.last_vote_epoch;
         self.server.cluster_config = Some(file);
+        self.server.pending_cluster_topology_change = true;
         Ok(())
     }
 
@@ -50334,7 +50354,7 @@ impl Runtime {
                         return Some("CROSSSLOT Keys in request don't hash to the same slot");
                     }
                 } else {
-                    if !self.server.store.cluster_assigned_slots.contains(&slot) {
+                    if self.server.store.cluster_slot_owner(slot).is_none() {
                         return Some("CLUSTERDOWN Hash slot not served");
                     }
                     first_slot = Some(slot);
@@ -50359,28 +50379,77 @@ impl Runtime {
         }
         self.server.store.cluster_command_slot = first_slot;
         // Keyless commands remain available to inspect and repair a cluster.
-        if first_slot.is_none() || !self.server.store.cluster_is_down() {
+        let slot = first_slot?;
+        if self.server.store.cluster_is_down() {
+            let shard_pubsub = matches!(
+                special_command,
+                Some(RuntimeSpecialCommand::Ssubscribe)
+                    | Some(RuntimeSpecialCommand::Sunsubscribe)
+                    | Some(RuntimeSpecialCommand::Spublish)
+            );
+            let message = if shard_pubsub {
+                (!self.server.cluster_allow_pubsubshard_when_down)
+                    .then_some("CLUSTERDOWN The cluster is down")
+            } else if !self.server.cluster_allow_reads_when_down {
+                Some("CLUSTERDOWN The cluster is down")
+            } else if self.command_has_write_flag(argv, special_command, Some(resolved_meta)) {
+                Some("CLUSTERDOWN The cluster is down and only accepts read commands")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                return Some(RespFrame::Error(message.to_string()));
+            }
+        }
+        // A known remote owner is redirected only after checking every key
+        // and the cluster-down policy. Allowed reads while down still redirect.
+        self.cluster_moved_reply(slot)
+    }
+
+    fn cluster_moved_reply(&self, slot: u16) -> Option<RespFrame> {
+        let owner = self.server.store.cluster_slot_owner(slot)?;
+        let peer = self.server.store.cluster_peers.get(owner)?;
+        let endpoint = match self.server.store.cluster_preferred_endpoint_type.as_str() {
+            "hostname" => peer
+                .hostname
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("?"),
+            "unknown-endpoint" => "",
+            _ => &peer.ip,
+        };
+        Some(RespFrame::Error(format!(
+            "MOVED {slot} {endpoint}:{}",
+            peer.port
+        )))
+    }
+
+    /// Recheck blocked key operations after an ownership change. A down
+    /// cluster must wake even read-only blockers: a write may be needed to
+    /// satisfy them. All keys were checked for one slot before blocking.
+    #[must_use]
+    pub fn blocked_cluster_redirect(&self, keys: &[Vec<u8>]) -> Option<RespFrame> {
+        if !self.server.store.cluster_enabled {
             return None;
         }
-        let shard_pubsub = matches!(
-            special_command,
-            Some(RuntimeSpecialCommand::Ssubscribe)
-                | Some(RuntimeSpecialCommand::Sunsubscribe)
-                | Some(RuntimeSpecialCommand::Spublish)
-        );
-        let message = if shard_pubsub {
-            if self.server.cluster_allow_pubsubshard_when_down {
-                return None;
-            }
-            "CLUSTERDOWN The cluster is down"
-        } else if !self.server.cluster_allow_reads_when_down {
-            "CLUSTERDOWN The cluster is down"
-        } else if self.command_has_write_flag(argv, special_command, Some(resolved_meta)) {
-            "CLUSTERDOWN The cluster is down and only accepts read commands"
-        } else {
-            return None;
-        };
-        Some(RespFrame::Error(message.to_string()))
+        if self.server.store.cluster_is_down() {
+            return Some(RespFrame::Error(
+                "CLUSTERDOWN The cluster is down".to_string(),
+            ));
+        }
+        let slot = fr_store::crc16_slot(keys.first()?);
+        if self.server.store.cluster_slot_owner(slot).is_none() {
+            return Some(RespFrame::Error(
+                "CLUSTERDOWN Hash slot not served".to_string(),
+            ));
+        }
+        self.cluster_moved_reply(slot)
+    }
+
+    /// Consume one topology notification, so idle blocked clients are scanned
+    /// only after ownership or coverage changes rather than every event-loop tick.
+    pub fn take_cluster_topology_change(&mut self) -> bool {
+        std::mem::take(&mut self.server.pending_cluster_topology_change)
     }
 
     /// (frankenredis-replro) Upstream server.c::processCommand rejects a
@@ -58051,7 +58120,19 @@ impl Runtime {
         }
         for (param, value) in static_override_updates {
             if param == "cluster-require-full-coverage" {
-                self.server.store.cluster_require_full_coverage = value.eq_ignore_ascii_case("yes");
+                let require_full_coverage = value.eq_ignore_ascii_case("yes");
+                if self.server.store.cluster_require_full_coverage != require_full_coverage {
+                    self.server.pending_cluster_topology_change = true;
+                }
+                self.server.store.cluster_require_full_coverage = require_full_coverage;
+            } else if param == "cluster-allow-replica-migration" {
+                self.server.store.cluster_allow_replica_migration =
+                    value.eq_ignore_ascii_case("yes");
+            } else if param == "cluster-preferred-endpoint-type" {
+                self.server
+                    .store
+                    .cluster_preferred_endpoint_type
+                    .clone_from(&value);
             }
             self.server.config_overrides.insert(param, value);
         }
@@ -61472,9 +61553,15 @@ replica_announced:1\r\n",
             b"BUMPEPOCH".as_slice(),
             b"SET-CONFIG-EPOCH".as_slice(),
             b"RESET".as_slice(),
+            b"FORGET".as_slice(),
         ]
         .iter()
         .any(|name| subcommand.eq_ignore_ascii_case(name));
+        if changes_configuration {
+            // The command has already changed live ownership. Even if file
+            // publication fails, blocked clients must follow that live state.
+            self.server.pending_cluster_topology_change = true;
+        }
         // In-memory embedders may leave the file unbound; the standalone server
         // always initializes it before accepting clients. SAVECONFIG must never
         // advertise success without a file, even for an embedded runtime.

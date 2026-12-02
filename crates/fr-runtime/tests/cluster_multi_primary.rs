@@ -1,0 +1,723 @@
+//! Exercise persisted static Cluster topology through the public runtime API.
+//! Each runtime has its own dataset and nodes.conf, as separate servers do.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use fr_protocol::RespFrame;
+use fr_runtime::Runtime;
+
+const IDS: [&str; 2] = [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+];
+const IPS: [&str; 2] = ["127.0.0.1", "127.0.0.2"];
+const HOSTNAMES: [&str; 2] = ["left.cluster.test", "right.cluster.test"];
+const PORTS: [u16; 2] = [7300, 7301];
+const ENDPOINTS: [&str; 2] = ["127.0.0.1:7300", "127.0.0.2:7301"];
+const LEFT: &[u8] = b"{bar}:left";
+const RIGHT: &[u8] = b"{foo}:right";
+const OTHER_LEFT: &[u8] = b"{abc}:other";
+const LEFT_SLOT: u16 = 5061;
+const RIGHT_SLOT: u16 = 12182;
+const CROSSSLOT: &str = "CROSSSLOT Keys in request don't hash to the same slot";
+static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn run(runtime: &mut Runtime, parts: &[&[u8]]) -> RespFrame {
+    runtime.execute_frame(
+        RespFrame::Array(Some(
+            parts
+                .iter()
+                .map(|part| RespFrame::BulkString(Some(part.to_vec())))
+                .collect(),
+        )),
+        1,
+    )
+}
+
+fn ok() -> RespFrame {
+    RespFrame::SimpleString("OK".to_owned())
+}
+
+fn bulk(value: &[u8]) -> RespFrame {
+    RespFrame::BulkString(Some(value.to_vec()))
+}
+
+fn error(value: &str) -> RespFrame {
+    RespFrame::Error(value.to_owned())
+}
+
+fn moved(slot: u16, owner: usize) -> RespFrame {
+    error(&format!("MOVED {slot} {}", ENDPOINTS[owner]))
+}
+
+fn text(frame: &RespFrame) -> &str {
+    match frame {
+        RespFrame::BulkString(Some(bytes)) => std::str::from_utf8(bytes).unwrap(),
+        RespFrame::SimpleString(value) | RespFrame::Verbatim(value) => value,
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+fn array(frame: &RespFrame) -> &[RespFrame] {
+    match frame {
+        RespFrame::Array(Some(items)) => items,
+        other => panic!("expected array, got {other:?}"),
+    }
+}
+
+fn field<'a>(frame: &'a RespFrame, key: &str) -> &'a RespFrame {
+    match frame {
+        RespFrame::Array(Some(items)) => items
+            .chunks_exact(2)
+            .find(|pair| text(&pair[0]) == key)
+            .map(|pair| &pair[1]),
+        RespFrame::Map(Some(items)) => items
+            .iter()
+            .find(|(name, _)| text(name) == key)
+            .map(|(_, value)| value),
+        other => panic!("expected named fields, got {other:?}"),
+    }
+    .unwrap_or_else(|| panic!("missing field {key:?} in {frame:?}"))
+}
+
+fn directory(label: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sequence = DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "fr_cluster_multi_{label}_{}_{stamp}_{sequence}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn configuration(local: usize) -> String {
+    let mut output = String::new();
+    for index in 0..2 {
+        let flags = if index == local {
+            "myself,master"
+        } else {
+            "master"
+        };
+        let slots = if index == 0 { "0-8191" } else { "8192-16383" };
+        output.push_str(&format!(
+            "{} {}:{}@{},{},shard-id={} {flags} - 0 0 {} connected {slots}\n",
+            IDS[index],
+            IPS[index],
+            PORTS[index],
+            PORTS[index] + 10000,
+            HOSTNAMES[index],
+            IDS[index],
+            index + 1,
+        ));
+    }
+    output.push_str("vars currentEpoch 2 lastVoteEpoch 0\n");
+    output
+}
+
+fn open_runtime(directory: &Path, index: usize) -> Runtime {
+    let mut runtime = Runtime::default_strict();
+    runtime.set_server_port(PORTS[index]);
+    runtime.set_cluster_enabled(true);
+    runtime.initialize_cluster_config(directory).unwrap();
+    runtime
+}
+
+fn two_primaries() -> ([PathBuf; 2], [Runtime; 2]) {
+    let directories = [directory("left"), directory("right")];
+    for index in 0..2 {
+        std::fs::write(directories[index].join("nodes.conf"), configuration(index)).unwrap();
+    }
+    let runtimes = [
+        open_runtime(&directories[0], 0),
+        open_runtime(&directories[1], 1),
+    ];
+    (directories, runtimes)
+}
+
+/// Follow the actual returned endpoint, just as a Cluster client would.
+fn follow_redirect(
+    nodes: &mut [Runtime; 2],
+    first: usize,
+    parts: &[&[u8]],
+) -> (usize, u16, RespFrame) {
+    let initial = run(&mut nodes[first], parts);
+    let RespFrame::Error(message) = initial else {
+        panic!("expected a redirect from node {first}, got {initial:?}");
+    };
+    let fields: Vec<_> = message.split_ascii_whitespace().collect();
+    assert_eq!(fields.len(), 3, "invalid redirect: {message}");
+    assert_eq!(fields[0], "MOVED", "unexpected failure: {message}");
+    let slot = fields[1].parse().unwrap();
+    let owner = ENDPOINTS
+        .iter()
+        .position(|endpoint| *endpoint == fields[2])
+        .unwrap_or_else(|| panic!("unknown redirect endpoint: {message}"));
+    assert_ne!(owner, first, "redirect points back to its sender");
+    (owner, slot, run(&mut nodes[owner], parts))
+}
+
+fn assert_info(runtime: &mut Runtime, expected: &[&str]) {
+    let reply = run(runtime, &[b"CLUSTER", b"INFO"]);
+    let lines: Vec<_> = text(&reply).lines().collect();
+    for line in expected {
+        assert!(lines.contains(line), "missing {line:?} in {reply:?}");
+    }
+}
+
+#[test]
+fn redirects_execute_only_on_the_owner_and_preserve_local_datasets() {
+    let (_, mut nodes) = two_primaries();
+    assert_eq!(
+        run(&mut nodes[0], &[b"CLUSTER", b"KEYSLOT", LEFT]),
+        RespFrame::Integer(i64::from(LEFT_SLOT))
+    );
+    assert_eq!(
+        run(&mut nodes[0], &[b"CLUSTER", b"KEYSLOT", RIGHT]),
+        RespFrame::Integer(i64::from(RIGHT_SLOT))
+    );
+    assert_eq!(
+        follow_redirect(&mut nodes, 1, &[b"SET", LEFT, b"left-value"]),
+        (0, LEFT_SLOT, ok())
+    );
+    assert_eq!(
+        follow_redirect(&mut nodes, 0, &[b"SET", RIGHT, b"right-value"]),
+        (1, RIGHT_SLOT, ok())
+    );
+    assert_eq!(
+        follow_redirect(&mut nodes, 1, &[b"GET", LEFT]),
+        (0, LEFT_SLOT, bulk(b"left-value"))
+    );
+    assert_eq!(
+        follow_redirect(&mut nodes, 0, &[b"GET", RIGHT]),
+        (1, RIGHT_SLOT, bulk(b"right-value"))
+    );
+    for (index, key) in [LEFT, RIGHT].into_iter().enumerate() {
+        assert_eq!(run(&mut nodes[index], &[b"DBSIZE"]), RespFrame::Integer(1));
+        assert_eq!(
+            run(&mut nodes[index], &[b"KEYS", b"*"]),
+            RespFrame::Array(Some(vec![bulk(key)]))
+        );
+    }
+    assert_eq!(
+        run(&mut nodes[0], &[b"MSET", RIGHT, b"wrong", LEFT, b"wrong"]),
+        error(CROSSSLOT)
+    );
+    assert_eq!(run(&mut nodes[0], &[b"GET", LEFT]), bulk(b"left-value"));
+    assert_eq!(run(&mut nodes[1], &[b"GET", RIGHT]), bulk(b"right-value"));
+}
+
+#[test]
+fn discovery_reports_complete_topology_in_resp2_and_resp3() {
+    let (_, mut nodes) = two_primaries();
+    for (local, runtime) in nodes.iter_mut().enumerate() {
+        assert_eq!(
+            run(runtime, &[b"CLUSTER", b"MYSHARDID"]),
+            bulk(IDS[local].as_bytes())
+        );
+        for protocol in [b"2".as_slice(), b"3"] {
+            let hello = run(runtime, &[b"HELLO", protocol]);
+            assert!(!matches!(hello, RespFrame::Error(_)), "{hello:?}");
+            assert_info(
+                runtime,
+                &[
+                    "cluster_state:ok",
+                    "cluster_slots_assigned:16384",
+                    "cluster_slots_ok:16384",
+                    "cluster_known_nodes:2",
+                    "cluster_size:2",
+                ],
+            );
+            let slots = run(runtime, &[b"CLUSTER", b"SLOTS"]);
+            let ranges = array(&slots);
+            assert_eq!(ranges.len(), 2);
+            for (owner, range) in ranges.iter().enumerate() {
+                let parts = array(range);
+                assert_eq!(parts.len(), 3);
+                assert_eq!(parts[0], RespFrame::Integer((owner * 8192) as i64));
+                assert_eq!(parts[1], RespFrame::Integer((owner * 8192 + 8191) as i64));
+                let node = array(&parts[2]);
+                assert_eq!(node.len(), 4);
+                assert_eq!(text(&node[0]), IPS[owner]);
+                assert_eq!(node[1], RespFrame::Integer(i64::from(PORTS[owner])));
+                assert_eq!(text(&node[2]), IDS[owner]);
+                if protocol == b"3" {
+                    assert!(matches!(&node[3], RespFrame::Map(Some(_))));
+                } else {
+                    assert!(matches!(&node[3], RespFrame::Array(Some(_))));
+                }
+                assert_eq!(text(field(&node[3], "hostname")), HOSTNAMES[owner]);
+            }
+            let shards = run(runtime, &[b"CLUSTER", b"SHARDS"]);
+            assert_eq!(array(&shards).len(), 2);
+            let mut seen = [false; 2];
+            for shard in array(&shards) {
+                let shard_nodes = array(field(shard, "nodes"));
+                assert_eq!(shard_nodes.len(), 1);
+                let node = &shard_nodes[0];
+                let owner = IDS
+                    .iter()
+                    .position(|id| *id == text(field(node, "id")))
+                    .unwrap();
+                assert!(!seen[owner], "primary appears in two shards");
+                seen[owner] = true;
+                assert_eq!(
+                    array(field(shard, "slots")),
+                    &[
+                        RespFrame::Integer((owner * 8192) as i64),
+                        RespFrame::Integer((owner * 8192 + 8191) as i64),
+                    ]
+                );
+                assert_eq!(text(field(node, "ip")), IPS[owner]);
+                assert_eq!(text(field(node, "endpoint")), IPS[owner]);
+                assert_eq!(
+                    field(node, "port"),
+                    &RespFrame::Integer(i64::from(PORTS[owner]))
+                );
+                assert_eq!(text(field(node, "role")), "master");
+                assert_eq!(text(field(node, "health")), "online");
+            }
+            assert_eq!(seen, [true, true]);
+            let node_list = run(runtime, &[b"CLUSTER", b"NODES"]);
+            let lines: Vec<_> = text(&node_list).lines().collect();
+            assert_eq!(lines.len(), 2);
+            for owner in 0..2 {
+                let line = lines
+                    .iter()
+                    .find(|line| line.starts_with(IDS[owner]))
+                    .unwrap();
+                let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                assert_eq!(
+                    fields[1],
+                    format!(
+                        "{}@{},{}",
+                        ENDPOINTS[owner],
+                        PORTS[owner] + 10000,
+                        HOSTNAMES[owner]
+                    )
+                );
+                assert_eq!(
+                    fields[2].split(',').any(|flag| flag == "myself"),
+                    owner == local
+                );
+                assert_eq!(
+                    fields[7],
+                    if owner == local {
+                        "connected"
+                    } else {
+                        "disconnected"
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn coverage_and_crossslot_checks_precede_remote_redirects() {
+    let (_, mut nodes) = two_primaries();
+    assert_eq!(run(&mut nodes[0], &[b"CLUSTER", b"DELSLOTS", b"0"]), ok());
+    assert_eq!(
+        run(&mut nodes[0], &[b"GET", RIGHT]),
+        error("CLUSTERDOWN The cluster is down")
+    );
+    assert_eq!(
+        run(&mut nodes[0], &[b"MGET", RIGHT, LEFT]),
+        error(CROSSSLOT)
+    );
+    assert_eq!(
+        run(
+            &mut nodes[0],
+            &[b"CONFIG", b"SET", b"cluster-allow-reads-when-down", b"yes"]
+        ),
+        ok()
+    );
+    assert_eq!(run(&mut nodes[0], &[b"GET", RIGHT]), moved(RIGHT_SLOT, 1));
+    assert_eq!(
+        run(&mut nodes[0], &[b"SET", RIGHT, b"must-not-run"]),
+        error("CLUSTERDOWN The cluster is down and only accepts read commands")
+    );
+    assert_eq!(
+        run(
+            &mut nodes[0],
+            &[b"CONFIG", b"SET", b"cluster-require-full-coverage", b"no"]
+        ),
+        ok()
+    );
+    assert_eq!(
+        run(&mut nodes[0], &[b"SET", RIGHT, b"not-run"]),
+        moved(RIGHT_SLOT, 1)
+    );
+    assert_eq!(
+        run(&mut nodes[1], &[b"GET", RIGHT]),
+        RespFrame::BulkString(None)
+    );
+    assert_info(
+        &mut nodes[0],
+        &["cluster_state:ok", "cluster_slots_assigned:16383"],
+    );
+}
+
+#[test]
+fn endpoint_preferences_change_redirects_and_discovery_only_after_valid_config() {
+    let (_, mut nodes) = two_primaries();
+    let runtime = &mut nodes[0];
+    let rejected = run(
+        runtime,
+        &[
+            b"CONFIG",
+            b"SET",
+            b"cluster-preferred-endpoint-type",
+            b"hostname",
+            b"cluster-allow-replica-migration",
+            b"no",
+            b"maxmemory",
+            b"invalid",
+        ],
+    );
+    assert!(matches!(rejected, RespFrame::Error(_)), "{rejected:?}");
+    for (name, expected) in [
+        (
+            b"cluster-preferred-endpoint-type".as_slice(),
+            b"ip".as_slice(),
+        ),
+        (
+            b"cluster-allow-replica-migration".as_slice(),
+            b"yes".as_slice(),
+        ),
+    ] {
+        assert_eq!(
+            run(runtime, &[b"CONFIG", b"GET", name]),
+            RespFrame::Array(Some(vec![bulk(name), bulk(expected)]))
+        );
+    }
+    assert_eq!(run(runtime, &[b"GET", RIGHT]), moved(RIGHT_SLOT, 1));
+    for protocol in [b"2".as_slice(), b"3"] {
+        let hello = run(runtime, &[b"HELLO", protocol]);
+        assert!(!matches!(hello, RespFrame::Error(_)), "{hello:?}");
+        for (preference, endpoint) in [
+            ("ip", IPS[1]),
+            ("hostname", HOSTNAMES[1]),
+            ("unknown-endpoint", ""),
+        ] {
+            assert_eq!(
+                run(
+                    runtime,
+                    &[
+                        b"CONFIG",
+                        b"SET",
+                        b"cluster-preferred-endpoint-type",
+                        preference.as_bytes()
+                    ]
+                ),
+                ok()
+            );
+            assert_eq!(
+                run(runtime, &[b"GET", RIGHT]),
+                error(&format!("MOVED {RIGHT_SLOT} {endpoint}:{}", PORTS[1]))
+            );
+            let slots = run(runtime, &[b"CLUSTER", b"SLOTS"]);
+            let node = array(&array(&array(&slots)[1])[2]);
+            if preference == "unknown-endpoint" {
+                assert_eq!(node[0], RespFrame::BulkString(None));
+            } else {
+                assert_eq!(node[0], bulk(endpoint.as_bytes()));
+            }
+            if preference != "ip" {
+                assert_eq!(text(field(&node[3], "ip")), IPS[1]);
+            }
+            if preference != "hostname" {
+                assert_eq!(text(field(&node[3], "hostname")), HOSTNAMES[1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn slot_transfer_requires_an_empty_source_and_survives_restart() {
+    let (directories, mut nodes) = two_primaries();
+    assert_eq!(run(&mut nodes[0], &[b"SET", LEFT, b"keep"]), ok());
+    let path = directories[0].join("nodes.conf");
+    let before = std::fs::read(&path).unwrap();
+    let slot = LEFT_SLOT.to_string();
+    let assign = [
+        b"CLUSTER".as_slice(),
+        b"SETSLOT",
+        slot.as_bytes(),
+        b"NODE",
+        IDS[1].as_bytes(),
+    ];
+    assert_eq!(
+        run(&mut nodes[0], &assign),
+        error(&format!(
+            "ERR Can't assign hashslot {LEFT_SLOT} to a different node while I still hold keys for this hash slot."
+        ))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(run(&mut nodes[0], &[b"GET", LEFT]), bulk(b"keep"));
+    assert_eq!(run(&mut nodes[0], &[b"DEL", LEFT]), RespFrame::Integer(1));
+    // Static topology changes must be published to both participants explicitly.
+    for runtime in &mut nodes {
+        assert_eq!(run(runtime, &assign), ok());
+    }
+    assert_eq!(
+        follow_redirect(&mut nodes, 0, &[b"SET", LEFT, b"new-owner"]),
+        (1, LEFT_SLOT, ok())
+    );
+    assert_eq!(run(&mut nodes[0], &[b"DBSIZE"]), RespFrame::Integer(0));
+    assert_eq!(run(&mut nodes[1], &[b"GET", LEFT]), bulk(b"new-owner"));
+    drop(nodes);
+    let mut reopened = [
+        open_runtime(&directories[0], 0),
+        open_runtime(&directories[1], 1),
+    ];
+    assert_eq!(run(&mut reopened[0], &[b"GET", LEFT]), moved(LEFT_SLOT, 1));
+    assert_eq!(
+        follow_redirect(&mut reopened, 0, &[b"SET", LEFT, b"after-restart"]),
+        (1, LEFT_SLOT, ok())
+    );
+    assert_eq!(
+        run(&mut reopened[0], &[b"SET", OTHER_LEFT, b"still-local"]),
+        ok()
+    );
+    for runtime in &mut reopened {
+        assert_info(
+            runtime,
+            &["cluster_state:ok", "cluster_slots_assigned:16384"],
+        );
+    }
+}
+
+#[test]
+fn final_slot_transfer_requires_explicitly_retaining_an_empty_primary() {
+    let directory = directory("last_slot");
+    let path = directory.join("nodes.conf");
+    let topology = configuration(0)
+        .replace("0-8191", "5061")
+        .replace("8192-16383", "0-5060 5062-16383");
+    std::fs::write(&path, topology).unwrap();
+    let mut runtime = open_runtime(&directory, 0);
+    let before = std::fs::read(&path).unwrap();
+    let transfer = [
+        b"CLUSTER".as_slice(),
+        b"SETSLOT",
+        b"5061",
+        b"NODE",
+        IDS[1].as_bytes(),
+    ];
+    assert_eq!(
+        run(&mut runtime, &transfer),
+        error(
+            "ERR Automatic cluster replica conversion is not supported yet; set cluster-allow-replica-migration to no to retain an empty primary"
+        )
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        run(&mut runtime, &[b"GET", LEFT]),
+        RespFrame::BulkString(None)
+    );
+    assert_eq!(
+        run(
+            &mut runtime,
+            &[b"CONFIG", b"SET", b"cluster-allow-replica-migration", b"no"]
+        ),
+        ok()
+    );
+    assert_eq!(run(&mut runtime, &transfer), ok());
+    assert_eq!(run(&mut runtime, &[b"GET", LEFT]), moved(LEFT_SLOT, 1));
+    drop(runtime);
+    let mut reopened = open_runtime(&directory, 0);
+    assert_eq!(
+        run(&mut reopened, &[b"CLUSTER", b"MYID"]),
+        bulk(IDS[0].as_bytes())
+    );
+    assert_eq!(run(&mut reopened, &[b"GET", LEFT]), moved(LEFT_SLOT, 1));
+    assert_info(
+        &mut reopened,
+        &[
+            "cluster_state:ok",
+            "cluster_size:1",
+            "cluster_known_nodes:2",
+            "cluster_slots_assigned:16384",
+        ],
+    );
+}
+
+#[test]
+fn forget_and_reset_persist_without_reviving_removed_peers_or_slots() {
+    for mode in [b"SOFT".as_slice(), b"HARD"] {
+        let (directories, mut nodes) = two_primaries();
+        assert_eq!(
+            run(&mut nodes[0], &[b"CLUSTER", b"FORGET", IDS[1].as_bytes()]),
+            ok()
+        );
+        assert_eq!(
+            run(&mut nodes[0], &[b"GET", RIGHT]),
+            error("CLUSTERDOWN Hash slot not served")
+        );
+        assert_eq!(run(&mut nodes[1], &[b"CLUSTER", b"RESET", mode]), ok());
+        let reset_identity = run(&mut nodes[1], &[b"CLUSTER", b"MYID"]);
+        if mode == b"SOFT" {
+            assert_eq!(reset_identity, bulk(IDS[1].as_bytes()));
+        } else {
+            assert_ne!(reset_identity, bulk(IDS[1].as_bytes()));
+        }
+        drop(nodes);
+        let mut left = open_runtime(&directories[0], 0);
+        let mut right = open_runtime(&directories[1], 1);
+        assert_eq!(
+            run(&mut left, &[b"CLUSTER", b"MYID"]),
+            bulk(IDS[0].as_bytes())
+        );
+        assert_eq!(run(&mut right, &[b"CLUSTER", b"MYID"]), reset_identity);
+        assert_info(
+            &mut left,
+            &["cluster_known_nodes:1", "cluster_slots_assigned:8192"],
+        );
+        assert_info(
+            &mut right,
+            &["cluster_known_nodes:1", "cluster_slots_assigned:0"],
+        );
+        assert_eq!(
+            run(&mut left, &[b"GET", RIGHT]),
+            error("CLUSTERDOWN Hash slot not served")
+        );
+        assert_eq!(
+            run(&mut right, &[b"GET", LEFT]),
+            error("CLUSTERDOWN Hash slot not served")
+        );
+        let remaining = run(&mut left, &[b"CLUSTER", b"NODES"]);
+        assert!(!text(&remaining).contains(IDS[1]));
+        let reset = run(&mut right, &[b"CLUSTER", b"NODES"]);
+        assert!(!text(&reset).contains(IDS[0]));
+    }
+}
+
+#[test]
+fn script_and_transaction_admission_prevents_wrong_primary_writes() {
+    let (_, mut nodes) = two_primaries();
+    let script = b"return redis.call('INCR',KEYS[1])";
+    assert_eq!(
+        follow_redirect(&mut nodes, 0, &[b"EVAL", script, b"1", RIGHT]),
+        (1, RIGHT_SLOT, RespFrame::Integer(1))
+    );
+    assert_eq!(
+        run(
+            &mut nodes[0],
+            &[
+                b"EVAL",
+                b"local r=redis.pcall('SET',ARGV[1],'wrong'); return r.err",
+                b"0",
+                RIGHT
+            ]
+        ),
+        bulk(b"ERR Script attempted to access a non local key in a cluster node")
+    );
+    assert_eq!(
+        run(
+            &mut nodes[0],
+            &[
+                b"EVAL",
+                b"return redis.call('SET',KEYS[1],'wrong')",
+                b"2",
+                RIGHT,
+                LEFT
+            ]
+        ),
+        error(CROSSSLOT)
+    );
+    assert_eq!(run(&mut nodes[0], &[b"MULTI"]), ok());
+    assert_eq!(
+        run(&mut nodes[0], &[b"SET", RIGHT, b"wrong"]),
+        moved(RIGHT_SLOT, 1)
+    );
+    assert_eq!(
+        run(&mut nodes[0], &[b"EXEC"]),
+        error("EXECABORT Transaction discarded because of previous errors.")
+    );
+    assert_eq!(run(&mut nodes[0], &[b"MULTI"]), ok());
+    for key in [LEFT, OTHER_LEFT] {
+        assert_eq!(
+            run(&mut nodes[0], &[b"SET", key, b"wrong"]),
+            RespFrame::SimpleString("QUEUED".to_owned())
+        );
+    }
+    assert_eq!(run(&mut nodes[0], &[b"EXEC"]), error(CROSSSLOT));
+    assert_eq!(
+        run(&mut nodes[0], &[b"EXEC"]),
+        error("ERR EXEC without MULTI")
+    );
+    assert_eq!(run(&mut nodes[0], &[b"DBSIZE"]), RespFrame::Integer(0));
+    assert_eq!(run(&mut nodes[1], &[b"GET", RIGHT]), bulk(b"1"));
+    // Failed routing must not leave a poisoned transaction on this connection.
+    assert_eq!(run(&mut nodes[0], &[b"MULTI"]), ok());
+    for key in [LEFT, b"{bar}:same-slot"] {
+        assert_eq!(
+            run(&mut nodes[0], &[b"SET", key, b"valid"]),
+            RespFrame::SimpleString("QUEUED".to_owned())
+        );
+    }
+    assert_eq!(
+        run(&mut nodes[0], &[b"EXEC"]),
+        RespFrame::Array(Some(vec![ok(), ok()]))
+    );
+    assert_eq!(run(&mut nodes[0], &[b"DBSIZE"]), RespFrame::Integer(2));
+}
+
+#[test]
+fn malformed_topology_preserves_the_file_and_live_identity_until_a_valid_retry() {
+    let valid = configuration(0);
+    for invalid in [
+        valid.replace("8192-16383", "8191-16383"),
+        valid.replace(IDS[1], &IDS[0].to_ascii_uppercase()),
+        valid.replace("master - 0 0 2", "slave - 0 0 2"),
+        valid.replace("127.0.0.2:7301", "127.0.0.2:0"),
+    ] {
+        let directory = directory("invalid");
+        let path = directory.join("nodes.conf");
+        std::fs::write(&path, &invalid).unwrap();
+        let mut runtime = Runtime::default_strict();
+        runtime.set_server_port(PORTS[0]);
+        runtime.set_cluster_enabled(true);
+        let identity = run(&mut runtime, &[b"CLUSTER", b"MYID"]);
+        assert_eq!(
+            run(
+                &mut runtime,
+                &[b"CONFIG", b"SET", b"cluster-require-full-coverage", b"no"]
+            ),
+            ok()
+        );
+        assert_eq!(run(&mut runtime, &[b"CLUSTER", b"ADDSLOTS", b"5061"]), ok());
+        assert_eq!(run(&mut runtime, &[b"SET", LEFT, b"retained"]), ok());
+        assert!(
+            runtime.initialize_cluster_config(&directory).is_err(),
+            "accepted {invalid}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        assert_eq!(run(&mut runtime, &[b"CLUSTER", b"MYID"]), identity);
+        assert_eq!(run(&mut runtime, &[b"GET", LEFT]), bulk(b"retained"));
+        assert_info(
+            &mut runtime,
+            &["cluster_known_nodes:1", "cluster_slots_assigned:1"],
+        );
+        // A rejected load must release its lock and leave initialization retryable.
+        std::fs::write(&path, &valid).unwrap();
+        runtime.initialize_cluster_config(&directory).unwrap();
+        assert_eq!(
+            run(&mut runtime, &[b"CLUSTER", b"MYID"]),
+            bulk(IDS[0].as_bytes())
+        );
+        assert_eq!(run(&mut runtime, &[b"GET", LEFT]), bulk(b"retained"));
+        assert_eq!(run(&mut runtime, &[b"GET", RIGHT]), moved(RIGHT_SLOT, 1));
+        assert_info(
+            &mut runtime,
+            &["cluster_known_nodes:2", "cluster_slots_assigned:16384"],
+        );
+    }
+}

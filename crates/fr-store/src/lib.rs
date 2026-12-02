@@ -8145,6 +8145,22 @@ struct EvictionPoolEntry {
     key: Vec<u8>,
 }
 
+/// A configured remote primary in a static Redis Cluster topology.
+/// Local identity and ownership remain in Store's existing cluster fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClusterPeer {
+    pub node_id: String,
+    pub shard_id: String,
+    pub ip: String,
+    pub port: u16,
+    pub bus_port: u16,
+    pub hostname: Option<String>,
+    pub config_epoch: u64,
+    pub slots: BTreeSet<u16>,
+    /// Recognized nodes.conf endpoint metadata, preserved across rewrites.
+    pub auxiliary: BTreeMap<String, String>,
+}
+
 #[derive(Debug)]
 pub struct Store {
     /// The keyspace dict. Uses `foldhash` (a fast, HashDoS-resistant, pure-
@@ -8279,7 +8295,17 @@ pub struct Store {
     /// Hash slots assigned to this node in cluster mode. Empty on startup,
     /// matching Redis until CLUSTER ADDSLOTS/ADDSLOTSRANGE assigns ranges.
     pub cluster_assigned_slots: BTreeSet<u16>,
-    /// Whether missing slots make the single-node cluster unavailable.
+    /// Remote primary identity, endpoint and disjoint slot ownership.
+    pub cluster_peers: BTreeMap<String, ClusterPeer>,
+    /// Advertised local endpoint loaded from nodes.conf. Empty IP retains the
+    /// existing client-address fallback until the operator configures one.
+    pub cluster_node_ip: String,
+    pub cluster_node_hostname: Option<String>,
+    pub cluster_node_auxiliary: BTreeMap<String, String>,
+    pub cluster_bus_port: Option<u16>,
+    pub cluster_allow_replica_migration: bool,
+    pub cluster_preferred_endpoint_type: String,
+    /// Whether missing slots make the configured cluster unavailable.
     pub cluster_require_full_coverage: bool,
     /// Slot selected by runtime admission for the current request or EXEC unit.
     /// A script with no declared keys still inherits an enclosing transaction's slot.
@@ -9087,6 +9113,13 @@ impl Default for Store {
             database_count: DEFAULT_NUM_DATABASES,
             cluster_enabled: false,
             cluster_assigned_slots: BTreeSet::new(),
+            cluster_peers: BTreeMap::new(),
+            cluster_node_ip: String::new(),
+            cluster_node_hostname: None,
+            cluster_node_auxiliary: BTreeMap::new(),
+            cluster_bus_port: None,
+            cluster_allow_replica_migration: true,
+            cluster_preferred_endpoint_type: "ip".to_string(),
             cluster_require_full_coverage: true,
             cluster_command_slot: None,
             cluster_allow_reads_when_down: false,
@@ -9362,12 +9395,81 @@ impl Store {
         Self::default()
     }
 
-    /// A single node has a reachable majority only when it owns at least one
-    /// slot. Full coverage is required unless the operator configures it off.
+    /// Static topologies use configured ownership for slot coverage. Failure
+    /// detection and automatic primary election require the cluster bus.
     #[must_use]
     pub fn cluster_is_down(&self) -> bool {
-        self.cluster_assigned_slots.is_empty()
-            || (self.cluster_require_full_coverage && self.cluster_assigned_slots.len() < 16384)
+        let assigned = self.cluster_assigned_slot_count();
+        assigned == 0 || (self.cluster_require_full_coverage && assigned < 16384)
+    }
+
+    #[must_use]
+    pub fn cluster_slot_owner(&self, slot: u16) -> Option<&str> {
+        if self.cluster_assigned_slots.contains(&slot) {
+            return Some(&self.cluster_node_id);
+        }
+        self.cluster_peers
+            .values()
+            .find(|peer| peer.slots.contains(&slot))
+            .map(|peer| peer.node_id.as_str())
+    }
+
+    #[must_use]
+    pub fn cluster_assigned_slot_count(&self) -> usize {
+        self.cluster_assigned_slots.len()
+            + self
+                .cluster_peers
+                .values()
+                .map(|peer| peer.slots.len())
+                .sum::<usize>()
+    }
+
+    #[must_use]
+    pub fn cluster_all_assigned_slots(&self) -> BTreeSet<u16> {
+        let mut slots = self.cluster_assigned_slots.clone();
+        for peer in self.cluster_peers.values() {
+            slots.extend(peer.slots.iter().copied());
+        }
+        slots
+    }
+
+    #[must_use]
+    pub fn cluster_known_node(&self, node_id: &str) -> bool {
+        node_id == self.cluster_node_id || self.cluster_peers.contains_key(node_id)
+    }
+
+    /// Number of configured primaries that own at least one hash slot.
+    #[must_use]
+    pub fn cluster_primary_count(&self) -> usize {
+        usize::from(!self.cluster_assigned_slots.is_empty())
+            + self
+                .cluster_peers
+                .values()
+                .filter(|peer| !peer.slots.is_empty())
+                .count()
+    }
+
+    pub fn cluster_unassign_slot(&mut self, slot: u16) -> bool {
+        let mut removed = self.cluster_assigned_slots.remove(&slot);
+        for peer in self.cluster_peers.values_mut() {
+            removed |= peer.slots.remove(&slot);
+        }
+        removed
+    }
+
+    /// Change the owner only after validating the target. Every successful
+    /// transition retains exactly one owner, including remote-to-remote moves.
+    pub fn cluster_reassign_slot(&mut self, slot: u16, node_id: &str) -> bool {
+        if slot >= 16384 || !self.cluster_known_node(node_id) {
+            return false;
+        }
+        self.cluster_unassign_slot(slot);
+        if node_id == self.cluster_node_id {
+            self.cluster_assigned_slots.insert(slot);
+        } else if let Some(peer) = self.cluster_peers.get_mut(node_id) {
+            peer.slots.insert(slot);
+        }
+        true
     }
 
     /// Update the server role controlling physical expiration. Promotion restores
@@ -52092,6 +52194,55 @@ mod quicklist_dump_fix_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cluster_ownership_transfers_preserve_disjoint_static_topology() {
+        let mut store = super::Store::new();
+        let local = store.cluster_node_id.clone();
+        let first = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let second = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        store.cluster_assigned_slots.extend(0..8192);
+        for (id, slots) in [(first, 8192..=12287), (second, 12288..=16383)] {
+            store.cluster_peers.insert(
+                id.to_string(),
+                super::ClusterPeer {
+                    node_id: id.to_string(),
+                    slots: slots.collect(),
+                    ..super::ClusterPeer::default()
+                },
+            );
+        }
+        assert_eq!(store.cluster_assigned_slot_count(), 16384);
+        assert_eq!(store.cluster_all_assigned_slots().len(), 16384);
+        assert_eq!(store.cluster_primary_count(), 3);
+        assert!(!store.cluster_is_down());
+        assert_eq!(store.cluster_slot_owner(42), Some(local.as_str()));
+        assert_eq!(store.cluster_slot_owner(8192), Some(first));
+        assert_eq!(store.cluster_slot_owner(16383), Some(second));
+        assert_eq!(store.cluster_slot_owner(16384), None);
+
+        assert!(!store.cluster_reassign_slot(42, "unknown"));
+        assert!(!store.cluster_reassign_slot(16384, first));
+        assert_eq!(store.cluster_slot_owner(42), Some(local.as_str()));
+        assert!(store.cluster_reassign_slot(42, first));
+        assert!(!store.cluster_assigned_slots.contains(&42));
+        assert_eq!(store.cluster_slot_owner(42), Some(first));
+        assert!(store.cluster_reassign_slot(8192, second));
+        assert!(!store.cluster_peers[first].slots.contains(&8192));
+        assert_eq!(store.cluster_slot_owner(8192), Some(second));
+        assert!(store.cluster_reassign_slot(16383, &local));
+        assert!(!store.cluster_peers[second].slots.contains(&16383));
+        assert_eq!(store.cluster_slot_owner(16383), Some(local.as_str()));
+        assert_eq!(store.cluster_assigned_slot_count(), 16384);
+        assert_eq!(store.cluster_all_assigned_slots().len(), 16384);
+
+        assert!(store.cluster_unassign_slot(8192));
+        assert!(!store.cluster_unassign_slot(8192));
+        assert_eq!(store.cluster_assigned_slot_count(), 16383);
+        assert!(store.cluster_is_down());
+        store.cluster_require_full_coverage = false;
+        assert!(!store.cluster_is_down());
+    }
 
     /// (frankenredis-qj6jn) `emit_list_range` skips the `take` adapter when the range is the whole
     /// list. The two arms must agree for EVERY range, so this drives both against a reference that

@@ -42811,6 +42811,7 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
         ts,
         writer_pool,
     } = ctx;
+    let cluster_topology_changed = runtime.take_cluster_topology_change();
     if blocked_tokens.is_empty() {
         runtime.clear_ready_keys();
         blocked_wake_index.clear();
@@ -42828,9 +42829,20 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
     // Bound the loop before consuming readiness or timeout candidates. Draining
     // either queue and then checking the budget loses the next cascade hop, and
     // candidates() also removes expired deadlines from the timeout heap.
-    for _ in 0..16 {
+    for round in 0..16 {
         let ready_keys = runtime.drain_ready_keys();
-        let active_blocked = blocked_wake_index.candidates(&ready_keys, ts);
+        let mut active_blocked = blocked_wake_index.candidates(&ready_keys, ts);
+        if round == 0 && cluster_topology_changed {
+            // An empty key cannot signal its old waiter after a slot handoff.
+            // Recheck routing on topology changes without adding a full-client
+            // scan to ordinary ticks or changing ready-key FIFO order.
+            let mut selected: TokenSet = active_blocked.iter().copied().collect();
+            for &token in blocked_tokens.iter() {
+                if selected.insert(token) {
+                    active_blocked.push(token);
+                }
+            }
+        }
         if active_blocked.is_empty() && ready_keys.is_empty() {
             break;
         }
@@ -42885,7 +42897,18 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
                 continue;
             };
 
-            let mut should_check = serve_ts >= blocked.deadline_ms
+            let cluster_redirect = if runtime.server.store().cluster_enabled {
+                let keys = blocked.op.keys();
+                if keys.is_empty() {
+                    None
+                } else {
+                    runtime.blocked_cluster_redirect(&keys)
+                }
+            } else {
+                None
+            };
+            let mut should_check = cluster_redirect.is_some()
+                || serve_ts >= blocked.deadline_ms
                 || matches!(
                     &blocked.op,
                     BlockingOp::Waitaof { .. }
@@ -42977,7 +43000,9 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
             // A signal only wakes waiters whose type matches that signaled
             // key. An unrelated stream/list elsewhere in a multi-key command
             // must not turn a wrong-type signal into a pause postponement.
-            let result = if blocked_key_command_argv(&blocked.op, original_argv).is_some()
+            let result = if let Some(response) = cluster_redirect {
+                BlockedFulfillment::Complete(response)
+            } else if blocked_key_command_argv(&blocked.op, original_argv).is_some()
                 && !blocked_key_ready_for_signal(&blocked.op, &ready_keys, runtime, serve_ts)
             {
                 BlockedFulfillment::Pending

@@ -1,11 +1,11 @@
-//! Durable local Redis Cluster identity and slot ownership.
+//! Durable Redis Cluster identity and static primary slot ownership.
 //!
-//! This implements the single-node subset of Redis 7.2's nodes.conf format.
-//! Peer, replica and in-flight migration records are rejected rather than lost
-//! when a configuration is loaded and subsequently saved by this server.
+//! Healthy primary records from Redis 7.2 nodes.conf form a static topology.
+//! Replica, failure and in-flight migration records remain rejected rather than
+//! silently losing state that requires the cluster bus and failover machinery.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs::{File, OpenOptions, TryLockError},
     io::{self, Read, Write as _},
@@ -13,7 +13,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use fr_store::Store;
+use fr_store::{ClusterPeer, Store};
 
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -22,10 +22,14 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(super) struct ClusterConfig {
     node_id: String,
     shard_id: String,
+    ip: String,
+    hostname: Option<String>,
+    auxiliary: BTreeMap<String, String>,
     current_epoch: u64,
     config_epoch: u64,
     pub(super) last_vote_epoch: u64,
     slots: BTreeSet<u16>,
+    peers: BTreeMap<String, ClusterPeer>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -58,28 +62,180 @@ fn slot(value: &str) -> io::Result<u16> {
     Ok(parsed as u16)
 }
 
+fn parse_address(value: &str, local: bool) -> io::Result<ClusterPeer> {
+    let address: Vec<_> = value.split(',').collect();
+    let (host, ports) = address[0]
+        .rsplit_once(':')
+        .ok_or_else(|| invalid("invalid cluster node address"))?;
+    if host.is_empty() {
+        if !local {
+            return Err(invalid("remote cluster primary has no IP address"));
+        }
+    } else {
+        let ip = host
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| invalid("invalid cluster node IP address"))?;
+        if !local && (ip.is_unspecified() || ip.is_multicast()) {
+            return Err(invalid("remote cluster primary has no routable IP address"));
+        }
+    }
+    let (port, bus_port) = ports.split_once('@').unwrap_or((ports, "0"));
+    let port = u16::try_from(unsigned(port)?).map_err(|_| invalid("invalid cluster node port"))?;
+    let bus_port =
+        u16::try_from(unsigned(bus_port)?).map_err(|_| invalid("invalid cluster node bus port"))?;
+    if !local && port == 0 {
+        return Err(invalid(
+            "remote cluster primary requires a nonzero client port",
+        ));
+    }
+    let hostname = address
+        .get(1)
+        .filter(|hostname| !hostname.is_empty())
+        .map(|hostname| hostname.to_string());
+    let mut shard_id = None;
+    let mut auxiliary = BTreeMap::new();
+    for field in address.iter().skip(2) {
+        let (name, value) = field
+            .split_once('=')
+            .ok_or_else(|| invalid("invalid cluster auxiliary field"))?;
+        match name {
+            "shard-id" => {
+                if shard_id.replace(node_id(value)?).is_some() {
+                    return Err(invalid("duplicate cluster shard ID"));
+                }
+                continue;
+            }
+            "tcp-port" | "tls-port" => {
+                if unsigned(value)? > u64::from(u16::MAX) {
+                    return Err(invalid("invalid cluster auxiliary port"));
+                }
+            }
+            "nodename" => {}
+            _ => return Err(invalid("unsupported cluster auxiliary field")),
+        }
+        if auxiliary
+            .insert(name.to_string(), value.to_string())
+            .is_some()
+        {
+            return Err(invalid("duplicate cluster auxiliary field"));
+        }
+    }
+    if !local
+        && auxiliary
+            .get("tcp-port")
+            .is_some_and(|value| value.parse::<u16>().ok() != Some(port))
+    {
+        return Err(invalid(
+            "cluster TLS endpoint records require a matching TCP client port",
+        ));
+    }
+    Ok(ClusterPeer {
+        ip: host.to_string(),
+        port,
+        bus_port,
+        hostname,
+        // Older nodes.conf versions predate shard-id. Assign once and persist
+        // it during initialization, as Redis 7.2 does for every known primary.
+        shard_id: shard_id.unwrap_or_else(fr_store::generate_run_id_hex),
+        auxiliary,
+        ..ClusterPeer::default()
+    })
+}
+
+fn encode_address(
+    ip: &str,
+    port: u16,
+    bus_port: u16,
+    hostname: Option<&str>,
+    shard_id: &str,
+    auxiliary: &BTreeMap<String, String>,
+) -> String {
+    let mut address = format!(
+        "{ip}:{port}@{bus_port},{},shard-id={shard_id}",
+        hostname.unwrap_or("")
+    );
+    for (name, value) in auxiliary {
+        let _ = write!(address, ",{name}={value}");
+    }
+    address
+}
+
+fn encode_node(
+    out: &mut String,
+    node_id: &str,
+    address: &str,
+    local: bool,
+    config_epoch: u64,
+    slots: &BTreeSet<u16>,
+) {
+    let flags = if local { "myself,master" } else { "master" };
+    let _ = write!(
+        out,
+        "{node_id} {address} {flags} - 0 0 {config_epoch} connected"
+    );
+    let mut slots = slots.iter().copied();
+    if let Some(mut start) = slots.next() {
+        let mut end = start;
+        for value in slots.chain(std::iter::once(u16::MAX)) {
+            if value == end + 1 {
+                end = value;
+                continue;
+            }
+            if start == end {
+                let _ = write!(out, " {start}");
+            } else {
+                let _ = write!(out, " {start}-{end}");
+            }
+            start = value;
+            end = value;
+        }
+    }
+    out.push('\n');
+}
+
 impl ClusterConfig {
     pub(super) fn from_store(store: &Store, last_vote_epoch: u64) -> Self {
         Self {
             node_id: store.cluster_node_id.clone(),
             shard_id: store.cluster_shard_id.clone(),
+            ip: store.cluster_node_ip.clone(),
+            hostname: store.cluster_node_hostname.clone(),
+            auxiliary: store.cluster_node_auxiliary.clone(),
             current_epoch: store.cluster_current_epoch,
             config_epoch: store.cluster_my_config_epoch,
             last_vote_epoch,
             slots: store.cluster_assigned_slots.clone(),
+            peers: store.cluster_peers.clone(),
         }
     }
 
     pub(super) fn apply(&self, store: &mut Store) {
         store.cluster_node_id.clone_from(&self.node_id);
         store.cluster_shard_id.clone_from(&self.shard_id);
+        store.cluster_node_ip.clone_from(&self.ip);
+        store.cluster_node_hostname.clone_from(&self.hostname);
+        store.cluster_node_auxiliary.clone_from(&self.auxiliary);
         store.cluster_current_epoch = self.current_epoch;
         store.cluster_my_config_epoch = self.config_epoch;
         store.cluster_assigned_slots.clone_from(&self.slots);
+        store.cluster_peers.clone_from(&self.peers);
     }
 
     pub(super) fn parse(input: &str) -> io::Result<Self> {
+        if input
+            .bytes()
+            .any(|byte| byte.is_ascii_control() && !byte.is_ascii_whitespace())
+        {
+            return Err(invalid(
+                "invalid control character in cluster configuration",
+            ));
+        }
         let mut local = None;
+        let mut peers = BTreeMap::new();
+        let mut node_ids = BTreeSet::new();
+        let mut shard_ids = BTreeSet::new();
+        let mut assigned_slots = BTreeSet::new();
+        let mut highest_config_epoch = 0_u64;
         let mut current_epoch = None;
         let mut last_vote_epoch = None;
         for line in input.lines().filter(|line| !line.trim().is_empty()) {
@@ -111,58 +267,36 @@ impl ClusterConfig {
                     "cluster node record requires at least eight fields",
                 ));
             }
-            if local.is_some() {
-                return Err(invalid(
-                    "multi-node cluster configurations are not supported yet",
-                ));
-            }
             let id = node_id(fields[0])?;
+            if !node_ids.insert(id.clone()) {
+                return Err(invalid("duplicate cluster node ID"));
+            }
             let flags: Vec<_> = fields[2].split(',').collect();
-            if !flags.contains(&"myself")
-                || !flags.contains(&"master")
+            let is_local = flags.contains(&"myself");
+            if !flags.contains(&"master")
+                || flags.len() != if is_local { 2 } else { 1 }
                 || flags
                     .iter()
                     .any(|flag| !matches!(*flag, "myself" | "master"))
                 || fields[3] != "-"
             {
                 return Err(invalid(
-                    "only a healthy local primary cluster record is supported",
+                    "only primary cluster records without failure flags are supported",
                 ));
             }
-            let address: Vec<_> = fields[1].split(',').collect();
-            let (host, ports) = address[0]
-                .rsplit_once(':')
-                .ok_or_else(|| invalid("invalid cluster node address"))?;
-            if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
-                return Err(invalid("invalid cluster node IP address"));
+            if is_local && local.is_some() {
+                return Err(invalid("cluster configuration has multiple local nodes"));
             }
-            let (port, bus_port) = ports.split_once('@').unwrap_or((ports, "0"));
-            if unsigned(port)? > u64::from(u16::MAX) || unsigned(bus_port)? > u64::from(u16::MAX) {
-                return Err(invalid("invalid cluster node port"));
+            let mut node = parse_address(fields[1], is_local)?;
+            if !shard_ids.insert(node.shard_id.clone()) {
+                return Err(invalid("multiple primary nodes share a cluster shard ID"));
             }
-            let mut shard_id = None;
-            for auxiliary in address.iter().skip(2) {
-                let (name, value) = auxiliary
-                    .split_once('=')
-                    .ok_or_else(|| invalid("invalid cluster auxiliary field"))?;
-                match name {
-                    "shard-id" => {
-                        if shard_id.replace(node_id(value)?).is_some() {
-                            return Err(invalid("duplicate cluster shard ID"));
-                        }
-                    }
-                    "tcp-port" | "tls-port" => {
-                        if unsigned(value)? > u64::from(u16::MAX) {
-                            return Err(invalid("invalid cluster auxiliary port"));
-                        }
-                    }
-                    "nodename" => {}
-                    _ => return Err(invalid("unsupported cluster auxiliary field")),
-                }
-            }
+            node.node_id = id;
             unsigned(fields[4])?;
             unsigned(fields[5])?;
             let config_epoch = unsigned(fields[6])?;
+            node.config_epoch = config_epoch;
+            highest_config_epoch = highest_config_epoch.max(config_epoch);
             if !matches!(fields[7], "connected" | "disconnected") {
                 return Err(invalid("invalid cluster link state"));
             }
@@ -180,26 +314,35 @@ impl ClusterConfig {
                     return Err(invalid("cluster slot range is reversed"));
                 }
                 for value in first..=last {
-                    if !slots.insert(value) {
+                    if !assigned_slots.insert(value) {
                         return Err(invalid("cluster hash slot is assigned more than once"));
                     }
+                    slots.insert(value);
                 }
             }
-            local = Some(Self {
-                node_id: id,
-                // Older nodes.conf versions predate shard-id. Assign once and
-                // persist it during initialization, as Redis 7.2 does.
-                shard_id: shard_id.unwrap_or_else(fr_store::generate_run_id_hex),
-                current_epoch: 0,
-                config_epoch,
-                last_vote_epoch: 0,
-                slots,
-            });
+            if is_local {
+                local = Some(Self {
+                    node_id: node.node_id,
+                    shard_id: node.shard_id,
+                    ip: node.ip,
+                    hostname: node.hostname,
+                    auxiliary: node.auxiliary,
+                    current_epoch: 0,
+                    config_epoch,
+                    last_vote_epoch: 0,
+                    slots,
+                    peers: BTreeMap::new(),
+                });
+            } else {
+                node.slots = slots;
+                peers.insert(node.node_id.clone(), node);
+            }
         }
         let mut local = local.ok_or_else(|| invalid("cluster configuration has no local node"))?;
         // Redis protects against a manually edited currentEpoch below configEpoch.
-        local.current_epoch = current_epoch.unwrap_or(0).max(local.config_epoch);
+        local.current_epoch = current_epoch.unwrap_or(0).max(highest_config_epoch);
         local.last_vote_epoch = last_vote_epoch.unwrap_or(0);
+        local.peers = peers;
         if local.last_vote_epoch > local.current_epoch {
             return Err(invalid("cluster lastVoteEpoch exceeds currentEpoch"));
         }
@@ -207,30 +350,48 @@ impl ClusterConfig {
     }
 
     pub(super) fn encode(&self, port: u16, bus_port: u16) -> String {
-        let mut out = format!(
-            "{} :{port}@{bus_port},,shard-id={} myself,master - 0 0 {} connected",
-            self.node_id, self.shard_id, self.config_epoch
+        let mut out = String::new();
+        let mut local_auxiliary = self.auxiliary.clone();
+        if let Some(tcp_port) = local_auxiliary.get_mut("tcp-port") {
+            // A live port override must not leave a contradictory auxiliary
+            // endpoint for Redis or another server reading the rewritten file.
+            *tcp_port = port.to_string();
+        }
+        encode_node(
+            &mut out,
+            &self.node_id,
+            &encode_address(
+                &self.ip,
+                port,
+                bus_port,
+                self.hostname.as_deref(),
+                &self.shard_id,
+                &local_auxiliary,
+            ),
+            true,
+            self.config_epoch,
+            &self.slots,
         );
-        let mut slots = self.slots.iter().copied();
-        if let Some(mut start) = slots.next() {
-            let mut end = start;
-            for value in slots.chain(std::iter::once(u16::MAX)) {
-                if value == end + 1 {
-                    end = value;
-                    continue;
-                }
-                if start == end {
-                    let _ = write!(out, " {start}");
-                } else {
-                    let _ = write!(out, " {start}-{end}");
-                }
-                start = value;
-                end = value;
-            }
+        for peer in self.peers.values() {
+            encode_node(
+                &mut out,
+                &peer.node_id,
+                &encode_address(
+                    &peer.ip,
+                    peer.port,
+                    peer.bus_port,
+                    peer.hostname.as_deref(),
+                    &peer.shard_id,
+                    &peer.auxiliary,
+                ),
+                false,
+                peer.config_epoch,
+                &peer.slots,
+            );
         }
         let _ = write!(
             out,
-            "\nvars currentEpoch {} lastVoteEpoch {}\n",
+            "vars currentEpoch {} lastVoteEpoch {}\n",
             self.current_epoch, self.last_vote_epoch
         );
         out
@@ -380,10 +541,18 @@ mod tests {
 
     const NODE: &str = "0123456789abcdef0123456789abcdef01234567";
     const SHARD: &str = "abcdef0123456789abcdef0123456789abcdef01";
+    const PEER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const PEER_SHARD: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
     fn fixture(slots: &str) -> String {
         format!(
             "{NODE} 127.0.0.1:6379@16379,,shard-id={SHARD} myself,master - 0 0 7 connected {slots}\nvars currentEpoch 9 lastVoteEpoch 8\n"
+        )
+    }
+
+    fn peer_fixture(slots: &str) -> String {
+        format!(
+            "{PEER} 2001:db8::2:6380@16380,peer.example,shard-id={PEER_SHARD},nodename=remote,tcp-port=6380,tls-port=0 master - 2 3 23 connected {slots}\n"
         )
     }
 
@@ -431,6 +600,95 @@ mod tests {
     }
 
     #[test]
+    fn cluster_config_roundtrips_primary_topology_and_endpoint_metadata() {
+        let local = fixture("0-8191")
+            .replace(
+                "127.0.0.1:6379@16379,,",
+                "192.0.2.10:6379@16379,local.example,",
+            )
+            .replace(" myself,master", ",nodename=local myself,master");
+        let other_id = "dddddddddddddddddddddddddddddddddddddddd";
+        let other = peer_fixture("12288-16383")
+            .replace(PEER, other_id)
+            .replace(PEER_SHARD, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+            .replace("2001:db8::2:6380@16380", "192.0.2.12:6381@16381")
+            .replace("tcp-port=6380", "tcp-port=6381")
+            .replace(" 23 connected", " 31 disconnected");
+        let state =
+            ClusterConfig::parse(&format!("{other}{local}{}", peer_fixture("8192-12287"))).unwrap();
+        assert_eq!(state.current_epoch, 31);
+        assert_eq!(state.last_vote_epoch, 8);
+        assert_eq!(state.ip, "192.0.2.10");
+        assert_eq!(state.hostname.as_deref(), Some("local.example"));
+        assert_eq!(state.auxiliary["nodename"], "local");
+        assert_eq!(state.peers.len(), 2);
+        let peer = &state.peers[PEER];
+        assert_eq!(peer.ip, "2001:db8::2");
+        assert_eq!(peer.hostname.as_deref(), Some("peer.example"));
+        assert_eq!(peer.port, 6380);
+        assert_eq!(peer.bus_port, 16380);
+        assert_eq!(peer.shard_id, PEER_SHARD);
+        assert_eq!(peer.auxiliary["tcp-port"], "6380");
+        assert_eq!(peer.auxiliary["tls-port"], "0");
+        assert_eq!(peer.auxiliary["nodename"], "remote");
+
+        let encoded = state.encode(7300, 17300);
+        assert!(encoded.contains("192.0.2.10:7300@17300,local.example,"));
+        assert!(encoded.find(PEER).unwrap() < encoded.find(other_id).unwrap());
+        assert_eq!(ClusterConfig::parse(&encoded).unwrap(), state);
+        let mut store = fr_store::Store::new();
+        state.apply(&mut store);
+        assert_eq!(store.cluster_assigned_slot_count(), 16384);
+        assert_eq!(store.cluster_primary_count(), 3);
+        assert!(!store.cluster_is_down());
+        assert_eq!(store.cluster_slot_owner(8192), Some(PEER));
+        assert_eq!(store.cluster_slot_owner(16383), Some(other_id));
+        assert_eq!(ClusterConfig::from_store(&store, 8), state);
+    }
+
+    #[test]
+    fn cluster_config_port_override_updates_existing_local_tcp_metadata() {
+        let local = fixture("0-8191").replace(
+            &format!("shard-id={SHARD}"),
+            &format!("shard-id={SHARD},tcp-port=6379,tls-port=0"),
+        );
+        let state =
+            ClusterConfig::parse(&format!("{local}{}", peer_fixture("8192-16383"))).unwrap();
+        let rewritten = ClusterConfig::parse(&state.encode(7300, 17300)).unwrap();
+        assert_eq!(rewritten.auxiliary["tcp-port"], "7300");
+        assert_eq!(rewritten.auxiliary["tls-port"], "0");
+        assert_eq!(rewritten.peers, state.peers);
+        assert_eq!(rewritten.slots, state.slots);
+    }
+
+    #[test]
+    fn cluster_config_rejects_ambiguous_or_unroutable_peer_topology() {
+        let local = fixture("0-8191");
+        let peer = peer_fixture("8192-16383");
+        for invalid_peer in [
+            peer_fixture("8191-16383"),
+            peer.replace(PEER, &NODE.to_ascii_uppercase()),
+            peer.replace(PEER_SHARD, &SHARD.to_ascii_uppercase()),
+            peer.replace(" master -", " myself,master -"),
+            peer.replace(" master -", " slave -"),
+            peer.replace(" master -", " master,fail -"),
+            peer.replace("2001:db8::2:6380", "invalid-ip:6380"),
+            peer.replace("2001:db8::2:6380", ":6380"),
+            peer.replace("2001:db8::2:6380", "0.0.0.0:6380"),
+            peer.replace("2001:db8::2:6380", "2001:db8::2:0"),
+            peer.replace("@16380", "@65536"),
+            peer.replace("tcp-port=6380", "tcp-port=6381"),
+            peer.replace("tcp-port=6380", "tcp-port=6380,tcp-port=6380"),
+            peer.replace("nodename=remote", "unsupported=value"),
+            peer.replace("8192-16383", "[8192->-unknown]"),
+        ] {
+            let text = format!("{local}{invalid_peer}");
+            assert!(ClusterConfig::parse(&text).is_err(), "accepted {text:?}");
+        }
+        assert!(ClusterConfig::parse(&peer).is_err(), "missing local node");
+    }
+
+    #[test]
     fn cluster_config_rejects_corrupt_or_unsupported_topology() {
         for text in [
             fixture("0-2 2"),
@@ -474,7 +732,9 @@ mod tests {
         let path = dir.join("nodes.conf");
         let (mut file, initial) = ClusterConfigFile::open(&path).unwrap();
         assert!(initial.is_none());
-        let expected = ClusterConfig::parse(&fixture("1-3 9")).unwrap();
+        let expected =
+            ClusterConfig::parse(&format!("{}{}", fixture("1-3 9"), peer_fixture("10-20")))
+                .unwrap();
         file.publish(expected.encode(6379, 16379).as_bytes())
             .unwrap();
         assert_eq!(
