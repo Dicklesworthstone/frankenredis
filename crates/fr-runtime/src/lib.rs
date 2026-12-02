@@ -59128,13 +59128,16 @@ impl Runtime {
             ("aof-base", "1"),
         ];
         let base_bytes = if use_rdb_preamble {
-            render_rdb_snapshot_bytes(&mut self.server.store, now_ms, &aux)
+            let bytes = render_rdb_snapshot_bytes(&mut self.server.store, now_ms, &aux);
+            self.propagate_snapshot_expiry_deletions();
+            bytes
         } else {
             // Redis aof.c::rewriteAppendOnlyFileRio writes the complete state
             // as commands when aof-use-rdb-preamble is disabled. The shared
             // store serializer preserves database selection, absolute TTLs,
             // function libraries and stream/group metadata.
             let commands = self.server.store.to_aof_commands(now_ms);
+            self.propagate_snapshot_expiry_deletions();
             // Experimental hash-field expirations are newer than the 7.2 wire
             // surface. The serializer emits HPEXPIREAT, which AOF replay cannot
             // execute yet. Refuse before touching the published generation or
@@ -59152,6 +59155,26 @@ impl Runtime {
             encode_aof_stream(&records)
         };
         Ok(base_bytes)
+    }
+
+    /// Snapshot serialization can expire primary-owned keys even when it runs
+    /// outside command dispatch, such as the first incremental AOF flush. Finish
+    /// those effects before publishing the snapshot or returning an I/O error:
+    /// the in-memory deletions have already happened in either case.
+    fn propagate_snapshot_expiry_deletions(&mut self) {
+        if self.session.transaction_state.executing_exec {
+            // EXEC drains each queued command's expirations into its atomic
+            // effect list. Publishing here would move snapshot deletions ahead
+            // of earlier queued writes and outside their MULTI/EXEC markers.
+            return;
+        }
+        let expired = self.server.store.take_lazy_expired_propagation();
+        self.server.propagate_expired_key_deletions(&expired);
+        if !expired.is_empty() && self.server.store.notify_keyspace_events != 0 {
+            self.deliver_keyspace_notifications();
+        }
+        // Leaving these records for the next command would also subtract their
+        // count from that command's dirty delta, suppressing unrelated writes.
     }
 
     fn persist_snapshot_to_disk(
@@ -59201,6 +59224,7 @@ impl Runtime {
             // falls back to the full encoder. Mirrors the AOF-base + in-memory
             // snapshot sites that already use this path.
             let encoded = render_rdb_snapshot_bytes(&mut self.server.store, now_ms, &aux);
+            self.propagate_snapshot_expiry_deletions();
             let write_res = if self.server.rdb_fec_enabled {
                 fr_persist::write_rdb_bytes_with_sidecar(&path, &encoded, now_ms)
             } else {
@@ -80853,6 +80877,224 @@ mod tests {
             rt.server.aof_current_seq
         ));
         fr_persist::read_aof_file(&file).expect("read incremental AOF")
+    }
+
+    #[test]
+    fn save_snapshot_expiry_preserves_the_next_write_and_logical_database() {
+        // Exercise plain RDB SAVE and both AOF base encodings. A failed RDB
+        // publication still has to propagate deletions made while rendering.
+        for aof_preamble in [None, Some(false), Some(true)] {
+            for fail_rdb_write in [false, true] {
+                for lazyfree in [false, true] {
+                    let dir = unique_temp_path("fr_runtime_save_expiry", "dir");
+                    std::fs::create_dir_all(&dir).expect("create retained snapshot directory");
+                    let path = dir.join("appendonly.aof");
+                    let mut rt = Runtime::default_strict();
+                    let ok = RespFrame::SimpleString("OK".to_owned());
+                    if let Some(use_rdb_preamble) = aof_preamble {
+                        rt.set_aof_path(path.clone());
+                        rt.server.appendfsync_mode = super::AppendFsyncMode::No;
+                        assert_eq!(
+                            rt.execute_frame(
+                                command(&[
+                                    b"CONFIG",
+                                    b"SET",
+                                    b"aof-use-rdb-preamble",
+                                    if use_rdb_preamble { b"yes" } else { b"no" },
+                                ]),
+                                0,
+                            ),
+                            ok
+                        );
+                        rt.rewrite_aof_manifest(0).expect("initialize empty AOF");
+                    }
+                    let rdb_path = if fail_rdb_write {
+                        let blocked_parent = dir.join("not-a-directory");
+                        std::fs::write(&blocked_parent, b"blocked").expect("block RDB directory");
+                        blocked_parent.join("dump.rdb")
+                    } else {
+                        dir.join("dump.rdb")
+                    };
+                    rt.set_rdb_path(rdb_path);
+                    rt.set_rdb_fec(false);
+                    rt.server.replication_runtime_state.ensure_replica(42);
+                    rt.server.store.active_expire_enabled = false;
+                    assert_eq!(
+                        rt.execute_frame(
+                            command(&[
+                                b"CONFIG",
+                                b"SET",
+                                b"lazyfree-lazy-expire",
+                                if lazyfree { b"yes" } else { b"no" },
+                            ]),
+                            1,
+                        ),
+                        ok
+                    );
+                    for args in [
+                        vec![b"SELECT".as_slice(), b"3"],
+                        vec![b"SET", b"same", b"persistent"],
+                        vec![b"SELECT", b"4"],
+                        vec![b"SET", b"same", b"expired", b"PXAT", b"100"],
+                        vec![b"SWAPDB", b"3", b"4"],
+                        vec![b"SELECT", b"0"],
+                        vec![b"SET", b"anchor", b"kept"],
+                    ] {
+                        assert_eq!(rt.execute_frame(command(&args), 1), ok);
+                    }
+                    rt.flush_aof_for_stop(1).expect("persist initial writes");
+                    let snapshot = rt.encoded_rdb_snapshot(1);
+                    let offset = rt.replication_primary_offset().0;
+                    let mut replica = Runtime::default_strict();
+                    replica.configure_startup_replica("127.0.0.1", 6379);
+                    replica
+                        .apply_replication_sync_payload(
+                            &format!("FULLRESYNC {} {offset}", "a".repeat(40)),
+                            &snapshot,
+                            1,
+                        )
+                        .expect("install snapshot before expiry");
+
+                    let reply = rt.execute_frame(command(&[b"SAVE"]), 101);
+                    if fail_rdb_write {
+                        assert!(matches!(reply, RespFrame::Error(_)));
+                    } else {
+                        assert_eq!(reply, ok);
+                    }
+                    // No intervening read may drain the old lazy-expiry list:
+                    // its stale count used to suppress this acknowledged INCR.
+                    assert_eq!(
+                        rt.execute_frame(command(&[b"INCR", b"counter"]), 101),
+                        RespFrame::Integer(1)
+                    );
+                    assert_eq!(rt.server.store.stat_expired_keys, 1);
+                    let delete_verb: &[u8] = if lazyfree { b"UNLINK" } else { b"DEL" };
+                    let expected = propagation_records(&[
+                        &[b"SELECT", b"3"],
+                        &[delete_verb, b"same"],
+                        &[b"SELECT", b"0"],
+                        &[b"INCR", b"counter"],
+                    ]);
+                    let wire = rt.encoded_aof_stream_from_offset(offset);
+                    assert_eq!(
+                        wire,
+                        fr_persist::encode_aof_stream(&expected),
+                        "preamble {aof_preamble:?}, RDB failure {fail_rdb_write}, lazyfree {lazyfree}"
+                    );
+                    replica
+                        .apply_replication_sync_payload("CONTINUE", &wire, 101)
+                        .expect("replicate expiry and subsequent write");
+                    assert_eq!(
+                        replica.replication_primary_offset(),
+                        rt.replication_primary_offset()
+                    );
+                    let mut destinations = vec![replica];
+                    if aof_preamble.is_some() {
+                        rt.flush_aof_for_stop(101)
+                            .expect("persist post-snapshot write");
+                        assert_eq!(
+                            propagation_incremental_records(&rt, &path),
+                            propagation_records(&[&[b"SELECT", b"0"], &[b"INCR", b"counter"],])
+                        );
+                        let mut restarted = Runtime::default_strict();
+                        restarted.set_aof_path(path);
+                        restarted
+                            .load_aof(101)
+                            .expect("load snapshot and incremental write");
+                        destinations.push(restarted);
+                    }
+                    for mut destination in destinations {
+                        assert_eq!(
+                            destination.execute_frame(command(&[b"SELECT", b"0"]), 101),
+                            ok
+                        );
+                        assert_eq!(
+                            destination.execute_frame(command(&[b"GET", b"counter"]), 101),
+                            RespFrame::BulkString(Some(b"1".to_vec()))
+                        );
+                        assert_eq!(
+                            destination.execute_frame(command(&[b"SELECT", b"3"]), 101),
+                            ok
+                        );
+                        assert_eq!(
+                            destination.execute_frame(command(&[b"GET", b"same"]), 101),
+                            RespFrame::BulkString(None)
+                        );
+                        assert_eq!(
+                            destination.execute_frame(command(&[b"SELECT", b"4"]), 101),
+                            ok
+                        );
+                        assert_eq!(
+                            destination.execute_frame(command(&[b"GET", b"same"]), 101),
+                            RespFrame::BulkString(Some(b"persistent".to_vec()))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn initial_aof_snapshot_expiry_preserves_the_next_incremental_write() {
+        for use_rdb_preamble in [false, true] {
+            let dir = unique_temp_path("fr_runtime_initial_aof_expiry", "dir");
+            std::fs::create_dir_all(&dir).expect("create retained AOF directory");
+            let path = dir.join("appendonly.aof");
+            let mut rt = Runtime::default_strict();
+            rt.set_aof_path(path.clone());
+            rt.server.appendfsync_mode = super::AppendFsyncMode::No;
+            rt.server.replication_runtime_state.ensure_replica(42);
+            rt.server.store.active_expire_enabled = false;
+            let ok = RespFrame::SimpleString("OK".to_owned());
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[
+                        b"CONFIG",
+                        b"SET",
+                        b"aof-use-rdb-preamble",
+                        if use_rdb_preamble { b"yes" } else { b"no" },
+                    ]),
+                    0,
+                ),
+                ok
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"SET", b"expired", b"v", b"PXAT", b"100"]), 1),
+                ok
+            );
+            let offset = rt.replication_primary_offset().0;
+            assert_eq!(rt.server.aof_current_seq, 0);
+            // The first beforeSleep flush renders a full snapshot outside
+            // command dispatch, so no command-level expiry drain follows it.
+            rt.flush_aof_for_stop(101).expect("publish initial AOF base");
+            assert_eq!(rt.server.aof_current_seq, 1);
+            assert_eq!(
+                rt.execute_frame(command(&[b"INCR", b"counter"]), 101),
+                RespFrame::Integer(1)
+            );
+            assert_eq!(
+                rt.encoded_aof_stream_from_offset(offset),
+                fr_persist::encode_aof_stream(&propagation_records(&[
+                    &[b"DEL", b"expired"],
+                    &[b"INCR", b"counter"],
+                ]))
+            );
+            rt.flush_aof_for_stop(101).expect("persist incremental write");
+            assert_eq!(rt.server.aof_current_seq, 1);
+            assert_eq!(
+                propagation_incremental_records(&rt, &path),
+                propagation_records(&[&[b"SELECT", b"0"], &[b"INCR", b"counter"]])
+            );
+            let mut restarted = Runtime::default_strict();
+            restarted.set_aof_path(path);
+            restarted
+                .load_aof(101)
+                .expect("recover initial base plus write");
+            assert_eq!(
+                restarted.execute_frame(command(&[b"GET", b"counter"]), 101),
+                RespFrame::BulkString(Some(b"1".to_vec()))
+            );
+        }
     }
 
     #[test]
