@@ -7778,6 +7778,13 @@ pub struct EvictionLoopResult {
     pub bytes_to_free_after: usize,
 }
 
+/// The logical DB-encoded key removed during a maxmemory pass. Expiration and
+/// policy eviction use independent lazyfree settings when logged.
+pub enum MaxmemoryDeletion {
+    Expired(Vec<u8>),
+    Evicted(Vec<u8>),
+}
+
 impl ValueType {
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -18659,29 +18666,57 @@ impl Store {
         max_cycles: usize,
         safety_gate: EvictionSafetyGateState,
     ) -> EvictionLoopResult {
+        self.run_bounded_eviction_loop_with_deletions(
+            now_ms,
+            maxmemory_bytes,
+            not_counted_bytes,
+            sample_limit,
+            max_cycles,
+            safety_gate,
+        )
+        .0
+    }
+
+    #[must_use]
+    pub fn run_bounded_eviction_loop_with_deletions(
+        &mut self,
+        now_ms: u64,
+        maxmemory_bytes: usize,
+        not_counted_bytes: usize,
+        sample_limit: usize,
+        max_cycles: usize,
+        safety_gate: EvictionSafetyGateState,
+    ) -> (EvictionLoopResult, Vec<MaxmemoryDeletion>) {
+        let mut deletions = Vec::new();
         let initial_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
         // A paused pass is successful without a keyspace mutation. Returning an
         // OOM failure would reject reads and read-only scripts during failover.
         if initial_state.bytes_to_free == 0 || self.expiry_deletion_paused {
-            return EvictionLoopResult {
-                status: EvictionLoopStatus::Ok,
-                failure: None,
-                sampled_keys: 0,
-                evicted_keys: 0,
-                bytes_freed: 0,
-                bytes_to_free_after: initial_state.bytes_to_free,
-            };
+            return (
+                EvictionLoopResult {
+                    status: EvictionLoopStatus::Ok,
+                    failure: None,
+                    sampled_keys: 0,
+                    evicted_keys: 0,
+                    bytes_freed: 0,
+                    bytes_to_free_after: initial_state.bytes_to_free,
+                },
+                deletions,
+            );
         }
 
         if safety_gate.blocks_eviction() {
-            return EvictionLoopResult {
-                status: EvictionLoopStatus::Fail,
-                failure: Some(EvictionLoopFailure::SafetyGateSuppressed),
-                sampled_keys: 0,
-                evicted_keys: 0,
-                bytes_freed: 0,
-                bytes_to_free_after: initial_state.bytes_to_free,
-            };
+            return (
+                EvictionLoopResult {
+                    status: EvictionLoopStatus::Fail,
+                    failure: Some(EvictionLoopFailure::SafetyGateSuppressed),
+                    sampled_keys: 0,
+                    evicted_keys: 0,
+                    bytes_freed: 0,
+                    bytes_to_free_after: initial_state.bytes_to_free,
+                },
+                deletions,
+            );
         }
 
         let sample_limit = sample_limit.max(1);
@@ -18693,19 +18728,28 @@ impl Store {
         for _ in 0..max_cycles {
             let before_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
             if before_state.bytes_to_free == 0 {
-                return EvictionLoopResult {
-                    status: EvictionLoopStatus::Ok,
-                    failure: None,
-                    sampled_keys,
-                    evicted_keys,
-                    bytes_freed,
-                    bytes_to_free_after: 0,
-                };
+                return (
+                    EvictionLoopResult {
+                        status: EvictionLoopStatus::Ok,
+                        failure: None,
+                        sampled_keys,
+                        evicted_keys,
+                        bytes_freed,
+                        bytes_to_free_after: 0,
+                    },
+                    deletions,
+                );
             }
 
             let cycle = self.run_active_expire_cycle(now_ms, cursor.clone(), sample_limit);
             sampled_keys = sampled_keys.saturating_add(cycle.sampled_keys);
             evicted_keys = evicted_keys.saturating_add(cycle.evicted_keys);
+            deletions.extend(
+                cycle
+                    .evicted_db_keys
+                    .into_iter()
+                    .map(MaxmemoryDeletion::Expired),
+            );
             cursor = cycle.next_cursor;
 
             if cycle.evicted_keys == 0 {
@@ -18740,6 +18784,12 @@ impl Store {
                     // this by-ref notify, its last use) — the owned copy was redundant.
                     let (db, logical_key) = self.decode_logical_db_key(&candidate);
                     self.notify_keyspace_event(NOTIFY_EVICTED, "evicted", logical_key, db);
+                    let db_key = if self.displaced_db_slots == 0 {
+                        candidate
+                    } else {
+                        encode_db_key(db, logical_key)
+                    };
+                    deletions.push(MaxmemoryDeletion::Evicted(db_key));
                 }
             }
 
@@ -18752,7 +18802,7 @@ impl Store {
         }
 
         let final_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
-        if final_state.bytes_to_free == 0 {
+        let result = if final_state.bytes_to_free == 0 {
             EvictionLoopResult {
                 status: EvictionLoopStatus::Ok,
                 failure: None,
@@ -18779,7 +18829,8 @@ impl Store {
                 bytes_freed,
                 bytes_to_free_after: final_state.bytes_to_free,
             }
-        }
+        };
+        (result, deletions)
     }
 
     #[must_use]

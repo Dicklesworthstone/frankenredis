@@ -5661,20 +5661,49 @@ impl ServerState {
     /// keeps this body out of all 217 call sites, which is the entire point of the split.
     #[inline(never)]
     fn propagate_expired_key_deletions_nonempty(&mut self, evicted_db_keys: &[Vec<u8>]) {
-        let targets = self.expiry_propagation_targets();
         let op: &[u8] = if self.lazyfree_lazy_expire_enabled() {
             b"UNLINK"
         } else {
             b"DEL"
         };
-        let mut expired_logical: Vec<Vec<u8>> = Vec::with_capacity(evicted_db_keys.len());
-        for key in evicted_db_keys {
-            let (db, logical) = match fr_store::decode_db_key(key) {
-                Some((db, lk)) => (db, lk.to_vec()),
-                None => (0, key.clone()),
-            };
-            self.capture_record_in_db(Some(db), &[op.to_vec(), logical.clone()], targets);
-            expired_logical.push(logical);
+        self.propagate_key_removals(evicted_db_keys.iter().map(|key| (key.as_slice(), op)));
+    }
+
+    fn propagate_maxmemory_deletions(&mut self, deletions: &[fr_store::MaxmemoryDeletion]) {
+        use fr_store::MaxmemoryDeletion;
+        if deletions.is_empty() {
+            return;
+        }
+        let expire_op: &[u8] = if self.lazyfree_lazy_expire_enabled() {
+            b"UNLINK"
+        } else {
+            b"DEL"
+        };
+        let evict_op: &[u8] = if self
+            .config_overrides
+            .get("lazyfree-lazy-eviction")
+            .is_some_and(|value| value.eq_ignore_ascii_case("yes"))
+        {
+            b"UNLINK"
+        } else {
+            b"DEL"
+        };
+        self.propagate_key_removals(deletions.iter().map(|removal| match removal {
+            MaxmemoryDeletion::Expired(key) => (key.as_slice(), expire_op),
+            MaxmemoryDeletion::Evicted(key) => (key.as_slice(), evict_op),
+        }));
+    }
+
+    fn propagate_key_removals<'a>(
+        &mut self,
+        removals: impl ExactSizeIterator<Item = (&'a [u8], &'a [u8])>,
+    ) {
+        let targets = self.expiry_propagation_targets();
+        let mut expired_logical: Vec<Vec<u8>> = Vec::with_capacity(removals.len());
+        for (key, op) in removals {
+            let (db, logical) = fr_store::decode_db_key(key).unwrap_or((0, key));
+            self.capture_record_in_db(Some(db), &[op.to_vec(), logical.to_vec()], targets);
+            expired_logical.push(logical.to_vec());
         }
         // Upstream db.c::expireIfNeeded / activeExpireCycle reach
         // signalModifiedKey -> trackingInvalidateKey, so a tracked key that
@@ -50790,9 +50819,7 @@ impl Runtime {
                 RuntimeSpecialCommand::Wait => Some(self.handle_wait_command(argv)),
                 RuntimeSpecialCommand::Waitaof => Some(self.handle_waitaof_command(argv)),
                 RuntimeSpecialCommand::Multi => Some(self.handle_multi_command(argv)),
-                RuntimeSpecialCommand::Exec => {
-                    Some(self.handle_exec_command(argv, now_ms, packet_id))
-                }
+                RuntimeSpecialCommand::Exec => Some(self.handle_exec_command(argv, now_ms)),
                 RuntimeSpecialCommand::Discard => Some(self.handle_discard_command(argv)),
                 RuntimeSpecialCommand::Watch => Some(self.handle_watch_command(argv, now_ms)),
                 RuntimeSpecialCommand::Unwatch => Some(self.handle_unwatch_command(argv)),
@@ -52369,7 +52396,7 @@ impl Runtime {
         if self.server.maxmemory_bytes != 0 && !self.server.client_sessions.is_empty() {
             self.refresh_client_memory_aggregates();
         }
-        let loop_result = self.server.store.run_bounded_eviction_loop(
+        let (loop_result, deletions) = self.server.store.run_bounded_eviction_loop_with_deletions(
             now_ms,
             self.server.maxmemory_bytes,
             self.server.maxmemory_not_counted_bytes,
@@ -52377,6 +52404,7 @@ impl Runtime {
             self.server.maxmemory_eviction_max_cycles,
             self.server.eviction_safety_gate,
         );
+        self.server.propagate_maxmemory_deletions(&deletions);
         self.server.last_eviction_loop = Some(loop_result);
         self.server.store.over_maxmemory_live = loop_result.status != EvictionLoopStatus::Ok;
         loop_result
@@ -52514,25 +52542,8 @@ impl Runtime {
         // stay allowed over maxmemory so a user can FREE memory to recover. fr
         // previously rejected any replication-advancing (write) command, blocking
         // DEL/EXPIRE under OOM = divergent from redis 7.2.4 AND a recovery trap.
-        // EXEC/scripts: their queued/inner denyoom commands are OOM-checked
-        // individually. (frankenredis-oomdenyoom)
-        //
-        // (frankenredis-multi-queue-oom-1153w) THAT IS TRUE AT EXEC TIME AND HIDES A QUEUE-TIME
-        // GAP, so read it narrowly. `handle_exec_command` does call this gate once per queued
-        // command, but `execute_frame_internal` answers `+QUEUED` BEFORE it ever reaches here, so
-        // nothing is checked when the command is QUEUED. Upstream checks there, and its rule is
-        // wider than this one: processCommand sets `reject_cmd_on_oom = 1` for ANY command queued
-        // inside MULTI except EXEC/DISCARD/QUIT/RESET (server.c:3989-4006), because queuing itself
-        // consumes unbounded memory -- so a queued DEL is refused upstream although DEL is not
-        // denyoom. The refusal also taints the transaction, so upstream's EXEC then answers
-        // EXECABORT and applies NOTHING, where fr applies the rest of the transaction and reports
-        // the OOM as one element of the array.
-        //
-        // Do NOT close that by hoisting this call above the `+QUEUED` return: this gate refuses
-        // only denyoom commands and produces a per-command error, which is neither of the two
-        // behaviours upstream has there. The bead carries the shape and the one open question
-        // (what supplies the OOM verdict at queue time, given `over_maxmemory_live` is written by
-        // this function and so is one command stale there).
+        // MULTI checks memory when queueing and at admission to EXEC. Scripts
+        // consult the pre-command pressure verdict for their inner calls.
         if !command_denyoom {
             return None;
         }
@@ -62209,7 +62220,7 @@ replica_announced:1\r\n",
         )
     }
 
-    fn handle_exec_command(&mut self, argv: &[Vec<u8>], now_ms: u64, packet_id: u64) -> RespFrame {
+    fn handle_exec_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
         self.exec_reply_protocols = None;
         if argv.len() != 1 {
             // Upstream multi.c::execCommand: EXEC with wrong arity
@@ -62324,7 +62335,7 @@ replica_announced:1\r\n",
         for entry in &queued {
             let argv = &entry.argv;
             if let Some(protocols) = &mut reply_protocols {
-                // ACL/OOM rejection below does not execute HELLO, so its
+                // ACL rejection below does not execute HELLO, so its
                 // response retains the protocol in force before the command.
                 protocols.push(self.session.resp_protocol_version == 3);
             }
@@ -62378,13 +62389,9 @@ replica_announced:1\r\n",
                 continue;
             }
 
-            if let Some(reply) =
-                self.enforce_maxmemory_before_dispatch(argv, Some(queued_meta), now_ms, packet_id)
-            {
-                results.push(reply);
-                continue;
-            }
-
+            // Redis checks maxmemory before admitting EXEC. multi.c::execCommand
+            // then calls each queued command directly: evicting here could delete
+            // data an earlier command in the same transaction just created.
             let dirty_before = self.server.store.dirty;
             let start = self.chained_command_start_pre();
             let fast_store_cmd = Self::is_exec_fast_store_command(queued_meta.canonical);
@@ -64981,8 +64988,7 @@ fn apply_rdb_entries_inner(
 ///
 /// (frankenredis-multi-queue-oom-1153w) server.c:3995-4000 -- EXEC, DISCARD, QUIT and RESET are
 /// excluded by name, because refusing them would strand a client inside a MULTI it cannot leave.
-/// EXEC is still refused when it contains a denyoom command, but by the per-command gate at EXEC
-/// time rather than by this one.
+/// An EXEC containing a denyoom command has its own admission check.
 fn is_multi_oom_exempt(cmd: &[u8]) -> bool {
     cmd.eq_ignore_ascii_case(b"exec")
         || cmd.eq_ignore_ascii_case(b"discard")
@@ -80847,6 +80853,94 @@ mod tests {
             rt.server.aof_current_seq
         ));
         fr_persist::read_aof_file(&file).expect("read incremental AOF")
+    }
+
+    #[test]
+    fn exec_crossing_maxmemory_cannot_evict_between_queued_writes() {
+        let mut rt = Runtime::default_strict();
+        rt.configure_maxmemory_enforcement(65536, 0, 16, 4);
+        rt.server.store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+        assert_eq!(
+            rt.execute_frame(command(&[b"MULTI"]), 1),
+            RespFrame::SimpleString("OK".to_owned())
+        );
+        for args in [
+            vec![b"SETRANGE".as_slice(), b"key", b"262144", b"x"],
+            vec![b"APPEND", b"key", b"y"],
+        ] {
+            assert_eq!(
+                rt.execute_frame(command(&args), 1),
+                RespFrame::SimpleString("QUEUED".to_owned())
+            );
+        }
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 1),
+            RespFrame::Array(Some(vec![
+                RespFrame::Integer(262145),
+                RespFrame::Integer(262146)
+            ]))
+        );
+        assert_eq!(rt.server.store.stat_evicted_keys, 0);
+    }
+
+    #[test]
+    fn maxmemory_pass_propagates_expiry_and_eviction_in_logical_db_order() {
+        for lazy_expire in [false, true] {
+            let (mut rt, path) = propagation_test_runtime("maxmemory_deletions");
+            rt.server.replication_runtime_state.ensure_replica(42);
+            let ok = RespFrame::SimpleString("OK".to_owned());
+            let expired_op: &[u8] = if lazy_expire { b"UNLINK" } else { b"DEL" };
+            let evicted_op: &[u8] = if lazy_expire { b"DEL" } else { b"UNLINK" };
+            for (setting, enabled) in [
+                (b"lazyfree-lazy-expire".as_slice(), lazy_expire),
+                (b"lazyfree-lazy-eviction".as_slice(), !lazy_expire),
+            ] {
+                let value: &[u8] = if enabled { b"yes" } else { b"no" };
+                assert_eq!(
+                    rt.execute_frame(command(&[b"CONFIG", b"SET", setting, value]), 1),
+                    ok
+                );
+            }
+            for args in [
+                vec![b"SELECT".as_slice(), b"3"],
+                vec![b"SET", b"same", b"persistent"],
+                vec![b"SELECT", b"4"],
+                vec![b"SET", b"same", b"volatile", b"PXAT", b"100"],
+                vec![b"SWAPDB", b"3", b"4"],
+            ] {
+                assert_eq!(rt.execute_frame(command(&args), 1), ok);
+            }
+            rt.flush_aof_for_stop(1).expect("persist initial writes");
+            let prior = propagation_incremental_records(&rt, &path).len();
+            let offset = rt.replication_primary_offset().0;
+            rt.configure_maxmemory_enforcement(1, 0, 16, 4);
+            rt.server.store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+            rt.server.background_eviction_pending = true;
+            rt.run_background_eviction(101);
+
+            assert_eq!(rt.server.store.stat_expired_keys, 1);
+            assert_eq!(rt.server.store.stat_evicted_keys, 1);
+            let expected = propagation_records(&[
+                &[b"SELECT", b"3"],
+                &[expired_op, b"same"],
+                &[b"SELECT", b"4"],
+                &[evicted_op, b"same"],
+            ]);
+            assert_eq!(
+                rt.encoded_aof_stream_from_offset(offset),
+                fr_persist::encode_aof_stream(&expected)
+            );
+            rt.flush_aof_for_stop(101).expect("persist eviction pass");
+            assert_eq!(
+                &propagation_incremental_records(&rt, &path)[prior..],
+                expected.as_slice()
+            );
+
+            let mut recovered = Runtime::default_strict();
+            recovered.set_aof_path(path);
+            recovered.load_aof(101).expect("replay evicted dataset");
+            assert_eq!(recovered.server.store.dbsize(101), 0);
+        }
     }
 
     #[test]
