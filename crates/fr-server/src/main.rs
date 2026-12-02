@@ -40352,7 +40352,18 @@ fn process_argv_frame(
     if let Some(follow_up) = replication_follow_up_bytes(runtime, argv, &response, ts) {
         conn.write_buf.extend_from_slice(&follow_up);
         if runtime.is_replica(runtime.client_id()) {
-            conn.replication_sent_offset = Some(runtime.replication_primary_offset());
+            // Rendering a snapshot can expire keys and append DEL/UNLINK to
+            // the shared stream. The advertised FULLRESYNC boundary precedes
+            // those bytes; starting at the new tail would silently skip them
+            // and leave the replica's byte offset behind the primary forever.
+            let sent_offset = match &response {
+                RespFrame::SimpleString(line) => match fr_repl::parse_psync_reply(line) {
+                    Ok(fr_repl::PsyncReply::FullResync { offset, .. }) => offset,
+                    _ => runtime.replication_primary_offset(),
+                },
+                _ => runtime.replication_primary_offset(),
+            };
+            conn.replication_sent_offset = Some(sent_offset);
             conn.replication_legacy_sync = legacy_sync_accepted;
             if matches!(&response, RespFrame::SimpleString(reply) if reply.starts_with("FULLRESYNC "))
             {
@@ -64034,6 +64045,185 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
         assert!(!connection.closing);
         assert!(connection.replication_sent_offset.is_some());
         (connection, peer)
+    }
+
+    #[test]
+    fn fullsync_snapshot_expiry_preserves_advertised_offset_and_following_write() {
+        fn snapshot_reply(
+            connection: &crate::ClientConnection,
+            legacy_status: Option<&str>,
+        ) -> (String, Vec<u8>) {
+            let wire = connection.write_buf.as_slice();
+            let (status, bulk) = if let Some(status) = legacy_status {
+                (status.to_string(), wire)
+            } else {
+                let parsed = fr_protocol::parse_frame(wire).expect("FULLRESYNC status");
+                let RespFrame::SimpleString(status) = parsed.frame else {
+                    panic!("expected FULLRESYNC status");
+                };
+                (status, &wire[parsed.consumed..])
+            };
+            let preamble_end = find_crlf(bulk).expect("RDB length header");
+            let length = std::str::from_utf8(&bulk[..preamble_end])
+                .unwrap()
+                .strip_prefix('$')
+                .expect("RDB bulk prefix")
+                .parse::<usize>()
+                .unwrap();
+            let snapshot = &bulk[preamble_end + 2..];
+            assert_eq!(
+                snapshot.len(),
+                length,
+                "only the snapshot is queued at handshake"
+            );
+            (status, snapshot.to_vec())
+        }
+
+        for legacy_sync in [false, true] {
+            for lazyfree in [false, true] {
+                let mut primary = Runtime::default_strict();
+                primary.server.store_mut().active_expire_enabled = false;
+                let ok = RespFrame::SimpleString("OK".to_string());
+                assert_eq!(
+                    primary.execute_frame(
+                        replica_handshake_frame(&[
+                            b"CONFIG",
+                            b"SET",
+                            b"lazyfree-lazy-expire",
+                            if lazyfree { b"yes" } else { b"no" },
+                        ]),
+                        0,
+                    ),
+                    ok,
+                );
+                for args in [
+                    vec![b"SET".as_slice(), b"same", b"persistent"],
+                    vec![b"SELECT", b"3"],
+                    vec![b"SET", b"same", b"expired", b"PXAT", b"100"],
+                    vec![b"SET", b"counter", b"40"],
+                    vec![b"SELECT", b"0"],
+                ] {
+                    assert_eq!(primary.execute_frame(replica_handshake_frame(&args), 1), ok);
+                }
+
+                let (mut existing, _existing_peer) =
+                    downstream_replica_connection(&mut primary, &[b"PSYNC", b"?", b"-1"], 1);
+                let (initial_status, initial_snapshot) = snapshot_reply(&existing, None);
+                let fr_repl::PsyncReply::FullResync { replid, offset } =
+                    fr_repl::parse_psync_reply(&initial_status).unwrap()
+                else {
+                    panic!("expected first full resync");
+                };
+                let mut old_replica = Runtime::default_strict();
+                old_replica.configure_startup_replica("127.0.0.1", 6380);
+                old_replica
+                    .apply_replication_sync_payload(&initial_status, &initial_snapshot, 1)
+                    .expect("existing replica snapshot");
+                existing.write_buf.clear();
+                existing.replication_snapshot_remaining = None;
+                primary.mark_replica_online(existing.session.client_id, 1);
+                assert_eq!(primary.replication_primary_offset(), offset);
+
+                let sync_argv = if legacy_sync {
+                    vec![b"SYNC".as_slice()]
+                } else {
+                    vec![b"PSYNC".as_slice(), b"?", b"-1"]
+                };
+                let (new_connection, _new_peer) =
+                    downstream_replica_connection(&mut primary, &sync_argv, 101);
+                assert_eq!(new_connection.replication_legacy_sync, legacy_sync);
+                assert_eq!(new_connection.replication_sent_offset, Some(offset));
+                assert!(primary.replication_primary_offset() > offset);
+                assert_eq!(primary.server.store().stat_expired_keys, 1);
+                let legacy_status = format!("FULLRESYNC {replid} {}", offset.0);
+                let (new_status, new_snapshot) = snapshot_reply(
+                    &new_connection,
+                    legacy_sync.then_some(legacy_status.as_str()),
+                );
+                assert_eq!(
+                    fr_repl::parse_psync_reply(&new_status).unwrap(),
+                    fr_repl::PsyncReply::FullResync { replid, offset },
+                );
+                let mut new_replica = Runtime::default_strict();
+                new_replica.configure_startup_replica("127.0.0.1", 6380);
+                new_replica
+                    .apply_replication_sync_payload(&new_status, &new_snapshot, 101)
+                    .expect("new replica snapshot");
+                let snapshot_bytes = new_connection.write_buf.len();
+
+                // This first write must not inherit and subtract the snapshot's
+                // lazy-expiry count. Its stream follows the deletion in DB 3.
+                assert_eq!(
+                    primary.execute_frame(replica_handshake_frame(&[b"SELECT", b"3"]), 101),
+                    ok,
+                );
+                assert_eq!(
+                    primary.execute_frame(replica_handshake_frame(&[b"INCR", b"counter"]), 101),
+                    RespFrame::Integer(41),
+                );
+                let delete: &[u8] = if lazyfree { b"UNLINK" } else { b"DEL" };
+                let expected = [
+                    replica_handshake_frame(&[b"SELECT", b"3"]).to_bytes(),
+                    replica_handshake_frame(&[delete, b"same"]).to_bytes(),
+                    replica_handshake_frame(&[b"INCR", b"counter"]).to_bytes(),
+                ]
+                .concat();
+                let end = primary.replication_primary_offset();
+                assert_eq!(primary.encoded_aof_stream_from_offset(offset.0), expected);
+                assert_eq!(end.0 - offset.0, expected.len() as u64);
+                let mut clients: crate::ClientMap =
+                    [(Token(1), existing), (Token(2), new_connection)]
+                        .into_iter()
+                        .collect();
+                let mut poll = mio::Poll::new().unwrap();
+                let mut writing = crate::TokenSet::default();
+                let mut closing = crate::TokenSet::default();
+                crate::propagate_writes_to_replicas(
+                    &mut clients,
+                    &mut primary,
+                    &mut poll,
+                    &mut writing,
+                    &mut closing,
+                    None,
+                );
+                assert!(closing.is_empty());
+                assert_eq!(clients[&Token(1)].write_buf, expected);
+                assert_eq!(
+                    &clients[&Token(2)].write_buf[snapshot_bytes..],
+                    expected.as_slice()
+                );
+                assert_eq!(clients[&Token(1)].replication_sent_offset, Some(end));
+                assert_eq!(clients[&Token(2)].replication_sent_offset, Some(end));
+                assert_eq!(
+                    clients[&Token(2)].replication_snapshot_remaining,
+                    Some(snapshot_bytes),
+                    "incremental output must not become part of the RDB payload",
+                );
+
+                for replica in [&mut old_replica, &mut new_replica] {
+                    replica
+                        .apply_replication_sync_payload("CONTINUE", &expected, 101)
+                        .expect("replicate snapshot expiry and the following write");
+                    assert_eq!(replica.replication_primary_offset(), end);
+                    assert_eq!(
+                        replica.execute_frame(replica_handshake_frame(&[b"GET", b"counter"]), 101),
+                        RespFrame::BulkString(Some(b"41".to_vec())),
+                    );
+                    assert_eq!(
+                        replica.execute_frame(replica_handshake_frame(&[b"GET", b"same"]), 101),
+                        RespFrame::BulkString(None),
+                    );
+                    assert_eq!(
+                        replica.execute_frame(replica_handshake_frame(&[b"SELECT", b"0"]), 101),
+                        ok,
+                    );
+                    assert_eq!(
+                        replica.execute_frame(replica_handshake_frame(&[b"GET", b"same"]), 101),
+                        RespFrame::BulkString(Some(b"persistent".to_vec())),
+                    );
+                }
+            }
+        }
     }
 
     #[test]

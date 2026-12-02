@@ -9368,6 +9368,15 @@ impl Runtime {
         include_data: bool,
         include_functions: bool,
     ) -> Vec<u8> {
+        if include_data {
+            // Snapshot expiry is a committed dataset change. Publish its
+            // deletions before choosing the stream DB in AUX: callers that
+            // anchor at the post-snapshot offset must inherit that DB, while
+            // a FULLRESYNC already advertised at an older offset sends the
+            // deletions after its snapshot. The renderer's prepass is now idle.
+            self.server.store.expire_snapshot_volatile_keys(now_ms);
+            self.propagate_snapshot_expiry_deletions();
+        }
         // A cascading replica cannot inject a SELECT into its upstream's
         // shared byte history. Its snapshot must carry that history's DB,
         // independently of the client session requesting the full sync.
@@ -78973,6 +78982,8 @@ mod tests {
     #[test]
     fn rdb_snapshot_expire_prepass_preserves_order_ttls_and_side_effects() {
         let mut rt = Runtime::default_strict();
+        rt.server.replication_runtime_state.ensure_replica(42);
+        rt.server.store.active_expire_enabled = false;
         assert_eq!(
             rt.execute_frame(command(&[b"SET", b"persistent", b"p"]), 0),
             RespFrame::SimpleString("OK".to_string())
@@ -79006,6 +79017,7 @@ mod tests {
             RespFrame::Integer(1)
         );
 
+        let before_snapshot = rt.replication_primary_offset().0;
         let snapshot = rt.encoded_rdb_snapshot(1_000);
         let decoded = fr_persist::decode_rdb_prefix(&snapshot).expect("decode snapshot");
         let projected: Vec<_> = decoded
@@ -79028,10 +79040,124 @@ mod tests {
             ]
         );
         assert_eq!(rt.server.store.stat_expired_keys, 1);
+        assert!(rt.server.store.take_lazy_expired_propagation().is_empty());
         assert_eq!(
-            rt.server.store.take_lazy_expired_propagation(),
-            vec![b"expired".to_vec()]
+            decoded.aux.get("repl-stream-db").map(String::as_str),
+            Some("0"),
+            "snapshot AUX must include the database selected by its expiry effects",
         );
+        assert_eq!(
+            rt.execute_frame(command(&[b"INCR", b"after-snapshot"]), 1_000),
+            RespFrame::Integer(1),
+        );
+        assert_eq!(
+            rt.encoded_aof_stream_from_offset(before_snapshot),
+            fr_persist::encode_aof_stream(&propagation_records(&[
+                &[b"SELECT", b"0"],
+                &[b"DEL", b"expired"],
+                &[b"SELECT", b"2"],
+                &[b"INCR", b"after-snapshot"],
+            ])),
+            "snapshot expiry must not suppress the following write",
+        );
+    }
+
+    #[test]
+    fn snapshot_offset_after_expiry_preserves_stream_database_and_cascading_history() {
+        let mut primary = Runtime::default_strict();
+        primary.server.replication_runtime_state.ensure_replica(42);
+        primary.server.store.active_expire_enabled = false;
+        for args in [
+            vec![b"SELECT".as_slice(), b"3"],
+            vec![b"SET", b"expired", b"x", b"PXAT", b"100"],
+            vec![b"SET", b"counter", b"40"],
+            vec![b"SET", b"awaiting-primary", b"kept", b"PXAT", b"200"],
+            vec![b"SELECT", b"0"],
+            vec![b"SET", b"counter", b"unrelated"],
+        ] {
+            assert_eq!(
+                primary.execute_frame(command(&args), 1),
+                RespFrame::SimpleString("OK".to_string()),
+            );
+        }
+
+        // Some library callers choose the boundary after rendering. The AUX
+        // stream DB must agree with that boundary, even if expiry changed it.
+        let snapshot = primary.encoded_rdb_snapshot(101);
+        let boundary = primary.replication_primary_offset();
+        let replid = primary
+            .server
+            .replication_runtime_state
+            .backlog
+            .replid
+            .clone();
+        let status = format!("FULLRESYNC {replid} {}", boundary.0);
+        let mut middle = Runtime::default_strict();
+        middle.configure_startup_replica("127.0.0.1", 6380);
+        middle
+            .apply_replication_sync_payload(&status, &snapshot, 101)
+            .expect("install snapshot at its post-render offset");
+        assert_eq!(middle.session.selected_db, 3);
+        primary.execute_frame(command(&[b"SELECT", b"3"]), 101);
+        assert_eq!(
+            primary.execute_frame(command(&[b"INCR", b"counter"]), 101),
+            RespFrame::Integer(41),
+        );
+        let delta = primary.encoded_aof_stream_from_offset(boundary.0);
+        assert_eq!(delta, command(&[b"INCR", b"counter"]).to_bytes());
+        middle
+            .apply_replication_sync_payload("CONTINUE", &delta, 101)
+            .expect("apply write without an extra SELECT");
+        assert_eq!(
+            middle.replication_primary_offset(),
+            primary.replication_primary_offset()
+        );
+        assert_eq!(
+            middle.execute_frame(command(&[b"GET", b"counter"]), 101),
+            RespFrame::BulkString(Some(b"41".to_vec())),
+        );
+
+        // Cascading full sync must retain a now-elapsed primary-owned key and
+        // preserve its inherited offset and DB without inventing a deletion.
+        let inherited = middle.replication_primary_offset();
+        let (reply, cascading_snapshot) = middle.with_isolated_session(|runtime| {
+            let reply = runtime.execute_frame(command(&[b"PSYNC", b"?", b"-1"]), 201);
+            let RespFrame::SimpleString(reply) = reply else {
+                panic!("expected cascading FULLRESYNC");
+            };
+            (
+                reply,
+                runtime.encoded_rdb_snapshot_for_client(runtime.client_id(), 201),
+            )
+        });
+        assert_eq!(middle.replication_primary_offset(), inherited);
+        assert!(
+            middle
+                .encoded_aof_stream_from_offset(inherited.0)
+                .is_empty()
+        );
+        assert!(
+            middle
+                .server
+                .store
+                .take_lazy_expired_propagation()
+                .is_empty()
+        );
+        let decoded = fr_persist::decode_rdb_prefix(&cascading_snapshot).expect("cascade RDB");
+        assert_eq!(
+            decoded.aux.get("repl-stream-db").map(String::as_str),
+            Some("3")
+        );
+        assert!(decoded.entries.iter().any(|entry| {
+            entry.db == 3 && entry.key == b"awaiting-primary" && entry.expire_ms == Some(200)
+        }));
+        let mut downstream = Runtime::default_strict();
+        downstream.configure_startup_replica("127.0.0.1", 6381);
+        downstream
+            .apply_replication_sync_payload(&reply, &cascading_snapshot, 201)
+            .expect("install cascading snapshot");
+        assert_eq!(downstream.replication_primary_offset(), inherited);
+        assert_eq!(downstream.session.selected_db, 3);
     }
 
     #[test]
@@ -116630,8 +116756,9 @@ mod rdb_key_integrity_tests {
     #[test]
     fn replconf_rdb_only_and_rdb_filter_only_functions_filter_snapshot() {
         let mut rt = Runtime::default_strict();
+        rt.server.store.active_expire_enabled = false;
         assert_eq!(
-            rt.execute_frame(command(&[b"SET", b"k1", b"v1"]), 1),
+            rt.execute_frame(command(&[b"SET", b"k1", b"v1", b"PXAT", b"100"]), 1),
             RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(
@@ -116658,23 +116785,30 @@ mod rdb_key_integrity_tests {
             rt.execute_frame(command(&[b"REPLCONF", b"rdb-filter-only", b"functions"]), 5),
             RespFrame::SimpleString("OK".to_string())
         );
-        let filtered = rt.encoded_rdb_snapshot_for_client(rt.client_id(), 6);
+        let before_filtered = rt.replication_primary_offset();
+        let filtered = rt.encoded_rdb_snapshot_for_client(rt.client_id(), 101);
         let decoded = fr_persist::decode_rdb_prefix(&filtered).expect("valid rdb");
         assert!(
             decoded.entries.is_empty(),
             "functions-only RDB must exclude keys"
         );
         assert_eq!(decoded.functions.len(), 1);
+        assert_eq!(rt.server.store.stat_expired_keys, 0);
+        assert_eq!(rt.replication_primary_offset(), before_filtered);
+        assert!(rt.server.store.get_value_and_expiry(b"k1").is_some());
 
         // Empty filter excludes both data and functions.
         assert_eq!(
-            rt.execute_frame(command(&[b"REPLCONF", b"rdb-filter-only", b""]), 7),
+            rt.execute_frame(command(&[b"REPLCONF", b"rdb-filter-only", b""]), 102),
             RespFrame::SimpleString("OK".to_string())
         );
-        let empty_rdb = rt.encoded_rdb_snapshot_for_client(rt.client_id(), 8);
+        let empty_rdb = rt.encoded_rdb_snapshot_for_client(rt.client_id(), 103);
         let decoded_empty = fr_persist::decode_rdb_prefix(&empty_rdb).expect("valid empty rdb");
         assert!(decoded_empty.entries.is_empty());
         assert!(decoded_empty.functions.is_empty());
+        assert_eq!(rt.server.store.stat_expired_keys, 0);
+        assert!(rt.server.store.take_lazy_expired_propagation().is_empty());
+        assert!(rt.server.store.get_value_and_expiry(b"k1").is_some());
     }
 
     #[test]
