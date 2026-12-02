@@ -55684,6 +55684,9 @@ impl Runtime {
         let mut next_masteruser: Option<Option<Vec<u8>>> = None;
         let mut next_acllog_max_len = self.server.acllog_max_len;
         let mut next_database_count: Option<usize> = None;
+        let mut next_server_port: Option<u16> = None;
+        let mut next_bind_addrs: Option<Vec<String>> = None;
+        let mut next_rdb_compression: Option<bool> = None;
         let mut next_maxmemory: Option<usize> = None;
         let mut next_maxmemory_policy: Option<MaxmemoryPolicy> = None;
         let mut next_lfu_decay_time: Option<u64> = None;
@@ -56977,7 +56980,8 @@ impl Runtime {
                     // bind), reproducing changeListener's all-or-nothing bind.
                     // Skipped when the port is unchanged (a no-op rebind would
                     // self-conflict with the server's own held sockets).
-                    for addr in &self.server.bind_addrs {
+                    let bind_addrs = next_bind_addrs.as_ref().unwrap_or(&self.server.bind_addrs);
+                    for addr in bind_addrs {
                         if std::net::TcpListener::bind((addr.as_str(), parsed)).is_err() {
                             return config_set_failed(
                                 "port",
@@ -56985,11 +56989,10 @@ impl Runtime {
                             );
                         }
                     }
-                    // Test-binds dropped here; the event loop performs the real
-                    // mio rebind (close-old-then-bind-new with rollback).
-                    self.server.pending_port_change = Some(parsed);
                 }
-                self.set_server_port(parsed);
+                // Test-binds are dropped here. Queue the actual event-loop
+                // rebind only after every pair in this batch has validated.
+                next_server_port = Some(parsed);
                 continue;
             }
             if parameter.eq_ignore_ascii_case("bind") {
@@ -57016,7 +57019,7 @@ impl Runtime {
                     // already in the live set are skipped — the server itself
                     // currently holds them, so a test-bind would spuriously fail
                     // with EADDRINUSE (the real rebind closes them first).
-                    let port = self.server_port();
+                    let port = next_server_port.unwrap_or_else(|| self.server_port());
                     for addr in &addrs {
                         if self.server.bind_addrs.iter().any(|cur| cur == addr) {
                             continue;
@@ -57028,13 +57031,12 @@ impl Runtime {
                             );
                         }
                     }
-                    self.server.pending_bind_change = Some(addrs.clone());
                 }
                 // bind_addr stays as the startup standalone-mode sentinel; the
                 // live address list lives in bind_addrs. CONFIG GET bind echoes
                 // the space-joined list (matching getConfigBindOption).
                 let joined = addrs.join(" ");
-                self.server.bind_addrs = addrs;
+                next_bind_addrs = Some(addrs);
                 static_override_updates.push(("bind".to_string(), joined));
                 continue;
             }
@@ -57551,7 +57553,7 @@ impl Runtime {
                             // switch off. Differentially confirmed against redis 7.2.4, which
                             // emitted 4,374 bytes where fr emitted 1,338.
                             if canonical == "rdbcompression" {
-                                fr_persist::set_rdb_compression(s.eq_ignore_ascii_case("yes"));
+                                next_rdb_compression = Some(s.eq_ignore_ascii_case("yes"));
                             }
                         }
                         _ => {
@@ -57782,6 +57784,24 @@ impl Runtime {
             && fr_command::set_sort_alpha_locale(&locale).is_err()
         {
             return config_set_failed("locale-collate", "Invalid locale name");
+        }
+        // Listener changes and the process-global encoder setting must obey
+        // the same all-or-nothing validation as the other CONFIG SET pairs.
+        // A rejected batch must not queue a rebind for the next event-loop tick.
+        if let Some(port) = next_server_port {
+            if !self.server.bind_addr.is_empty() && port != self.server_port() {
+                self.server.pending_port_change = Some(port);
+            }
+            self.set_server_port(port);
+        }
+        if let Some(addrs) = next_bind_addrs {
+            if !self.server.bind_addr.is_empty() {
+                self.server.pending_bind_change = Some(addrs.clone());
+            }
+            self.server.bind_addrs = addrs;
+        }
+        if let Some(enabled) = next_rdb_compression {
+            fr_persist::set_rdb_compression(enabled);
         }
         if let Some(requirepass) = next_requirepass {
             // CONFIG SET requirepass should bridge ACL defaults without dropping this session.
@@ -100306,6 +100326,133 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
                     .to_string()
             )
         );
+    }
+
+    #[test]
+    fn rejected_config_batch_preserves_listener_state_and_pending_rebinds() {
+        for port_first in [false, true] {
+            for had_pending_rebind in [false, true] {
+                let mut rt = Runtime::default_strict();
+                rt.set_bind_addr("127.0.0.1".to_owned());
+                rt.set_server_port(6379);
+                let pending_port = had_pending_rebind.then_some(6380);
+                let pending_bind = had_pending_rebind.then(|| vec!["127.0.0.2".to_owned()]);
+                rt.server.pending_port_change = pending_port;
+                rt.server.pending_bind_change = pending_bind.clone();
+                let before_port = rt.execute_frame(command(&[b"CONFIG", b"GET", b"port"]), 0);
+                let before_bind = rt.execute_frame(command(&[b"CONFIG", b"GET", b"bind"]), 0);
+                let mut args = vec![b"CONFIG".as_slice(), b"SET"];
+                if port_first {
+                    args.extend_from_slice(&[b"port", b"0", b"bind", b""]);
+                } else {
+                    args.extend_from_slice(&[b"bind", b"", b"port", b"0"]);
+                }
+                args.extend_from_slice(&[b"maxmemory", b"-1"]);
+                assert_eq!(
+                    rt.execute_frame(command(&args), 1),
+                    RespFrame::Error(
+                        "ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument must be a memory value"
+                            .to_owned()
+                    )
+                );
+                assert_eq!(rt.server_port(), 6379);
+                assert_eq!(rt.server.bind_addrs, vec!["127.0.0.1".to_owned()]);
+                assert_eq!(rt.server.pending_port_change, pending_port);
+                assert_eq!(rt.server.pending_bind_change, pending_bind);
+                assert_eq!(
+                    rt.execute_frame(command(&[b"CONFIG", b"GET", b"port"]), 1),
+                    before_port
+                );
+                assert_eq!(
+                    rt.execute_frame(command(&[b"CONFIG", b"GET", b"bind"]), 1),
+                    before_bind
+                );
+
+                // The same listener changes must still commit when the final
+                // pair is valid, including replacement of previously queued work.
+                *args.last_mut().expect("maxmemory value") = b"0";
+                assert_eq!(
+                    rt.execute_frame(command(&args), 2),
+                    RespFrame::SimpleString("OK".to_owned())
+                );
+                assert_eq!(rt.server_port(), 0);
+                assert!(rt.server.bind_addrs.is_empty());
+                assert_eq!(rt.take_pending_port_change(), Some(0));
+                assert_eq!(rt.take_pending_bind_change(), Some(Vec::new()));
+                assert_eq!(
+                    rt.execute_frame(command(&[b"CONFIG", b"GET", b"bind"]), 2),
+                    RespFrame::Array(Some(vec![
+                        RespFrame::BulkString(Some(b"bind".to_vec())),
+                        RespFrame::BulkString(Some(Vec::new())),
+                    ]))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_config_batch_preserves_rdb_compression_and_dump_bytes() {
+        let mut rt = Runtime::default_strict();
+        let value = b"snapshot compression must stay stable".repeat(128);
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"payload", &value]), 0),
+            RespFrame::SimpleString("OK".to_owned())
+        );
+        let before_setting = rt.execute_frame(command(&[b"CONFIG", b"GET", b"rdbcompression"]), 0);
+        let before_dump = rt.execute_frame(command(&[b"DUMP", b"payload"]), 0);
+        let before_compression = fr_persist::rdb_compression_enabled();
+        let requested: &[u8] = if before_compression { b"no" } else { b"yes" };
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[
+                    b"CONFIG",
+                    b"SET",
+                    b"rdbcompression",
+                    requested,
+                    b"maxmemory",
+                    b"-1",
+                ]),
+                1,
+            ),
+            RespFrame::Error(_)
+        ));
+        assert_eq!(fr_persist::rdb_compression_enabled(), before_compression);
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"rdbcompression"]), 1),
+            before_setting
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"DUMP", b"payload"]), 1),
+            before_dump
+        );
+    }
+
+    #[test]
+    fn config_listener_probe_failure_does_not_publish_earlier_pairs() {
+        let occupied =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve an occupied port");
+        let port = occupied
+            .local_addr()
+            .expect("reserved address")
+            .port()
+            .to_string();
+        let mut rt = Runtime::default_strict();
+        rt.set_bind_addr("127.0.0.1".to_owned());
+        rt.set_server_port(0);
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"bind", b"127.0.0.1", b"port", port.as_bytes()]),
+                1,
+            ),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'port') - Unable to listen on this port. Check server logs."
+                    .to_owned()
+            )
+        );
+        assert_eq!(rt.server_port(), 0);
+        assert_eq!(rt.server.bind_addrs, vec!["127.0.0.1".to_owned()]);
+        assert_eq!(rt.take_pending_port_change(), None);
+        assert_eq!(rt.take_pending_bind_change(), None);
     }
 
     #[test]
