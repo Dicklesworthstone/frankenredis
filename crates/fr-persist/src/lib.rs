@@ -6995,8 +6995,14 @@ fn lzf_compress_dispatch<
         return false;
     }
     out.clear();
-    if out.capacity() < out_budget {
-        out.reserve(out_budget - out.capacity());
+    let reserve_cap = out_budget.min(
+        input
+            .len()
+            .saturating_add(input.len() / 32)
+            .saturating_add(8),
+    );
+    if out.capacity() < reserve_cap {
+        out.reserve(reserve_cap - out.capacity());
     }
     // Sizes/resizes the active table and returns this call's epoch tag. Must run
     // before the fixed-size view is taken: it is what guarantees the length.
@@ -13873,7 +13879,7 @@ mod tests {
                 // Pre-fill `out` with poison bytes to prove no stale byte leaks
                 // and that `out` is cleared on failure.
                 let mut out = vec![0xAAu8; 128];
-                let ok = lzf_compress_into(payload, budget, &mut out);
+                let ok = super::lzf_compress_into(payload, budget, &mut out);
                 match expected {
                     Some(exp) => {
                         assert!(ok, "len={} budget={budget}", payload.len());
