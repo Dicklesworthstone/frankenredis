@@ -2510,6 +2510,22 @@ impl AclUser {
                 .any(|allowed| allowed == pattern)
     }
 
+    /// Existing subscriptions survive while any selector still grants their
+    /// channel. Redis's ACLKillPubsubClientsIfNeeded unions channel permissions
+    /// independently of command permissions; command admission must continue to
+    /// check the command and channel together within a single selector.
+    fn is_subscription_channel_allowed(&self, channel: &[u8], is_pattern: bool) -> bool {
+        std::iter::once(self)
+            .chain(self.selectors.iter())
+            .any(|selector| {
+                if is_pattern {
+                    selector.is_channel_pattern_allowed(channel)
+                } else {
+                    selector.is_channel_allowed(channel)
+                }
+            })
+    }
+
     fn acl_channel_permission_error_for_argv(&self, argv: &[Vec<u8>]) -> Option<Vec<u8>> {
         if self.all_channels {
             return None;
@@ -11167,7 +11183,7 @@ impl Runtime {
             .is_some_and(|channels| {
                 channels
                     .iter()
-                    .any(|channel| !user.is_channel_allowed(channel))
+                    .any(|channel| !user.is_subscription_channel_allowed(channel, false))
             })
             || self
                 .server
@@ -11176,7 +11192,7 @@ impl Runtime {
                 .is_some_and(|patterns| {
                     patterns
                         .iter()
-                        .any(|pattern| !user.is_channel_pattern_allowed(pattern))
+                        .any(|pattern| !user.is_subscription_channel_allowed(pattern, true))
                 })
             || self
                 .server
@@ -11185,7 +11201,7 @@ impl Runtime {
                 .is_some_and(|channels| {
                     channels
                         .iter()
-                        .any(|channel| !user.is_channel_allowed(channel))
+                        .any(|channel| !user.is_subscription_channel_allowed(channel, false))
                 })
     }
 
@@ -54380,7 +54396,7 @@ impl Runtime {
         RespFrame::Array(Some(
             names
                 .into_iter()
-                .map(|n| RespFrame::BulkString(Some(n.to_ascii_lowercase())))
+                .map(|name| RespFrame::BulkString(Some(name.to_vec())))
                 .collect(),
         ))
     }
@@ -111445,6 +111461,245 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert!(info.contains("acl_access_denied_cmd:1\r\n"), "{info}");
         assert!(info.contains("acl_access_denied_key:1\r\n"), "{info}");
         assert!(info.contains("acl_access_denied_channel:1\r\n"), "{info}");
+    }
+
+    #[test]
+    fn acl_users_preserves_distinct_case_sensitive_and_binary_identities() {
+        let mut rt = Runtime::default_strict();
+        let usernames: &[&[u8]] = &[b"Alice", b"alice", b"U\xff"];
+        for &username in usernames {
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[b"ACL", b"SETUSER", username, b"on", b">pass", b"+@all"]),
+                    0,
+                ),
+                RespFrame::SimpleString("OK".to_string())
+            );
+        }
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"USERS"]), 1),
+            RespFrame::Array(Some(
+                [b"Alice".as_slice(), b"U\xff", b"alice", b"default"]
+                    .into_iter()
+                    .map(|name| RespFrame::BulkString(Some(name.to_vec())))
+                    .collect()
+            ))
+        );
+        for &username in usernames {
+            assert_eq!(
+                rt.execute_frame(command(&[b"AUTH", username, b"pass"]), 2),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"ACL", b"WHOAMI"]), 3),
+                RespFrame::BulkString(Some(username.to_vec()))
+            );
+        }
+    }
+
+    #[test]
+    fn acl_selector_channel_grants_preserve_existing_pubsub_clients() {
+        let mut rt = Runtime::default_strict();
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"ACL",
+                    b"SETUSER",
+                    b"psselector",
+                    b"on",
+                    b">pass",
+                    b"-@all",
+                    b"resetchannels",
+                    b"(+subscribe resetchannels &global:*)",
+                    b"(+psubscribe resetchannels &pattern:?)",
+                    b"(+ssubscribe resetchannels &shard:*)",
+                ]),
+                0,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let previous = rt.swap_session(rt.new_session());
+        assert_eq!(
+            rt.execute_frame(command(&[b"AUTH", b"psselector", b"pass"]), 1),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        for argv in [
+            [b"SUBSCRIBE".as_slice(), b"global:news"],
+            [b"PSUBSCRIBE".as_slice(), b"pattern:?"],
+            [b"SSUBSCRIBE".as_slice(), b"shard:news"],
+        ] {
+            assert!(matches!(
+                rt.execute_frame(command(&argv), 2),
+                RespFrame::Array(Some(_))
+            ));
+        }
+        let subscriber = rt.swap_session(previous);
+        rt.record_client_session(&subscriber);
+
+        // Preserve selector-only grants after an unrelated root update, after
+        // moving each channel grant into a selector with no command permissions,
+        // and after replacing them with a selector that grants all channels.
+        let updates: &[&[&[u8]]] = &[
+            &[b"+get"],
+            &[
+                b"clearselectors",
+                b"(-@all resetchannels &global:*)",
+                b"(-@all resetchannels &pattern:?)",
+                b"(-@all resetchannels &shard:*)",
+            ],
+            &[b"clearselectors", b"(-@all allchannels)"],
+        ];
+        let mut now_ms = 3;
+        for &update in updates {
+            let mut argv = vec![b"ACL".as_slice(), b"SETUSER", b"psselector"];
+            argv.extend_from_slice(update);
+            assert_eq!(
+                rt.execute_frame(command(&argv), now_ms),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert!(rt.server.pending_client_kills.is_empty());
+
+            // Verify the subscriptions are live and deliver to the original
+            // client after every change, not only that no kill was scheduled.
+            for publish in [
+                [b"PUBLISH".as_slice(), b"global:news", b"global-data"],
+                [b"PUBLISH".as_slice(), b"pattern:a", b"pattern-data"],
+                [b"SPUBLISH".as_slice(), b"shard:news", b"shard-data"],
+            ] {
+                now_ms += 1;
+                assert_eq!(
+                    rt.execute_frame(command(&publish), now_ms),
+                    RespFrame::Integer(1)
+                );
+            }
+            assert_eq!(
+                rt.drain_pubsub_for_client(subscriber.client_id),
+                vec![
+                    fr_store::PubSubMessage::Message {
+                        channel: b"global:news".to_vec(),
+                        data: b"global-data".to_vec(),
+                    },
+                    fr_store::PubSubMessage::PMessage {
+                        pattern: b"pattern:?".to_vec(),
+                        channel: b"pattern:a".to_vec(),
+                        data: b"pattern-data".to_vec(),
+                    },
+                    fr_store::PubSubMessage::SMessage {
+                        channel: b"shard:news".to_vec(),
+                        data: b"shard-data".to_vec(),
+                    },
+                ]
+            );
+            now_ms += 1;
+        }
+
+        // Clearing the last effective grant must still revoke the subscriber.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"ACL", b"SETUSER", b"psselector", b"clearselectors"]),
+                now_ms,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.server.pending_client_kills, vec![subscriber.client_id]);
+    }
+
+    #[test]
+    fn acl_selector_revocations_check_each_subscription_family() {
+        for (subscribe, channel, replacement) in [
+            (
+                b"SUBSCRIBE".as_slice(),
+                b"topic:a".as_slice(),
+                b"(resetchannels &other:*)".as_slice(),
+            ),
+            (
+                b"SSUBSCRIBE".as_slice(),
+                b"topic:a".as_slice(),
+                b"(resetchannels &other:*)".as_slice(),
+            ),
+            (
+                b"PSUBSCRIBE".as_slice(),
+                b"topic:?".as_slice(),
+                b"(resetchannels &topic:*)".as_slice(),
+            ),
+        ] {
+            let mut rt = Runtime::default_strict();
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[
+                        b"ACL",
+                        b"SETUSER",
+                        b"psselector",
+                        b"on",
+                        b">pass",
+                        b"-@all",
+                        b"resetchannels",
+                        b"(+@pubsub resetchannels &topic:?)",
+                    ]),
+                    0,
+                ),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            let previous = rt.swap_session(rt.new_session());
+            assert_eq!(
+                rt.execute_frame(command(&[b"AUTH", b"psselector", b"pass"]), 1),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert!(matches!(
+                rt.execute_frame(command(&[subscribe, channel]), 2),
+                RespFrame::Array(Some(_))
+            ));
+            let subscriber = rt.swap_session(previous);
+            rt.record_client_session(&subscriber);
+
+            // A pattern subscription needs the exact pattern grant: replacing
+            // &topic:? with the broader &topic:* still revokes PSUBSCRIBE topic:?.
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[
+                        b"ACL",
+                        b"SETUSER",
+                        b"psselector",
+                        b"clearselectors",
+                        replacement,
+                    ]),
+                    3,
+                ),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(rt.server.pending_client_kills, vec![subscriber.client_id]);
+        }
+    }
+
+    #[test]
+    fn acl_subscription_admission_keeps_command_and_channel_in_one_selector() {
+        let mut rt = Runtime::default_strict();
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"ACL",
+                    b"SETUSER",
+                    b"split",
+                    b"on",
+                    b">pass",
+                    b"-@all",
+                    b"+subscribe",
+                    b"resetchannels",
+                    b"(+get resetchannels &topic:*)",
+                ]),
+                0,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"AUTH", b"split", b"pass"]), 1),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SUBSCRIBE", b"topic:a"]), 2),
+            RespFrame::Error("NOPERM No permissions to access a channel".to_string())
+        );
+        assert_eq!(rt.pubsub_sub_count(rt.client_id()), 0);
     }
 
     #[test]
