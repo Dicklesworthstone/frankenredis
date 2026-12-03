@@ -44252,6 +44252,31 @@ impl Store {
         metadata: RestoreMetadata,
         now_ms: u64,
     ) -> Result<(), StoreError> {
+        let res = self.restore_key_with_metadata_body::<CHECK_BUSYKEY>(
+            key,
+            expires_at_ms,
+            payload,
+            replace,
+            metadata,
+            now_ms,
+        );
+        // Clamp oversized scratch unconditionally on both Ok and Err paths so a
+        // malformed RESTORE payload with a large LZF body cannot pin heap memory.
+        if self.restore_lzf_scratch.capacity() > RESTORE_LZF_SCRATCH_MAX_RETAIN {
+            self.restore_lzf_scratch = Vec::new();
+        }
+        res
+    }
+
+    fn restore_key_with_metadata_body<const CHECK_BUSYKEY: bool>(
+        &mut self,
+        key: &[u8],
+        expires_at_ms: Option<u64>,
+        payload: &[u8],
+        replace: bool,
+        metadata: RestoreMetadata,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
         // Check if key exists first (before payload validation) to match Redis behavior.
         // Redis returns BUSYKEY if the key exists and REPLACE is not specified, even
         // if the payload is malformed.
@@ -44864,9 +44889,6 @@ impl Store {
         // `cursor` marks where the object ended; nothing past it is read.
         // (frankenredis-b19ln)
         let _ = cursor;
-        if self.restore_lzf_scratch.capacity() > RESTORE_LZF_SCRATCH_MAX_RETAIN {
-            self.restore_lzf_scratch = Vec::new();
-        }
         // (frankenredis-cvaj3) Upstream cluster.c::restoreCommand checks
         // already-expired AFTER full payload verification and BEFORE any
         // mutation: a TTL already in the past NEVER stores the value. With
@@ -95129,6 +95151,41 @@ mod tests {
         assert!(
             stream_entries.pending_skeleton().is_some(),
             "DUMP on unmodified restored stream must preserve pending_skeleton without materializing"
+        );
+    }
+
+    #[test]
+    fn restore_error_releases_oversized_lzf_scratch() {
+        // Craft a valid-CRC64 RDB_TYPE_HASH_LISTPACK DUMP payload whose LZF body
+        // decompresses to > RESTORE_LZF_SCRATCH_MAX_RETAIN bytes of invalid listpack
+        // data, forcing an early Err after inflating `restore_lzf_scratch`.
+        let bogus_listpack = vec![b'X'; RESTORE_LZF_SCRATCH_MAX_RETAIN + 4096];
+        let mut compressed = Vec::new();
+        assert!(
+            fr_persist::lzf_compress_into(
+                &bogus_listpack,
+                bogus_listpack.len() - 4,
+                &mut compressed
+            ),
+            "repetitive payload must LZF-compress"
+        );
+        let mut payload = Vec::new();
+        payload.push(RDB_TYPE_HASH_LISTPACK);
+        payload.push(0xC3);
+        encode_length(&mut payload, compressed.len());
+        encode_length(&mut payload, bogus_listpack.len());
+        payload.extend_from_slice(&compressed);
+        payload.extend_from_slice(&RDB_DUMP_VERSION.to_le_bytes());
+        let crc = fr_persist::crc64_redis(&payload);
+        payload.extend_from_slice(&crc.to_le_bytes());
+
+        let mut store = Store::new();
+        let err = store.restore_key(b"bad_hash", 0, &payload, false, 100);
+        assert_eq!(err, Err(StoreError::InvalidDumpPayload));
+        assert_eq!(
+            store.restore_lzf_scratch.capacity(),
+            0,
+            "oversized restore_lzf_scratch must be released even when RESTORE errors"
         );
     }
 }
