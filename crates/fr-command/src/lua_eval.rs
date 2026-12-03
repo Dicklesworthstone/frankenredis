@@ -15843,7 +15843,7 @@ fn lua_pattern_find(s: &[u8], pat: &[u8], init: usize) -> Result<Option<LuaPatMa
 /// present, because a stored result must not vary with the server's locale. Lua has no such case --
 /// upstream's VM always calls `strcoll` -- so this always collates.
 fn lua_str_collate(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    crate::sort_alpha_compare_glibc(a, b)
+    crate::lua_collate_bytes_glibc(a, b)
 }
 
 fn lua_pattern_raise(inv_name: Option<&str>, msg: String) -> String {

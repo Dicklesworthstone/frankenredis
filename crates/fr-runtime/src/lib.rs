@@ -14,9 +14,9 @@ use std::{
 
 use fr_command::{
     CLIENT_PAUSE_MODE_INVALID, CLIENT_PAUSE_TIMEOUT_INVALID, CommandError, MigrateKeySpec,
-    apply_client_caching_mode, apply_client_reply_state, apply_client_tracking_update,
-    build_unknown_args_preview, client_tracking_getredir_value, client_trackinginfo_frame,
-    command_table_row_is_visible, commands_in_acl_category, dispatch_argv, execute_migrate,
+    acl_category_entry_is_visible, apply_client_caching_mode, apply_client_reply_state,
+    apply_client_tracking_update, build_unknown_args_preview, client_tracking_getredir_value,
+    client_trackinginfo_frame, commands_in_acl_category, dispatch_argv, execute_migrate,
     frame_to_argv, parse_client_tracking_state, parse_f64_arg, parse_migrate_request,
 };
 use fr_config::{
@@ -8478,10 +8478,9 @@ impl Runtime {
             for record in &plan.discarded_records {
                 let meta = fr_command::resolve_command_meta(&record.argv);
                 if !meta.arity_ok
-                    || meta.canonical.is_none_or(|name| {
-                        let parent = name.split_once('|').map_or(name, |(parent, _)| parent);
-                        !command_table_row_is_visible(parent, &self.server.store)
-                    })
+                    || meta
+                        .canonical
+                        .is_none_or(|name| !acl_category_entry_is_visible(name, &self.server.store))
                 {
                     return Err(PersistError::InvalidFrame);
                 }
@@ -50794,12 +50793,15 @@ impl Runtime {
         // Upstream server.c::populateCommandTable only registers CMD_SENTINEL
         // commands in sentinel mode (15 top-level commands); every other
         // command returns `ERR unknown command` before auth/ACL/arity/MULTI.
+        // Do not funnel through `reject_and_flag_transaction`, because `EXEC`
+        // is not a registered command in sentinel mode and must return plain
+        // `ERR unknown command 'EXEC'`, not `EXECABORT`.
         if self.execution_source != ExecutionSource::AofLoad
             && self.server.store.sentinel_mode
             && !fr_command::command_bytes_allowed_in_sentinel_mode(&argv[0])
         {
-            let reply = fr_command::unknown_command_error_from_argv(argv).to_resp();
-            return self.reject_and_flag_transaction(special_command, reply);
+            self.apply_existing_client_reply_suppression_to_undispatched_reply();
+            return fr_command::unknown_command_error_from_argv(argv).to_resp();
         }
         // (frankenredis-cmdname-lazy) `command_name` is consumed only in cold
         // rejection/error branches (NOAUTH, ACL NOPERM, command-time-budget warn).
@@ -54287,6 +54289,8 @@ impl Runtime {
                     // CLIENT ID, CONFIG GET, SELECT, ...) as well as fr-command commands.
                     let (canonical_cmd, arity_ok, parent_arity_ok) =
                         fr_command::resolve_command_name_and_arity(dryrun_argv);
+                    let canonical_cmd = canonical_cmd
+                        .filter(|&name| acl_category_entry_is_visible(name, &self.server.store));
                     let Some(canonical_cmd) = canonical_cmd else {
                         // Upstream acl.c::aclCommand DRYRUN passes
                         // c->argv[3]->ptr verbatim into the format
@@ -54629,7 +54633,7 @@ impl Runtime {
                 let cmds = commands_in_acl_category(cat);
                 RespFrame::Array(Some(
                     cmds.iter()
-                        .filter(|&&c| command_table_row_is_visible(c, &self.server.store))
+                        .filter(|&&c| acl_category_entry_is_visible(c, &self.server.store))
                         .map(|c| RespFrame::BulkString(Some(c.as_bytes().to_vec())))
                         .collect(),
                 ))
@@ -58495,7 +58499,7 @@ impl Runtime {
                 return CommandError::SyntaxError.to_resp();
             }
             RespFrame::SimpleString("OK".to_string())
-        } else if sub.eq_ignore_ascii_case("NO-TOUCH") {
+        } else if sub.eq_ignore_ascii_case("NO-TOUCH") && !self.server.store.sentinel_mode {
             if argv.len() != 3 {
                 return client_wrong_subcommand_arity(sub);
             }
@@ -117746,5 +117750,67 @@ mod rdb_key_integrity_tests {
                 && graph_text.contains("low"),
             "{graph_text}"
         );
+    }
+
+    #[test]
+    fn sentinel_mode_exec_client_no_touch_acl_cat_and_dryrun() {
+        let mut rt = Runtime::default_strict();
+        rt.set_sentinel_mode(true);
+
+        // EXEC is not a registered command in sentinel mode and must return
+        // plain unknown-command error, never EXECABORT.
+        let exec_reply = rt.execute_frame(command(&[b"EXEC"]), 1);
+        assert_eq!(
+            exec_reply,
+            RespFrame::Error("ERR unknown command 'EXEC', with args beginning with: ".to_string())
+        );
+
+        // CLIENT NO-TOUCH is absent in sentinel mode.
+        let no_touch = rt.execute_frame(command(&[b"CLIENT", b"NO-TOUCH", b"ON"]), 2);
+        assert_eq!(
+            no_touch,
+            RespFrame::Error("ERR unknown subcommand 'NO-TOUCH'. Try CLIENT HELP.".to_string())
+        );
+
+        // ACL DRYRUN must reject non-sentinel commands and client|no-touch.
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"DRYRUN", b"default", b"GET", b"k"]), 3),
+            RespFrame::Error("ERR Command 'GET' not found".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"ACL", b"DRYRUN", b"default", b"CLIENT", b"NO-TOUCH", b"ON"]),
+                4
+            ),
+            RespFrame::Error("ERR Command 'CLIENT' not found".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"ACL", b"DRYRUN", b"default", b"CLIENT", b"NO-EVICT", b"ON"]),
+                5
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // ACL CAT in sentinel mode matches live redis-sentinel 7.2.4 counts and omits client|no-touch.
+        for (cat, expected_len) in [
+            ("admin", 38usize),
+            ("slow", 68),
+            ("dangerous", 39),
+            ("connection", 28),
+            ("fast", 5),
+            ("pubsub", 5),
+            ("read", 0),
+        ] {
+            let reply = rt.execute_frame(command(&[b"ACL", b"CAT", cat.as_bytes()]), 6);
+            let RespFrame::Array(Some(items)) = reply else {
+                panic!("expected Array for ACL CAT {cat}, got {reply:?}");
+            };
+            assert_eq!(items.len(), expected_len, "sentinel ACL CAT {cat} count");
+            assert!(
+                !items.contains(&RespFrame::BulkString(Some(b"client|no-touch".to_vec()))),
+                "client|no-touch must not appear in sentinel ACL CAT {cat}"
+            );
+        }
     }
 }

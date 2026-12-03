@@ -1536,10 +1536,23 @@ fn command_key_references(
 
 fn command_key_references_for_introspection(
     argv: &[Vec<u8>],
+    store: &Store,
 ) -> Result<Vec<CommandKeyReference>, CommandKeyLookupError> {
     let Some(command) = argv.first() else {
         return Err(CommandKeyLookupError::InvalidCommand);
     };
+    let table_index = command_table_index(command).ok_or(CommandKeyLookupError::InvalidCommand)?;
+    if !command_table_row_is_visible(COMMAND_TABLE[table_index].0, store) {
+        return Err(CommandKeyLookupError::InvalidCommand);
+    }
+    if argv.len() >= 2 && command_has_subcommands_bytes(command) {
+        let Some(sub_index) = subcommand_table_index_parts(command, &argv[1]) else {
+            return Err(CommandKeyLookupError::InvalidCommand);
+        };
+        if !subcommand_table_row_is_visible(SUBCOMMAND_TABLE[sub_index].0, store) {
+            return Err(CommandKeyLookupError::InvalidCommand);
+        }
+    }
     let start = if command.eq_ignore_ascii_case(b"XREAD") {
         1
     } else if command.eq_ignore_ascii_case(b"XREADGROUP") {
@@ -1547,7 +1560,6 @@ fn command_key_references_for_introspection(
     } else {
         return command_key_references(argv);
     };
-    let table_index = command_table_index(command).ok_or(CommandKeyLookupError::InvalidCommand)?;
     if !command_arity_ok_at(table_index, argv.len()) {
         return Err(CommandKeyLookupError::InvalidNumberOfArguments);
     }
@@ -21301,6 +21313,44 @@ const FORWARD_HASH_FIELD_TTL_ACL_ENTRIES: &[(&str, &[&str])] = &[
     ("hpersist", &["write", "hash", "fast"]),
 ];
 
+/// Sentinel-only command ACL categories (`CMD_ONLY_SENTINEL`), derived from
+/// live Redis 7.2.4 `redis-sentinel`.
+///
+/// Always merged into the static ACL category maps; in standalone mode,
+/// `acl_category_entry_is_visible` filters these out so standalone `ACL CAT`
+/// and `COMMAND LIST FILTERBY ACLCAT` remain byte-exact with standalone 7.2.4,
+/// while `--sentinel` mode includes them verbatim.
+const SENTINEL_ACL_CATEGORY_ENTRIES: &[(&str, &[&str])] = &[
+    ("sentinel", &["admin", "slow", "dangerous"]),
+    ("sentinel|ckquorum", &["admin", "slow", "dangerous"]),
+    ("sentinel|config", &["admin", "slow", "dangerous"]),
+    ("sentinel|debug", &["admin", "slow", "dangerous"]),
+    ("sentinel|failover", &["admin", "slow", "dangerous"]),
+    ("sentinel|flushconfig", &["admin", "slow", "dangerous"]),
+    (
+        "sentinel|get-master-addr-by-name",
+        &["admin", "slow", "dangerous"],
+    ),
+    ("sentinel|help", &["slow"]),
+    ("sentinel|info-cache", &["admin", "slow", "dangerous"]),
+    (
+        "sentinel|is-master-down-by-addr",
+        &["admin", "slow", "dangerous"],
+    ),
+    ("sentinel|master", &["admin", "slow", "dangerous"]),
+    ("sentinel|masters", &["admin", "slow", "dangerous"]),
+    ("sentinel|monitor", &["admin", "slow", "dangerous"]),
+    ("sentinel|myid", &["admin", "slow", "dangerous"]),
+    ("sentinel|pending-scripts", &["admin", "slow", "dangerous"]),
+    ("sentinel|remove", &["admin", "slow", "dangerous"]),
+    ("sentinel|replicas", &["admin", "slow", "dangerous"]),
+    ("sentinel|reset", &["admin", "slow", "dangerous"]),
+    ("sentinel|sentinels", &["admin", "slow", "dangerous"]),
+    ("sentinel|set", &["admin", "slow", "dangerous"]),
+    ("sentinel|simulate-failure", &["admin", "slow", "dangerous"]),
+    ("sentinel|slaves", &["admin", "slow", "dangerous"]),
+];
+
 struct AclCategoryMaps {
     by_category: HashMap<&'static str, Vec<&'static str>, foldhash::fast::FixedState>,
     by_command: HashMap<&'static str, Vec<&'static str>, foldhash::fast::FixedState>,
@@ -21502,7 +21552,10 @@ fn acl_category_maps() -> &'static AclCategoryMaps {
         // three out through command_table_row_is_visible when the opt-in is
         // off. Filtering here cannot work: the maps are built once into a
         // static, and a runtime flag must not be baked into them.
-        for &(name, categories) in FORWARD_HASH_FIELD_TTL_ACL_ENTRIES {
+        for &(name, categories) in FORWARD_HASH_FIELD_TTL_ACL_ENTRIES
+            .iter()
+            .chain(SENTINEL_ACL_CATEGORY_ENTRIES.iter())
+        {
             for &cat in categories {
                 if let Some(list) = by_category.get_mut(cat) {
                     list.push(name);
@@ -22377,6 +22430,17 @@ fn subcommand_table_row_is_visible(name: &str, store: &Store) -> bool {
     }
 }
 
+/// Return whether an ACL/introspection command name (either top-level `cmd`
+/// or container subcommand `parent|sub`) is visible in the current mode.
+#[must_use]
+pub fn acl_category_entry_is_visible(name: &str, store: &Store) -> bool {
+    if name.contains('|') {
+        subcommand_table_row_is_visible(name, store)
+    } else {
+        command_table_row_is_visible(name, store)
+    }
+}
+
 /// The [`SUBCOMMAND_TABLE`] rows introspection may report, in table order.
 fn visible_subcommand_rows(
     store: &Store,
@@ -22568,7 +22632,7 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
                 let cmds = commands_in_acl_category(category);
                 let names: Vec<RespFrame> = cmds
                     .iter()
-                    .filter(|&&name| command_table_row_is_visible(name, store))
+                    .filter(|&&name| acl_category_entry_is_visible(name, store))
                     .map(|name| RespFrame::BulkString(Some(name.as_bytes().to_vec())))
                     .collect();
                 return Ok(RespFrame::Array(Some(names)));
@@ -22714,7 +22778,7 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
                 "ERR wrong number of arguments for 'command|getkeys' command".to_string(),
             ));
         }
-        match command_key_references_for_introspection(&argv[2..]) {
+        match command_key_references_for_introspection(&argv[2..], store) {
             Ok(references) => Ok(RespFrame::Array(Some(
                 references
                     .into_iter()
@@ -22735,7 +22799,7 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
         // addReplySetLen, so under RESP3 the per-key flags are a Set (`~`),
         // not an Array. RESP2 keeps the flat array. (frankenredis-cmdgkaf-set)
         let resp3 = store.dispatch_client_ctx.resp_protocol_version == 3;
-        match command_key_references_for_introspection(&argv[2..]) {
+        match command_key_references_for_introspection(&argv[2..], store) {
             Ok(references) => Ok(RespFrame::Array(Some(
                 references
                     .into_iter()
@@ -26089,7 +26153,9 @@ fn client_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandE
         } else {
             Ok(RespFrame::BulkString(Some(info_line)))
         }
-    } else if sub.eq_ignore_ascii_case("NO-EVICT") || sub.eq_ignore_ascii_case("NO-TOUCH") {
+    } else if sub.eq_ignore_ascii_case("NO-EVICT")
+        || (sub.eq_ignore_ascii_case("NO-TOUCH") && !store.sentinel_mode)
+    {
         if argv.len() != 3 {
             return Err(client_wrong_subcommand_arity(sub));
         }
@@ -32593,14 +32659,24 @@ std::thread_local! {
         const { core::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
+/// Return the NUL-free C-string prefix of `bytes`, matching what C `strcoll(a, b)` reads.
+#[inline]
+fn c_string_prefix(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().position(|&b| b == 0) {
+        Some(pos) => &bytes[..pos],
+        None => bytes,
+    }
+}
+
 #[allow(unsafe_code)]
 pub fn sort_alpha_compare_glibc(left: &[u8], right: &[u8]) -> Ordering {
-    // An embedded NUL cannot be handed to libc, so it keeps the established byte-order
-    // fallback rather than truncating either input. This is the check `CString::new` was
-    // performing; it is spelled out here because the scratch path does not do it implicitly.
-    if left.contains(&0) || right.contains(&0) {
-        return left.cmp(right);
-    }
+    // Upstream `sort.c` calls `strcoll(a->ptr, b->ptr)` directly on SDS strings, which
+    // stops at the first embedded `\0` byte. Comparing the NUL-free C-string prefix
+    // reproduces Redis's exact `strcoll` semantics AND guarantees a strict weak ordering
+    // (avoiding non-transitive cycles between `strcoll_l` and raw byte fallback when
+    // mixing NUL-containing and NUL-free keys under collating locales like `en_US.UTF-8`).
+    let left = c_string_prefix(left);
+    let right = c_string_prefix(right);
     SORT_COLLATE_SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let (lbuf, rbuf) = &mut *scratch;
@@ -32615,7 +32691,7 @@ pub fn sort_alpha_compare_glibc(left: &[u8], right: &[u8]) -> Ordering {
             Err(poisoned) => poisoned.into_inner(),
         };
         // SAFETY: both buffers are live for this call and NUL-terminated by the pushes above
-        // (and contain no interior NUL, checked); `active.raw` is a non-null `newlocale`
+        // with no interior NULs (`c_string_prefix`); `active.raw` is a non-null `newlocale`
         // result, and the read guard prevents `freelocale` until this call returns.
         unsafe {
             strcoll_l(
@@ -32628,16 +32704,67 @@ pub fn sort_alpha_compare_glibc(left: &[u8], right: &[u8]) -> Ordering {
     })
 }
 
+/// Compare two Lua 5.1 strings under the active `LC_COLLATE` locale, matching
+/// upstream `deps/lua/src/lvm.c::l_strcmp` segment-by-segment across embedded `\0` bytes.
+#[allow(unsafe_code)]
+pub fn lua_collate_bytes_glibc(left: &[u8], right: &[u8]) -> Ordering {
+    SORT_COLLATE_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let (lbuf, rbuf) = &mut *scratch;
+        let active = match active_libc_collation_locale().read() {
+            Ok(active) => active,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let locale_raw = active.raw;
+        let mut l = left;
+        let mut r = right;
+        loop {
+            let lseg = c_string_prefix(l);
+            let rseg = c_string_prefix(r);
+            lbuf.clear();
+            lbuf.extend_from_slice(lseg);
+            lbuf.push(0);
+            rbuf.clear();
+            rbuf.extend_from_slice(rseg);
+            rbuf.push(0);
+            // SAFETY: both buffers are NUL-terminated with no interior NULs; `locale_raw`
+            // is kept alive by the `active` read guard.
+            let cmp = unsafe {
+                strcoll_l(
+                    lbuf.as_ptr().cast::<std::os::raw::c_char>(),
+                    rbuf.as_ptr().cast::<std::os::raw::c_char>(),
+                    locale_raw,
+                )
+            }
+            .cmp(&0);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+            let l_done = lseg.len() == l.len();
+            let r_done = rseg.len() == r.len();
+            match (l_done, r_done) {
+                (true, true) => return Ordering::Equal,
+                (true, false) => return Ordering::Less,
+                (false, true) => return Ordering::Greater,
+                (false, false) => {
+                    // Both segments ended at an embedded NUL; advance past it.
+                    l = &l[lseg.len() + 1..];
+                    r = &r[rseg.len() + 1..];
+                }
+            }
+        }
+    })
+}
+
 /// Compute the sorted index window `[start..end)` for `SORT ... ALPHA` under the active
 /// libc collation locale.
 ///
-/// For `keys.len() > 4` with no interior NUL bytes, pre-transforms every key ONCE via
+/// For `keys.len() > 4`, pre-transforms each key's NUL-free C-string prefix ONCE via
 /// POSIX `strxfrm_l` into a single flat arena (`O(N)` libc calls instead of `O(N log N)`
 /// `strcoll_l` calls + `RwLock` read acquisitions), then sorts on plain unsigned byte slices.
 /// By the ISO C / POSIX specification, `strcmp(strxfrm_l(a), strxfrm_l(b))` has the exact
 /// same sign as `strcoll_l(a, b)` under the same `locale_t`. Falls back to hoisted-lock
-/// `strcoll_l` when `keys.len() <= 4`, when any key contains an interior NUL, or if
-/// `strxfrm_l` reports an encoding error (`usize::MAX`).
+/// `strcoll_l` when `keys.len() <= 4` or if `strxfrm_l` reports an encoding error (`usize::MAX`).
 #[allow(unsafe_code)]
 fn sort_alpha_order_glibc(
     keys: &[&[u8]],
@@ -32646,15 +32773,17 @@ fn sort_alpha_order_glibc(
     end: usize,
     full: bool,
 ) -> Vec<usize> {
+    if start >= end {
+        return Vec::new();
+    }
     let active = match active_libc_collation_locale().read() {
         Ok(active) => active,
         Err(poisoned) => poisoned.into_inner(),
     };
     let locale_raw = active.raw;
 
-    let use_xfrm = keys.len() > 4 && !keys.iter().any(|k| k.contains(&0));
-    if use_xfrm {
-        let total_bytes: usize = keys.iter().map(|k| k.len()).sum();
+    if keys.len() > 4 {
+        let total_bytes: usize = keys.iter().map(|k| c_string_prefix(k).len()).sum();
         let mut arena: Vec<u8> = Vec::with_capacity(total_bytes.saturating_mul(2) + keys.len() * 8);
         let mut entries: Vec<(usize, usize, usize)> = Vec::with_capacity(keys.len());
         let mut src_stack = [0u8; 256];
@@ -32663,7 +32792,8 @@ fn sort_alpha_order_glibc(
         let mut dst_heap: Vec<u8> = Vec::new();
         let mut xfrm_ok = true;
 
-        for (idx, &key) in keys.iter().enumerate() {
+        for (idx, &raw_key) in keys.iter().enumerate() {
+            let key = c_string_prefix(raw_key);
             let src_ptr = if key.len() < src_stack.len() {
                 src_stack[..key.len()].copy_from_slice(key);
                 src_stack[key.len()] = 0;
@@ -32730,33 +32860,33 @@ fn sort_alpha_order_glibc(
         }
     }
 
-    // Fallback: small N, interior NUL, or strxfrm_l encoding error — reuse the already-held
+    // Fallback: small N or strxfrm_l encoding error — reuse the already-held
     // locale read lock across all strcoll_l comparisons.
-    let mut indexed: Vec<(usize, &[u8])> = keys.iter().copied().enumerate().collect();
+    let mut indexed: Vec<(usize, &[u8])> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (i, c_string_prefix(k)))
+        .collect();
     SORT_COLLATE_SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let (lbuf, rbuf) = &mut *scratch;
         let mut cmp = |a: &(usize, &[u8]), b: &(usize, &[u8])| {
-            let base = if a.1.contains(&0) || b.1.contains(&0) {
-                a.1.cmp(b.1)
-            } else {
-                lbuf.clear();
-                lbuf.extend_from_slice(a.1);
-                lbuf.push(0);
-                rbuf.clear();
-                rbuf.extend_from_slice(b.1);
-                rbuf.push(0);
-                // SAFETY: both buffers are NUL-terminated with no interior NULs, and `locale_raw`
-                // is kept alive by the hoisted `active` RwLock read guard.
-                unsafe {
-                    strcoll_l(
-                        lbuf.as_ptr().cast::<libc::c_char>(),
-                        rbuf.as_ptr().cast::<libc::c_char>(),
-                        locale_raw,
-                    )
-                }
-                .cmp(&0)
-            };
+            lbuf.clear();
+            lbuf.extend_from_slice(a.1);
+            lbuf.push(0);
+            rbuf.clear();
+            rbuf.extend_from_slice(b.1);
+            rbuf.push(0);
+            // SAFETY: both buffers are NUL-terminated with no interior NULs (`c_string_prefix`),
+            // and `locale_raw` is kept alive by the hoisted `active` RwLock read guard.
+            let base = unsafe {
+                strcoll_l(
+                    lbuf.as_ptr().cast::<libc::c_char>(),
+                    rbuf.as_ptr().cast::<libc::c_char>(),
+                    locale_raw,
+                )
+            }
+            .cmp(&0);
             let base = if desc { base.reverse() } else { base };
             base.then_with(|| a.0.cmp(&b.0))
         };
@@ -69281,8 +69411,61 @@ mod tests {
                     expected_full[5..25],
                     "window sort mismatch desc={desc}"
                 );
+                assert!(
+                    super::sort_alpha_order_glibc(&keys, desc, 10, 10, false).is_empty(),
+                    "empty window must short-circuit to empty vec"
+                );
             }
         }
+    }
+
+    #[test]
+    fn sort_alpha_nul_prefix_and_lua_nul_segment_collation() {
+        // Upstream `sort.c` calls `strcoll` directly (stopping at the first NUL),
+        // so `a\0z`, `a\0a`, and `a` collate identically and preserve input order
+        // via the index tie-breaker.
+        assert_eq!(
+            super::sort_alpha_compare_glibc(b"a\0z", b"a"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            super::sort_alpha_compare_glibc(b"a\0z", b"a\0a"),
+            std::cmp::Ordering::Equal
+        );
+        let keys: [&[u8]; 7] = [b"a\0z", b"a\0a", b"a", b"b", b"A", b"aa", b"ab"];
+        let order = super::sort_alpha_order_glibc(&keys, false, 0, keys.len(), true);
+        let a_positions: Vec<usize> = [0usize, 1, 2]
+            .iter()
+            .map(|idx| order.iter().position(|&x| x == *idx).unwrap())
+            .collect();
+        assert_eq!(
+            a_positions[0] + 1,
+            a_positions[1],
+            "equal C-string prefixes must stay adjacent in input order: {order:?}"
+        );
+        assert_eq!(
+            a_positions[1] + 1,
+            a_positions[2],
+            "equal C-string prefixes must stay adjacent in input order: {order:?}"
+        );
+
+        // Upstream Lua 5.1 `lvm.c::l_strcmp` compares segment-by-segment across NULs.
+        assert_eq!(
+            super::lua_collate_bytes_glibc(b"a", b"a\0a"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            super::lua_collate_bytes_glibc(b"a\0a", b"a\0b"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            super::lua_collate_bytes_glibc(b"a\0b", b"a\0a"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            super::lua_collate_bytes_glibc(b"a\0a", b"a\0a"),
+            std::cmp::Ordering::Equal
+        );
     }
 
     #[test]
@@ -90598,6 +90781,91 @@ mod tests {
             RespFrame::Array(Some(vec![])),
             "standalone COMMAND DOCS must not resolve the sentinel container"
         );
+    }
+
+    #[test]
+    fn sentinel_mode_aclcat_getkeys_and_client_no_touch_parity() {
+        let mut store = Store::new();
+        store.sentinel_mode = true;
+
+        // CLIENT NO-TOUCH is excluded in sentinel mode.
+        let no_touch = dispatch_argv(
+            &[b"CLIENT".to_vec(), b"NO-TOUCH".to_vec(), b"ON".to_vec()],
+            &mut store,
+            0,
+        );
+        assert!(
+            matches!(no_touch, Err(CommandError::UnknownSubcommand { .. })),
+            "CLIENT NO-TOUCH must be rejected in sentinel mode, got {no_touch:?}"
+        );
+
+        // COMMAND LIST FILTERBY ACLCAT must include sentinel + sentinel|* + visible
+        // subcommands and omit client|no-touch, matching live redis-sentinel 7.2.4.
+        for (cat, expected_len) in [
+            ("admin", 38usize),
+            ("slow", 68),
+            ("dangerous", 39),
+            ("connection", 28),
+            ("fast", 5),
+            ("pubsub", 5),
+            ("read", 0),
+        ] {
+            let reply = dispatch_argv(
+                &[
+                    b"COMMAND".to_vec(),
+                    b"LIST".to_vec(),
+                    b"FILTERBY".to_vec(),
+                    b"ACLCAT".to_vec(),
+                    cat.as_bytes().to_vec(),
+                ],
+                &mut store,
+                0,
+            )
+            .expect("command list filterby aclcat");
+            let RespFrame::Array(Some(items)) = reply else {
+                panic!("expected Array for {cat}, got {reply:?}");
+            };
+            assert_eq!(
+                items.len(),
+                expected_len,
+                "sentinel COMMAND LIST FILTERBY ACLCAT {cat} count mismatch"
+            );
+            assert!(
+                !items.contains(&RespFrame::BulkString(Some(b"client|no-touch".to_vec()))),
+                "client|no-touch must not appear in sentinel ACLCAT {cat}"
+            );
+        }
+
+        // COMMAND GETKEYS / GETKEYSANDFLAGS reject commands hidden in sentinel mode.
+        for sub in [b"GETKEYS".as_slice(), b"GETKEYSANDFLAGS".as_slice()] {
+            for target in [
+                vec![b"GET".to_vec(), b"foo".to_vec()],
+                vec![b"CLIENT".to_vec(), b"NO-TOUCH".to_vec(), b"ON".to_vec()],
+            ] {
+                let mut argv = vec![b"COMMAND".to_vec(), sub.to_vec()];
+                argv.extend(target);
+                let out = dispatch_argv(&argv, &mut store, 0).expect("getkeys");
+                assert_eq!(
+                    out,
+                    RespFrame::Error("ERR Invalid command specified".to_string())
+                );
+            }
+        }
+
+        // Standalone mode rejects SENTINEL and unknown container subcommands in GETKEYS.
+        let mut plain = Store::new();
+        for target in [
+            vec![b"SENTINEL".to_vec(), b"MASTERS".to_vec()],
+            vec![b"CLIENT".to_vec(), b"BOGUS".to_vec()],
+        ] {
+            let mut argv = vec![b"COMMAND".to_vec(), b"GETKEYS".to_vec()];
+            argv.extend(target);
+            let out = dispatch_argv(&argv, &mut plain, 0).expect("standalone getkeys");
+            assert_eq!(
+                out,
+                RespFrame::Error("ERR Invalid command specified".to_string())
+            );
+        }
     }
 
     #[test]
