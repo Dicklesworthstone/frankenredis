@@ -1402,13 +1402,14 @@ fn command_key_lookup_error_frame(err: CommandKeyLookupError) -> RespFrame {
 }
 
 /// Resolve key references for subcommand-style parent commands whose
-/// keys live in subcommand-specific keyspecs (e.g. OBJECT). Upstream's
-/// `getKeysSubcommandImpl` calls `lookupCommand` BEFORE arity/keyspec
+/// keys live in subcommand-specific keyspecs (`OBJECT`, `MEMORY`, `XGROUP`, `XINFO`).
+/// Upstream's `getKeysSubcommandImpl` calls `lookupCommand` BEFORE arity/keyspec
 /// checks, so:
-///   - bare parent (`OBJECT`)         → "no key arguments"
+///   - bare parent (`OBJECT`, `MEMORY`, `XGROUP`, `XINFO`) → "no key arguments"
 ///   - unknown subcommand (`OBJECT BOGUS k`) → "Invalid command specified"
-///   - HELP subcommand (`OBJECT HELP`) → "no key arguments"
-///   - key-bearing subcommand (`OBJECT ENCODING k`) → key at argv[2], RO
+///   - non-key subcommand (`OBJECT HELP`, `MEMORY DOCTOR`, `XGROUP HELP`, `XINFO HELP`) → "no key arguments"
+///   - key-bearing subcommand with wrong arity → "Invalid number of arguments specified for command"
+///   - key-bearing subcommand with valid arity → key at argv[2] with exact upstream flags
 ///
 /// Returns `Ok(false)` if `cmd_name` isn't one of the handled parents,
 /// so the regular arity/keyspec pipeline takes over. (frankenredis-t8z4e)
@@ -1417,33 +1418,44 @@ fn visit_subcommand_parent_key_references(
     argv: &[Vec<u8>],
     mut emit: impl FnMut(CommandKeyReference) -> std::ops::ControlFlow<()>,
 ) -> Result<bool, CommandKeyLookupError> {
-    if cmd_name == "object" {
-        if argv.len() < 2 {
-            // Bare OBJECT: parent has no keyspec → no-key-arguments.
-            return Err(CommandKeyLookupError::NoKeyArguments);
-        }
-        let sub = &argv[1];
-        if sub.eq_ignore_ascii_case(b"ENCODING")
-            || sub.eq_ignore_ascii_case(b"REFCOUNT")
-            || sub.eq_ignore_ascii_case(b"IDLETIME")
-            || sub.eq_ignore_ascii_case(b"FREQ")
-        {
-            if argv.len() < 3 {
-                return Err(CommandKeyLookupError::InvalidNumberOfArguments);
-            }
-            let _ = emit(CommandKeyReference {
-                index: 2,
-                flags: KEY_FLAGS_RO,
-            });
-            return Ok(true);
-        }
-        if sub.eq_ignore_ascii_case(b"HELP") {
-            return Err(CommandKeyLookupError::NoKeyArguments);
-        }
+    if !matches!(cmd_name, "object" | "memory" | "xgroup" | "xinfo") {
+        return Ok(false);
+    }
+    if argv.len() < 2 {
+        // Bare parent has no keyspec → no-key-arguments.
+        return Err(CommandKeyLookupError::NoKeyArguments);
+    }
+    let Some(sub_idx) = subcommand_table_index_parts(cmd_name.as_bytes(), &argv[1]) else {
         // Unknown subcommand — upstream's lookupCommand returns NULL.
         return Err(CommandKeyLookupError::InvalidCommand);
+    };
+    let (sub_name, sub_arity, _, first_key, _, _) = SUBCOMMAND_TABLE[sub_idx];
+    if first_key == 0 {
+        return Err(CommandKeyLookupError::NoKeyArguments);
     }
-    Ok(false)
+    let argc = argv.len() as i64;
+    let arity_ok = if sub_arity > 0 {
+        argc == sub_arity
+    } else {
+        argc >= -sub_arity
+    };
+    if !arity_ok {
+        return Err(CommandKeyLookupError::InvalidNumberOfArguments);
+    }
+    let flags = match sub_name {
+        "object|encoding" | "object|refcount" | "object|idletime" | "object|freq"
+        | "memory|usage" => KEY_FLAGS_RO,
+        "xinfo|stream" | "xinfo|groups" | "xinfo|consumers" => KEY_FLAGS_RO_ACCESS,
+        "xgroup|create" | "xgroup|createconsumer" => KEY_FLAGS_RW_INSERT,
+        "xgroup|setid" => KEY_FLAGS_RW_UPDATE,
+        "xgroup|destroy" | "xgroup|delconsumer" => KEY_FLAGS_RW_DELETE,
+        _ => return Err(CommandKeyLookupError::NoKeyArguments),
+    };
+    let _ = emit(CommandKeyReference {
+        index: first_key as usize,
+        flags,
+    });
+    Ok(true)
 }
 
 #[inline]
@@ -1552,6 +1564,13 @@ fn command_key_references_for_introspection(
         if !subcommand_table_row_is_visible(SUBCOMMAND_TABLE[sub_index].0, store) {
             return Err(CommandKeyLookupError::InvalidCommand);
         }
+    }
+    if command.eq_ignore_ascii_case(b"PFMERGE") && argv.len() == 2 {
+        // Upstream `pfmerge.json` declares a second key_spec at `begin_search.index.pos = 2`,
+        // so `COMMAND GETKEYS PFMERGE k1` fails keyspec search with InvalidArguments even
+        // though `PFMERGE` itself accepts arity -2. Keep this introspection-only so ACL key
+        // enforcement on 1-key `PFMERGE` remains strict.
+        return Err(CommandKeyLookupError::InvalidArguments);
     }
     let start = if command.eq_ignore_ascii_case(b"XREAD") {
         1
@@ -2074,25 +2093,48 @@ fn visit_command_key_references_with_exact_flags(
             Ok(true)
         }
         "bitfield" => {
-            // BITFIELD: keyspec is variable_flags — RO/access when only GET
-            // operations are present, RW/access/update when at least one
-            // SET or INCRBY operation is present. (frankenredis-bitfieldvarflag)
-            if argv.is_empty() {
+            // BITFIELD: mirror upstream `db.c::bitfieldGetKeys` verbatim —
+            // RO/access only when every subcommand cleanly parses as GET or OVERFLOW;
+            // any SET, INCRBY, or syntax error fails closed to RW/access/update.
+            if argv.len() < 2 {
                 return Ok(false);
             }
-            let mut has_write = false;
-            for arg in &argv[2..] {
-                if arg.eq_ignore_ascii_case(b"SET") || arg.eq_ignore_ascii_case(b"INCRBY") {
-                    has_write = true;
+            let mut readonly = true;
+            let mut i = 2;
+            while i < argv.len() {
+                let remargs = argv.len() - i - 1;
+                let arg = &argv[i];
+                if arg.eq_ignore_ascii_case(b"GET") && remargs >= 2 {
+                    i += 3;
+                } else if (arg.eq_ignore_ascii_case(b"SET") || arg.eq_ignore_ascii_case(b"INCRBY"))
+                    && remargs >= 3
+                {
+                    readonly = false;
+                    break;
+                } else if arg.eq_ignore_ascii_case(b"OVERFLOW") && remargs >= 1 {
+                    i += 2;
+                } else {
+                    readonly = false;
                     break;
                 }
             }
-            let flags: &'static [&'static str] = if has_write {
-                KEY_FLAGS_RW_ACCESS_UPDATE
-            } else {
+            let flags: &'static [&'static str] = if readonly {
                 KEY_FLAGS_RO_ACCESS
+            } else {
+                KEY_FLAGS_RW_ACCESS_UPDATE
             };
             let _ = emit(CommandKeyReference { index: 1, flags });
+            Ok(true)
+        }
+        "pfdebug" => {
+            // Upstream `pfdebug.json` declares key at index 2 with RW/access (no update).
+            if argv.len() < 3 {
+                return Ok(false);
+            }
+            let _ = emit(CommandKeyReference {
+                index: 2,
+                flags: &["RW", "access"],
+            });
             Ok(true)
         }
         "pfcount" => {
@@ -2301,52 +2343,6 @@ fn visit_command_key_references_with_exact_flags(
                 }
             }
             Ok(true)
-        }
-        "xgroup" => {
-            if argv.len() < 3 {
-                return Ok(false);
-            }
-            let flags = if argv[1].eq_ignore_ascii_case(b"CREATE")
-                || argv[1].eq_ignore_ascii_case(b"CREATECONSUMER")
-            {
-                KEY_FLAGS_RW_INSERT
-            } else if argv[1].eq_ignore_ascii_case(b"DELCONSUMER")
-                || argv[1].eq_ignore_ascii_case(b"DESTROY")
-            {
-                KEY_FLAGS_RW_DELETE
-            } else if argv[1].eq_ignore_ascii_case(b"SETID") {
-                KEY_FLAGS_RW_UPDATE
-            } else {
-                return Ok(false);
-            };
-            let _ = emit(CommandKeyReference { index: 2, flags });
-            Ok(true)
-        }
-        "xinfo" => {
-            if argv.len() < 3 {
-                return Ok(false);
-            }
-            if argv[1].eq_ignore_ascii_case(b"STREAM")
-                || argv[1].eq_ignore_ascii_case(b"GROUPS")
-                || argv[1].eq_ignore_ascii_case(b"CONSUMERS")
-            {
-                let _ = emit(CommandKeyReference {
-                    index: 2,
-                    flags: KEY_FLAGS_RO_ACCESS,
-                });
-                return Ok(true);
-            }
-            Ok(false)
-        }
-        "memory" => {
-            if argv.len() >= 3 && argv[1].eq_ignore_ascii_case(b"USAGE") {
-                let _ = emit(CommandKeyReference {
-                    index: 2,
-                    flags: KEY_FLAGS_RO,
-                });
-                return Ok(true);
-            }
-            Ok(false)
         }
         _ => Ok(false),
     }
@@ -21317,7 +21313,7 @@ const FORWARD_HASH_FIELD_TTL_ACL_ENTRIES: &[(&str, &[&str])] = &[
 /// live Redis 7.2.4 `redis-sentinel`.
 ///
 /// Always merged into the static ACL category maps; in standalone mode,
-/// `acl_category_entry_is_visible` filters these out so standalone `ACL CAT`
+/// `command_table_row_is_visible` filters these out so standalone `ACL CAT`
 /// and `COMMAND LIST FILTERBY ACLCAT` remain byte-exact with standalone 7.2.4,
 /// while `--sentinel` mode includes them verbatim.
 const SENTINEL_ACL_CATEGORY_ENTRIES: &[(&str, &[&str])] = &[
@@ -78153,6 +78149,135 @@ mod tests {
                         RespFrame::SimpleString("insert".to_string()),
                     ])),
                 ])),
+            ]))
+        );
+    }
+
+    #[test]
+    fn command_getkeys_containers_bitfield_pfdebug_pfmerge_parity() {
+        let mut store = Store::new();
+        let run = |store: &mut Store, args: &[&[u8]]| -> RespFrame {
+            let argv: Vec<Vec<u8>> = args.iter().map(|a| a.to_vec()).collect();
+            dispatch_argv(&argv, store, 0).expect("dispatch COMMAND")
+        };
+
+        let no_keys = RespFrame::Error("ERR The command has no key arguments".to_string());
+        let bad_arity =
+            RespFrame::Error("ERR Invalid number of arguments specified for command".to_string());
+        let bad_args = RespFrame::Error("ERR Invalid arguments specified for command".to_string());
+
+        // Bare container parents and non-key subcommands report "no key arguments".
+        for case in [
+            &[b"COMMAND".as_slice(), b"GETKEYS", b"MEMORY"][..],
+            &[b"COMMAND", b"GETKEYS", b"MEMORY", b"DOCTOR"],
+            &[b"COMMAND", b"GETKEYS", b"MEMORY", b"STATS"],
+            &[b"COMMAND", b"GETKEYS", b"MEMORY", b"PURGE"],
+            &[b"COMMAND", b"GETKEYS", b"MEMORY", b"MALLOC-STATS"],
+            &[b"COMMAND", b"GETKEYS", b"MEMORY", b"HELP"],
+            &[b"COMMAND", b"GETKEYS", b"XGROUP"],
+            &[b"COMMAND", b"GETKEYS", b"XGROUP", b"HELP"],
+            &[b"COMMAND", b"GETKEYS", b"XINFO"],
+            &[b"COMMAND", b"GETKEYS", b"XINFO", b"HELP"],
+            &[b"COMMAND", b"GETKEYS", b"OBJECT"],
+            &[b"COMMAND", b"GETKEYS", b"OBJECT", b"HELP"],
+        ] {
+            assert_eq!(run(&mut store, case), no_keys, "case={case:?}");
+        }
+
+        // Wrong-arity container subcommands report "Invalid number of arguments".
+        for case in [
+            &[b"COMMAND".as_slice(), b"GETKEYS", b"MEMORY", b"USAGE"][..],
+            &[
+                b"COMMAND",
+                b"GETKEYS",
+                b"OBJECT",
+                b"ENCODING",
+                b"k",
+                b"extra",
+            ],
+            &[b"COMMAND", b"GETKEYS", b"XGROUP", b"CREATE", b"s", b"g"],
+            &[b"COMMAND", b"GETKEYS", b"XGROUP", b"DESTROY", b"s"],
+            &[
+                b"COMMAND", b"GETKEYS", b"XGROUP", b"DESTROY", b"s", b"g", b"extra",
+            ],
+            &[b"COMMAND", b"GETKEYS", b"XINFO", b"STREAM"],
+            &[b"COMMAND", b"GETKEYS", b"XINFO", b"GROUPS", b"s", b"extra"],
+            &[b"COMMAND", b"GETKEYS", b"XINFO", b"CONSUMERS", b"s"],
+        ] {
+            assert_eq!(run(&mut store, case), bad_arity, "case={case:?}");
+        }
+
+        // BITFIELD follows upstream db.c::bitfieldGetKeys (syntax error fails closed to RW).
+        let bf_ro = run(
+            &mut store,
+            &[
+                b"COMMAND",
+                b"GETKEYSANDFLAGS",
+                b"BITFIELD",
+                b"k",
+                b"OVERFLOW",
+                b"SAT",
+                b"GET",
+                b"u8",
+                b"0",
+            ],
+        );
+        assert_eq!(
+            bf_ro,
+            RespFrame::Array(Some(vec![RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"k".to_vec())),
+                RespFrame::Array(Some(vec![
+                    RespFrame::SimpleString("RO".to_string()),
+                    RespFrame::SimpleString("access".to_string()),
+                ])),
+            ]))]))
+        );
+        let bf_err = run(
+            &mut store,
+            &[b"COMMAND", b"GETKEYSANDFLAGS", b"BITFIELD", b"k", b"BOGUS"],
+        );
+        assert_eq!(
+            bf_err,
+            RespFrame::Array(Some(vec![RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"k".to_vec())),
+                RespFrame::Array(Some(vec![
+                    RespFrame::SimpleString("RW".to_string()),
+                    RespFrame::SimpleString("access".to_string()),
+                    RespFrame::SimpleString("update".to_string()),
+                ])),
+            ]))]))
+        );
+
+        // PFDEBUG emits RW/access (without update) for key at index 2.
+        let pfd = run(
+            &mut store,
+            &[b"COMMAND", b"GETKEYSANDFLAGS", b"PFDEBUG", b"GETREG", b"k"],
+        );
+        assert_eq!(
+            pfd,
+            RespFrame::Array(Some(vec![RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"k".to_vec())),
+                RespFrame::Array(Some(vec![
+                    RespFrame::SimpleString("RW".to_string()),
+                    RespFrame::SimpleString("access".to_string()),
+                ])),
+            ]))]))
+        );
+
+        // PFMERGE with 1 key returns InvalidArguments in COMMAND GETKEYS,
+        // while 2+ keys still emit dest (RW/access/insert) + src (RO/access).
+        assert_eq!(
+            run(&mut store, &[b"COMMAND", b"GETKEYS", b"PFMERGE", b"k1"]),
+            bad_args
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                &[b"COMMAND", b"GETKEYS", b"PFMERGE", b"k1", b"k2"]
+            ),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"k1".to_vec())),
+                RespFrame::BulkString(Some(b"k2".to_vec())),
             ]))
         );
     }

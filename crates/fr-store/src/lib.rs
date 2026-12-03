@@ -44150,15 +44150,15 @@ impl Store {
                     buf.extend_from_slice(skeleton.upstream_payload());
                 } else {
                     let groups = self.dump_stream_consumer_groups(key);
-                    let payload = fr_persist::encode_upstream_stream_listpacks3_payload_from_iter(
+                    buf.push(RDB_TYPE_STREAM_LISTPACKS_3);
+                    fr_persist::encode_upstream_stream_listpacks3_payload_into_from_iter(
                         entries.iter().map(|(&id, fields)| (id, fields.iter())),
                         watermark,
                         &groups,
                         entries_added,
                         max_deleted,
+                        &mut buf,
                     )?;
-                    buf.push(RDB_TYPE_STREAM_LISTPACKS_3);
-                    buf.extend_from_slice(&payload);
                 }
             }
         }

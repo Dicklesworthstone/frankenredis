@@ -2685,6 +2685,32 @@ where
     )
 }
 
+/// Append a Redis 7.2+ STREAM_LISTPACKS_3 payload directly into `out` from a sorted
+/// iterator of `((ms, seq), fields_iter)` entries, eliminating intermediate `Vec` copies.
+#[must_use]
+pub fn encode_upstream_stream_listpacks3_payload_into_from_iter<'a, I, FIter>(
+    entries: I,
+    watermark: Option<(u64, u64)>,
+    groups: &[RdbStreamConsumerGroup],
+    entries_added: Option<u64>,
+    max_deleted: Option<(u64, u64)>,
+    out: &mut Vec<u8>,
+) -> Option<()>
+where
+    I: IntoIterator<Item = ((u64, u64), FIter)>,
+    FIter: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+{
+    rdb_stream::encode_upstream_stream_listpacks3_into_from_iter(
+        entries,
+        false,
+        watermark,
+        groups,
+        entries_added,
+        max_deleted,
+        out,
+    )
+}
+
 /// Bench-only selector for the stream-ID materialization strategy.
 #[cfg(feature = "bench-reference")]
 #[doc(hidden)]
