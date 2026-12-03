@@ -22390,14 +22390,23 @@ pub fn command_bytes_allowed_in_sentinel_mode(cmd: &[u8]) -> bool {
         || s.eq_ignore_ascii_case("unsubscribe")
 }
 
-/// Return whether a COMMAND_TABLE row should be visible to introspection.
+/// Return whether a COMMAND_TABLE or SUBCOMMAND_TABLE row (`cmd` or `parent|sub`)
+/// should be visible to introspection and ACL category queries.
 ///
 /// Mirrors upstream `server.c::populateCommandTable`:
-/// - When `store.sentinel_mode` is true, ONLY the 15 `CMD_SENTINEL` commands exist.
-/// - Outside sentinel mode, `sentinel` (`CMD_ONLY_SENTINEL`) is hidden, and the
-///   boot-gated 7.4 hash-field TTL trio (`hexpire`/`httl`/`hpersist`) is hidden
-///   unless opted in.
+/// - When `store.sentinel_mode` is true, ONLY the 15 `CMD_SENTINEL` commands exist
+///   (and their subcommands, excluding `client|no-touch` which omits `CMD_SENTINEL`).
+/// - Outside sentinel mode, `sentinel` and `sentinel|*` (`CMD_ONLY_SENTINEL`) are
+///   hidden, and the boot-gated 7.4 hash-field TTL trio (`hexpire`/`httl`/`hpersist`)
+///   is hidden unless opted in.
+#[must_use]
 pub fn command_table_row_is_visible(name: &str, store: &Store) -> bool {
+    if let Some((parent, _)) = name.split_once('|') {
+        if store.sentinel_mode && name == "client|no-touch" {
+            return false;
+        }
+        return command_table_row_is_visible(parent, store);
+    }
     if store.sentinel_mode {
         return command_allowed_in_sentinel_mode(name);
     }
@@ -22416,29 +22425,8 @@ pub fn command_table_row_is_visible(name: &str, store: &Store) -> bool {
 }
 
 /// Return whether a [`SUBCOMMAND_TABLE`] row should be visible to introspection.
-///
-/// A `parent|sub` row is visible when its PARENT is visible, except `client|no-touch`
-/// which omits `CMD_SENTINEL` in upstream Redis 7.2.4 `commands.def` and is therefore
-/// excluded in sentinel mode.
 fn subcommand_table_row_is_visible(name: &str, store: &Store) -> bool {
-    if store.sentinel_mode && name == "client|no-touch" {
-        return false;
-    }
-    match name.split_once('|') {
-        Some((parent, _)) => command_table_row_is_visible(parent, store),
-        None => true,
-    }
-}
-
-/// Return whether an ACL/introspection command name (either top-level `cmd`
-/// or container subcommand `parent|sub`) is visible in the current mode.
-#[must_use]
-pub fn acl_category_entry_is_visible(name: &str, store: &Store) -> bool {
-    if name.contains('|') {
-        subcommand_table_row_is_visible(name, store)
-    } else {
-        command_table_row_is_visible(name, store)
-    }
+    command_table_row_is_visible(name, store)
 }
 
 /// The [`SUBCOMMAND_TABLE`] rows introspection may report, in table order.
@@ -22632,7 +22620,7 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
                 let cmds = commands_in_acl_category(category);
                 let names: Vec<RespFrame> = cmds
                     .iter()
-                    .filter(|&&name| acl_category_entry_is_visible(name, store))
+                    .filter(|&&name| command_table_row_is_visible(name, store))
                     .map(|name| RespFrame::BulkString(Some(name.as_bytes().to_vec())))
                     .collect();
                 return Ok(RespFrame::Array(Some(names)));

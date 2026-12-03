@@ -14,9 +14,9 @@ use std::{
 
 use fr_command::{
     CLIENT_PAUSE_MODE_INVALID, CLIENT_PAUSE_TIMEOUT_INVALID, CommandError, MigrateKeySpec,
-    acl_category_entry_is_visible, apply_client_caching_mode, apply_client_reply_state,
-    apply_client_tracking_update, build_unknown_args_preview, client_tracking_getredir_value,
-    client_trackinginfo_frame, commands_in_acl_category, dispatch_argv, execute_migrate,
+    apply_client_caching_mode, apply_client_reply_state, apply_client_tracking_update,
+    build_unknown_args_preview, client_tracking_getredir_value, client_trackinginfo_frame,
+    command_table_row_is_visible, commands_in_acl_category, dispatch_argv, execute_migrate,
     frame_to_argv, parse_client_tracking_state, parse_f64_arg, parse_migrate_request,
 };
 use fr_config::{
@@ -7645,7 +7645,9 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement
         .cluster_importing_slots_from
         .clone_from(&original.cluster_importing_slots_from);
-    replacement.cluster_peers.clone_from(&original.cluster_peers);
+    replacement
+        .cluster_peers
+        .clone_from(&original.cluster_peers);
     replacement
         .cluster_node_ip
         .clone_from(&original.cluster_node_ip);
@@ -8480,7 +8482,7 @@ impl Runtime {
                 if !meta.arity_ok
                     || meta
                         .canonical
-                        .is_none_or(|name| !acl_category_entry_is_visible(name, &self.server.store))
+                        .is_none_or(|name| !command_table_row_is_visible(name, &self.server.store))
                 {
                     return Err(PersistError::InvalidFrame);
                 }
@@ -54290,7 +54292,7 @@ impl Runtime {
                     let (canonical_cmd, arity_ok, parent_arity_ok) =
                         fr_command::resolve_command_name_and_arity(dryrun_argv);
                     let canonical_cmd = canonical_cmd
-                        .filter(|&name| acl_category_entry_is_visible(name, &self.server.store));
+                        .filter(|&name| command_table_row_is_visible(name, &self.server.store));
                     let Some(canonical_cmd) = canonical_cmd else {
                         // Upstream acl.c::aclCommand DRYRUN passes
                         // c->argv[3]->ptr verbatim into the format
@@ -54633,7 +54635,7 @@ impl Runtime {
                 let cmds = commands_in_acl_category(cat);
                 RespFrame::Array(Some(
                     cmds.iter()
-                        .filter(|&&c| acl_category_entry_is_visible(c, &self.server.store))
+                        .filter(|&&c| command_table_row_is_visible(c, &self.server.store))
                         .map(|c| RespFrame::BulkString(Some(c.as_bytes().to_vec())))
                         .collect(),
                 ))
@@ -81748,7 +81750,8 @@ mod tests {
             assert_eq!(rt.server.aof_current_seq, 0);
             // The first beforeSleep flush renders a full snapshot outside
             // command dispatch, so no command-level expiry drain follows it.
-            rt.flush_aof_for_stop(101).expect("publish initial AOF base");
+            rt.flush_aof_for_stop(101)
+                .expect("publish initial AOF base");
             assert_eq!(rt.server.aof_current_seq, 1);
             assert_eq!(
                 rt.execute_frame(command(&[b"INCR", b"counter"]), 101),
@@ -81761,7 +81764,8 @@ mod tests {
                     &[b"INCR", b"counter"],
                 ]))
             );
-            rt.flush_aof_for_stop(101).expect("persist incremental write");
+            rt.flush_aof_for_stop(101)
+                .expect("persist incremental write");
             assert_eq!(rt.server.aof_current_seq, 1);
             assert_eq!(
                 propagation_incremental_records(&rt, &path),

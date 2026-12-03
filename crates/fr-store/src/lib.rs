@@ -95159,7 +95159,7 @@ mod tests {
         // Craft a valid-CRC64 RDB_TYPE_HASH_LISTPACK DUMP payload whose LZF body
         // decompresses to > RESTORE_LZF_SCRATCH_MAX_RETAIN bytes of invalid listpack
         // data, forcing an early Err after inflating `restore_lzf_scratch`.
-        let bogus_listpack = vec![b'X'; RESTORE_LZF_SCRATCH_MAX_RETAIN + 4096];
+        let bogus_listpack = vec![b'X'; super::RESTORE_LZF_SCRATCH_MAX_RETAIN + 4096];
         let mut compressed = Vec::new();
         assert!(
             fr_persist::lzf_compress_into(

@@ -26636,7 +26636,10 @@ end
             b"9.007199254741e+15"
         );
         // Small integers still emit as bare decimals (matching %.14g).
-        assert_eq!(lua_value_to_json(&LuaValue::Number(1.0)).expect("one"), b"1");
+        assert_eq!(
+            lua_value_to_json(&LuaValue::Number(1.0)).expect("one"),
+            b"1"
+        );
         assert_eq!(
             lua_value_to_json(&LuaValue::Number(123.0)).expect("123"),
             b"123"
