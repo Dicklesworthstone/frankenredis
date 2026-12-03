@@ -69,25 +69,32 @@ thread_local! {
         };
 }
 
+struct StreamEncodeScratchGuard<'a>(std::cell::RefMut<'a, StreamEncodeScratch>);
+
+impl Drop for StreamEncodeScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.nodes_buf.clear();
+        self.0.listpack.clear();
+        if self.0.nodes_buf.capacity() > STREAM_ENCODE_SCRATCH_MAX_RETAIN {
+            self.0.nodes_buf = Vec::new();
+        }
+        if self.0.listpack.capacity() > STREAM_ENCODE_SCRATCH_MAX_RETAIN {
+            self.0.listpack = Vec::new();
+        }
+    }
+}
+
 fn with_stream_encode_scratch<R>(f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> R) -> R {
     STREAM_ENCODE_SCRATCH.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            guard.nodes_buf.clear();
-            guard.listpack.clear();
+        if let Ok(guard) = cell.try_borrow_mut() {
+            let mut guard = StreamEncodeScratchGuard(guard);
+            guard.0.nodes_buf.clear();
+            guard.0.listpack.clear();
             let StreamEncodeScratch {
                 nodes_buf,
                 listpack,
-            } = &mut *guard;
-            let res = f(nodes_buf, listpack);
-            guard.nodes_buf.clear();
-            guard.listpack.clear();
-            if guard.nodes_buf.capacity() > STREAM_ENCODE_SCRATCH_MAX_RETAIN {
-                guard.nodes_buf = Vec::new();
-            }
-            if guard.listpack.capacity() > STREAM_ENCODE_SCRATCH_MAX_RETAIN {
-                guard.listpack = Vec::new();
-            }
-            res
+            } = &mut *guard.0;
+            f(nodes_buf, listpack)
         } else {
             let mut nodes_buf = Vec::new();
             let mut listpack = Vec::new();
@@ -207,7 +214,8 @@ where
     I: IntoIterator<Item = ((u64, u64), FIter)>,
     FIter: IntoIterator<Item = (&'a [u8], &'a [u8])>,
 {
-    with_stream_encode_scratch(|nodes_buf, listpack| {
+    let start_len = out.len();
+    let res = with_stream_encode_scratch(|nodes_buf, listpack| {
         let mut encoder = StreamNodeEncoder::<true>::new(nodes_buf, listpack);
         let mut entry_fields: Vec<(&'a [u8], &'a [u8])> = Vec::with_capacity(8);
         let mut entry_count = 0_usize;
@@ -244,7 +252,11 @@ where
             max_deleted,
             out,
         )
-    })
+    });
+    if res.is_none() {
+        out.truncate(start_len);
+    }
+    res
 }
 
 pub(crate) fn encode_upstream_stream_listpacks3_from_iter<'a, I, FIter>(
@@ -387,14 +399,18 @@ impl<'a, 's, const DIRECT_IDS: bool> StreamNodeEncoder<'a, 's, DIRECT_IDS> {
         let mut same_fields = self.has_active && numfields == self.master_fields.len();
         if same_fields {
             for (&(field, value), &master) in fields.iter().zip(self.master_fields.iter()) {
-                totelelen += field.len() + value.len();
+                totelelen = totelelen
+                    .saturating_add(field.len())
+                    .saturating_add(value.len());
                 if same_fields && !same_field_name(field, master) {
                     same_fields = false;
                 }
             }
         } else {
             for &(field, value) in fields {
-                totelelen += field.len() + value.len();
+                totelelen = totelelen
+                    .saturating_add(field.len())
+                    .saturating_add(value.len());
             }
         }
 

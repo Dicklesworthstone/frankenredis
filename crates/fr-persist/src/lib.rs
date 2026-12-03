@@ -2901,25 +2901,28 @@ fn rdb_encode_string_with(buf: &mut Vec<u8>, data: &[u8], compress: bool) {
     }
 
     // Upstream's compressed-fits budget: `out_len = in_len - 4`.
-    // lzf_compress_into returns false if it can't fit within that.
+    // lzf_compress_into_buf returns 0 if it can't fit within that.
     let budget = data.len() - 4;
     let compressed_emitted = LZF_OUT_SCRATCH.with(|out_cell| {
         let mut out = out_cell.borrow_mut();
-        if lzf_compress_into(data, budget, &mut out) {
+        let written = lzf_compress_into_buf::<true>(data, budget, &mut out);
+        if written > 0 {
             let raw_size = rdb_length_size(data.len()) + data.len();
-            let lzf_size = 1 + rdb_length_size(out.len()) + rdb_length_size(data.len()) + out.len();
+            let lzf_size = 1 + rdb_length_size(written) + rdb_length_size(data.len()) + written;
             if lzf_size < raw_size {
                 buf.push(0xC3);
-                rdb_encode_length(buf, out.len());
+                rdb_encode_length(buf, written);
                 rdb_encode_length(buf, data.len());
-                buf.extend_from_slice(&out);
+                buf.extend_from_slice(&out[..written]);
                 if out.capacity() > 64 * 1024 {
+                    out.truncate(64 * 1024);
                     out.shrink_to(64 * 1024);
                 }
                 return true;
             }
         }
         if out.capacity() > 64 * 1024 {
+            out.truncate(64 * 1024);
             out.shrink_to(64 * 1024);
         }
         false
@@ -6065,13 +6068,245 @@ pub fn lzf_compress(input: &[u8], out_budget: usize) -> Option<Vec<u8>> {
 /// Compress `input` into `out` with budget `out_budget`. Returns `true` if compression
 /// succeeded and output fits within budget. `out` is cleared before writing.
 pub fn lzf_compress_into(input: &[u8], out_budget: usize, out: &mut Vec<u8>) -> bool {
-    // SIMD == true routes `>= 128 B` match tails through `fr_simd`'s AVX2 kernel
-    // (see `lzf_match_tail_len`): byte-identical output, Pareto-safe (short matches
-    // stay on the inlined local loop), a measured win on run-heavy payloads
-    // (sparse-bitmap / zero-run / repeated-large-value DUMP). (g9h0v follow-up)
-    LZF_SCRATCH.with(|scratch| {
-        lzf_compress_with_scratch::<true>(input, out_budget, &mut scratch.borrow_mut(), out)
+    let written = lzf_compress_into_buf::<true>(input, out_budget, out);
+    out.truncate(written);
+    written > 0
+}
+
+/// Compress `input` into a reusable pre-sized `out` buffer without per-byte `Vec::push`
+/// capacity checks or clearing the buffer on every call. Returns the number of compressed
+/// bytes written to `out[..written]`, or `0` if compression did not fit within `out_budget`.
+fn lzf_compress_into_buf<const SIMD: bool>(
+    input: &[u8],
+    out_budget: usize,
+    out: &mut Vec<u8>,
+) -> usize {
+    let in_len = input.len();
+    if in_len == 0 || out_budget == 0 || in_len >= u32::MAX as usize {
+        return 0;
+    }
+    // LZF emits at most `in_len + (in_len / 32) + 2` bytes; capping the slice allocation
+    // at `+ 8` avoids over-allocating when a caller passes a huge budget (e.g. `usize::MAX`),
+    // while never triggering an early bail that `out_budget` would not have triggered.
+    let eff_budget = out_budget.min(in_len.saturating_add(in_len / 32).saturating_add(8));
+    let Some(needed) = eff_budget.checked_add(4) else {
+        return 0;
+    };
+    if out.len() < needed {
+        out.resize(needed, 0);
+    }
+    let dst = &mut out[..needed];
+    LZF_SCRATCH.with(|scratch_cell| {
+        let mut scratch = scratch_cell.borrow_mut();
+        let wide_tag = in_len < (1 << 16);
+        let generation = scratch.begin_call(LZF_HSIZE, in_len, wide_tag);
+        if scratch.use_packed {
+            if wide_tag
+                && let Ok(table) = <&mut [u32; LZF_HSIZE]>::try_from(scratch.packed.as_mut_slice())
+            {
+                return lzf_compress_slice_core::<SIMD, _>(
+                    input,
+                    &mut LzfPacked16Table::<true>(table),
+                    generation,
+                    dst,
+                );
+            }
+            if let Ok(table) = <&mut [u32; LZF_HSIZE]>::try_from(scratch.packed.as_mut_slice()) {
+                return lzf_compress_slice_core::<SIMD, _>(
+                    input,
+                    &mut LzfPackedTable::<true>(table),
+                    generation,
+                    dst,
+                );
+            }
+        } else if let Ok(table) =
+            <&mut [LzfHashSlot; LZF_HSIZE]>::try_from(scratch.htab.as_mut_slice())
+        {
+            return lzf_compress_slice_core::<SIMD, _>(
+                input,
+                &mut LzfWideTable(table),
+                generation,
+                dst,
+            );
+        }
+        lzf_compress_slice_core::<SIMD, _>(input, &mut LzfDynTable(&mut scratch), generation, dst)
     })
+}
+
+/// Zero-spill slice-writing LZF compressor (faithful port of upstream `deps/lzf/lzf_c.c`
+/// with `HLOG=16`, `VERY_FAST=1`, `ULTRA_FAST=0`).
+///
+/// Marked `#[inline(never)]` so each monomorphised table variant (`LzfPacked16Table`,
+/// `LzfPackedTable`, `LzfWideTable`) gets its own dedicated register allocation instead of
+/// all variants inlining into one giant function and spilling the hash-table pointer and
+/// loop bounds onto the stack. Writing into a fixed `&mut [u8]` slice (`dst.len() ==
+/// out_budget + 4`) with a local `op` cursor eliminates every per-byte and per-match
+/// `Vec::push` capacity check, `ptr` reload, `len` store, and `lit_hdr_pos` variable.
+#[inline(never)]
+fn lzf_compress_slice_core<const SIMD: bool, T: LzfHashTable>(
+    input: &[u8],
+    table: &mut T,
+    generation: u32,
+    dst: &mut [u8],
+) -> usize {
+    const MAX_LIT: usize = 1 << 5; // 32
+    const MAX_OFF: usize = 1 << 13; // 8192
+    const MAX_REF: usize = (1 << 8) + (1 << 3); // 264
+
+    let in_len = input.len();
+    let out_budget = dst.len().saturating_sub(4);
+    if in_len == 0 || out_budget == 0 {
+        return 0;
+    }
+
+    let mut ip: usize = 0;
+    let mut op: usize = 1; // reserve dst[0] for the opening literal-run header
+    let mut lit: usize = 0;
+
+    let mut hval: u32 = if in_len >= 2 {
+        ((input[0] as u32) << 8) | (input[1] as u32)
+    } else {
+        0
+    };
+
+    if in_len >= 3 {
+        let in_end_m2 = in_len - 2;
+        while ip < in_end_m2 {
+            let b2 = input[ip + 2];
+            let prev_hval = hval;
+            hval = (prev_hval << 8) | (b2 as u32);
+            // `((hval >> 8) - hval * 5) & (HSIZE - 1)`: `(hval >> 8) & 0xFFFF == prev_hval & 0xFFFF`.
+            let h =
+                ((prev_hval.wrapping_sub(hval.wrapping_mul(5))) & (LZF_HSIZE as u32 - 1)) as usize;
+            let stored = table.get(h, generation);
+            table.set(h, generation, (ip as u32) + 1);
+
+            let r = stored.wrapping_sub(1) as usize;
+            if r < ip
+                && ip - r - 1 < MAX_OFF
+                && r != 0
+                && input[r + 2] == b2
+                && input[r..r + 2] == input[ip..ip + 2]
+            {
+                let off = ip - r - 1;
+                let maxlen = std::cmp::min(MAX_REF, in_end_m2 - ip);
+                let mut len = 2usize;
+                'matchloop: {
+                    if maxlen > 16 {
+                        if input[r + 3] != input[ip + 3] {
+                            len = 3;
+                            break 'matchloop;
+                        }
+                        let r_win: &[u8; 16] = input[r + 3..r + 19].try_into().unwrap();
+                        let i_win: &[u8; 16] = input[ip + 3..ip + 19].try_into().unwrap();
+                        let r0 = u64::from_le_bytes(r_win[0..8].try_into().unwrap());
+                        let i0 = u64::from_le_bytes(i_win[0..8].try_into().unwrap());
+                        let d0 = r0 ^ i0;
+                        if d0 != 0 {
+                            len = 3 + (d0.trailing_zeros() / 8) as usize;
+                            break 'matchloop;
+                        }
+                        let r1 = u64::from_le_bytes(r_win[8..16].try_into().unwrap());
+                        let i1 = u64::from_le_bytes(i_win[8..16].try_into().unwrap());
+                        let d1 = r1 ^ i1;
+                        if d1 != 0 {
+                            len = 11 + (d1.trailing_zeros() / 8) as usize;
+                            break 'matchloop;
+                        }
+                        len = 18;
+                    }
+                    if len + 1 < maxlen {
+                        let a = &input[r + len + 1..r + maxlen];
+                        let b = &input[ip + len + 1..ip + maxlen];
+                        len += 1 + lzf_match_tail_len::<SIMD>(a, b);
+                    } else {
+                        len += 1;
+                    }
+                }
+                let enc = len - 2;
+
+                if op + 4 >= out_budget && op - usize::from(lit == 0) + 4 >= out_budget {
+                    return 0;
+                }
+
+                if lit > 0 {
+                    dst[op - lit - 1] = (lit - 1) as u8;
+                } else {
+                    op -= 1;
+                }
+
+                let off_hi = (off >> 8) as u8;
+                if enc < 7 {
+                    dst[op] = off_hi + ((enc as u8) << 5);
+                    dst[op + 1] = (off & 0xFF) as u8;
+                    op += 3; // 2 match bytes + 1 placeholder slot for next literal run
+                } else {
+                    dst[op] = off_hi + (7u8 << 5);
+                    dst[op + 1] = (enc - 7) as u8;
+                    dst[op + 2] = (off & 0xFF) as u8;
+                    op += 4; // 3 match bytes + 1 placeholder slot for next literal run
+                }
+                lit = 0;
+
+                ip += len;
+                if ip >= in_end_m2 {
+                    break;
+                }
+                // VERY_FAST post-match double rehash for positions `ip - 2` and `ip - 1`.
+                let [rb0, rb1, rb2, rb3] = *<&[u8; 4]>::try_from(&input[ip - 2..ip + 2]).unwrap();
+                let h1_prev = ((rb0 as u32) << 8) | (rb1 as u32);
+                let h1 = (h1_prev << 8) | (rb2 as u32);
+                table.set(
+                    ((h1_prev.wrapping_sub(h1.wrapping_mul(5))) & (LZF_HSIZE as u32 - 1)) as usize,
+                    generation,
+                    (ip - 1) as u32,
+                );
+                hval = (h1 << 8) | (rb3 as u32);
+                table.set(
+                    ((h1.wrapping_sub(hval.wrapping_mul(5))) & (LZF_HSIZE as u32 - 1)) as usize,
+                    generation,
+                    ip as u32,
+                );
+                continue;
+            }
+
+            if op >= out_budget {
+                return 0;
+            }
+            dst[op] = input[ip];
+            op += 1;
+            lit += 1;
+            ip += 1;
+            if lit == MAX_LIT {
+                dst[op - MAX_LIT - 1] = (MAX_LIT - 1) as u8;
+                lit = 0;
+                op += 1;
+            }
+        }
+    }
+
+    if op + 3 > out_budget {
+        return 0;
+    }
+    while ip < in_len {
+        dst[op] = input[ip];
+        op += 1;
+        lit += 1;
+        ip += 1;
+        if lit == MAX_LIT {
+            dst[op - MAX_LIT - 1] = (MAX_LIT - 1) as u8;
+            lit = 0;
+            op += 1;
+        }
+    }
+
+    if lit > 0 {
+        dst[op - lit - 1] = (lit - 1) as u8;
+    } else {
+        op -= 1;
+    }
+
+    if op == 0 || op > out_budget { 0 } else { op }
 }
 
 /// Same-binary A/B hook for the LZF match-tail SIMD routing (`lzf_match_tail_len`).
@@ -13598,6 +13833,59 @@ mod tests {
             "incompressible 20-byte payload should fail to fit in budget {}",
             payload.len() - 4
         );
+    }
+
+    #[test]
+    fn lzf_compress_slice_matches_legacy_core_byte_for_byte() {
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        // Boundary lengths 0..=40 (all-same, alternating, and incompressible)
+        for len in 0..=40 {
+            payloads.push(vec![b'a'; len]);
+            payloads.push((0..len).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect());
+        }
+        // Stream-listpack-like 4 KiB payload
+        let mut lp = Vec::with_capacity(4096);
+        for i in 0..100u32 {
+            lp.extend_from_slice(format!("f1:val{i}:f2:payload-{i:06}:").as_bytes());
+        }
+        payloads.push(lp);
+        // > 64 KiB payload exercising LzfPackedTable (8-bit tag)
+        let mut big = Vec::with_capacity(70_000);
+        for i in 0..3500u32 {
+            big.extend_from_slice(format!("entry-{i:05}-abcdefgh").as_bytes());
+        }
+        payloads.push(big);
+
+        for payload in &payloads {
+            let budgets = [
+                0,
+                1,
+                2,
+                3,
+                4,
+                payload.len().saturating_sub(4),
+                payload.len(),
+                payload.len().saturating_add(4),
+                usize::MAX,
+            ];
+            for budget in budgets {
+                let expected = super::bench_lzf_compress::<true>(payload, budget);
+                // Pre-fill `out` with poison bytes to prove no stale byte leaks
+                // and that `out` is cleared on failure.
+                let mut out = vec![0xAAu8; 128];
+                let ok = lzf_compress_into(payload, budget, &mut out);
+                match expected {
+                    Some(exp) => {
+                        assert!(ok, "len={} budget={budget}", payload.len());
+                        assert_eq!(out, exp, "len={} budget={budget}", payload.len());
+                    }
+                    None => {
+                        assert!(!ok, "len={} budget={budget}", payload.len());
+                        assert!(out.is_empty(), "len={} budget={budget}", payload.len());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
