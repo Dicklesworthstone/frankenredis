@@ -299,7 +299,8 @@ impl<'a, const DIRECT_IDS: bool> StreamNodeEncoder<'a, DIRECT_IDS> {
 
         self.listpack.clear();
         self.listpack.reserve(total_bytes);
-        self.listpack.extend_from_slice(&total_bytes_u32.to_le_bytes());
+        self.listpack
+            .extend_from_slice(&total_bytes_u32.to_le_bytes());
         self.listpack.extend_from_slice(&num_elements.to_le_bytes());
         encode_listpack_int(&mut self.listpack, count_i64);
         self.listpack.extend_from_slice(&self.master_tail);
@@ -2719,7 +2720,10 @@ mod tests {
         for i in 0..250_u64 {
             let fields = if i % 37 == 0 {
                 vec![
-                    (b"alt".to_vec(), format!("long_{}_{}", i, "x".repeat(70)).into_bytes()),
+                    (
+                        b"alt".to_vec(),
+                        format!("long_{}_{}", i, "x".repeat(70)).into_bytes(),
+                    ),
                     (b"num".to_vec(), format!("{}", (i as i64) - 50).into_bytes()),
                 ]
             } else {
@@ -2797,7 +2801,11 @@ mod tests {
         ] {
             let mut tmp = Vec::new();
             encode_listpack_int(&mut tmp, v);
-            assert_eq!(tmp.len(), listpack_int_encoded_len(v), "width mismatch for {v}");
+            assert_eq!(
+                tmp.len(),
+                listpack_int_encoded_len(v),
+                "width mismatch for {v}"
+            );
         }
     }
 }

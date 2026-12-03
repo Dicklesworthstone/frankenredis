@@ -99133,7 +99133,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         let RespFrame::Array(Some(values)) = reply else {
             panic!("CONFIG GET must return key/value pairs");
         };
-        assert!(values.chunks_exact(2).any(|pair| {
+        assert!(values.as_chunks::<2>().0.iter().any(|pair| {
             pair[0] == RespFrame::BulkString(Some(b"maxmemory-clients".to_vec()))
                 && pair[1] == RespFrame::BulkString(Some(b"10%".to_vec()))
         }));

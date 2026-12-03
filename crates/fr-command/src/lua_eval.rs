@@ -8,7 +8,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
 
 /// (CrimsonHawk) Fast, DoS-resistant hasher for the Lua interpreter's HOT maps —

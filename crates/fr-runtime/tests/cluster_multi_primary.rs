@@ -71,7 +71,9 @@ fn array(frame: &RespFrame) -> &[RespFrame] {
 fn field<'a>(frame: &'a RespFrame, key: &str) -> &'a RespFrame {
     match frame {
         RespFrame::Array(Some(items)) => items
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .find(|pair| text(&pair[0]) == key)
             .map(|pair| &pair[1]),
         RespFrame::Map(Some(items)) => items
@@ -131,8 +133,8 @@ fn open_runtime(directory: &Path, index: usize) -> Runtime {
 
 fn two_primaries() -> ([PathBuf; 2], [Runtime; 2]) {
     let directories = [directory("left"), directory("right")];
-    for index in 0..2 {
-        std::fs::write(directories[index].join("nodes.conf"), configuration(index)).unwrap();
+    for (index, dir) in directories.iter().enumerate() {
+        std::fs::write(dir.join("nodes.conf"), configuration(index)).unwrap();
     }
     let runtimes = [
         open_runtime(&directories[0], 0),

@@ -13527,7 +13527,7 @@ fn cluster_cmd(
             };
             let _ = write!(description, " {flags} - 0 0 {} {link}", node.config_epoch);
             let ranges = cluster_slot_range_frames(node.slots);
-            for pair in ranges.chunks_exact(2) {
+            for pair in ranges.as_chunks::<2>().0 {
                 if let [RespFrame::Integer(start), RespFrame::Integer(end)] = pair {
                     if start == end {
                         let _ = write!(description, " {start}");
@@ -13565,7 +13565,7 @@ fn cluster_cmd(
         let mut entries = Vec::new();
         for node in cluster_primary_views(store) {
             let ranges = cluster_slot_range_frames(node.slots);
-            for pair in ranges.chunks_exact(2) {
+            for pair in ranges.as_chunks::<2>().0 {
                 if let [RespFrame::Integer(start), RespFrame::Integer(end)] = pair {
                     entries.push((
                         *start,
@@ -22619,7 +22619,7 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
                 .filter(|&&(name, ..)| command_table_row_is_visible(name, store))
                 .map(|&(name, arity, flags, first_key, last_key, step)| {
                     let entry =
-                    command_info_entry(name, arity, flags, first_key, last_key, step, store);
+                        command_info_entry(name, arity, flags, first_key, last_key, step, store);
                     if resp3 {
                         command_info_entry_to_resp3(entry)
                     } else {
@@ -22642,7 +22642,7 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
             match found {
                 Some((name, arity, flags, first_key, last_key, step)) => {
                     let entry =
-                    command_info_entry(name, arity, flags, first_key, last_key, step, store);
+                        command_info_entry(name, arity, flags, first_key, last_key, step, store);
                     entries.push(if resp3 {
                         command_info_entry_to_resp3(entry)
                     } else {
@@ -23679,11 +23679,11 @@ fn command_docs_subcommands(name: &str, resp: i64, store: &Store) -> Vec<RespFra
     }
     let prefix = format!("{name}|");
     let mut out: Vec<RespFrame> = Vec::new();
-    for &(sub_name, arity, flags, first, last, step) in SUBCOMMAND_TABLE.iter().filter(
-        |&&(sub_name, ..)| {
+    for &(sub_name, arity, flags, first, last, step) in
+        SUBCOMMAND_TABLE.iter().filter(|&&(sub_name, ..)| {
             sub_name.starts_with(&prefix) && subcommand_table_row_is_visible(sub_name, store)
-        },
-    ) {
+        })
+    {
         out.push(RespFrame::BulkString(Some(sub_name.as_bytes().to_vec())));
         out.push(command_docs_entry(
             sub_name, arity, flags, first, last, step, resp, store,
@@ -69272,8 +69272,7 @@ mod tests {
                     base.then_with(|| a.0.cmp(&b.0))
                 });
                 let expected_full: Vec<usize> = expected.iter().map(|&(i, _)| i).collect();
-                let actual_full =
-                    super::sort_alpha_order_glibc(&keys, desc, 0, keys.len(), true);
+                let actual_full = super::sort_alpha_order_glibc(&keys, desc, 0, keys.len(), true);
                 assert_eq!(actual_full, expected_full, "full sort mismatch desc={desc}");
 
                 let actual_window = super::sort_alpha_order_glibc(&keys, desc, 5, 25, false);
@@ -90340,9 +90339,8 @@ mod tests {
             "sentinel-mode COMMAND COUNT must match upstream redis-sentinel (15 CMD_SENTINEL parents)"
         );
 
-        let list_sentinel =
-            dispatch_argv(&[b"COMMAND".to_vec(), b"LIST".to_vec()], &mut store, 0)
-                .expect("command list in sentinel mode");
+        let list_sentinel = dispatch_argv(&[b"COMMAND".to_vec(), b"LIST".to_vec()], &mut store, 0)
+            .expect("command list in sentinel mode");
         let RespFrame::Array(Some(sentinel_items)) = list_sentinel else {
             panic!("expected Array");
         };

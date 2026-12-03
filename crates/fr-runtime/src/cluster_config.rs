@@ -454,9 +454,9 @@ impl ClusterConfig {
             );
             out.push('\n');
         }
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "vars currentEpoch {} lastVoteEpoch {}\n",
+            "vars currentEpoch {} lastVoteEpoch {}",
             self.current_epoch, self.last_vote_epoch
         );
         out
