@@ -137,6 +137,62 @@ where
     )
 }
 
+/// Encode an upstream Redis 7.2+ STREAM_LISTPACKS_3 stream object payload directly
+/// from an iterator of ascending `(id, fields_iter)` entries without materializing
+/// per-entry `Vec`s or intermediate node buffers.
+///
+/// When `require_strictly_increasing` is true (lossless RDB save gate), returns `None`
+/// if two consecutive entries do not satisfy `prev < cur`. When false (DUMP), returns
+/// `None` only if entries are out of non-decreasing order.
+pub(crate) fn encode_upstream_stream_listpacks3_from_iter<'a, I, FIter>(
+    entries: I,
+    require_strictly_increasing: bool,
+    watermark: Option<(u64, u64)>,
+    groups: &[RdbStreamConsumerGroup],
+    entries_added: Option<u64>,
+    max_deleted: Option<(u64, u64)>,
+) -> Option<Vec<u8>>
+where
+    I: IntoIterator<Item = ((u64, u64), FIter)>,
+    FIter: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+{
+    let mut encoder = StreamNodeEncoder::<true>::new();
+    let mut entry_fields: Vec<(&'a [u8], &'a [u8])> = Vec::with_capacity(8);
+    let mut entry_count = 0_usize;
+    let mut first_id: Option<(u64, u64)> = None;
+    let mut last_seen_id: Option<(u64, u64)> = None;
+
+    for (id, fields_iter) in entries {
+        if let Some(prev) = last_seen_id {
+            if require_strictly_increasing {
+                if prev >= id {
+                    return None;
+                }
+            } else if prev > id {
+                return None;
+            }
+        } else {
+            first_id = Some(id);
+        }
+        last_seen_id = Some(id);
+        entry_count += 1;
+
+        entry_fields.clear();
+        entry_fields.extend(fields_iter);
+        encoder.push_entry(id, &entry_fields)?;
+    }
+
+    encoder.finish(
+        entry_count,
+        first_id,
+        last_seen_id,
+        watermark,
+        groups,
+        entries_added,
+        max_deleted,
+    )
+}
+
 #[cfg_attr(feature = "bench-reference", inline(never))]
 fn encode_upstream_stream_listpacks3_impl<const DIRECT_IDS: bool, F, V>(
     entries: &[EncodableStreamEntry<F, V>],
@@ -149,7 +205,6 @@ where
     F: AsRef<[u8]> + Clone,
     V: AsRef<[u8]> + Clone,
 {
-    let mut buf = Vec::new();
     // fr-store's PackedStreamLog already yields entries in id order, so the
     // common DUMP/RDB-save path is already sorted — avoid the `to_vec()` + sort.
     // (The DUMP caller also passes borrowed `&[u8]` field/value slices, so even
@@ -167,101 +222,215 @@ where
         &sorted_storage
     };
 
-    // Group entries into listpack macro-nodes mirroring upstream
-    // `streamAppendItem`'s split rules, then emit one master-entry listpack per
-    // node (subsequent entries delta+SAMEFIELDS compressed against the master).
-    // This reproduces the exact node layout — and DUMP/RDB bytes — that
-    // sequential XADD would have built, instead of one listpack per entry.
-    let nodes = pack_stream_nodes(sorted_entries)?;
-
-    super::rdb_encode_length(&mut buf, nodes.len());
-    for node in &nodes {
-        encode_stream_id_string::<DIRECT_IDS>(&mut buf, node.master.0, node.master.1);
-        super::rdb_encode_string(&mut buf, &node.listpack);
+    let mut encoder = StreamNodeEncoder::<DIRECT_IDS>::new();
+    let mut entry_fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(8);
+    for entry in sorted_entries {
+        entry_fields.clear();
+        entry_fields.extend(entry.2.iter().map(|(f, v)| (f.as_ref(), v.as_ref())));
+        encoder.push_entry((entry.0, entry.1), &entry_fields)?;
     }
-
-    super::rdb_encode_length(&mut buf, sorted_entries.len());
-    let last_id = watermark
-        .or_else(|| sorted_entries.last().map(|entry| (entry.0, entry.1)))
-        .unwrap_or((0, 0));
-    super::rdb_encode_length(&mut buf, usize::try_from(last_id.0).ok()?);
-    super::rdb_encode_length(&mut buf, usize::try_from(last_id.1).ok()?);
-    let first_id = sorted_entries
-        .first()
-        .map(|entry| (entry.0, entry.1))
-        .unwrap_or((0, 0));
-    super::rdb_encode_length(&mut buf, usize::try_from(first_id.0).ok()?);
-    super::rdb_encode_length(&mut buf, usize::try_from(first_id.1).ok()?);
-    let max_deleted = max_deleted.unwrap_or((0, 0));
-    super::rdb_encode_length(&mut buf, usize::try_from(max_deleted.0).ok()?); // max_deleted_entry_id.ms
-    super::rdb_encode_length(&mut buf, usize::try_from(max_deleted.1).ok()?); // max_deleted_entry_id.seq
-    let entries_added = entries_added.unwrap_or(u64::try_from(sorted_entries.len()).ok()?);
-    super::rdb_encode_length(&mut buf, usize::try_from(entries_added).ok()?);
-
-    super::rdb_encode_length(&mut buf, groups.len());
-    for group in groups {
-        encode_consumer_group::<DIRECT_IDS>(&mut buf, group)?;
-    }
-
-    Some(buf)
+    let first_id = sorted_entries.first().map(|e| (e.0, e.1));
+    let last_seen_id = sorted_entries.last().map(|e| (e.0, e.1));
+    encoder.finish(
+        sorted_entries.len(),
+        first_id,
+        last_seen_id,
+        watermark,
+        groups,
+        entries_added,
+        max_deleted,
+    )
 }
 
-/// A finished radix-tree macro-node: its master (first-entry) ID and the fully
-/// serialized listpack blob holding the master entry plus all node members.
-struct StreamNode {
-    master: (u64, u64),
-    listpack: Vec<u8>,
-}
-
-/// Accumulator for the node currently being filled.
-struct NodeBuilder<'a> {
+/// Streaming single-buffer encoder for radix-tree stream macro-nodes.
+///
+/// Reuses one `master_tail`, one `members`, and one `listpack` scratch buffer across
+/// all macro-nodes, writing finalized nodes directly into `nodes_buf` via
+/// `rdb_encode_string`. Eliminates per-node `Vec` allocations, throwaway
+/// `master_rest_bytes` encodings, and the double copy (`members -> body -> listpack`).
+struct StreamNodeEncoder<'a, const DIRECT_IDS: bool> {
+    nodes_buf: Vec<u8>,
+    node_count: usize,
+    has_active: bool,
     master: (u64, u64),
     master_fields: Vec<&'a [u8]>,
-    /// Encoded bytes of the member entries appended so far (without the master
-    /// entry header, which is rebuilt at finalize when `count` is known).
+    /// Encoded `[deleted=0][numfields][master_fields...][terminator=0]`, computed once
+    /// when each node opens and spliced directly into `listpack` at flush time.
+    master_tail: Vec<u8>,
     members: Vec<u8>,
-    /// Number of member entries appended so far (== the master `count` field;
-    /// `deleted` is always 0 here since fr-store keeps no listpack tombstones).
+    listpack: Vec<u8>,
     count: u64,
-    /// Running listpack element count, for the 16-bit header `num-elements`.
     num_elements: usize,
-    /// Cached byte length of the master-entry header EXCEPT its leading `count`
-    /// varint: `[deleted=0][numfields][field…][terminator=0]`. The master fields
-    /// are fixed once the node opens, so this is computed once at node creation
-    /// instead of re-encoding every field on every entry's split test (the old
-    /// per-entry `master_entry_bytes` allocated a temp Vec and re-encoded all
-    /// fields — O(entries×fields) for nothing). Only the `count` varint, which
-    /// grows with each member, is re-measured per entry.
-    master_rest_bytes: usize,
 }
 
-/// Byte length of `[deleted=0][numfields][field…][terminator=0]` — the
-/// constant tail of the master-entry header (everything after its leading
-/// `count` varint). Computed once per node; the per-entry split test adds only
-/// the current `count` varint length on top.
-fn master_rest_bytes(fields: &[&[u8]]) -> Option<usize> {
-    let mut tmp = Vec::new();
-    encode_listpack_int(&mut tmp, 0); // deleted
-    encode_listpack_int(&mut tmp, i64::try_from(fields.len()).ok()?);
-    for field in fields {
-        encode_listpack_bytes(&mut tmp, field)?;
+impl<'a, const DIRECT_IDS: bool> StreamNodeEncoder<'a, DIRECT_IDS> {
+    fn new() -> Self {
+        Self {
+            nodes_buf: Vec::new(),
+            node_count: 0,
+            has_active: false,
+            master: (0, 0),
+            master_fields: Vec::with_capacity(8),
+            master_tail: Vec::with_capacity(64),
+            members: Vec::with_capacity(4224),
+            listpack: Vec::with_capacity(4224),
+            count: 0,
+            num_elements: 0,
+        }
     }
-    encode_listpack_int(&mut tmp, 0); // master zero terminator
-    Some(tmp.len())
-}
 
-/// True when `entry`'s field names match the node master's, in order — the
-/// condition upstream uses to set `STREAM_ITEM_FLAG_SAMEFIELDS`.
-fn entry_same_fields<F: AsRef<[u8]>, V>(
-    entry: &EncodableStreamEntry<F, V>,
-    master_fields: &[&[u8]],
-) -> bool {
-    entry.2.len() == master_fields.len()
-        && entry
-            .2
-            .iter()
-            .zip(master_fields)
-            .all(|((field, _), master)| same_field_name(field.as_ref(), master))
+    fn flush_node(&mut self) -> Option<()> {
+        if !self.has_active {
+            return Some(());
+        }
+        let count_i64 = i64::try_from(self.count).ok()?;
+        let count_len = listpack_int_encoded_len(count_i64);
+        let total_bytes = LISTPACK_HEADER_SIZE
+            .checked_add(count_len)?
+            .checked_add(self.master_tail.len())?
+            .checked_add(self.members.len())?
+            .checked_add(1)?;
+        let total_bytes_u32 = u32::try_from(total_bytes).ok()?;
+        let num_elements = if self.num_elements >= LISTPACK_NUMELE_UNKNOWN {
+            LISTPACK_NUMELE_UNKNOWN as u16
+        } else {
+            self.num_elements as u16
+        };
+
+        self.listpack.clear();
+        self.listpack.reserve(total_bytes);
+        self.listpack.extend_from_slice(&total_bytes_u32.to_le_bytes());
+        self.listpack.extend_from_slice(&num_elements.to_le_bytes());
+        encode_listpack_int(&mut self.listpack, count_i64);
+        self.listpack.extend_from_slice(&self.master_tail);
+        self.listpack.extend_from_slice(&self.members);
+        self.listpack.push(LISTPACK_EOF);
+        debug_assert_eq!(self.listpack.len(), total_bytes);
+
+        encode_stream_id_string::<DIRECT_IDS>(&mut self.nodes_buf, self.master.0, self.master.1);
+        super::rdb_encode_string(&mut self.nodes_buf, &self.listpack);
+        self.node_count += 1;
+        self.has_active = false;
+        Some(())
+    }
+
+    fn push_entry(&mut self, id: (u64, u64), fields: &[(&'a [u8], &'a [u8])]) -> Option<()> {
+        let mut totelelen = 0_usize;
+        for &(field, value) in fields {
+            totelelen += field.len() + value.len();
+        }
+
+        let need_new_node = if !self.has_active {
+            true
+        } else {
+            let count_len = listpack_int_encoded_len(i64::try_from(self.count).ok()?);
+            let master_entry = count_len + self.master_tail.len();
+            let lp_bytes = LISTPACK_HEADER_SIZE + master_entry + self.members.len() + 1;
+            lp_bytes.saturating_add(totelelen)
+                >= STREAM_NODE_MAX_BYTES.min(STREAM_LISTPACK_MAX_SIZE)
+                || self.count >= STREAM_NODE_MAX_ENTRIES
+        };
+
+        if need_new_node {
+            if self.has_active {
+                self.flush_node()?;
+            }
+            self.master = id;
+            self.master_fields.clear();
+            self.master_fields.extend(fields.iter().map(|&(f, _)| f));
+            self.master_tail.clear();
+            encode_listpack_int(&mut self.master_tail, 0); // deleted
+            encode_listpack_int(
+                &mut self.master_tail,
+                i64::try_from(self.master_fields.len()).ok()?,
+            );
+            for &field in &self.master_fields {
+                encode_listpack_bytes(&mut self.master_tail, field)?;
+            }
+            encode_listpack_int(&mut self.master_tail, 0); // master zero terminator
+            self.members.clear();
+            self.count = 0;
+            self.num_elements = self.master_fields.len().checked_add(4)?;
+            self.has_active = true;
+        }
+
+        let numfields = fields.len();
+        let same_fields = numfields == self.master_fields.len()
+            && fields
+                .iter()
+                .zip(self.master_fields.iter())
+                .all(|(&(field, _), &master)| same_field_name(field, master));
+        let flags = if same_fields {
+            STREAM_ITEM_FLAG_SAMEFIELDS
+        } else {
+            STREAM_ITEM_FLAG_NONE
+        };
+        let buf = &mut self.members;
+        encode_listpack_int(buf, flags);
+        encode_listpack_int(buf, id.0.wrapping_sub(self.master.0) as i64);
+        encode_listpack_int(buf, id.1.wrapping_sub(self.master.1) as i64);
+        if !same_fields {
+            encode_listpack_int(buf, i64::try_from(numfields).ok()?);
+        }
+        for &(field, value) in fields {
+            if !same_fields {
+                encode_listpack_bytes(buf, field)?;
+            }
+            encode_listpack_bytes(buf, value)?;
+        }
+        let mut lp_count = numfields.checked_add(3)?;
+        if !same_fields {
+            lp_count = lp_count.checked_add(numfields.checked_add(1)?)?;
+        }
+        encode_listpack_int(buf, i64::try_from(lp_count).ok()?);
+
+        self.count = self.count.checked_add(1)?;
+        let elements = if same_fields {
+            numfields.checked_add(4)?
+        } else {
+            numfields.checked_mul(2)?.checked_add(5)?
+        };
+        self.num_elements = self.num_elements.checked_add(elements)?;
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        mut self,
+        entry_count: usize,
+        first_id: Option<(u64, u64)>,
+        last_seen_id: Option<(u64, u64)>,
+        watermark: Option<(u64, u64)>,
+        groups: &[RdbStreamConsumerGroup],
+        entries_added: Option<u64>,
+        max_deleted: Option<(u64, u64)>,
+    ) -> Option<Vec<u8>> {
+        self.flush_node()?;
+
+        let mut buf = Vec::with_capacity(self.nodes_buf.len() + 64);
+        super::rdb_encode_length(&mut buf, self.node_count);
+        buf.extend_from_slice(&self.nodes_buf);
+
+        super::rdb_encode_length(&mut buf, entry_count);
+        let last_id = watermark.or(last_seen_id).unwrap_or((0, 0));
+        super::rdb_encode_length(&mut buf, usize::try_from(last_id.0).ok()?);
+        super::rdb_encode_length(&mut buf, usize::try_from(last_id.1).ok()?);
+        let first_id = first_id.unwrap_or((0, 0));
+        super::rdb_encode_length(&mut buf, usize::try_from(first_id.0).ok()?);
+        super::rdb_encode_length(&mut buf, usize::try_from(first_id.1).ok()?);
+        let max_deleted = max_deleted.unwrap_or((0, 0));
+        super::rdb_encode_length(&mut buf, usize::try_from(max_deleted.0).ok()?);
+        super::rdb_encode_length(&mut buf, usize::try_from(max_deleted.1).ok()?);
+        let entries_added = entries_added.unwrap_or(u64::try_from(entry_count).ok()?);
+        super::rdb_encode_length(&mut buf, usize::try_from(entries_added).ok()?);
+
+        super::rdb_encode_length(&mut buf, groups.len());
+        for group in groups {
+            encode_consumer_group::<DIRECT_IDS>(&mut buf, group)?;
+        }
+
+        Some(buf)
+    }
 }
 
 /// Field-name equality with an ADDRESS short-circuit.
@@ -283,144 +452,22 @@ fn same_field_name(field: &[u8], master: &[u8]) -> bool {
         && (std::ptr::eq(field.as_ptr(), master.as_ptr()) || field == master)
 }
 
-/// Append one member entry to `builder` in upstream's listpack item layout.
-fn append_member<F: AsRef<[u8]>, V: AsRef<[u8]>>(
-    builder: &mut NodeBuilder,
-    entry: &EncodableStreamEntry<F, V>,
-) -> Option<()> {
-    let numfields = entry.2.len();
-    let same_fields = entry_same_fields(entry, &builder.master_fields);
-    let flags = if same_fields {
-        STREAM_ITEM_FLAG_SAMEFIELDS
+/// Encoded byte length `encode_listpack_int` emits for `value` (payload + 1-byte backlen).
+#[inline(always)]
+fn listpack_int_encoded_len(value: i64) -> usize {
+    if (0..=127).contains(&value) {
+        2
+    } else if (-4096..=4095).contains(&value) {
+        3
+    } else if (-32768..=32767).contains(&value) {
+        4
+    } else if (-8_388_608..=8_388_607).contains(&value) {
+        5
+    } else if (-2_147_483_648..=2_147_483_647).contains(&value) {
+        6
     } else {
-        STREAM_ITEM_FLAG_NONE
-    };
-    let buf = &mut builder.members;
-    encode_listpack_int(buf, flags);
-    // ms/seq delta vs the master ID. Upstream computes these as wrapping u64
-    // subtraction reinterpreted as i64, so seq deltas may be negative when a
-    // later ms carries a smaller seq.
-    encode_listpack_int(buf, entry.0.wrapping_sub(builder.master.0) as i64);
-    encode_listpack_int(buf, entry.1.wrapping_sub(builder.master.1) as i64);
-    if !same_fields {
-        encode_listpack_int(buf, i64::try_from(numfields).ok()?);
+        10
     }
-    for (field, value) in &entry.2 {
-        if !same_fields {
-            encode_listpack_bytes(buf, field.as_ref())?;
-        }
-        encode_listpack_bytes(buf, value.as_ref())?;
-    }
-    // lp-count: number of listpack pieces composing this entry (for reverse
-    // traversal). 3 fixed (flags + ms + seq) + numfields values, plus the
-    // num-fields element and the field names when fields aren't reused.
-    let mut lp_count = numfields.checked_add(3)?;
-    if !same_fields {
-        lp_count = lp_count.checked_add(numfields.checked_add(1)?)?;
-    }
-    encode_listpack_int(buf, i64::try_from(lp_count).ok()?);
-
-    builder.count = builder.count.checked_add(1)?;
-    // Element accounting mirrors the pieces emitted above.
-    let elements = if same_fields {
-        numfields.checked_add(4)? // flags, ms, seq, lp-count + values
-    } else {
-        numfields.checked_mul(2)?.checked_add(5)? // flags, ms, seq, numfields, lp-count + field/value pairs
-    };
-    builder.num_elements = builder.num_elements.checked_add(elements)?;
-    Some(())
-}
-
-/// Serialize a finished node into its on-disk listpack blob.
-fn finalize_node(builder: &NodeBuilder) -> Option<StreamNode> {
-    let mut body = Vec::new();
-    encode_listpack_int(&mut body, i64::try_from(builder.count).ok()?);
-    encode_listpack_int(&mut body, 0); // deleted
-    encode_listpack_int(&mut body, i64::try_from(builder.master_fields.len()).ok()?);
-    for field in &builder.master_fields {
-        encode_listpack_bytes(&mut body, field)?;
-    }
-    encode_listpack_int(&mut body, 0); // master zero terminator
-    body.extend_from_slice(&builder.members);
-
-    let total_bytes = LISTPACK_HEADER_SIZE
-        .checked_add(body.len())?
-        .checked_add(1)?;
-    let total_bytes = u32::try_from(total_bytes).ok()?;
-    let mut listpack = Vec::with_capacity(usize::try_from(total_bytes).ok()?);
-    listpack.extend_from_slice(&total_bytes.to_le_bytes());
-    let num_elements = if builder.num_elements >= LISTPACK_NUMELE_UNKNOWN {
-        LISTPACK_NUMELE_UNKNOWN as u16
-    } else {
-        builder.num_elements as u16
-    };
-    listpack.extend_from_slice(&num_elements.to_le_bytes());
-    listpack.extend_from_slice(&body);
-    listpack.push(LISTPACK_EOF);
-    Some(StreamNode {
-        master: builder.master,
-        listpack,
-    })
-}
-
-/// Group sorted stream entries into listpack macro-nodes, reproducing upstream
-/// `streamAppendItem`'s incremental split decisions.
-fn pack_stream_nodes<F: AsRef<[u8]>, V: AsRef<[u8]>>(
-    entries: &[EncodableStreamEntry<F, V>],
-) -> Option<Vec<StreamNode>> {
-    let mut nodes = Vec::new();
-    let mut current: Option<NodeBuilder> = None;
-    // Reused scratch for measuring the master `count` varint each split test —
-    // avoids a per-entry allocation while keeping `encode_listpack_int` as the
-    // single source of truth for the byte length (no reimplemented length rule).
-    let mut count_scratch: Vec<u8> = Vec::with_capacity(8);
-
-    for entry in entries {
-        let totelelen: usize = entry
-            .2
-            .iter()
-            .map(|(field, value)| field.as_ref().len() + value.as_ref().len())
-            .sum();
-
-        let need_new_node = match &current {
-            None => true,
-            Some(builder) => {
-                count_scratch.clear();
-                encode_listpack_int(&mut count_scratch, i64::try_from(builder.count).ok()?);
-                let master_entry = count_scratch.len() + builder.master_rest_bytes;
-                let lp_bytes = LISTPACK_HEADER_SIZE + master_entry + builder.members.len() + 1; // EOF
-                lp_bytes.saturating_add(totelelen)
-                    >= STREAM_NODE_MAX_BYTES.min(STREAM_LISTPACK_MAX_SIZE)
-                    || builder.count >= STREAM_NODE_MAX_ENTRIES
-            }
-        };
-
-        if need_new_node {
-            if let Some(builder) = current.take() {
-                nodes.push(finalize_node(&builder)?);
-            }
-            let master_fields: Vec<&[u8]> =
-                entry.2.iter().map(|(field, _)| field.as_ref()).collect();
-            let num_elements = master_fields.len().checked_add(4)?; // count, deleted, numfields, fields, terminator
-            let master_rest_bytes = master_rest_bytes(&master_fields)?;
-            current = Some(NodeBuilder {
-                master: (entry.0, entry.1),
-                master_fields,
-                members: Vec::new(),
-                count: 0,
-                num_elements,
-                master_rest_bytes,
-            });
-        }
-
-        let builder = current.as_mut()?;
-        append_member(builder, entry)?;
-    }
-
-    if let Some(builder) = current.take() {
-        nodes.push(finalize_node(&builder)?);
-    }
-    Some(nodes)
 }
 
 fn encode_consumer_group<const DIRECT_IDS: bool>(
@@ -521,10 +568,12 @@ fn append_stream_id<const DIRECT_IDS: bool>(buf: &mut Vec<u8>, ms: u64, seq: u64
 /// This is an out-of-line call once per listpack element on the RDB save path.
 #[inline(always)]
 fn encode_listpack_int(buf: &mut Vec<u8>, value: i64) {
-    let start = buf.len();
     if (0..=127).contains(&value) {
-        buf.push(value as u8);
-    } else if (-4096..=4095).contains(&value) {
+        buf.extend_from_slice(&[value as u8, 1]);
+        return;
+    }
+    let start = buf.len();
+    if (-4096..=4095).contains(&value) {
         let n = if value < 0 {
             (1i64 << 13) + value
         } else {
@@ -617,20 +666,30 @@ fn listpack_string_to_int64(s: &[u8]) -> Option<i64> {
 /// This is an out-of-line call once per listpack element on the RDB save path.
 #[inline(always)]
 fn encode_listpack_bytes(buf: &mut Vec<u8>, data: &[u8]) -> Option<()> {
-    if let Some(value) = listpack_string_to_int64(data) {
+    if let Some(&first) = data.first()
+        && data.len() <= 20
+        && (first.is_ascii_digit() || first == b'-')
+        && let Some(value) = listpack_string_to_int64(data)
+    {
         encode_listpack_int(buf, value);
         return Some(());
     }
+    let len = data.len();
+    if len < 64 {
+        buf.reserve(len + 2);
+        buf.push(0x80 | (len as u8));
+        buf.extend_from_slice(data);
+        buf.push((1 + len) as u8);
+        return Some(());
+    }
     let start = buf.len();
-    if data.len() < 64 {
-        buf.push(0x80 | u8::try_from(data.len()).ok()?);
-    } else if data.len() < 4096 {
-        buf.push(0xE0 | (u8::try_from(data.len() >> 8).ok()? & 0x0F));
-        buf.push((data.len() & 0xFF) as u8);
+    if len < 4096 {
+        buf.push(0xE0 | (((len >> 8) as u8) & 0x0F));
+        buf.push((len & 0xFF) as u8);
     } else {
         buf.push(0xF0);
-        let len = u32::try_from(data.len()).ok()?;
-        buf.extend_from_slice(&len.to_le_bytes());
+        let len_u32 = u32::try_from(len).ok()?;
+        buf.extend_from_slice(&len_u32.to_le_bytes());
     }
     buf.extend_from_slice(data);
     encode_listpack_backlen(buf, buf.len() - start);
@@ -2652,5 +2711,93 @@ mod tests {
             decode_upstream_stream_skeleton(UPSTREAM_RDB_TYPE_STREAM_LISTPACKS_3, &payload)
                 .expect("decode payload with sentinel entries_read");
         assert_eq!(consumed, payload.len());
+    }
+
+    #[test]
+    fn encode_upstream_stream_listpacks3_from_iter_matches_slice_encoder_byte_for_byte() {
+        let mut entries: Vec<StreamEntry> = Vec::new();
+        for i in 0..250_u64 {
+            let fields = if i % 37 == 0 {
+                vec![
+                    (b"alt".to_vec(), format!("long_{}_{}", i, "x".repeat(70)).into_bytes()),
+                    (b"num".to_vec(), format!("{}", (i as i64) - 50).into_bytes()),
+                ]
+            } else {
+                vec![
+                    (b"k1".to_vec(), format!("v{i}").into_bytes()),
+                    (b"k2".to_vec(), b"const".to_vec()),
+                ]
+            };
+            let seq = if i % 5 == 0 { 10 } else { 0 };
+            entries.push((1000 + i, seq, fields));
+        }
+        let groups = vec![RdbStreamConsumerGroup {
+            name: b"g1".to_vec(),
+            last_delivered_id_ms: 1050,
+            last_delivered_id_seq: 10,
+            entries_read: Some(51),
+            pending: vec![RdbStreamPendingEntry {
+                entry_id_ms: 1000,
+                entry_id_seq: 10,
+                consumer: b"c1".to_vec(),
+                last_delivered_ms: 9999,
+                deliveries: 2,
+            }],
+            consumers: vec![RdbStreamConsumer {
+                name: b"c1".to_vec(),
+                seen_time_ms: 9999,
+                active_time_ms: Some(9999),
+            }],
+        }];
+        let slice_bytes = encode_upstream_stream_listpacks3(
+            &entries,
+            Some((1249, 0)),
+            &groups,
+            Some(250),
+            Some((999, 0)),
+        )
+        .expect("slice encoder");
+        let iter_bytes = encode_upstream_stream_listpacks3_from_iter(
+            entries.iter().map(|(ms, seq, fields)| {
+                (
+                    (*ms, *seq),
+                    fields.iter().map(|(f, v)| (f.as_slice(), v.as_slice())),
+                )
+            }),
+            true,
+            Some((1249, 0)),
+            &groups,
+            Some(250),
+            Some((999, 0)),
+        )
+        .expect("iter encoder");
+        assert_eq!(iter_bytes, slice_bytes);
+
+        // Verify listpack_int_encoded_len matches encode_listpack_int across every width bucket.
+        for v in [
+            0_i64,
+            1,
+            127,
+            128,
+            -1,
+            -4096,
+            4095,
+            4096,
+            -32768,
+            32767,
+            32768,
+            -8_388_608,
+            8_388_607,
+            8_388_608,
+            -2_147_483_648,
+            2_147_483_647,
+            2_147_483_648,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            let mut tmp = Vec::new();
+            encode_listpack_int(&mut tmp, v);
+            assert_eq!(tmp.len(), listpack_int_encoded_len(v), "width mismatch for {v}");
+        }
     }
 }

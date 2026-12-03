@@ -2658,6 +2658,12 @@ pub fn dispatch_argv_with_meta(
     let Some(raw_cmd) = argv.first() else {
         return Err(CommandError::InvalidCommandFrame);
     };
+    // Upstream server.c::populateCommandTable only registers CMD_SENTINEL
+    // commands when sentinel_mode is active (15 top-level commands). Every
+    // other command returns `ERR unknown command` before ACL/arity/dispatch.
+    if store.sentinel_mode && !command_bytes_allowed_in_sentinel_mode(raw_cmd) {
+        return Err(unknown_command_error_from_argv(argv));
+    }
     // (frankenredis-rc-hash-ttl-contract-lhgr6) THE single gate for the
     // boot-only 7.4 hash-field TTL family. With the opt-in off (the default,
     // 7.2.4 parity), HEXPIRE/HTTL/HPERSIST do not exist: they answer
@@ -3167,7 +3173,7 @@ pub fn dispatch_argv_with_meta(
 /// classifier-miss fall-through above and the boot-flag gate for the 7.4
 /// hash-field TTL family at the top of this function.
 /// (frankenredis-rc-hash-ttl-contract-lhgr6)
-fn unknown_command_error_from_argv(argv: &[Vec<u8>]) -> CommandError {
+pub fn unknown_command_error_from_argv(argv: &[Vec<u8>]) -> CommandError {
     let raw_cmd = argv.first().map(|v| v.as_slice()).unwrap_or(b"");
     // Upstream server.c formats the unknown-command name with `%s` on the raw
     // argv[0] bytes: it does NOT require valid UTF-8 (a non-UTF-8 name is still
@@ -20552,38 +20558,29 @@ const SUBCOMMAND_TABLE: &[(&str, i64, &str, i64, i64, i64)] = &[
     // parent row is a bare "admin": fr's flag string carries only the RESP-
     // visible set, and ONLY_SENTINEL is expressed by the visibility gate below.
     //
-    // ORDER IS UNVERIFIED, and is the one thing here that is not upstream-exact.
-    // Every other parent in this table is in upstream's subcommand-DICT order,
-    // which is a hash order, not commands.def's array order -- fr's acl rows run
-    // genpass, getuser, save, ... where commands.def is alphabetical. That order
-    // was recovered by sweeping a live vendored server, which a sentinel-only
-    // table needs a vendored redis-sentinel to reproduce and which the build
-    // freeze rules out. These are therefore in commands.def declaration order as
-    // a placeholder. To fix: run vendored redis-sentinel and
-    // `redis-cli -p <port> COMMAND INFO sentinel`, then reorder to match.
-    // Nothing in fr reads the order; it matters only to a client that parses the
-    // nested subcommands array positionally.
-    ("sentinel|ckquorum", 3, "admin", 0, 0, 0),
-    ("sentinel|config", -4, "admin", 0, 0, 0),
-    ("sentinel|debug", -2, "admin", 0, 0, 0),
+    // Verified live against vendored Redis 7.2.4 `redis-sentinel`
+    // (`COMMAND INFO sentinel`), matching upstream's subcommand-dict order.
     ("sentinel|failover", 3, "admin", 0, 0, 0),
-    ("sentinel|flushconfig", 2, "admin", 0, 0, 0),
-    ("sentinel|get-master-addr-by-name", 3, "admin", 0, 0, 0),
-    ("sentinel|help", 2, "loading stale", 0, 0, 0),
-    ("sentinel|info-cache", -3, "admin", 0, 0, 0),
     ("sentinel|is-master-down-by-addr", 6, "admin", 0, 0, 0),
-    ("sentinel|master", 3, "admin", 0, 0, 0),
-    ("sentinel|masters", 2, "admin", 0, 0, 0),
-    ("sentinel|monitor", 6, "admin", 0, 0, 0),
-    ("sentinel|myid", 2, "admin", 0, 0, 0),
-    ("sentinel|pending-scripts", 2, "admin", 0, 0, 0),
     ("sentinel|remove", 3, "admin", 0, 0, 0),
-    ("sentinel|replicas", 3, "admin", 0, 0, 0),
+    ("sentinel|flushconfig", 2, "admin", 0, 0, 0),
+    ("sentinel|pending-scripts", 2, "admin", 0, 0, 0),
+    ("sentinel|myid", 2, "admin", 0, 0, 0),
+    ("sentinel|config", -4, "admin", 0, 0, 0),
+    ("sentinel|ckquorum", 3, "admin", 0, 0, 0),
+    ("sentinel|master", 3, "admin", 0, 0, 0),
+    ("sentinel|info-cache", -3, "admin", 0, 0, 0),
+    ("sentinel|monitor", 6, "admin", 0, 0, 0),
+    ("sentinel|help", 2, "loading stale", 0, 0, 0),
+    ("sentinel|get-master-addr-by-name", 3, "admin", 0, 0, 0),
+    ("sentinel|masters", 2, "admin", 0, 0, 0),
     ("sentinel|reset", 3, "admin", 0, 0, 0),
-    ("sentinel|sentinels", 3, "admin", 0, 0, 0),
-    ("sentinel|set", -5, "admin", 0, 0, 0),
     ("sentinel|simulate-failure", -3, "admin", 0, 0, 0),
+    ("sentinel|replicas", 3, "admin", 0, 0, 0),
+    ("sentinel|debug", -2, "admin", 0, 0, 0),
+    ("sentinel|sentinels", 3, "admin", 0, 0, 0),
     ("sentinel|slaves", 3, "admin", 0, 0, 0),
+    ("sentinel|set", -5, "admin", 0, 0, 0),
     ("slowlog|len", 2, "admin loading stale", 0, 0, 0),
     ("slowlog|help", 2, "loading stale", 0, 0, 0),
     ("slowlog|reset", 2, "admin loading stale", 0, 0, 0),
@@ -22293,19 +22290,66 @@ fn dispatch_acl_permission_error_for_set(
         .map(DispatchAclPermissionError::Channel)
 }
 
+/// Exact 15 top-level commands carrying `CMD_SENTINEL` in upstream Redis 7.2.4
+/// (`legacy_redis_code/redis/src/server.c:2983` and `commands.def`).
+#[must_use]
+pub fn command_allowed_in_sentinel_mode(name: &str) -> bool {
+    matches!(
+        name,
+        "acl"
+            | "auth"
+            | "client"
+            | "command"
+            | "hello"
+            | "info"
+            | "ping"
+            | "psubscribe"
+            | "publish"
+            | "punsubscribe"
+            | "role"
+            | "sentinel"
+            | "shutdown"
+            | "subscribe"
+            | "unsubscribe"
+    )
+}
+
+/// Case-insensitive raw-argv companion to [`command_allowed_in_sentinel_mode`].
+#[must_use]
+pub fn command_bytes_allowed_in_sentinel_mode(cmd: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(cmd) else {
+        return false;
+    };
+    s.eq_ignore_ascii_case("acl")
+        || s.eq_ignore_ascii_case("auth")
+        || s.eq_ignore_ascii_case("client")
+        || s.eq_ignore_ascii_case("command")
+        || s.eq_ignore_ascii_case("hello")
+        || s.eq_ignore_ascii_case("info")
+        || s.eq_ignore_ascii_case("ping")
+        || s.eq_ignore_ascii_case("psubscribe")
+        || s.eq_ignore_ascii_case("publish")
+        || s.eq_ignore_ascii_case("punsubscribe")
+        || s.eq_ignore_ascii_case("role")
+        || s.eq_ignore_ascii_case("sentinel")
+        || s.eq_ignore_ascii_case("shutdown")
+        || s.eq_ignore_ascii_case("subscribe")
+        || s.eq_ignore_ascii_case("unsubscribe")
+}
+
 /// Return whether a COMMAND_TABLE row should be visible to introspection.
 ///
-/// (frankenredis-bx2i8) Mirrors upstream server.c: the `sentinel`
-/// command is added to the command table only when the server is
-/// running in --sentinel mode. The runtime dispatch already gates on
-/// `store.sentinel_mode` at the dispatch site (see `Some(CommandId::Sentinel)
-/// if store.sentinel_mode` branch), so when the gate is off, invoking
-/// SENTINEL returns 'ERR unknown command' — but COMMAND LIST/COUNT/
-/// INFO/DOCS were still advertising the row, lying about its
-/// availability. Filter the row out so introspection matches dispatch.
+/// Mirrors upstream `server.c::populateCommandTable`:
+/// - When `store.sentinel_mode` is true, ONLY the 15 `CMD_SENTINEL` commands exist.
+/// - Outside sentinel mode, `sentinel` (`CMD_ONLY_SENTINEL`) is hidden, and the
+///   boot-gated 7.4 hash-field TTL trio (`hexpire`/`httl`/`hpersist`) is hidden
+///   unless opted in.
 pub fn command_table_row_is_visible(name: &str, store: &Store) -> bool {
+    if store.sentinel_mode {
+        return command_allowed_in_sentinel_mode(name);
+    }
     if name == "sentinel" {
-        return store.sentinel_mode;
+        return false;
     }
     // (frankenredis-rc-hash-ttl-contract-lhgr6) The 7.4 hash-field TTL family
     // is boot-gated: with the opt-in off, COMMAND COUNT/LIST/INFO/DOCS and ACL
@@ -22320,20 +22364,13 @@ pub fn command_table_row_is_visible(name: &str, store: &Store) -> bool {
 
 /// Return whether a [`SUBCOMMAND_TABLE`] row should be visible to introspection.
 ///
-/// A `parent|sub` row is visible exactly when its PARENT is. That is derived
-/// rather than restated -- the obvious spelling here is a second
-/// `name.starts_with("sentinel|")` test, and the reason not to write it is that
-/// it can drift: the two rules would then have to be edited together every time
-/// a command becomes mode-gated, and nothing would fail if only one were.
-/// Deriving it means a parent hidden for ANY future reason takes its
-/// subcommands with it.
-///
-/// This exists because the hiding is what makes the sentinel rows safe to
-/// carry. Upstream does not register CMD_ONLY_SENTINEL commands outside
-/// sentinel mode, so listing `sentinel|masters` in a standalone COMMAND LIST
-/// would be the same lie the parent row told before frankenredis-bx2i8 -- one
-/// level down, and past the test that caught it the first time.
+/// A `parent|sub` row is visible when its PARENT is visible, except `client|no-touch`
+/// which omits `CMD_SENTINEL` in upstream Redis 7.2.4 `commands.def` and is therefore
+/// excluded in sentinel mode.
 fn subcommand_table_row_is_visible(name: &str, store: &Store) -> bool {
+    if store.sentinel_mode && name == "client|no-touch" {
+        return false;
+    }
     match name.split_once('|') {
         Some((parent, _)) => command_table_row_is_visible(parent, store),
         None => true,
@@ -22470,7 +22507,8 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
             .iter()
             .filter(|&&(name, ..)| command_table_row_is_visible(name, store))
             .map(|&(name, arity, flags, first_key, last_key, step)| {
-                let entry = command_info_entry(name, arity, flags, first_key, last_key, step);
+                let entry =
+                    command_info_entry(name, arity, flags, first_key, last_key, step, store);
                 if resp3 {
                     command_info_entry_to_resp3(entry)
                 } else {
@@ -22580,7 +22618,8 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
                 .iter()
                 .filter(|&&(name, ..)| command_table_row_is_visible(name, store))
                 .map(|&(name, arity, flags, first_key, last_key, step)| {
-                    let entry = command_info_entry(name, arity, flags, first_key, last_key, step);
+                    let entry =
+                    command_info_entry(name, arity, flags, first_key, last_key, step, store);
                     if resp3 {
                         command_info_entry_to_resp3(entry)
                     } else {
@@ -22602,7 +22641,8 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
             let found = command_info_requested_row(cmd_name, store);
             match found {
                 Some((name, arity, flags, first_key, last_key, step)) => {
-                    let entry = command_info_entry(name, arity, flags, first_key, last_key, step);
+                    let entry =
+                    command_info_entry(name, arity, flags, first_key, last_key, step, store);
                     entries.push(if resp3 {
                         command_info_entry_to_resp3(entry)
                     } else {
@@ -22628,7 +22668,9 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
                 .map(|&(name, arity, flags, first_key, last_key, step)| {
                     (
                         RespFrame::BulkString(Some(name.as_bytes().to_vec())),
-                        command_docs_entry(name, arity, flags, first_key, last_key, step, resp),
+                        command_docs_entry(
+                            name, arity, flags, first_key, last_key, step, resp, store,
+                        ),
                     )
                 })
                 .collect()
@@ -22645,7 +22687,9 @@ fn command_cmd(argv: &[Vec<u8>], store: &Store) -> Result<RespFrame, CommandErro
                         command_docs_requested_row(cmd_name, store)?;
                     Some((
                         RespFrame::BulkString(Some(name.as_bytes().to_vec())),
-                        command_docs_entry(name, arity, flags, first_key, last_key, step, resp),
+                        command_docs_entry(
+                            name, arity, flags, first_key, last_key, step, resp, store,
+                        ),
                     ))
                 })
                 .collect()
@@ -23593,7 +23637,7 @@ const SUBCOMMAND_PARENTS_WITH_INFO: &[&str] = &[
     "object", "pubsub", "script", "sentinel", "slowlog", "xgroup", "xinfo",
 ];
 
-fn command_info_subcommands(name: &str) -> Vec<RespFrame> {
+fn command_info_subcommands(name: &str, store: &Store) -> Vec<RespFrame> {
     if !SUBCOMMAND_PARENTS_WITH_INFO.contains(&name) {
         return Vec::new();
     }
@@ -23601,7 +23645,9 @@ fn command_info_subcommands(name: &str) -> Vec<RespFrame> {
     let prefix = format!("{name}|");
     SUBCOMMAND_TABLE
         .iter()
-        .filter(|&&(sub_name, ..)| sub_name.starts_with(&prefix))
+        .filter(|&&(sub_name, ..)| {
+            sub_name.starts_with(&prefix) && subcommand_table_row_is_visible(sub_name, store)
+        })
         .map(|&(sub_name, arity, flags, first, last, step)| {
             command_info_subcommand_entry(sub_name, arity, flags, first, last, step)
         })
@@ -23627,19 +23673,20 @@ const SUBCOMMAND_PARENTS_WITH_DOCS: &[&str] = &[
     "module", "object", "pubsub", "script", "sentinel", "slowlog", "xgroup", "xinfo",
 ];
 
-fn command_docs_subcommands(name: &str, resp: i64) -> Vec<RespFrame> {
+fn command_docs_subcommands(name: &str, resp: i64, store: &Store) -> Vec<RespFrame> {
     if !SUBCOMMAND_PARENTS_WITH_DOCS.contains(&name) {
         return Vec::new();
     }
     let prefix = format!("{name}|");
     let mut out: Vec<RespFrame> = Vec::new();
-    for &(sub_name, arity, flags, first, last, step) in SUBCOMMAND_TABLE
-        .iter()
-        .filter(|&&(sub_name, ..)| sub_name.starts_with(&prefix))
-    {
+    for &(sub_name, arity, flags, first, last, step) in SUBCOMMAND_TABLE.iter().filter(
+        |&&(sub_name, ..)| {
+            sub_name.starts_with(&prefix) && subcommand_table_row_is_visible(sub_name, store)
+        },
+    ) {
         out.push(RespFrame::BulkString(Some(sub_name.as_bytes().to_vec())));
         out.push(command_docs_entry(
-            sub_name, arity, flags, first, last, step, resp,
+            sub_name, arity, flags, first, last, step, resp, store,
         ));
     }
     out
@@ -23790,6 +23837,7 @@ fn command_info_entry(
     first_key: i64,
     last_key: i64,
     step: i64,
+    store: &Store,
 ) -> RespFrame {
     RespFrame::Array(Some(vec![
         RespFrame::BulkString(Some(name.as_bytes().to_vec())),
@@ -23803,10 +23851,11 @@ fn command_info_entry(
         RespFrame::Array(Some(command_info_key_specs(
             name, flags, first_key, last_key, step,
         ))),
-        RespFrame::Array(Some(command_info_subcommands(name))),
+        RespFrame::Array(Some(command_info_subcommands(name, store))),
     ]))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn command_docs_entry(
     name: &str,
     arity: i64,
@@ -23815,6 +23864,7 @@ fn command_docs_entry(
     last_key: i64,
     step: i64,
     resp_protocol_version: i64,
+    store: &Store,
 ) -> RespFrame {
     let group = command_group_for_docs(name, flags);
     // Look up upstream metadata harvested at build time from
@@ -23934,7 +23984,7 @@ fn command_docs_entry(
     // Upstream server.c::commandDocsCommand uses dictGetIterator order
     // for subcommands; (frankenredis-fv0k2) SUBCOMMAND_TABLE entries are
     // now ordered to match upstream's dict iteration order verbatim.
-    let subcommands = command_docs_subcommands(name, resp_protocol_version);
+    let subcommands = command_docs_subcommands(name, resp_protocol_version, store);
     if !subcommands.is_empty() {
         entry.push(hello_bulk("subcommands"));
         if resp_protocol_version == 3 {
@@ -30624,6 +30674,18 @@ fn role_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandErr
     if store.script_nesting_level >= 1 {
         return Err(script_noscript_command_error());
     }
+    if store.sentinel_mode {
+        let masters = store
+            .sentinel_state
+            .masters
+            .keys()
+            .map(|name| RespFrame::BulkString(Some(name.as_bytes().to_vec())))
+            .collect();
+        return Ok(RespFrame::Array(Some(vec![
+            RespFrame::BulkString(Some(b"sentinel".to_vec())),
+            RespFrame::Array(Some(masters)),
+        ])));
+    }
     // Return master role with empty replica list
     Ok(RespFrame::Array(Some(vec![
         RespFrame::BulkString(Some(b"master".to_vec())),
@@ -32436,6 +32498,12 @@ unsafe extern "C" {
         right: *const libc::c_char,
         locale: libc::locale_t,
     ) -> libc::c_int;
+    fn strxfrm_l(
+        dest: *mut libc::c_char,
+        src: *const libc::c_char,
+        n: libc::size_t,
+        locale: libc::locale_t,
+    ) -> libc::size_t;
 }
 
 // SAFETY: POSIX locale objects created by `newlocale` are immutable. We only call the re-entrant
@@ -32558,6 +32626,147 @@ pub fn sort_alpha_compare_glibc(left: &[u8], right: &[u8]) -> Ordering {
         }
         .cmp(&0)
     })
+}
+
+/// Compute the sorted index window `[start..end)` for `SORT ... ALPHA` under the active
+/// libc collation locale.
+///
+/// For `keys.len() > 4` with no interior NUL bytes, pre-transforms every key ONCE via
+/// POSIX `strxfrm_l` into a single flat arena (`O(N)` libc calls instead of `O(N log N)`
+/// `strcoll_l` calls + `RwLock` read acquisitions), then sorts on plain unsigned byte slices.
+/// By the ISO C / POSIX specification, `strcmp(strxfrm_l(a), strxfrm_l(b))` has the exact
+/// same sign as `strcoll_l(a, b)` under the same `locale_t`. Falls back to hoisted-lock
+/// `strcoll_l` when `keys.len() <= 4`, when any key contains an interior NUL, or if
+/// `strxfrm_l` reports an encoding error (`usize::MAX`).
+#[allow(unsafe_code)]
+fn sort_alpha_order_glibc(
+    keys: &[&[u8]],
+    desc: bool,
+    start: usize,
+    end: usize,
+    full: bool,
+) -> Vec<usize> {
+    let active = match active_libc_collation_locale().read() {
+        Ok(active) => active,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let locale_raw = active.raw;
+
+    let use_xfrm = keys.len() > 4 && !keys.iter().any(|k| k.contains(&0));
+    if use_xfrm {
+        let total_bytes: usize = keys.iter().map(|k| k.len()).sum();
+        let mut arena: Vec<u8> = Vec::with_capacity(total_bytes.saturating_mul(2) + keys.len() * 8);
+        let mut entries: Vec<(usize, usize, usize)> = Vec::with_capacity(keys.len());
+        let mut src_stack = [0u8; 256];
+        let mut src_heap: Vec<u8> = Vec::new();
+        let mut dst_stack = [0u8; 512];
+        let mut dst_heap: Vec<u8> = Vec::new();
+        let mut xfrm_ok = true;
+
+        for (idx, &key) in keys.iter().enumerate() {
+            let src_ptr = if key.len() < src_stack.len() {
+                src_stack[..key.len()].copy_from_slice(key);
+                src_stack[key.len()] = 0;
+                src_stack.as_ptr().cast::<libc::c_char>()
+            } else {
+                src_heap.clear();
+                src_heap.extend_from_slice(key);
+                src_heap.push(0);
+                src_heap.as_ptr().cast::<libc::c_char>()
+            };
+            // SAFETY: `src_ptr` points to a valid NUL-terminated buffer with no interior NULs;
+            // `dst_stack` has capacity `dst_stack.len()`; `locale_raw` is protected by `active`.
+            let needed = unsafe {
+                strxfrm_l(
+                    dst_stack.as_mut_ptr().cast::<libc::c_char>(),
+                    src_ptr,
+                    dst_stack.len(),
+                    locale_raw,
+                )
+            };
+            if needed == usize::MAX {
+                xfrm_ok = false;
+                break;
+            }
+            let key_start = arena.len();
+            if needed < dst_stack.len() {
+                arena.extend_from_slice(&dst_stack[..needed]);
+            } else {
+                let req = needed.saturating_add(1);
+                if dst_heap.len() < req {
+                    dst_heap.resize(req, 0);
+                }
+                // SAFETY: `dst_heap` has capacity >= `needed + 1`; `src_ptr` and `locale_raw` remain valid.
+                let written = unsafe {
+                    strxfrm_l(
+                        dst_heap.as_mut_ptr().cast::<libc::c_char>(),
+                        src_ptr,
+                        dst_heap.len(),
+                        locale_raw,
+                    )
+                };
+                if written == usize::MAX || written >= dst_heap.len() {
+                    xfrm_ok = false;
+                    break;
+                }
+                arena.extend_from_slice(&dst_heap[..written]);
+            }
+            entries.push((idx, key_start, arena.len()));
+        }
+
+        if xfrm_ok {
+            drop(active);
+            let mut cmp = |a: &(usize, usize, usize), b: &(usize, usize, usize)| {
+                let base = arena[a.1..a.2].cmp(&arena[b.1..b.2]);
+                let base = if desc { base.reverse() } else { base };
+                base.then_with(|| a.0.cmp(&b.0))
+            };
+            if full {
+                entries.sort_unstable_by(&mut cmp);
+            } else {
+                partial_sort_window(&mut entries, start, end, &mut cmp);
+            }
+            return entries[start..end].iter().map(|&(idx, _, _)| idx).collect();
+        }
+    }
+
+    // Fallback: small N, interior NUL, or strxfrm_l encoding error — reuse the already-held
+    // locale read lock across all strcoll_l comparisons.
+    let mut indexed: Vec<(usize, &[u8])> = keys.iter().copied().enumerate().collect();
+    SORT_COLLATE_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let (lbuf, rbuf) = &mut *scratch;
+        let mut cmp = |a: &(usize, &[u8]), b: &(usize, &[u8])| {
+            let base = if a.1.contains(&0) || b.1.contains(&0) {
+                a.1.cmp(b.1)
+            } else {
+                lbuf.clear();
+                lbuf.extend_from_slice(a.1);
+                lbuf.push(0);
+                rbuf.clear();
+                rbuf.extend_from_slice(b.1);
+                rbuf.push(0);
+                // SAFETY: both buffers are NUL-terminated with no interior NULs, and `locale_raw`
+                // is kept alive by the hoisted `active` RwLock read guard.
+                unsafe {
+                    strcoll_l(
+                        lbuf.as_ptr().cast::<libc::c_char>(),
+                        rbuf.as_ptr().cast::<libc::c_char>(),
+                        locale_raw,
+                    )
+                }
+                .cmp(&0)
+            };
+            let base = if desc { base.reverse() } else { base };
+            base.then_with(|| a.0.cmp(&b.0))
+        };
+        if full {
+            indexed.sort_unstable_by(&mut cmp);
+        } else {
+            partial_sort_window(&mut indexed, start, end, &mut cmp);
+        }
+    });
+    indexed[start..end].iter().map(|&(idx, _)| idx).collect()
 }
 
 /// Compare two `SORT ... ALPHA` elements.
@@ -33031,45 +33240,41 @@ fn sort_generic<const MOVE: bool>(
             // Alpha (lexicographic) sort
             // `None` = no BY pattern, so each element sorts on ITSELF and the slices
             // below borrow `elements` directly rather than a per-element copy of it.
-            let mut indexed: Vec<(usize, &[u8])> = match &sort_keys {
-                None => elements
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, el)| (idx, el.as_slice()))
-                    .collect(),
-                Some(keys) => keys
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, sk)| (idx, sk.as_deref().unwrap_or(b"")))
-                    .collect(),
-            };
-            // NULL (empty) sorts before non-empty; DESC negates the key compare.
-            // The trailing index compare (NOT reversed by DESC) reproduces the
-            // stable ordering of equal-key rows exactly while making `cmp` a
-            // strict total order for the partial sort. (frankenredis-sortlim)
-            let mut cmp = |a: &(usize, &[u8]), b: &(usize, &[u8])| {
-                let base = if store_dest.is_none() {
-                    sort_alpha_compare_glibc(a.1, b.1)
-                } else {
-                    a.1.cmp(b.1)
+            let order: Vec<usize> = if store_dest.is_none() {
+                let keys: Vec<&[u8]> = match &sort_keys {
+                    None => elements.iter().map(Vec::as_slice).collect(),
+                    Some(keys) => keys.iter().map(|sk| sk.as_deref().unwrap_or(b"")).collect(),
                 };
-                let base = if desc { base.reverse() } else { base };
-                base.then_with(|| a.0.cmp(&b.0))
-            };
-            if full {
-                indexed.sort_unstable_by(&mut cmp);
+                sort_alpha_order_glibc(&keys, desc, start, end, full)
             } else {
-                partial_sort_window(&mut indexed, start, end, &mut cmp);
-            }
-            // (frankenredis-y9npu) Reduce the window to a PERMUTATION and let `indexed`
-            // die before `elements` is mutated. With no BY pattern the sorted slices
-            // borrow `elements` itself, so the `mem::take` below cannot coexist with
-            // them. Cost is one `Vec<usize>` of the window's length against the n
-            // per-element allocations the key clone used to make. The two numeric arms
-            // need no such step: their `scored` is `Vec<(f64, usize)>` and carries no
-            // borrow at all, which is why this is the only arm that changed shape.
-            let order: Vec<usize> = indexed[start..end].iter().map(|(idx, _)| *idx).collect();
-            drop(indexed);
+                let mut indexed: Vec<(usize, &[u8])> = match &sort_keys {
+                    None => elements
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, el)| (idx, el.as_slice()))
+                        .collect(),
+                    Some(keys) => keys
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, sk)| (idx, sk.as_deref().unwrap_or(b"")))
+                        .collect(),
+                };
+                // NULL (empty) sorts before non-empty; DESC negates the key compare.
+                // The trailing index compare (NOT reversed by DESC) reproduces the
+                // stable ordering of equal-key rows exactly while making `cmp` a
+                // strict total order for the partial sort. (frankenredis-sortlim)
+                let mut cmp = |a: &(usize, &[u8]), b: &(usize, &[u8])| {
+                    let base = a.1.cmp(b.1);
+                    let base = if desc { base.reverse() } else { base };
+                    base.then_with(|| a.0.cmp(&b.0))
+                };
+                if full {
+                    indexed.sort_unstable_by(&mut cmp);
+                } else {
+                    partial_sort_window(&mut indexed, start, end, &mut cmp);
+                }
+                indexed[start..end].iter().map(|(idx, _)| *idx).collect()
+            };
             // Materialise ONLY the window the LIMIT keeps (see numeric arm).
             let reordered: Vec<Vec<u8>> = if MOVE {
                 order
@@ -69028,6 +69233,60 @@ mod tests {
     }
 
     #[test]
+    fn sort_alpha_strxfrm_order_matches_strcoll_reference() {
+        let mut owned: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"zebra".to_vec(),
+            b"Apple".to_vec(),
+            b"apple".to_vec(),
+            b"a-b".to_vec(),
+            b"ab".to_vec(),
+            b"a b".to_vec(),
+            b"caf\xc3\xa9".to_vec(),
+            b"cafe".to_vec(),
+            b"Cafe".to_vec(),
+            b"str_00010".to_vec(),
+            b"str_00002".to_vec(),
+            b"duplicate".to_vec(),
+            b"duplicate".to_vec(),
+            vec![b'L'; 600],
+            {
+                let mut v = vec![b'L'; 600];
+                v[599] = b'A';
+                v
+            },
+        ];
+        // Include deterministic corpus and test both without and with interior NULs.
+        owned.extend(deterministic_ascii_alnum_corpus(80));
+        let mut owned_with_nul = owned.clone();
+        owned_with_nul.push(b"mid\0nul".to_vec());
+        owned_with_nul.push(b"mid\0aaa".to_vec());
+
+        for corpus in [&owned, &owned_with_nul] {
+            let keys: Vec<&[u8]> = corpus.iter().map(Vec::as_slice).collect();
+            for desc in [false, true] {
+                let mut expected: Vec<(usize, &[u8])> = keys.iter().copied().enumerate().collect();
+                expected.sort_unstable_by(|a, b| {
+                    let base = super::sort_alpha_compare_glibc(a.1, b.1);
+                    let base = if desc { base.reverse() } else { base };
+                    base.then_with(|| a.0.cmp(&b.0))
+                });
+                let expected_full: Vec<usize> = expected.iter().map(|&(i, _)| i).collect();
+                let actual_full =
+                    super::sort_alpha_order_glibc(&keys, desc, 0, keys.len(), true);
+                assert_eq!(actual_full, expected_full, "full sort mismatch desc={desc}");
+
+                let actual_window = super::sort_alpha_order_glibc(&keys, desc, 5, 25, false);
+                assert_eq!(
+                    actual_window,
+                    expected_full[5..25],
+                    "window sort mismatch desc={desc}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sort_with_limit() {
         let mut store = Store::new();
         for val in [b"5", b"3", b"1", b"4", b"2"] {
@@ -90065,8 +90324,10 @@ mod tests {
         };
         assert!(matches!(&items[0], RespFrame::Array(Some(_))));
 
-        // When sentinel_mode is on (e.g. fr-sentinel binary), the row
-        // becomes visible again. Toggle and re-check COUNT.
+        // When sentinel_mode is on (e.g. fr-sentinel binary), upstream Redis 7.2.4
+        // `populateCommandTable` registers ONLY the 15 CMD_SENTINEL top-level commands
+        // (and 58 subcommands, omitting `client|no-touch` -> 73 total in COMMAND LIST)
+        // and rejects data commands like GET/SET as unknown commands.
         store.sentinel_mode = true;
         let count_sentinel =
             dispatch_argv(&[b"COMMAND".to_vec(), b"COUNT".to_vec()], &mut store, 0)
@@ -90075,10 +90336,41 @@ mod tests {
             panic!("expected Integer");
         };
         assert_eq!(
-            usize::try_from(n).unwrap(),
-            COMMAND_TABLE.len() - 3,
-            "sentinel-mode COMMAND COUNT must include the sentinel row; the boot-gated \
-             hash-field TTL trio stays hidden (their opt-in is independent of sentinel mode)"
+            n, 15,
+            "sentinel-mode COMMAND COUNT must match upstream redis-sentinel (15 CMD_SENTINEL parents)"
+        );
+
+        let list_sentinel =
+            dispatch_argv(&[b"COMMAND".to_vec(), b"LIST".to_vec()], &mut store, 0)
+                .expect("command list in sentinel mode");
+        let RespFrame::Array(Some(sentinel_items)) = list_sentinel else {
+            panic!("expected Array");
+        };
+        assert_eq!(
+            sentinel_items.len(),
+            73,
+            "sentinel-mode COMMAND LIST must match upstream redis-sentinel (73 entries)"
+        );
+        assert!(
+            !sentinel_items.iter().any(|f| {
+                matches!(f, RespFrame::BulkString(Some(b)) if b == b"get" || b == b"client|no-touch")
+            }),
+            "sentinel-mode COMMAND LIST must hide non-sentinel commands and client|no-touch"
+        );
+
+        assert!(
+            matches!(
+                dispatch_argv(&[b"GET".to_vec(), b"foo".to_vec()], &mut store, 0),
+                Err(CommandError::UnknownCommand { .. })
+            ),
+            "GET must return unknown command in sentinel mode"
+        );
+        assert_eq!(
+            dispatch_argv(&[b"ROLE".to_vec()], &mut store, 0).expect("role in sentinel mode"),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"sentinel".to_vec())),
+                RespFrame::Array(Some(Vec::new())),
+            ]))
         );
     }
 
@@ -90231,6 +90523,43 @@ mod tests {
             subs.len(),
             21,
             "COMMAND INFO sentinel must nest all 21 subcommands, not an empty array"
+        );
+        let sub_names: Vec<&[u8]> = subs
+            .iter()
+            .map(|entry| match entry {
+                RespFrame::Array(Some(fields)) => match &fields[0] {
+                    RespFrame::BulkString(Some(b)) => b.as_slice(),
+                    other => panic!("expected bulk string subcommand name, got {other:?}"),
+                },
+                other => panic!("expected subcommand array, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            sub_names,
+            vec![
+                b"sentinel|failover".as_slice(),
+                b"sentinel|is-master-down-by-addr",
+                b"sentinel|remove",
+                b"sentinel|flushconfig",
+                b"sentinel|pending-scripts",
+                b"sentinel|myid",
+                b"sentinel|config",
+                b"sentinel|ckquorum",
+                b"sentinel|master",
+                b"sentinel|info-cache",
+                b"sentinel|monitor",
+                b"sentinel|help",
+                b"sentinel|get-master-addr-by-name",
+                b"sentinel|masters",
+                b"sentinel|reset",
+                b"sentinel|simulate-failure",
+                b"sentinel|replicas",
+                b"sentinel|debug",
+                b"sentinel|sentinels",
+                b"sentinel|slaves",
+                b"sentinel|set",
+            ],
+            "COMMAND INFO sentinel subcommand order must match vendored redis-sentinel 7.2.4"
         );
 
         // COMMAND DOCS fans out through a SECOND allowlist and a second builder,

@@ -543,8 +543,6 @@ pub type StreamPendingSummary = (
 );
 pub type StreamPendingRecord = (StreamId, Vec<u8>, u64, u64);
 pub type StreamAutoClaimDeleted = Vec<StreamId>;
-type BorrowedStreamField<'a> = (&'a [u8], &'a [u8]);
-type BorrowedDumpStreamEntry<'a> = (u64, u64, Vec<BorrowedStreamField<'a>>);
 
 /// An asynchronous server message queued for delivery to a client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44152,9 +44150,8 @@ impl Store {
                     buf.extend_from_slice(skeleton.upstream_payload());
                 } else {
                     let groups = self.dump_stream_consumer_groups(key);
-                    let stream_entries = dump_stream_entries(entries);
-                    let payload = fr_persist::encode_upstream_stream_listpacks3_payload(
-                        &stream_entries,
+                    let payload = fr_persist::encode_upstream_stream_listpacks3_payload_from_iter(
+                        entries.iter().map(|(&id, fields)| (id, fields.iter())),
                         watermark,
                         &groups,
                         entries_added,
@@ -46101,20 +46098,6 @@ fn encoded_length_size(len: usize) -> usize {
     } else {
         9
     }
-}
-
-/// Borrowed view of a stream's entries for DUMP/RDB-save: `(ms, seq, [(field,
-/// value)…])` with the field/value bytes borrowed straight from the
-/// `PackedStreamLog` arena instead of `to_pairs()`-copied into owned `Vec`s.
-/// The upstream stream encoder is generic over `AsRef<[u8]>`, so these slice
-/// refs feed it directly — the same zero-copy slice-ref shape the set/hash/zset
-/// DUMP encoders already use (and which keeps those types FASTER than redis).
-/// Saves ~2 allocations + a byte copy per field on every stream DUMP/BGSAVE.
-fn dump_stream_entries(entries: &StreamEntries) -> Vec<BorrowedDumpStreamEntry<'_>> {
-    entries
-        .iter()
-        .map(|((ms, seq), fields)| (*ms, *seq, fields.iter().collect()))
-        .collect()
 }
 
 fn restore_stream_groups(

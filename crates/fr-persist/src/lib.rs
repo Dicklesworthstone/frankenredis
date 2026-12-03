@@ -2661,6 +2661,30 @@ where
     )
 }
 
+/// Encode a Redis 7.2+ STREAM_LISTPACKS_3 payload directly from a sorted iterator of
+/// `((ms, seq), fields_iter)` entries without materializing per-entry `Vec`s.
+#[must_use]
+pub fn encode_upstream_stream_listpacks3_payload_from_iter<'a, I, FIter>(
+    entries: I,
+    watermark: Option<(u64, u64)>,
+    groups: &[RdbStreamConsumerGroup],
+    entries_added: Option<u64>,
+    max_deleted: Option<(u64, u64)>,
+) -> Option<Vec<u8>>
+where
+    I: IntoIterator<Item = ((u64, u64), FIter)>,
+    FIter: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+{
+    rdb_stream::encode_upstream_stream_listpacks3_from_iter(
+        entries,
+        false,
+        watermark,
+        groups,
+        entries_added,
+        max_deleted,
+    )
+}
+
 /// Bench-only selector for the stream-ID materialization strategy.
 #[cfg(feature = "bench-reference")]
 #[doc(hidden)]
@@ -5186,6 +5210,41 @@ where
         }
         rdb_stream::encode_upstream_stream_listpacks3(
             entries,
+            watermark,
+            groups,
+            entries_added,
+            max_deleted,
+        )
+    }
+    #[cfg(not(feature = "upstream-stream-rdb"))]
+    {
+        let _ = (entries, watermark, groups, entries_added, max_deleted);
+        None
+    }
+}
+
+/// Zero-allocation iterator twin of [`encode_stream_listpacks3_blob_borrowed`] for
+/// RDB snapshot/BGSAVE streams whose entries are already yielded in ascending ID order.
+#[must_use]
+pub fn encode_stream_listpacks3_blob_from_iter<'a, I, FIter>(
+    entries: I,
+    watermark: Option<(u64, u64)>,
+    groups: &[RdbStreamConsumerGroup],
+    entries_added: Option<u64>,
+    max_deleted: Option<(u64, u64)>,
+) -> Option<Vec<u8>>
+where
+    I: IntoIterator<Item = ((u64, u64), FIter)>,
+    FIter: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+{
+    #[cfg(feature = "upstream-stream-rdb")]
+    {
+        if watermark.is_none() || !groups.iter().all(consumer_group_is_lossless_type21) {
+            return None;
+        }
+        rdb_stream::encode_upstream_stream_listpacks3_from_iter(
+            entries,
+            true,
             watermark,
             groups,
             entries_added,

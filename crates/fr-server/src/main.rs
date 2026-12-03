@@ -8954,6 +8954,7 @@ fn process_buffered_frames(
     // command can move it, so it is recomputed at exactly the points the read gate,
     // output limit and write gate caches are dropped.
     let mut batch_parser_config = runtime.parser_config();
+    let sentinel_mode = runtime.sentinel_mode();
     // Per-batch memo of this client's output hard limit. effective_output_hard_limit
     // does is_replica + is_pubsub_client lookups + a config read; the value can only
     // change when the client's class changes (SUBSCRIBE / REPLCONF / CONFIG), all of
@@ -9249,11 +9250,10 @@ fn process_buffered_frames(
             let borrowed_parse_result = {
                 let unparsed = &conn.read_buf[consumed_total..];
                 let parser_config = batch_parser_config;
-                // While inside MULTI, every borrowed fast path declines (they
-                // require `!in_transaction`), so bypass both the outer cascade
-                // and inner fast-route matcher directly to raw argv parsing.
-                // Also avoids poisoning `borrowed_route_miss_memo` with GET/SET/INCR.
-                if in_transaction {
+                // While inside MULTI or sentinel mode, bypass borrowed data fast
+                // paths directly to raw argv parsing so MULTI queuing and the
+                // sentinel-mode command allowlist are enforced uniformly.
+                if in_transaction || sentinel_mode {
                     parse_borrowed_multibulk_argv_only(unparsed, parser_config, &mut argv_scratch)
                 // (frankenredis-4m3i4) Measurement control only; compiles to a
                 // `const false` and vanishes in production builds.

@@ -15340,7 +15340,7 @@ impl Runtime {
         value: Vec<u8>,
         now_ms: u64,
     ) -> Result<RespFrame, (Vec<u8>, Vec<u8>)> {
-        if self.policy.emit_evidence_ledger {
+        if self.policy.emit_evidence_ledger || self.server.store.sentinel_mode {
             return Err((key, value));
         }
         if !self.can_execute_plain_set_borrowed(&key, &value, now_ms) {
@@ -50791,6 +50791,16 @@ impl Runtime {
         };
 
         let special_command = classify_runtime_special_command(&argv[0]);
+        // Upstream server.c::populateCommandTable only registers CMD_SENTINEL
+        // commands in sentinel mode (15 top-level commands); every other
+        // command returns `ERR unknown command` before auth/ACL/arity/MULTI.
+        if self.execution_source != ExecutionSource::AofLoad
+            && self.server.store.sentinel_mode
+            && !fr_command::command_bytes_allowed_in_sentinel_mode(&argv[0])
+        {
+            let reply = fr_command::unknown_command_error_from_argv(argv).to_resp();
+            return self.reject_and_flag_transaction(special_command, reply);
+        }
         // (frankenredis-cmdname-lazy) `command_name` is consumed only in cold
         // rejection/error branches (NOAUTH, ACL NOPERM, command-time-budget warn).
         // Defer the per-command UTF-8 lossy scan of argv[0] — profiled at ~1.8% of
@@ -61946,6 +61956,21 @@ replica_announced:1\r\n",
         if argv.len() != 1 {
             return CommandError::WrongArity("ROLE").to_resp();
         }
+        // Upstream sentinel.c::sentinelRoleCommand replies `["sentinel", [master_names...]]`.
+        if self.server.store.sentinel_mode {
+            let masters = self
+                .server
+                .store
+                .sentinel_state
+                .masters
+                .keys()
+                .map(|name| hello_bulk(name))
+                .collect();
+            return RespFrame::Array(Some(vec![
+                hello_bulk("sentinel"),
+                RespFrame::Array(Some(masters)),
+            ]));
+        }
         self.server.refresh_replica_ack_snapshots();
         match &self.server.replication_runtime_state.role {
             ReplicationRoleState::Master => {
@@ -64283,14 +64308,9 @@ fn encode_mixed_rdb_snapshot_streaming(
                     );
                 } else {
                     let groups = store.dump_stream_consumer_groups(key);
-                    type BorrowedStreamEntry<'a> = (u64, u64, Vec<(&'a [u8], &'a [u8])>);
-                    let borrowed_entries: Vec<BorrowedStreamEntry<'_>> = entries_map
-                        .iter()
-                        .map(|((ms, seq), fields)| (*ms, *seq, fields.iter().collect()))
-                        .collect();
                     let rdb_value = if let Some(blob) =
-                        fr_persist::encode_stream_listpacks3_blob_borrowed(
-                            &borrowed_entries,
+                        fr_persist::encode_stream_listpacks3_blob_from_iter(
+                            entries_map.iter().map(|(&id, fields)| (id, fields.iter())),
                             watermark,
                             &groups,
                             entries_added,
@@ -64298,14 +64318,14 @@ fn encode_mixed_rdb_snapshot_streaming(
                         ) {
                         fr_persist::RdbValueRef::StreamListpacks3(std::borrow::Cow::Owned(blob))
                     } else {
-                        let stream_entries: Vec<fr_persist::StreamEntry> = borrowed_entries
-                            .into_iter()
-                            .map(|(ms, seq, fields)| {
+                        let stream_entries: Vec<fr_persist::StreamEntry> = entries_map
+                            .iter()
+                            .map(|((ms, seq), fields)| {
                                 (
-                                    ms,
-                                    seq,
+                                    *ms,
+                                    *seq,
                                     fields
-                                        .into_iter()
+                                        .iter()
                                         .map(|(f, v)| (f.to_vec(), v.to_vec()))
                                         .collect(),
                                 )
@@ -64861,13 +64881,8 @@ fn store_to_rdb_entries_borrowed<'a>(
                     ))
                 } else {
                     let groups = store_ref.dump_stream_consumer_groups(key);
-                    type BorrowedStreamEntry<'a> = (u64, u64, Vec<(&'a [u8], &'a [u8])>);
-                    let borrowed_entries: Vec<BorrowedStreamEntry<'_>> = entries_map
-                        .iter()
-                        .map(|((ms, seq), fields)| (*ms, *seq, fields.iter().collect()))
-                        .collect();
-                    if let Some(blob) = fr_persist::encode_stream_listpacks3_blob_borrowed(
-                        &borrowed_entries,
+                    if let Some(blob) = fr_persist::encode_stream_listpacks3_blob_from_iter(
+                        entries_map.iter().map(|(&id, fields)| (id, fields.iter())),
                         watermark,
                         &groups,
                         entries_added,
@@ -64875,14 +64890,14 @@ fn store_to_rdb_entries_borrowed<'a>(
                     ) {
                         fr_persist::RdbValueRef::StreamListpacks3(std::borrow::Cow::Owned(blob))
                     } else {
-                        let stream_entries: Vec<fr_persist::StreamEntry> = borrowed_entries
-                            .into_iter()
-                            .map(|(ms, seq, fields)| {
+                        let stream_entries: Vec<fr_persist::StreamEntry> = entries_map
+                            .iter()
+                            .map(|((ms, seq), fields)| {
                                 (
-                                    ms,
-                                    seq,
+                                    *ms,
+                                    *seq,
                                     fields
-                                        .into_iter()
+                                        .iter()
                                         .map(|(f, v)| (f.to_vec(), v.to_vec()))
                                         .collect(),
                                 )
@@ -105747,6 +105762,17 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
 
         let sentinel = rt.execute_frame(command(&[b"SENTINEL", b"MASTERS"]), 100);
         assert_eq!(sentinel, RespFrame::Array(Some(vec![])));
+        let sentinel_role = rt.execute_frame(command(&[b"ROLE"]), 100);
+        assert_eq!(
+            sentinel_role,
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"sentinel".to_vec())),
+                RespFrame::Array(Some(vec![])),
+            ]))
+        );
+        // Sentinel mode and cluster mode are mutually exclusive for command dispatch;
+        // verify preserved cluster context once sentinel_mode is cleared.
+        rt.server.store.sentinel_mode = false;
         let cluster = rt.execute_frame(command(&[b"CLUSTER", b"MYID"]), 100);
         assert_eq!(
             cluster,
