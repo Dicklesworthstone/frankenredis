@@ -827,6 +827,70 @@ pub fn stream_read_argument_positions(argv: &[Vec<u8>]) -> Option<StreamReadArgu
     None
 }
 
+/// Locate the `STREAMS` keyword for `XREAD`/`XREADGROUP` key extraction using
+/// the option grammar first (so opaque `GROUP` names cannot divert key checks),
+/// then falling back to the upstream declarative keyspec scan on malformed
+/// prefixes. Accepts both even and odd tails (`remaining >= 2`) so ACL checks
+/// still inspect `(remaining / 2)` keys on unbalanced inputs like upstream.
+fn stream_read_key_streams_index(cmd_name: &str, argv: &[Vec<u8>]) -> Option<usize> {
+    let mut index = 1;
+    while let Some(option) = argv.get(index) {
+        if option.eq_ignore_ascii_case(b"BLOCK") || option.eq_ignore_ascii_case(b"COUNT") {
+            argv.get(index + 1)?;
+            index += 2;
+        } else if option.eq_ignore_ascii_case(b"GROUP") {
+            argv.get(index + 2)?;
+            index += 3;
+        } else if option.eq_ignore_ascii_case(b"NOACK") {
+            index += 1;
+        } else if option.eq_ignore_ascii_case(b"STREAMS") {
+            return (argv.len().saturating_sub(index + 1) >= 2).then_some(index);
+        } else {
+            break;
+        }
+    }
+    let start = if cmd_name == "xreadgroup" { 4 } else { 1 };
+    let idx = argv
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find_map(|(i, arg)| arg.eq_ignore_ascii_case(b"STREAMS").then_some(i))?;
+    (argv.len().saturating_sub(idx + 1) >= 2).then_some(idx)
+}
+
+/// Mirror upstream `migrate.json` (`getKeysUsingKeySpecs`) + `db.c::migrateGetKeys`:
+/// - Key spec #1 searches backwards for `KEYS` in `2..=(argc - 2)`. If absent,
+///   key spec #0 emits the positional key at index 3 (even when empty).
+/// - If `KEYS` appears in `2..=(argc - 2)`, key spec #1 is `INCOMPLETE` and
+///   upstream falls back to `migrateGetKeys`, scanning forward from index 6
+///   while skipping `AUTH <pass>` and `AUTH2 <user> <pass>` payloads.
+fn migrate_key_range(argv: &[Vec<u8>]) -> Option<std::ops::Range<usize>> {
+    if argv.len() < 6 {
+        return None;
+    }
+    let has_keys_spec_match = (2..=argv.len() - 2).any(|i| argv[i].eq_ignore_ascii_case(b"KEYS"));
+    if !has_keys_spec_match {
+        return Some(3..4);
+    }
+    let mut i = 6;
+    while i < argv.len() {
+        if argv[i].eq_ignore_ascii_case(b"KEYS") {
+            if !argv[3].is_empty() {
+                return None;
+            }
+            let first = i + 1;
+            return (first < argv.len()).then_some(first..argv.len());
+        } else if argv[i].eq_ignore_ascii_case(b"AUTH") {
+            i += 2;
+        } else if argv[i].eq_ignore_ascii_case(b"AUTH2") {
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    Some(3..4)
+}
+
 fn for_each_command_key_index_at(
     command_table_idx: usize,
     argv: &[Vec<u8>],
@@ -844,19 +908,20 @@ fn for_each_command_key_index_at(
         // Handle special cases not fully described by first/last/step in COMMAND_TABLE.
         "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" | "blmpop"
         | "bzmpop" => {
-            if argv.len() >= 3 {
-                let num_keys: usize = std::str::from_utf8(&argv[2])
+            if argv.len() >= 3
+                && let Some(num_keys) = std::str::from_utf8(&argv[2])
                     .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                for i in (3..argv.len()).take(num_keys) {
+                    .and_then(|s| s.parse::<usize>().ok())
+                && num_keys > 0
+                && num_keys <= argv.len() - 3
+            {
+                for i in 3..3 + num_keys {
                     emit(i);
                 }
             }
         }
         "xread" | "xreadgroup" => {
-            if let Some(positions) = stream_read_argument_positions(argv) {
-                let idx = positions.streams_index;
+            if let Some(idx) = stream_read_key_streams_index(table_name, argv) {
                 let remaining = &argv[idx + 1..];
                 let num_keys = remaining.len() / 2;
                 for i in 0..num_keys {
@@ -871,24 +936,28 @@ fn for_each_command_key_index_at(
             }
         }
         "zunionstore" | "zinterstore" | "zdiffstore" => {
-            if argv.len() >= 3 {
-                let num_keys: usize = std::str::from_utf8(&argv[2])
+            if argv.len() >= 3
+                && let Some(num_keys) = std::str::from_utf8(&argv[2])
                     .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+                    .and_then(|s| s.parse::<usize>().ok())
+                && num_keys > 0
+                && num_keys <= argv.len() - 3
+            {
                 emit(1);
-                for i in (3..argv.len()).take(num_keys) {
+                for i in 3..3 + num_keys {
                     emit(i);
                 }
             }
         }
         "zunion" | "zinter" | "zdiff" | "zintercard" | "sintercard" | "lmpop" | "zmpop" => {
-            if argv.len() >= 2 {
-                let num_keys: usize = std::str::from_utf8(&argv[1])
+            if argv.len() >= 2
+                && let Some(num_keys) = std::str::from_utf8(&argv[1])
                     .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                for i in (2..argv.len()).take(num_keys) {
+                    .and_then(|s| s.parse::<usize>().ok())
+                && num_keys > 0
+                && num_keys <= argv.len() - 2
+            {
+                for i in 2..2 + num_keys {
                     emit(i);
                 }
             }
@@ -957,27 +1026,18 @@ fn for_each_command_key_index_at(
                 emit(1);
             }
         }
-        "xinfo" | "xgroup" | "object" => {
-            if argv.len() >= 3 {
-                emit(2);
-            }
-        }
-        "memory" => {
-            if argv.len() >= 3 && argv[1].eq_ignore_ascii_case(b"USAGE") {
+        "xinfo" | "xgroup" | "object" | "memory" => {
+            if argv.len() >= 3
+                && let Some(sub_idx) = subcommand_table_index_parts(table_name.as_bytes(), &argv[1])
+                && SUBCOMMAND_TABLE[sub_idx].3 == 2
+            {
                 emit(2);
             }
         }
         "migrate" => {
-            if argv.len() >= 6 {
-                if !argv[3].is_empty() {
-                    emit(3);
-                }
-                if let Some(keys_idx) = argv.iter().position(|a| a.eq_ignore_ascii_case(b"KEYS"))
-                    && keys_idx + 1 < argv.len()
-                {
-                    for i in (keys_idx + 1)..argv.len() {
-                        emit(i);
-                    }
+            if let Some(range) = migrate_key_range(argv) {
+                for i in range {
+                    emit(i);
                 }
             }
         }
@@ -1664,36 +1724,26 @@ pub struct AclKeyAccess {
 
 /// Derive `(read, write)` ACL requirements from a key spec's flag list.
 ///
-/// Upstream `ACLSelectorCheckKey` keys only off the logical
-/// `access` / `insert` / `delete` / `update` flags, never the base
-/// `RO` / `RW` / `OW` / `RM` flag. We follow that, with one safety net: a
-/// degenerate key spec carrying *only* a base flag falls back to that base
-/// flag so ACL still demands some permission instead of silently granting
-/// access.
+/// Mirrors upstream `acl.c::ACLSelectorCheckKey` verbatim: only the logical
+/// `access` (`ACL_READ_PERMISSION`) and `insert` / `delete` / `update`
+/// (`ACL_WRITE_PERMISSION`) flags set permission requirements, never the base
+/// `RO` / `RW` / `OW` / `RM` flags. A metadata-only `RO` keyspec (e.g.
+/// `EXISTS`, `TYPE`, `OBJECT *`, `MEMORY USAGE`, `STRLEN`, `LLEN`, `HLEN`,
+/// `SCARD`, `ZCARD`, `XLEN`) therefore yields `(false, false)` — allowing any
+/// matching key pattern (`%R~`, `%W~`, or `~`) while still denying users with
+/// no matching pattern.
 #[inline]
 fn acl_access_from_key_flags(flags: &[&str]) -> (bool, bool) {
     let mut read = false;
     let mut write = false;
-    let mut base_read = false;
-    let mut base_write = false;
     for &f in flags {
         match f {
             "access" => read = true,
             "insert" | "delete" | "update" => write = true,
-            "RO" => base_read = true,
-            "RW" => {
-                base_read = true;
-                base_write = true;
-            }
-            "OW" | "RM" => base_write = true,
             _ => {}
         }
     }
-    if read || write {
-        (read, write)
-    } else {
-        (base_read, base_write)
-    }
+    (read, write)
 }
 
 /// Visit each per-key read/write ACL access requirement for `argv` without allocating a `Vec`.
@@ -1762,39 +1812,24 @@ fn visit_command_key_references_with_exact_flags(
     mut emit: impl FnMut(CommandKeyReference) -> std::ops::ControlFlow<()>,
 ) -> Result<bool, CommandKeyLookupError> {
     match cmd_name {
-        // (frankenredis-6fnjb) MIGRATE's keyspec mandates that when the
-        // KEYS option is present the positional key argument (argv[3])
-        // must be the empty string. parse_migrate_request enforces this
-        // at runtime with a bespoke wording, but COMMAND GETKEYS /
-        // GETKEYSANDFLAGS take the keyspec path and the dedicated MIGRATE
-        // arm in command_key_indexes silently returned both the
-        // positional key and the KEYS tail. Vendored's getKeysProc
-        // rejects the bad combo with the generic 'Invalid arguments
-        // specified for command' wording; mirror that here so GETKEYS
-        // surfaces the same diagnosis without re-running the runtime
-        // parser.
-        // Every migrated key is RW/access/delete (the source key is
-        // removed on a successful migration).
+        // (frankenredis-6fnjb) MIGRATE key extraction mirrors upstream
+        // `migrate.json` (`getKeysUsingKeySpecs`) + `db.c::migrateGetKeys`.
+        // Every migrated key is RW/access/delete (the source key is removed on
+        // a successful migration).
         "migrate" => {
-            if argv.len() >= 7
-                && !argv[3].is_empty()
-                && argv
-                    .iter()
-                    .skip(6)
-                    .any(|arg| arg.eq_ignore_ascii_case(b"KEYS"))
-            {
+            let Some(range) = migrate_key_range(argv) else {
                 return Err(CommandKeyLookupError::InvalidArguments);
-            }
-            let mut stopped = false;
-            for_each_command_key_index_at(command_table_idx, argv, |index| {
-                if !stopped {
-                    stopped = emit(CommandKeyReference {
-                        index,
-                        flags: KEY_FLAGS_RW_ACCESS_DELETE,
-                    })
-                    .is_break();
+            };
+            for index in range {
+                if emit(CommandKeyReference {
+                    index,
+                    flags: KEY_FLAGS_RW_ACCESS_DELETE,
+                })
+                .is_break()
+                {
+                    break;
                 }
-            });
+            }
             Ok(true)
         }
         "set" => {
@@ -2182,17 +2217,20 @@ fn visit_command_key_references_with_exact_flags(
             Ok(true)
         }
         "eval" | "evalsha" | "fcall" | "eval_ro" | "evalsha_ro" | "fcall_ro" => {
+            // Upstream `evalGetKeys` / `functionGetKeys` (`genericGetKeys(0, 2, 3, 1)`)
+            // plus `CMD_NO_MANDATORY_KEYS` return an empty key list whenever `numkeys`
+            // is unparseable, <= 0, or exceeds the remaining arguments — never clamping.
             if argv.len() < 3 {
-                return Ok(false);
+                return Ok(true);
             }
             let Ok(numkeys_str) = std::str::from_utf8(&argv[2]) else {
-                return Ok(false);
+                return Ok(true);
             };
             let Ok(numkeys) = numkeys_str.parse::<usize>() else {
-                return Ok(false);
+                return Ok(true);
             };
-            if numkeys == 0 || argv.len() < 3 + numkeys {
-                return Ok(false);
+            if numkeys == 0 || numkeys > argv.len() - 3 {
+                return Ok(true);
             }
             let is_ro = matches!(cmd_name, "eval_ro" | "evalsha_ro" | "fcall_ro");
             let flags = if is_ro {
@@ -2325,10 +2363,9 @@ fn visit_command_key_references_with_exact_flags(
             Ok(true)
         }
         "xread" | "xreadgroup" => {
-            let Some(positions) = stream_read_argument_positions(argv) else {
+            let Some(streams_idx) = stream_read_key_streams_index(cmd_name, argv) else {
                 return Err(CommandKeyLookupError::InvalidArguments);
             };
-            let streams_idx = positions.streams_index;
             let remaining = &argv[streams_idx + 1..];
             let num_keys = remaining.len() / 2;
             let flags = KEY_FLAGS_RO_ACCESS;
@@ -78280,6 +78317,201 @@ mod tests {
                 RespFrame::BulkString(Some(b"k2".to_vec())),
             ]))
         );
+    }
+
+    #[test]
+    fn command_getkeys_migrate_eval_xread_and_ro_acl_parity() {
+        let mut store = Store::new();
+        let run = |store: &mut Store, args: &[&[u8]]| -> RespFrame {
+            let argv: Vec<Vec<u8>> = args.iter().map(|a| a.to_vec()).collect();
+            dispatch_argv(&argv, store, 0).expect("dispatch COMMAND")
+        };
+        let acl = |args: &[&[u8]]| -> Vec<super::AclKeyAccess> {
+            let argv: Vec<Vec<u8>> = args.iter().map(|a| a.to_vec()).collect();
+            command_acl_key_access(&argv)
+        };
+        let bad_args = RespFrame::Error("ERR Invalid arguments specified for command".to_string());
+
+        // MIGRATE: empty positional key without KEYS in 2..=(argc-2) yields [""].
+        assert_eq!(
+            run(
+                &mut store,
+                &[
+                    b"COMMAND",
+                    b"GETKEYS",
+                    b"MIGRATE",
+                    b"127.0.0.1",
+                    b"6379",
+                    b"",
+                    b"0",
+                    b"1000",
+                ]
+            ),
+            RespFrame::Array(Some(vec![RespFrame::BulkString(Some(Vec::new()))]))
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                &[
+                    b"COMMAND",
+                    b"GETKEYS",
+                    b"MIGRATE",
+                    b"127.0.0.1",
+                    b"6379",
+                    b"",
+                    b"0",
+                    b"1000",
+                    b"KEYS",
+                ]
+            ),
+            RespFrame::Array(Some(vec![RespFrame::BulkString(Some(Vec::new()))]))
+        );
+        // MIGRATE: AUTH/AUTH2 payloads literally named "KEYS" must not be misread as the KEYS clause.
+        assert_eq!(
+            run(
+                &mut store,
+                &[
+                    b"COMMAND",
+                    b"GETKEYS",
+                    b"MIGRATE",
+                    b"127.0.0.1",
+                    b"6379",
+                    b"",
+                    b"0",
+                    b"1000",
+                    b"AUTH",
+                    b"KEYS",
+                    b"KEYS",
+                    b"k1",
+                ]
+            ),
+            RespFrame::Array(Some(vec![RespFrame::BulkString(Some(b"k1".to_vec()))]))
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                &[
+                    b"COMMAND",
+                    b"GETKEYS",
+                    b"MIGRATE",
+                    b"127.0.0.1",
+                    b"6379",
+                    b"",
+                    b"0",
+                    b"1000",
+                    b"AUTH2",
+                    b"KEYS",
+                    b"pass",
+                    b"KEYS",
+                    b"k1",
+                ]
+            ),
+            RespFrame::Array(Some(vec![RespFrame::BulkString(Some(b"k1".to_vec()))]))
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                &[
+                    b"COMMAND",
+                    b"GETKEYS",
+                    b"MIGRATE",
+                    b"127.0.0.1",
+                    b"6379",
+                    b"k1",
+                    b"0",
+                    b"1000",
+                    b"AUTH2",
+                    b"KEYS",
+                    b"pass",
+                ]
+            ),
+            RespFrame::Array(Some(vec![RespFrame::BulkString(Some(b"k1".to_vec()))]))
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                &[
+                    b"COMMAND",
+                    b"GETKEYS",
+                    b"MIGRATE",
+                    b"127.0.0.1",
+                    b"6379",
+                    b"",
+                    b"0",
+                    b"1000",
+                    b"AUTH",
+                    b"KEYS",
+                    b"KEYS",
+                ]
+            ),
+            bad_args
+        );
+
+        // EVAL / EVALSHA / FCALL with numkeys > remaining must return [] (not clamped keys).
+        for cmd in [
+            b"EVAL".as_slice(),
+            b"EVAL_RO",
+            b"EVALSHA",
+            b"EVALSHA_RO",
+            b"FCALL",
+            b"FCALL_RO",
+        ] {
+            assert_eq!(
+                run(
+                    &mut store,
+                    &[b"COMMAND", b"GETKEYS", cmd, b"body", b"5", b"k1", b"k2"]
+                ),
+                RespFrame::Array(Some(Vec::new()))
+            );
+            assert!(acl(&[cmd, b"body", b"5", b"k1", b"k2"]).is_empty());
+        }
+
+        // XREAD / XREADGROUP with odd trailing args still extract (remaining / 2) keys for ACL.
+        assert_eq!(
+            acl(&[b"XREAD", b"STREAMS", b"k1", b"0", b"extra"]),
+            vec![super::AclKeyAccess {
+                index: 2,
+                read: true,
+                write: false,
+            }]
+        );
+        assert_eq!(
+            acl(&[
+                b"XREADGROUP",
+                b"GROUP",
+                b"g",
+                b"c",
+                b"STREAMS",
+                b"k1",
+                b">",
+                b"extra"
+            ]),
+            vec![super::AclKeyAccess {
+                index: 5,
+                read: true,
+                write: false,
+            }]
+        );
+
+        // RO-only metadata commands require key-pattern match without read/write flags
+        // (matching upstream acl.c::ACLSelectorCheckKey so `%W~k*` allows EXISTS/TYPE/etc.).
+        for (argv, expected_idx) in [
+            (&[b"EXISTS".as_slice(), b"k1"][..], 1usize),
+            (&[b"TYPE", b"k1"], 1),
+            (&[b"STRLEN", b"k1"], 1),
+            (&[b"OBJECT", b"ENCODING", b"k1"], 2),
+            (&[b"MEMORY", b"USAGE", b"k1"], 2),
+        ] {
+            assert_eq!(
+                acl(argv),
+                vec![super::AclKeyAccess {
+                    index: expected_idx,
+                    read: false,
+                    write: false,
+                }],
+                "argv={argv:?}"
+            );
+        }
     }
 
     /// (frankenredis-t8z4e) OBJECT is a subcommand-style parent: the key
