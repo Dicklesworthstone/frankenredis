@@ -12713,4 +12713,84 @@ mod tests {
             other => panic!("expected Packed list, got {other:?}"),
         }
     }
+
+    #[test]
+    fn bytes_eq_short_inline_matches_slice_eq_across_all_short_lengths() {
+        for len in 0..=32usize {
+            let base: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(37) ^ 0x5A) as u8)
+                .collect();
+            let same = base.clone();
+            assert!(
+                super::bytes_eq_short_inline(&base, &same),
+                "equal len={len}"
+            );
+            for pos in 0..len {
+                let mut mutated = base.clone();
+                mutated[pos] ^= 0x01;
+                assert!(
+                    !super::bytes_eq_short_inline(&base, &mutated),
+                    "single-bit diff at pos={pos} for len={len}"
+                );
+            }
+            let mut longer = base.clone();
+            longer.push(0);
+            assert!(
+                !super::bytes_eq_short_inline(&base, &longer),
+                "length mismatch len={len} vs {}",
+                len + 1
+            );
+        }
+    }
+
+    #[test]
+    fn packed_stream_log_try_for_each_entry_fields_handles_stack_and_overflow_across_nodes() {
+        let mut log = super::PackedStreamLog::new();
+        // Push enough entries (> PACKED_STREAM_NODE_MAX_ENTRIES) so both `nodes` and `tail` are populated,
+        // exercising 0, 1, 8 (exact stack cap), 9 (first overflow), and 20 fields per entry.
+        let field_counts = [0usize, 1, 8, 9, 20, 2, 8, 12];
+        for i in 0..140u64 {
+            let nf = field_counts[(i as usize) % field_counts.len()];
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..nf)
+                .map(|j| {
+                    (
+                        format!("f{j}").into_bytes(),
+                        format!("v{i}_{j}").into_bytes(),
+                    )
+                })
+                .collect();
+            log.insert((1000 + i, 0), &pairs);
+        }
+        assert!(
+            !log.nodes.is_empty() && log.tail.is_some(),
+            "test must span both completed BTreeMap nodes and active tail"
+        );
+
+        let expected: Vec<((u64, u64), Vec<(Vec<u8>, Vec<u8>)>)> = log
+            .iter()
+            .map(|(&id, fields)| (id, fields.to_pairs()))
+            .collect();
+        let mut visited: Vec<((u64, u64), Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+        let res = log.try_for_each_entry_fields(|id, fields| {
+            visited.push((
+                id,
+                fields
+                    .iter()
+                    .map(|&(f, v)| (f.to_vec(), v.to_vec()))
+                    .collect(),
+            ));
+            Some(())
+        });
+        assert_eq!(res, Some(()));
+        assert_eq!(visited, expected);
+
+        // Verify early-exit `None` stops immediately without visiting remaining entries.
+        let mut seen = 0usize;
+        let stopped = log.try_for_each_entry_fields(|_, _| {
+            seen += 1;
+            if seen == 5 { None } else { Some(()) }
+        });
+        assert_eq!(stopped, None);
+        assert_eq!(seen, 5);
+    }
 }
