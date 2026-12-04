@@ -611,6 +611,51 @@ mod tests {
     }
 
     #[test]
+    fn startup_recovery_rejects_corrupt_retained_quicklist_before_publication() {
+        type Preflight = fn(&Path, u64) -> Result<Vec<InPlaceRecoveryProof>, String>;
+        for (name, preflight, append_tail) in [
+            ("dump.rdb", recover_rdb_for_startup as Preflight, false),
+            (
+                "appendonly.aof",
+                recover_aof_file_for_startup as Preflight,
+                true,
+            ),
+        ] {
+            let directory = directory("invalid_quicklist_candidate");
+            let path = directory.join(name);
+            let mut node = crate::encode_listpack_strings_blob(&[b"value"])
+                .expect("valid listpack fixture");
+            // The outer RDB CRC is generated after corrupting the node count.
+            // An authenticated generation and a valid CRC must not bypass the
+            // embedded data-structure validation before recovery publication.
+            node[4..6].copy_from_slice(&2u16.to_le_bytes());
+            let mut invalid = crate::encode_rdb(
+                &[RdbEntry {
+                    db: 0,
+                    key: b"list".to_vec(),
+                    value: RdbValue::ListQuicklist2Packed(vec![node]),
+                    expire_ms: None,
+                }],
+                &[],
+            );
+            if append_tail {
+                invalid.extend_from_slice(&aof(b"10"));
+            }
+            protect(&path, &invalid);
+            let authority = fs::read(fr_fec::generation_path(&path)).unwrap();
+            let damaged = b"damaged current artifact";
+            fs::write(&path, damaged).unwrap();
+
+            let error = preflight(&path, 2).unwrap_err();
+
+            assert!(error.contains("format validation"), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+            assert_eq!(fs::read(fr_fec::generation_path(&path)).unwrap(), authority);
+            assert_eq!(receipt_count(&directory), 0);
+        }
+    }
+
+    #[test]
     fn startup_later_failure_discloses_retained_earlier_repairs() {
         let directory = directory("partial");
         let manifest = directory.join("appendonly.aof.manifest");

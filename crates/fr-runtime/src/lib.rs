@@ -105856,6 +105856,52 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
+    fn expired_corrupt_quicklist_cannot_replace_live_dataset() {
+        // The envelope has a valid checksum, but its packed quicklist node
+        // has no listpack header. An elapsed TTL must not let the loader skip
+        // structural validation and publish the rest of this corrupt snapshot.
+        let entries = [
+            RdbEntry {
+                db: 0,
+                key: b"incoming".to_vec(),
+                value: RdbValue::String(b"must-not-appear".to_vec()),
+                expire_ms: None,
+            },
+            RdbEntry {
+                db: 0,
+                key: b"expired-list".to_vec(),
+                value: RdbValue::ListQuicklist2Packed(vec![vec![0xff]]),
+                expire_ms: Some(1),
+            },
+        ];
+        let bytes = fr_persist::encode_rdb(&entries, &[]);
+        for aof in [false, true] {
+            let path = unique_temp_path("fr_runtime_expired_corrupt_quicklist", "rdb");
+            std::fs::write(&path, &bytes).expect("write checksum-valid corrupt snapshot");
+            let mut rt = Runtime::default_strict();
+            rt.execute_frame(command(&[b"SET", b"keep", b"safe"]), 0);
+            let records = rt.aof_records().to_vec();
+            let offset = rt.replication_primary_offset();
+            let result = if aof {
+                rt.set_aof_path(path.clone());
+                rt.load_aof(100)
+            } else {
+                rt.set_rdb_path(path.clone());
+                rt.load_rdb(100)
+            };
+            assert_eq!(result, Err(PersistError::InvalidFrame), "aof={aof}");
+            assert_eq!(
+                rt.server.store.get(b"keep", 100),
+                Ok(Some(b"safe".to_vec()))
+            );
+            assert_eq!(rt.server.store.get(b"incoming", 100), Ok(None));
+            assert_eq!(rt.replication_primary_offset(), offset);
+            assert_eq!(rt.aof_records(), records.as_slice());
+            assert_eq!(std::fs::read(&path).expect("source remains"), bytes);
+        }
+    }
+
+    #[test]
     fn load_rdb_set_encoding_honors_live_config_thresholds() {
         // (frankenredis-63p1s) A set whose member count exceeds the LIVE
         // set-max-listpack-entries must reload as `hashtable`, not `listpack`.

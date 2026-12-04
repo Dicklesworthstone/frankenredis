@@ -1151,6 +1151,24 @@ pub trait ListpackSpanSink {
     fn span_count(&self) -> usize;
 }
 
+struct ListpackEntryCount(usize);
+
+impl ListpackSpanSink for ListpackEntryCount {
+    fn push_string(&mut self, _range: Range<u32>) -> Result<(), ListpackError> {
+        self.0 += 1;
+        Ok(())
+    }
+
+    fn push_integer(&mut self, _value: i64) -> Result<(), ListpackError> {
+        self.0 += 1;
+        Ok(())
+    }
+
+    fn span_count(&self) -> usize {
+        self.0
+    }
+}
+
 impl ListpackSpanSink for Vec<ListpackValueSpan> {
     #[inline]
     fn push_string(&mut self, range: Range<u32>) -> Result<(), ListpackError> {
@@ -1743,6 +1761,16 @@ pub fn decode_spans_into<S: ListpackSpanSink>(
         return Err(ListpackError::ElementCountMismatch);
     }
     Ok(sink)
+}
+
+/// Validate a complete listpack without allocating entries or rendering integers.
+///
+/// Retaining an RDB node's original bytes still requires validating its contents
+/// before the decoder can authorize a load or publish a recovered artifact. Use
+/// the same walk as the span decoders so headers, encodings, back-lengths and
+/// element counts have one acceptance rule.
+pub(crate) fn validate_listpack(data: &[u8]) -> Result<usize, ListpackError> {
+    decode_spans_into(data, ListpackEntryCount(0)).map(|count| count.0)
 }
 
 // ── Tests ───────────────────────────────────────────────────────────

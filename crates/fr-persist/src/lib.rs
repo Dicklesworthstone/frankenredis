@@ -8649,9 +8649,10 @@ fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
                         // An all-PACKED payload is therefore returned VERBATIM as
                         // `ListQuicklist2Packed`; the store installs it through the same
                         // retained-span constructor `RESTORE` already uses, which is the
-                        // one function upstream uses for both routes. Listpack structural
-                        // validation is not skipped, only MOVED: it happens where the spans
-                        // are decoded, and a corrupt blob still fails the load.
+                        // one function upstream uses for both routes. Validate every packed
+                        // node here, before returning it: standalone readers and startup
+                        // recovery rely on this decoder, and runtime expiry filtering can
+                        // skip a value before its store constructor validates any spans.
                         //
                         // A PLAIN node (container 1, upstream's oversized-element node) has
                         // no listpack to retain, so ANY plain node sends the whole value
@@ -8667,8 +8668,11 @@ fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
                                 .ok_or(PersistError::InvalidFrame)?;
                             cursor += consumed;
                             match container {
-                                1 => all_packed = false,
-                                2 => {}
+                                1 if !node_blob.is_empty() => all_packed = false,
+                                2 => {
+                                    listpack::validate_listpack(&node_blob)
+                                        .map_err(|_| PersistError::InvalidFrame)?;
+                                }
                                 _ => return Err(PersistError::InvalidFrame),
                             }
                             nodes.push((container, node_blob));
@@ -15946,6 +15950,112 @@ mod tests {
             decode_rdb(&bytes),
             Err(PersistError::InvalidFrame)
         ));
+    }
+
+    #[test]
+    fn rdb_quicklist_2_rejects_corrupt_packed_nodes_before_retention() {
+        let good = build_listpack_for_test(&[b"a", b"b"]);
+        let mut malformed = vec![
+            ("empty node", Vec::new()),
+            ("short header", good[..3].to_vec()),
+            ("truncated body", good[..good.len() - 2].to_vec()),
+        ];
+        let mut bad = good.clone();
+        bad[0] += 1;
+        malformed.push(("byte count mismatch", bad));
+        let mut bad = good.clone();
+        bad[4] = 3;
+        malformed.push(("element count mismatch", bad));
+        let mut bad = good.clone();
+        bad[6] = 0xFE;
+        malformed.push(("invalid entry encoding", bad));
+        let mut bad = good.clone();
+        bad[8] = 1;
+        malformed.push(("invalid back-length", bad));
+        let mut bad = good.clone();
+        *bad.last_mut().expect("listpack terminator") = 0;
+        malformed.push(("missing terminator", bad));
+
+        for (label, node) in malformed {
+            for prefix in [None, Some(1), Some(2)] {
+                let mut body = Vec::new();
+                rdb_encode_length(&mut body, 1 + usize::from(prefix.is_some()));
+                if let Some(container) = prefix {
+                    rdb_encode_length(&mut body, container);
+                    append_rdb_wrapped_string(
+                        &mut body,
+                        if container == 1 { b"plain" } else { &good },
+                    );
+                }
+                rdb_encode_length(&mut body, 2);
+                append_rdb_wrapped_string(&mut body, &node);
+                // Recompute the outer CRC so rejection must come from the
+                // embedded listpack, including after an otherwise valid node.
+                let bytes = encode_single_raw_rdb_entry(RDB_TYPE_LIST_QUICKLIST_2, b"lq", &body);
+                assert!(
+                    matches!(decode_rdb(&bytes), Err(PersistError::InvalidFrame)),
+                    "{label}, prefix {prefix:?}: corrupt node reached the retained value"
+                );
+                assert!(
+                    matches!(decode_rdb_prefix(&bytes), Err(PersistError::InvalidFrame)),
+                    "{label}, prefix {prefix:?}: prefix decoder accepted the corrupt node"
+                );
+                let mut aof = bytes;
+                aof.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
+                assert!(
+                    matches!(
+                        super::decode_aof_replay_stream(&aof),
+                        Err(PersistError::InvalidFrame)
+                    ),
+                    "{label}, prefix {prefix:?}: AOF preamble accepted the corrupt node"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rdb_quicklist_2_rejects_empty_plain_node() {
+        let body = [1, 1, 0]; // one PLAIN node containing an empty RDB string
+        let bytes = encode_single_raw_rdb_entry(RDB_TYPE_LIST_QUICKLIST_2, b"lq", &body);
+        assert!(matches!(
+            decode_rdb(&bytes),
+            Err(PersistError::InvalidFrame)
+        ));
+    }
+
+    #[test]
+    fn rdb_quicklist_2_validated_retained_nodes_reencode_byte_identically() {
+        let values = [b"".as_slice(), b"-17", b"\x00\xff", b"repeated-value"];
+        let mixed = super::encode_listpack_strings_blob(&values).expect("mixed node");
+        let mut repeated = super::encode_listpack_strings_blob(&[b"repeated-value"; 50])
+            .expect("compressible node");
+        repeated[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
+        let empty = build_listpack_for_test(&[]);
+        for compress in [false, true] {
+            let mut body = Vec::new();
+            rdb_encode_length(&mut body, 3);
+            for node in [&empty, &mixed, &repeated] {
+                rdb_encode_length(&mut body, 2);
+                super::rdb_encode_string_with(&mut body, node, compress);
+            }
+            let bytes = encode_single_raw_rdb_entry(RDB_TYPE_LIST_QUICKLIST_2, b"lq", &body);
+            let (entries, _) = decode_rdb(&bytes).expect("valid retained quicklist");
+            match &entries[0].value {
+                RdbValue::ListQuicklist2Retained { nodes, raw } => {
+                    assert_eq!(nodes, &vec![empty.clone(), mixed.clone(), repeated.clone()]);
+                    assert_eq!(raw, &body);
+                }
+                other => panic!("expected retained quicklist, got {other:?}"),
+            }
+            assert_eq!(encode_rdb(&entries, &[]), bytes);
+            let mut expected: Vec<Vec<u8>> = values.iter().map(|value| value.to_vec()).collect();
+            expected.extend((0..50).map(|_| b"repeated-value".to_vec()));
+            assert_eq!(
+                super::canonicalise_rdb_value(&entries[0].value),
+                RdbValue::List(expected),
+                "empty nodes are skipped but empty string elements are preserved"
+            );
+        }
     }
 
     #[test]
