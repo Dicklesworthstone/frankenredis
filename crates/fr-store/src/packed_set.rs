@@ -677,6 +677,20 @@ impl GenericSet {
         }
     }
 
+    /// Batch membership probe hoisting `self.inner()` and variant dispatch once
+    /// across all `members`. Byte-identical to calling `contains` per member.
+    #[inline]
+    pub fn for_each_contains<M: AsRef<[u8]>>(&self, members: &[M], mut f: impl FnMut(bool)) {
+        match self.inner() {
+            GenericSetInner::Packed(p) => {
+                for m in members {
+                    f(p.contains(m.as_ref()));
+                }
+            }
+            GenericSetInner::Hash(h) => h.for_each_contains(members, f),
+        }
+    }
+
     /// nth member in insertion order (powers SPOP/SRANDMEMBER index selection).
     #[must_use]
     pub fn get_index(&self, idx: usize) -> Option<&[u8]> {
@@ -2052,6 +2066,59 @@ fn cfm_field_range(buf: &[u8], off: u32) -> std::ops::Range<usize> {
     p..p + flen
 }
 
+/// Inline short-slice byte equality avoiding libc `memcmp` PLT calls for the
+/// dominant 1..=16-byte hash-field / set-member keys (e.g. `m12`, `field:42`).
+/// Fixed-width overlapping head+tail loads lower to two register compares with
+/// zero PLT overhead, staying 100% safe Rust.
+#[inline(always)]
+fn bytes_eq_short_inline(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    match len {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => u16::from_ne_bytes([a[0], a[1]]) == u16::from_ne_bytes([b[0], b[1]]),
+        3 => u16::from_ne_bytes([a[0], a[1]]) == u16::from_ne_bytes([b[0], b[1]]) && a[2] == b[2],
+        4..=8 => {
+            let a0 = u32::from_ne_bytes([a[0], a[1], a[2], a[3]]);
+            let b0 = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+            let tail = len - 4;
+            let a1 = u32::from_ne_bytes([a[tail], a[tail + 1], a[tail + 2], a[tail + 3]]);
+            let b1 = u32::from_ne_bytes([b[tail], b[tail + 1], b[tail + 2], b[tail + 3]]);
+            a0 == b0 && a1 == b1
+        }
+        9..=16 => {
+            let a0 = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+            let b0 = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let tail = len - 8;
+            let a1 = u64::from_ne_bytes([
+                a[tail],
+                a[tail + 1],
+                a[tail + 2],
+                a[tail + 3],
+                a[tail + 4],
+                a[tail + 5],
+                a[tail + 6],
+                a[tail + 7],
+            ]);
+            let b1 = u64::from_ne_bytes([
+                b[tail],
+                b[tail + 1],
+                b[tail + 2],
+                b[tail + 3],
+                b[tail + 4],
+                b[tail + 5],
+                b[tail + 6],
+                b[tail + 7],
+            ]);
+            a0 == b0 && a1 == b1
+        }
+        _ => a == b,
+    }
+}
+
 #[allow(dead_code)]
 impl CompactFieldMap {
     #[must_use]
@@ -2131,16 +2198,55 @@ impl CompactFieldMap {
             if s == CFM_EMPTY {
                 return None;
             }
-            // Compare the 1-byte hash tag before the arena decode + memcmp; a
+            // Compare the 1-byte hash tag before the arena decode + byte compare; a
             // mismatch (the common case for a colliding-slot probe) skips both.
             if s != CFM_TOMB && self.tags[slot] == tag {
                 let pos = (s - 2) as usize;
                 let fr = cfm_field_range(&self.buf, self.order[pos]);
-                if &self.buf[fr] == field {
+                if bytes_eq_short_inline(&self.buf[fr], field) {
                     return Some((pos, slot));
                 }
             }
             slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Batch membership check hoisting the slot/tag/order/arena slices and mask
+    /// once across all `members`, using inline short-key equality to avoid libc
+    /// `memcmp` PLT overhead. Byte-identical to calling `contains_key` per member.
+    #[inline]
+    pub(crate) fn for_each_contains<M: AsRef<[u8]>>(&self, members: &[M], mut f: impl FnMut(bool)) {
+        if self.slots.is_empty() {
+            for _ in members {
+                f(false);
+            }
+            return;
+        }
+        let slots = self.slots.as_slice();
+        let tags = self.tags.as_slice();
+        let order = self.order.as_slice();
+        let buf = self.buf.as_slice();
+        let mask = slots.len() - 1;
+        for m in members {
+            let field = m.as_ref();
+            let h = self.hash(field);
+            let tag = (h >> 56) as u8;
+            let mut slot = (h as usize) & mask;
+            let found = loop {
+                let s = slots[slot];
+                if s == CFM_EMPTY {
+                    break false;
+                }
+                if s != CFM_TOMB && tags[slot] == tag {
+                    let pos = (s - 2) as usize;
+                    let fr = cfm_field_range(buf, order[pos]);
+                    if bytes_eq_short_inline(&buf[fr], field) {
+                        break true;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            };
+            f(found);
         }
     }
 
@@ -2645,6 +2751,11 @@ impl CompactStrSet {
     #[inline]
     pub(crate) fn contains(&self, member: &[u8]) -> bool {
         self.inner.contains_key(member)
+    }
+
+    #[inline]
+    pub(crate) fn for_each_contains<M: AsRef<[u8]>>(&self, members: &[M], f: impl FnMut(bool)) {
+        self.inner.for_each_contains(members, f);
     }
 
     #[must_use]
@@ -3824,6 +3935,60 @@ impl PackedStreamLog {
                     .iter()
                     .map(move |entry| (&entry.id, self.span_slice(&entry.span)))
             })
+    }
+
+    /// Direct ascending traversal over `(id, &[(field, value)])` without nested
+    /// `Chain`/`FlatMap`/`FlattenCompat` iterator state machines or per-entry
+    /// heap allocations (uses an 8-element stack buffer with overflow fallback).
+    pub fn try_for_each_entry_fields<'a, F>(&'a self, mut f: F) -> Option<()>
+    where
+        F: FnMut((u64, u64), &[(&'a [u8], &'a [u8])]) -> Option<()>,
+    {
+        let mut small = [(&[][..], &[][..]); 8];
+        let mut overflow: Vec<(&'a [u8], &'a [u8])> = Vec::new();
+        let arena = self.arena.as_slice();
+        let dict = &self.dict;
+        let mut visit_node = |node: &'a StreamNode| -> Option<()> {
+            for entry in &node.entries {
+                let slice = &arena[entry.span.off..entry.span.off + entry.span.len as usize];
+                let mut pos = 0usize;
+                let mut n = 0usize;
+                let mut use_overflow = false;
+                while pos < slice.len() {
+                    let (idx, p) = read_varint(slice, pos);
+                    let (vlen, p2) = read_varint(slice, p);
+                    let ve = p2 + vlen;
+                    pos = ve;
+                    let pair = (dict.get(idx), &slice[p2..ve]);
+                    if !use_overflow {
+                        if n < small.len() {
+                            small[n] = pair;
+                            n += 1;
+                        } else {
+                            overflow.clear();
+                            overflow.extend_from_slice(&small);
+                            overflow.push(pair);
+                            use_overflow = true;
+                        }
+                    } else {
+                        overflow.push(pair);
+                    }
+                }
+                if use_overflow {
+                    f(entry.id, &overflow)?;
+                } else {
+                    f(entry.id, &small[..n])?;
+                }
+            }
+            Some(())
+        };
+        for node in self.nodes.values() {
+            visit_node(node)?;
+        }
+        if let Some(tail) = &self.tail {
+            visit_node(tail)?;
+        }
+        Some(())
     }
 
     /// Iterate field views only (for the memory estimate).

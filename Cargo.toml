@@ -45,7 +45,10 @@ hdrhistogram = "7.6.0"
 hex = "0.4.3"
 libc = "0.2.191"
 libfuzzer-sys = "0.4.13"
-mimalloc = "0.1.52"
+# Disable mimalloc MADV_HUGEPAGE (MI_NO_THP=1) on Linux to match Redis's
+# `disable-thp yes` default and avoid multi-second synchronous THP compaction
+# stalls on large sparse allocations (e.g. 512 MiB SETRANGE / SETBIT).
+mimalloc = { version = "0.1.52", features = ["no_thp"] }
 memchr = "2.8.3"
 mio = { version = "1.2.5", features = ["net", "os-ext", "os-poll"] }
 proptest = "1.12.0"

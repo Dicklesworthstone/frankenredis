@@ -21462,7 +21462,7 @@ fn classify_borrowed_dispatch_floor_packet_impl<
         (5, BorrowedDispatchFloorCommand::Zrevrange) => {
             Some(BorrowedDispatchFloorClass::ZrevrangeWithscores)
         }
-        (4..=34, BorrowedDispatchFloorCommand::Smismember) => {
+        (arity, BorrowedDispatchFloorCommand::Smismember) if arity >= 3 => {
             Some(BorrowedDispatchFloorClass::SmismemberFew)
         }
         (arity, BorrowedDispatchFloorCommand::Zmscore) if arity >= 3 => {
@@ -25813,6 +25813,21 @@ fn try_dispatch_floor_classified_action(
                 Ok(BorrowedMultibulkAction::FastEncodedReply {
                     consumed: packet.consumed,
                 })
+            } else if let Some(packet) =
+                parse_borrowed_plain_smismember_var_packet(unparsed, &parser_config)
+                && runtime
+                    .execute_plain_smismember_borrowed_into(
+                        packet.key,
+                        packet.members.as_slice(),
+                        ts,
+                        out,
+                        default_read_allowed,
+                    )
+                    .is_some()
+            {
+                Ok(BorrowedMultibulkAction::FastEncodedReply {
+                    consumed: packet.consumed,
+                })
             } else {
                 parse_borrowed_multibulk_action(
                     unparsed,
@@ -27621,16 +27636,18 @@ fn try_dispatch_floor_classified_action(
                     .get_or_insert_with(|| runtime.plain_borrowed_default_key_read_gate(ts)),
             );
             if let Some(packet) = parse_borrowed_plain_pfcount_packet(unparsed, &parser_config)
-                && let Some(response) = runtime.execute_plain_cardinality_borrowed(
-                    PlainCardinalityCmd::Pfcount,
-                    packet.key,
-                    ts,
-                    default_read_allowed,
-                )
+                && runtime
+                    .execute_plain_cardinality_borrowed_into(
+                        PlainCardinalityCmd::Pfcount,
+                        packet.key,
+                        ts,
+                        out,
+                        default_read_allowed,
+                    )
+                    .is_some()
             {
-                Ok(BorrowedMultibulkAction::FastReply {
+                Ok(BorrowedMultibulkAction::FastEncodedReply {
                     consumed: packet.consumed,
-                    response,
                 })
             } else {
                 parse_borrowed_multibulk_action(
@@ -28722,16 +28739,18 @@ fn try_dispatch_floor_classified_action(
                     .get_or_insert_with(|| runtime.plain_borrowed_default_key_read_gate(ts)),
             );
             if let Some(packet) = parse_borrowed_plain_xlen_packet(unparsed, &parser_config)
-                && let Some(response) = runtime.execute_plain_cardinality_borrowed(
-                    PlainCardinalityCmd::Xlen,
-                    packet.key,
-                    ts,
-                    default_read_allowed,
-                )
+                && runtime
+                    .execute_plain_cardinality_borrowed_into(
+                        PlainCardinalityCmd::Xlen,
+                        packet.key,
+                        ts,
+                        out,
+                        default_read_allowed,
+                    )
+                    .is_some()
             {
-                Ok(BorrowedMultibulkAction::FastReply {
+                Ok(BorrowedMultibulkAction::FastEncodedReply {
                     consumed: packet.consumed,
-                    response,
                 })
             } else {
                 parse_borrowed_multibulk_action(
@@ -28826,16 +28845,18 @@ fn try_dispatch_floor_classified_action(
                     .get_or_insert_with(|| runtime.plain_borrowed_default_key_read_gate(ts)),
             );
             if let Some(packet) = parse_borrowed_plain_hlen_packet(unparsed, &parser_config)
-                && let Some(response) = runtime.execute_plain_cardinality_borrowed(
-                    PlainCardinalityCmd::Hlen,
-                    packet.key,
-                    ts,
-                    default_read_allowed,
-                )
+                && runtime
+                    .execute_plain_cardinality_borrowed_into(
+                        PlainCardinalityCmd::Hlen,
+                        packet.key,
+                        ts,
+                        out,
+                        default_read_allowed,
+                    )
+                    .is_some()
             {
-                Ok(BorrowedMultibulkAction::FastReply {
+                Ok(BorrowedMultibulkAction::FastEncodedReply {
                     consumed: packet.consumed,
-                    response,
                 })
             } else {
                 parse_borrowed_multibulk_action(
@@ -28855,16 +28876,18 @@ fn try_dispatch_floor_classified_action(
                     .get_or_insert_with(|| runtime.plain_borrowed_default_key_read_gate(ts)),
             );
             if let Some(packet) = parse_borrowed_plain_zcard_packet(unparsed, &parser_config)
-                && let Some(response) = runtime.execute_plain_cardinality_borrowed(
-                    PlainCardinalityCmd::Zcard,
-                    packet.key,
-                    ts,
-                    default_read_allowed,
-                )
+                && runtime
+                    .execute_plain_cardinality_borrowed_into(
+                        PlainCardinalityCmd::Zcard,
+                        packet.key,
+                        ts,
+                        out,
+                        default_read_allowed,
+                    )
+                    .is_some()
             {
-                Ok(BorrowedMultibulkAction::FastReply {
+                Ok(BorrowedMultibulkAction::FastEncodedReply {
                     consumed: packet.consumed,
-                    response,
                 })
             } else {
                 parse_borrowed_multibulk_action(
@@ -32466,15 +32489,19 @@ fn parse_borrowed_plain_hlen_packet<'a>(
     if config.max_array_len < 2 || config.max_bulk_len < b"HLEN".len() {
         return None;
     }
-    let mut cursor = input.strip_prefix(b"*2\r\n$4\r\n").and_then(|rest| {
-        rest.get(..4)
-            .filter(|command| command.eq_ignore_ascii_case(b"HLEN"))
-            .map(|_| input.len() - rest.len() + 4)
-    })?;
-    if input.get(cursor..cursor + 2)? != b"\r\n" {
-        return None;
-    }
-    cursor += 2;
+    let cursor = if input.starts_with(b"*2\r\n$4\r\nHLEN\r\n") {
+        14
+    } else {
+        let c = input.strip_prefix(b"*2\r\n$4\r\n").and_then(|rest| {
+            rest.get(..4)
+                .filter(|command| command.eq_ignore_ascii_case(b"HLEN"))
+                .map(|_| input.len() - rest.len() + 4)
+        })?;
+        if input.get(c..c + 2)? != b"\r\n" {
+            return None;
+        }
+        c + 2
+    };
     let (key, consumed) = parse_borrowed_plain_set_bulk(input, cursor, config.max_bulk_len)?;
     Some(BorrowedPlainHlenPacket { consumed, key })
 }
@@ -32493,15 +32520,19 @@ fn parse_borrowed_plain_zcard_packet<'a>(
     if config.max_array_len < 2 || config.max_bulk_len < b"ZCARD".len() {
         return None;
     }
-    let mut cursor = input.strip_prefix(b"*2\r\n$5\r\n").and_then(|rest| {
-        rest.get(..5)
-            .filter(|command| command.eq_ignore_ascii_case(b"ZCARD"))
-            .map(|_| input.len() - rest.len() + 5)
-    })?;
-    if input.get(cursor..cursor + 2)? != b"\r\n" {
-        return None;
-    }
-    cursor += 2;
+    let cursor = if input.starts_with(b"*2\r\n$5\r\nZCARD\r\n") {
+        15
+    } else {
+        let c = input.strip_prefix(b"*2\r\n$5\r\n").and_then(|rest| {
+            rest.get(..5)
+                .filter(|command| command.eq_ignore_ascii_case(b"ZCARD"))
+                .map(|_| input.len() - rest.len() + 5)
+        })?;
+        if input.get(c..c + 2)? != b"\r\n" {
+            return None;
+        }
+        c + 2
+    };
     let (key, consumed) = parse_borrowed_plain_set_bulk(input, cursor, config.max_bulk_len)?;
     Some(BorrowedPlainZcardPacket { consumed, key })
 }
@@ -32518,15 +32549,19 @@ fn parse_borrowed_plain_pfcount_packet<'a>(
     if config.max_array_len < 2 || config.max_bulk_len < b"PFCOUNT".len() {
         return None;
     }
-    let mut cursor = input.strip_prefix(b"*2\r\n$7\r\n").and_then(|rest| {
-        rest.get(..7)
-            .filter(|command| command.eq_ignore_ascii_case(b"PFCOUNT"))
-            .map(|_| input.len() - rest.len() + 7)
-    })?;
-    if input.get(cursor..cursor + 2)? != b"\r\n" {
-        return None;
-    }
-    cursor += 2;
+    let cursor = if input.starts_with(b"*2\r\n$7\r\nPFCOUNT\r\n") {
+        17
+    } else {
+        let c = input.strip_prefix(b"*2\r\n$7\r\n").and_then(|rest| {
+            rest.get(..7)
+                .filter(|command| command.eq_ignore_ascii_case(b"PFCOUNT"))
+                .map(|_| input.len() - rest.len() + 7)
+        })?;
+        if input.get(c..c + 2)? != b"\r\n" {
+            return None;
+        }
+        c + 2
+    };
     let (key, consumed) = parse_borrowed_plain_set_bulk(input, cursor, config.max_bulk_len)?;
     Some(BorrowedPlainZcardPacket { consumed, key })
 }
@@ -33304,15 +33339,19 @@ fn parse_borrowed_plain_xlen_packet<'a>(
     if config.max_array_len < 2 || config.max_bulk_len < b"XLEN".len() {
         return None;
     }
-    let mut cursor = input.strip_prefix(b"*2\r\n$4\r\n").and_then(|rest| {
-        rest.get(..4)
-            .filter(|command| command.eq_ignore_ascii_case(b"XLEN"))
-            .map(|_| input.len() - rest.len() + 4)
-    })?;
-    if input.get(cursor..cursor + 2)? != b"\r\n" {
-        return None;
-    }
-    cursor += 2;
+    let cursor = if input.starts_with(b"*2\r\n$4\r\nXLEN\r\n") {
+        14
+    } else {
+        let c = input.strip_prefix(b"*2\r\n$4\r\n").and_then(|rest| {
+            rest.get(..4)
+                .filter(|command| command.eq_ignore_ascii_case(b"XLEN"))
+                .map(|_| input.len() - rest.len() + 4)
+        })?;
+        if input.get(c..c + 2)? != b"\r\n" {
+            return None;
+        }
+        c + 2
+    };
     let (key, consumed) = parse_borrowed_plain_set_bulk(input, cursor, config.max_bulk_len)?;
     Some(BorrowedPlainXlenPacket { consumed, key })
 }
@@ -37390,6 +37429,108 @@ fn parse_borrowed_plain_smismember_multi_packet<'a>(
         key,
         members,
         len: nmembers,
+    })
+}
+
+enum BorrowedPlainSmismemberVarMembers<'a> {
+    One([&'a [u8]; 1]),
+    Many(Vec<&'a [u8]>),
+}
+
+impl<'a> BorrowedPlainSmismemberVarMembers<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[&'a [u8]] {
+        match self {
+            Self::One(one) => one.as_slice(),
+            Self::Many(many) => many.as_slice(),
+        }
+    }
+}
+
+struct BorrowedPlainSmismemberVarPacket<'a> {
+    consumed: usize,
+    key: &'a [u8],
+    members: BorrowedPlainSmismemberVarMembers<'a>,
+}
+
+/// Variable-arity borrowed parser for `SMISMEMBER key m1 [m2 ...]` covering arities
+/// outside the stack-array `2..=32`-member paths (`nmembers == 1` with zero allocation
+/// and `nmembers > 32` with one pre-bounded `Vec<&[u8]>`). Keeps large `SMISMEMBER`
+/// packets on the O(1) dispatch floor instead of falling through the legacy cascade.
+fn parse_borrowed_plain_smismember_var_packet<'a>(
+    input: &'a [u8],
+    config: &ParserConfig,
+) -> Option<BorrowedPlainSmismemberVarPacket<'a>> {
+    if config.max_bulk_len < b"SMISMEMBER".len() {
+        return None;
+    }
+    let rest = input.strip_prefix(b"*")?;
+    if rest.first() == Some(&b'0') {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut arr_len = 0usize;
+    while let Some(&b) = rest.get(i) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        arr_len = arr_len.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+        i += 1;
+        if i > 7 {
+            return None;
+        }
+    }
+    if i == 0 || rest.get(i..i + 2)? != b"\r\n" {
+        return None;
+    }
+    if arr_len < 3 || config.max_array_len < arr_len {
+        return None;
+    }
+    let nmembers = arr_len - 2;
+    let mut cursor = 1 + i + 2;
+    if input.get(cursor..cursor + 17) == Some(b"$10\r\nSMISMEMBER\r\n") {
+        cursor += 17;
+    } else {
+        if input.get(cursor..cursor + 5)? != b"$10\r\n" {
+            return None;
+        }
+        cursor += 5;
+        if !input
+            .get(cursor..cursor + 10)?
+            .eq_ignore_ascii_case(b"SMISMEMBER")
+        {
+            return None;
+        }
+        cursor += 10;
+        if input.get(cursor..cursor + 2)? != b"\r\n" {
+            return None;
+        }
+        cursor += 2;
+    }
+    let (key, mut next) = parse_borrowed_plain_set_bulk(input, cursor, config.max_bulk_len)?;
+    if nmembers == 1 {
+        let (m, consumed) = parse_borrowed_plain_set_bulk(input, next, config.max_bulk_len)?;
+        return Some(BorrowedPlainSmismemberVarPacket {
+            consumed,
+            key,
+            members: BorrowedPlainSmismemberVarMembers::One([m]),
+        });
+    }
+    // Every valid non-null bulk string is at least `$0\r\n\r\n` (6 bytes); reject
+    // incomplete packets before reserving `Vec::with_capacity(nmembers)`.
+    if input.len().saturating_sub(next) < nmembers.saturating_mul(6) {
+        return None;
+    }
+    let mut members = Vec::with_capacity(nmembers);
+    for _ in 0..nmembers {
+        let (m, n2) = parse_borrowed_plain_set_bulk(input, next, config.max_bulk_len)?;
+        members.push(m);
+        next = n2;
+    }
+    Some(BorrowedPlainSmismemberVarPacket {
+        consumed: next,
+        key,
+        members: BorrowedPlainSmismemberVarMembers::Many(members),
     })
 }
 
@@ -53707,6 +53848,72 @@ mod tests {
             )
             .is_none(),
             "non-SMISMEMBER command defers"
+        );
+    }
+
+    #[test]
+    fn borrowed_plain_smismember_var_packet_handles_one_and_large_member_counts() {
+        let cfg = ParserConfig::default();
+        let build = |nm: usize| -> Vec<u8> {
+            let mut v = format!("*{}\r\n$10\r\nSMISMEMBER\r\n$4\r\nsetA\r\n", nm + 2).into_bytes();
+            for j in 0..nm {
+                let m = format!("m{j}");
+                v.extend_from_slice(format!("${}\r\n{m}\r\n", m.len()).as_bytes());
+            }
+            v
+        };
+
+        for nm in [1usize, 33, 100] {
+            let input = build(nm);
+            assert_eq!(
+                crate::classify_borrowed_dispatch_floor_packet(&input, &cfg),
+                Some(crate::BorrowedDispatchFloorClass::SmismemberFew),
+                "SMISMEMBER with {nm} members must stay on the O(1) dispatch floor"
+            );
+            let p = crate::parse_borrowed_plain_smismember_var_packet(&input, &cfg)
+                .unwrap_or_else(|| panic!("{nm}-member SMISMEMBER should parse via var path"));
+            assert_eq!(p.key, b"setA".as_slice());
+            assert_eq!(p.members.as_slice().len(), nm);
+            assert_eq!(p.members.as_slice()[0], b"m0".as_slice());
+            assert_eq!(
+                p.members.as_slice()[nm - 1],
+                format!("m{}", nm - 1).into_bytes().as_slice()
+            );
+            assert_eq!(p.consumed, input.len());
+        }
+
+        // Case-insensitive command token works too.
+        let lower = b"*3\r\n$10\r\nsmismember\r\n$1\r\ns\r\n$1\r\na\r\n";
+        let p = crate::parse_borrowed_plain_smismember_var_packet(lower, &cfg)
+            .expect("lowercase 1-member SMISMEMBER should parse");
+        assert_eq!(p.key, b"s".as_slice());
+        assert_eq!(p.members.as_slice(), &[b"a".as_slice()]);
+        assert_eq!(p.consumed, lower.len());
+
+        // Leading-zero array length, truncated huge array, and max_array_len violation defer.
+        assert!(
+            crate::parse_borrowed_plain_smismember_var_packet(
+                b"*03\r\n$10\r\nSMISMEMBER\r\n$1\r\ns\r\n$1\r\na\r\n",
+                &cfg
+            )
+            .is_none()
+        );
+        assert!(
+            crate::parse_borrowed_plain_smismember_var_packet(
+                b"*100000\r\n$10\r\nSMISMEMBER\r\n$1\r\ns\r\n",
+                &cfg
+            )
+            .is_none()
+        );
+        assert!(
+            crate::parse_borrowed_plain_smismember_var_packet(
+                &build(50),
+                &ParserConfig {
+                    max_array_len: 40,
+                    ..cfg
+                }
+            )
+            .is_none()
         );
     }
 

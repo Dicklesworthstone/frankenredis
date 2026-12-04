@@ -12,7 +12,7 @@ use fr_protocol::{RespFrame, RespParseError};
 pub mod listpack;
 #[allow(dead_code)]
 pub(crate) mod rdb_stream;
-pub use rdb_stream::{StreamOut, UpstreamStreamSkeleton};
+pub use rdb_stream::{StreamListpacks3Writer, StreamOut, UpstreamStreamSkeleton};
 pub mod startup_recovery;
 pub mod ziplist;
 
@@ -2682,6 +2682,32 @@ where
         groups,
         entries_added,
         max_deleted,
+    )
+}
+
+/// Append a Redis 7.2+ STREAM_LISTPACKS_3 payload directly into `out` via a push
+/// callback (`StreamListpacks3Writer`), avoiding nested iterator combinators and
+/// per-entry `Vec` allocations.
+#[must_use]
+pub fn encode_upstream_stream_listpacks3_payload_into_with<'a, F>(
+    watermark: Option<(u64, u64)>,
+    groups: &[RdbStreamConsumerGroup],
+    entries_added: Option<u64>,
+    max_deleted: Option<(u64, u64)>,
+    out: &mut Vec<u8>,
+    feed: F,
+) -> Option<()>
+where
+    F: FnOnce(&mut StreamListpacks3Writer<'a, '_>) -> Option<()>,
+{
+    rdb_stream::encode_upstream_stream_listpacks3_into_with(
+        false,
+        watermark,
+        groups,
+        entries_added,
+        max_deleted,
+        out,
+        feed,
     )
 }
 
@@ -16027,8 +16053,9 @@ mod tests {
     fn rdb_quicklist_2_validated_retained_nodes_reencode_byte_identically() {
         let values = [b"".as_slice(), b"-17", b"\x00\xff", b"repeated-value"];
         let mixed = super::encode_listpack_strings_blob(&values).expect("mixed node");
-        let mut repeated = super::encode_listpack_strings_blob(&[b"repeated-value"; 50])
-            .expect("compressible node");
+        let mut repeated =
+            super::encode_listpack_strings_blob(&[b"repeated-value".as_slice(); 50])
+                .expect("compressible node");
         repeated[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
         let empty = build_listpack_for_test(&[]);
         for compress in [false, true] {

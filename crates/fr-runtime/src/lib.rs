@@ -704,8 +704,8 @@ impl PlainCardinalityCmd {
         match self {
             PlainCardinalityCmd::Zcard => HistSlot::zcard,
             PlainCardinalityCmd::Hlen => HistSlot::hlen,
-            PlainCardinalityCmd::Xlen => HistSlot::Other("xlen"),
-            PlainCardinalityCmd::Pfcount => HistSlot::Other("pfcount"),
+            PlainCardinalityCmd::Xlen => HistSlot::xlen,
+            PlainCardinalityCmd::Pfcount => HistSlot::pfcount,
         }
     }
 
@@ -24775,29 +24775,33 @@ impl Runtime {
         let _ = self.run_active_expire_cycle(now_ms, ActiveExpireCycleKind::Fast);
 
         let start = self.chained_command_start();
-        let result = self.server.store.smismember(key, members, now_ms);
+        let out_start = out.len();
+        let result = if suppress_reply {
+            self.server
+                .store
+                .smismember_visit(key, members, now_ms, |_| {})
+        } else {
+            fr_protocol::encode_aggregate_header(members.len(), false, out);
+            out.reserve(members.len().saturating_mul(4));
+            self.server
+                .store
+                .smismember_visit(key, members, now_ms, |present| {
+                    out.extend_from_slice(if present { b":1\r\n" } else { b":0\r\n" });
+                })
+        };
         let elapsed_us = self.finish_chained_command(start);
 
         let mut error_msg = None;
-        match result {
-            Ok(flags) => {
-                if !suppress_reply {
-                    fr_protocol::encode_aggregate_header(flags.len(), false, out);
-                    for flag in flags {
-                        out.extend_from_slice(if flag { b":1\r\n" } else { b":0\r\n" });
-                    }
-                }
+        if let Err(err) = result {
+            out.truncate(out_start);
+            let reply = CommandError::Store(err).to_resp();
+            if !suppress_reply {
+                // SMISMEMBER's only error is WRONGTYPE, byte-identical in
+                // RESP2/RESP3, so the RESP2 encoder covers both protocols.
+                reply.encode_into(out);
             }
-            Err(err) => {
-                let reply = CommandError::Store(err).to_resp();
-                if !suppress_reply {
-                    // SMISMEMBER's only error is WRONGTYPE, byte-identical in
-                    // RESP2/RESP3, so the RESP2 encoder covers both protocols.
-                    reply.encode_into(out);
-                }
-                if let RespFrame::Error(msg) = reply {
-                    error_msg = Some(msg);
-                }
+            if let RespFrame::Error(msg) = reply {
+                error_msg = Some(msg);
             }
         }
         let failed = error_msg.is_some();
@@ -41838,11 +41842,11 @@ impl Runtime {
         // counters so any miss/invalid-cache/wrong-type/expired/missing key falls
         // back to the generic handler with zero side effects and zero double-lookup.
         if matches!(cmd, PlainCardinalityCmd::Pfcount) {
-            let start = self.chained_command_start();
+            let start = self.chained_command_start_pre();
             let card = self.server.store.try_pfcount_cached_read(key, now_ms)?;
+            self.server.store.stat_total_commands_processed += 1;
             let elapsed_us = self.finish_chained_command(start);
 
-            self.server.store.stat_total_commands_processed += 1;
             if self.session.connected_at_ms == 0 {
                 self.session.connected_at_ms = now_ms;
             }
@@ -41913,6 +41917,120 @@ impl Runtime {
         }
 
         Some(reply)
+    }
+
+    /// Direct-encoding `_into` sibling of [`execute_plain_cardinality_borrowed`]:
+    /// writes the protocol-invariant integer (`:<n>\r\n`) or WRONGTYPE error reply
+    /// directly into `out` (`FastEncodedReply`) instead of returning `RespFrame`
+    /// by value through `BorrowedMultibulkAction::FastReply`. Exact same cache-hit,
+    /// expiry, LFU/LRU, reply-suppression, histogram, and errorstats semantics.
+    pub fn execute_plain_cardinality_borrowed_into(
+        &mut self,
+        cmd: PlainCardinalityCmd,
+        key: &[u8],
+        now_ms: u64,
+        out: &mut Vec<u8>,
+        default_read_allowed: Option<bool>,
+    ) -> Option<()> {
+        if !self.can_execute_plain_cardinality_borrowed(cmd, key, now_ms, default_read_allowed) {
+            return None;
+        }
+
+        if matches!(cmd, PlainCardinalityCmd::Pfcount) {
+            let start = self.chained_command_start_pre();
+            let card = self.server.store.try_pfcount_cached_read(key, now_ms)?;
+            self.server.store.stat_total_commands_processed += 1;
+            let elapsed_us = self.finish_chained_command(start);
+
+            if self.session.connected_at_ms == 0 {
+                self.session.connected_at_ms = now_ms;
+            }
+            self.session.last_interaction_ms = self.session.last_interaction_ms.max(now_ms);
+            self.session.last_command_name = Some(cmd.name_lower());
+            self.session.last_argv_len_sum = cmd.name_upper().len() + key.len();
+            let packet_id = next_packet_id();
+
+            self.apply_existing_client_reply_suppression_to_undispatched_reply();
+            let suppress_reply = self.suppress_current_network_reply();
+            let _ = self.run_active_expire_cycle(now_ms, ActiveExpireCycleKind::Fast);
+
+            if !suppress_reply {
+                RespFrame::Integer(i64::try_from(card).unwrap_or(i64::MAX)).encode_into(out);
+            }
+
+            self.record_plain_cardinality_borrowed_metrics(
+                cmd, key, elapsed_us, now_ms, packet_id, false,
+            );
+            let lazy_evicted = self.server.store.take_lazy_expired_propagation();
+            self.server.propagate_expired_key_deletions(&lazy_evicted);
+            return Some(());
+        }
+
+        self.server.store.stat_total_commands_processed += 1;
+        if self.session.connected_at_ms == 0 {
+            self.session.connected_at_ms = now_ms;
+        }
+        self.session.last_interaction_ms = self.session.last_interaction_ms.max(now_ms);
+        self.session.last_command_name = Some(cmd.name_lower());
+        self.session.last_argv_len_sum = cmd.name_upper().len() + key.len();
+        let packet_id = next_packet_id();
+
+        self.apply_existing_client_reply_suppression_to_undispatched_reply();
+        let suppress_reply = self.suppress_current_network_reply();
+        let _ = self.run_active_expire_cycle(now_ms, ActiveExpireCycleKind::Fast);
+
+        let start = self.chained_command_start();
+        let result = match cmd {
+            PlainCardinalityCmd::Zcard => self.server.store.zcard(key, now_ms),
+            PlainCardinalityCmd::Hlen => self.server.store.hlen(key, now_ms),
+            PlainCardinalityCmd::Xlen => self.server.store.xlen(key, now_ms),
+            PlainCardinalityCmd::Pfcount => unreachable!("handled above"),
+        };
+        let elapsed_us = self.finish_chained_command(start);
+        let mut error_msg = None;
+        match result {
+            Ok(len) => {
+                if !suppress_reply {
+                    RespFrame::Integer(i64::try_from(len).unwrap_or(i64::MAX)).encode_into(out);
+                }
+            }
+            Err(err) => {
+                let reply = CommandError::Store(err).to_resp();
+                if !suppress_reply {
+                    reply.encode_into(out);
+                }
+                if let RespFrame::Error(msg) = reply {
+                    error_msg = Some(msg);
+                }
+            }
+        }
+        let failed = error_msg.is_some();
+
+        self.record_plain_cardinality_borrowed_metrics(
+            cmd, key, elapsed_us, now_ms, packet_id, failed,
+        );
+
+        let lazy_evicted = self.server.store.take_lazy_expired_propagation();
+        self.server.propagate_expired_key_deletions(&lazy_evicted);
+
+        if let Some(msg) = error_msg {
+            self.server.store.stat_total_error_replies += 1;
+            if self.execution_source.counts_as_unexpected_error_reply() {
+                self.server.store.stat_unexpected_error_replies += 1;
+            }
+            if let Some(code) = msg.split(|c: char| c.is_ascii_whitespace()).next()
+                && !code.is_empty()
+            {
+                *self
+                    .server
+                    .store
+                    .errorstats_per_type
+                    .entry(code.to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+
+        Some(())
     }
 
     fn can_execute_plain_geodist_borrowed(

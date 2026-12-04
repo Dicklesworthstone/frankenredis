@@ -5344,6 +5344,19 @@ impl SetValue {
         }
     }
 
+    /// Batch membership probe hoisting set-variant dispatch once across all `members`.
+    #[inline]
+    pub fn for_each_contains<M: AsRef<[u8]>>(&self, members: &[M], mut f: impl FnMut(bool)) {
+        match self {
+            SetValue::Int(v) => {
+                for m in members {
+                    f(Self::canonical_int(m.as_ref()).is_some_and(|n| v.contains_i64(n)));
+                }
+            }
+            SetValue::Generic(s) => s.for_each_contains(members, f),
+        }
+    }
+
     fn promote_to_generic(&mut self) {
         if let SetValue::Int(v) = self {
             let mut set = GenericSet::with_capacity_and_hasher(
@@ -7296,6 +7309,10 @@ macro_rules! with_direct_histogram_fields {
             "lrem" => lrem,
             "unlink" => unlink,
             "touch" => touch,
+            // Direct histogram slots for `PlainCardinalityCmd::{Xlen, Pfcount}` so
+            // pipelined `PFCOUNT`/`XLEN` skip the `HashMap<String>` probe + `memcmp`.
+            "xlen" => xlen,
+            "pfcount" => pfcount,
         }
     };
 }
@@ -7414,6 +7431,8 @@ pub struct CommandHistogramTracker {
     lrem: Option<CommandHistogram>,
     unlink: Option<CommandHistogram>,
     touch: Option<CommandHistogram>,
+    xlen: Option<CommandHistogram>,
+    pfcount: Option<CommandHistogram>,
     histograms: HashMap<String, CommandHistogram, foldhash::quality::RandomState>,
 }
 
@@ -15161,14 +15180,24 @@ impl Store {
         };
         // (CobaltHarbor) Zero-fill only the GAP `[old_len, offset)`, then write `value` ONCE
         // (overwrite the part overlapping existing bytes, extend the new tail). Avoids the wasted
-        // `memset` of `value.len()` on every EXTENDING SETRANGE.
+        // `memset` of `value.len()` on every EXTENDING SETRANGE. For huge sparse growth from a
+        // small prefix, allocate via `vec![0u8; needed]` (`alloc_zeroed` -> demand-paged zero
+        // pages) so a 512 MiB SETRANGE does not fault all 131,072 pages in `memset`.
         if v.len() < needed {
-            if v.len() < offset {
-                v.resize(offset, 0);
+            const SPARSE_ZERO_ALLOC_THRESHOLD: usize = 4 * 1024 * 1024;
+            if needed >= SPARSE_ZERO_ALLOC_THRESHOLD && v.len() <= 64 * 1024 {
+                let mut grown = vec![0u8; needed];
+                grown[..v.len()].copy_from_slice(v);
+                grown[offset..needed].copy_from_slice(value);
+                *v = grown;
+            } else {
+                if v.len() < offset {
+                    v.resize(offset, 0);
+                }
+                let overlap = v.len() - offset;
+                v[offset..offset + overlap].copy_from_slice(&value[..overlap]);
+                v.extend_from_slice(&value[overlap..]);
             }
-            let overlap = v.len() - offset;
-            v[offset..offset + overlap].copy_from_slice(&value[..overlap]);
-            v.extend_from_slice(&value[overlap..]);
         } else {
             v[offset..offset + value.len()].copy_from_slice(value);
         }
@@ -15320,10 +15349,17 @@ impl Store {
                 result
             }
             None => {
-                // (CobaltHarbor) Allocate the gap `[0, offset)` as zeros, then append `value` once.
-                let mut current = Vec::with_capacity(needed);
-                current.resize(offset, 0);
-                current.extend_from_slice(value);
+                // Allocate via `vec![0u8; needed]` (`alloc_zeroed` / `calloc`) rather than
+                // `Vec::with_capacity` + `resize(offset, 0)` so large sparse SETRANGE (up to
+                // 512 MiB) gets OS demand-paged zero pages instead of faulting every page via
+                // `memset`. Mirrors `setbit_impl` and Redis's `sdsgrowzero`/`zcalloc`.
+                let current = if offset == 0 {
+                    value.to_vec()
+                } else {
+                    let mut buf = vec![0u8; needed];
+                    buf[offset..needed].copy_from_slice(value);
+                    buf
+                };
                 let new_len = current.len();
                 let mut entry = Entry::new(Value::String(current.into()), now_ms);
                 // (br-frankenredis-84bv)
@@ -15367,7 +15403,15 @@ impl Store {
         };
         let old_len = v.len();
         if v.len() <= byte_idx {
-            v.resize(byte_idx + 1, 0);
+            let needed = byte_idx + 1;
+            const SPARSE_ZERO_ALLOC_THRESHOLD: usize = 4 * 1024 * 1024;
+            if needed >= SPARSE_ZERO_ALLOC_THRESHOLD && v.len() <= 64 * 1024 {
+                let mut grown = vec![0u8; needed];
+                grown[..v.len()].copy_from_slice(v);
+                *v = grown;
+            } else {
+                v.resize(needed, 0);
+            }
         }
         let old_bit = (v[byte_idx] >> bit_idx) & 1 == 1;
         if value {
@@ -38415,7 +38459,11 @@ impl Store {
         if !hll_has_redis_cache_header(data) || !hll_redis_header_is_valid(data) {
             return None;
         }
-        let card = hll_cache_read(data)?;
+        let card_bytes: [u8; 8] = data[8..16].try_into().ok()?;
+        if card_bytes[7] & 0x80 != 0 {
+            return None; // HLL_INVALIDATE_CACHE bit set
+        }
+        let card = u64::from_le_bytes(card_bytes);
         if lfu_tracking_enabled {
             let rand_sample = Self::lcg_next_seed(&mut self.rng_seed);
             entry.bump_lfu_freq(now_ms, lfu_decay, lfu_log_factor, rand_sample);
@@ -39981,40 +40029,65 @@ impl Store {
         members: &[M],
         now_ms: u64,
     ) -> Result<Vec<bool>, StoreError> {
+        let mut result = Vec::with_capacity(members.len());
+        self.smismember_visit(key, members, now_ms, |present| result.push(present))?;
+        Ok(result)
+    }
+
+    /// Streaming SMISMEMBER: visits membership flags in order without allocating
+    /// an intermediate `Vec<bool>`. Exact same expiry, LFU/LRU touch, keyspace
+    /// hit/miss, and WRONGTYPE semantics as `smismember`.
+    pub fn smismember_visit<M: AsRef<[u8]>>(
+        &mut self,
+        key: &[u8],
+        members: &[M],
+        now_ms: u64,
+        mut on_member: impl FnMut(bool),
+    ) -> Result<(), StoreError> {
         if !self.lfu_tracking_enabled() {
             return match self.lookup_live_for_read_mut(key, now_ms) {
                 Some(entry) => match &entry.value {
                     Value::Set(s) => {
-                        let result: Vec<bool> =
-                            members.iter().map(|m| s.contains(m.as_ref())).collect();
+                        s.for_each_contains(members, on_member);
                         entry.touch(now_ms);
-                        Ok(result)
+                        Ok(())
                     }
                     _ => Err(StoreError::WrongType),
                 },
-                None => Ok(vec![false; members.len()]),
+                None => {
+                    for _ in 0..members.len() {
+                        on_member(false);
+                    }
+                    Ok(())
+                }
             };
         }
         if self.has_expiry_due(now_ms) && evaluate_expiry(now_ms, self.expiry_ms(key)).should_evict
         {
             self.expire_for_read(key, now_ms);
             self.record_keyspace_miss(key);
-            return Ok(vec![false; members.len()]);
+            for _ in 0..members.len() {
+                on_member(false);
+            }
+            return Ok(());
         }
         let lfu_decay = self.lfu_decay_time;
         let lfu_log_factor = self.lfu_log_factor;
         let Some(entry) = self.entries.get_mut(key) else {
             self.record_keyspace_miss(key);
-            return Ok(vec![false; members.len()]);
+            for _ in 0..members.len() {
+                on_member(false);
+            }
+            return Ok(());
         };
         self.stat_keyspace_hits = self.stat_keyspace_hits.saturating_add(1);
         let rand_sample = Self::lcg_next_seed(&mut self.rng_seed);
         match &entry.value {
             Value::Set(s) => {
-                let result: Vec<bool> = members.iter().map(|m| s.contains(m.as_ref())).collect();
+                s.for_each_contains(members, on_member);
                 entry.bump_lfu_freq(now_ms, lfu_decay, lfu_log_factor, rand_sample);
                 entry.touch(now_ms);
-                Ok(result)
+                Ok(())
             }
             _ => Err(StoreError::WrongType),
         }
@@ -44151,13 +44224,17 @@ impl Store {
                 } else {
                     let groups = self.dump_stream_consumer_groups(key);
                     buf.push(RDB_TYPE_STREAM_LISTPACKS_3);
-                    fr_persist::encode_upstream_stream_listpacks3_payload_into_from_iter(
-                        entries.iter().map(|(&id, fields)| (id, fields.iter())),
+                    fr_persist::encode_upstream_stream_listpacks3_payload_into_with(
                         watermark,
                         &groups,
                         entries_added,
                         max_deleted,
                         &mut buf,
+                        |writer| {
+                            entries.try_for_each_entry_fields(|id, fields| {
+                                writer.push_entry(id, fields)
+                            })
+                        },
                     )?;
                 }
             }
@@ -95187,5 +95264,102 @@ mod tests {
             0,
             "oversized restore_lzf_scratch must be released even when RESTORE errors"
         );
+    }
+
+    #[test]
+    fn setrange_and_setbit_large_sparse_growth_preserves_prefix_and_zeros() {
+        let mut store = Store::new();
+        let big_off = 5 * 1024 * 1024; // > SPARSE_ZERO_ALLOC_THRESHOLD (4 MiB)
+
+        // 1. Absent key at offset 0 uses exact value without zero-fill overhead.
+        assert_eq!(store.setrange(b"sr_zero", 0, b"abc", 100).unwrap(), 3);
+        assert_eq!(
+            store.get(b"sr_zero", 100).unwrap().as_deref(),
+            Some(b"abc".as_slice())
+        );
+
+        // 2. Absent key at large sparse offset (demand-paged zero alloc).
+        assert_eq!(
+            store.setrange(b"sr_new_big", big_off, b"XY", 100).unwrap(),
+            big_off + 2
+        );
+        assert_eq!(
+            store.getrange(b"sr_new_big", 0, 3, 100).unwrap(),
+            vec![0; 4]
+        );
+        assert_eq!(
+            store
+                .getrange(
+                    b"sr_new_big",
+                    (big_off - 2) as i64,
+                    (big_off + 1) as i64,
+                    100
+                )
+                .unwrap(),
+            vec![0, 0, b'X', b'Y']
+        );
+        assert!(
+            store
+                .entries
+                .get(b"sr_new_big".as_slice())
+                .unwrap()
+                .has_flag(super::ENTRY_FORCE_RAW_ENCODING)
+        );
+
+        // 3. Existing tiny key extended across sparse threshold preserves prefix.
+        store.set(b"sr_grow".to_vec(), b"hello".to_vec(), None, 100);
+        assert_eq!(
+            store.setrange(b"sr_grow", big_off, b"Z", 100).unwrap(),
+            big_off + 1
+        );
+        assert_eq!(
+            store.getrange(b"sr_grow", 0, 6, 100).unwrap(),
+            b"hello\0\0".to_vec()
+        );
+        assert_eq!(
+            store
+                .getrange(b"sr_grow", (big_off - 1) as i64, big_off as i64, 100)
+                .unwrap(),
+            vec![0, b'Z']
+        );
+
+        // 4. Existing tiny key with overlapping offset and huge value (> 4 MiB).
+        store.set(b"sr_overlap".to_vec(), b"hello".to_vec(), None, 100);
+        let big_val = vec![b'q'; big_off];
+        assert_eq!(
+            store.setrange(b"sr_overlap", 2, &big_val, 100).unwrap(),
+            big_off + 2
+        );
+        assert_eq!(
+            store.getrange(b"sr_overlap", 0, 5, 100).unwrap(),
+            b"heqqqq".to_vec()
+        );
+        assert_eq!(
+            store
+                .getrange(
+                    b"sr_overlap",
+                    (big_off + 1) as i64,
+                    (big_off + 1) as i64,
+                    100
+                )
+                .unwrap(),
+            vec![b'q']
+        );
+
+        // 5. Existing tiny key extended by SETBIT across sparse threshold preserves prefix.
+        store.set(b"sb_grow".to_vec(), b"A".to_vec(), None, 100);
+        let bit_offset = big_off * 8 + 7; // LSB of byte at big_off
+        assert!(!store.setbit(b"sb_grow", bit_offset, true, 100).unwrap());
+        assert_eq!(
+            store.getrange(b"sb_grow", 0, 2, 100).unwrap(),
+            vec![b'A', 0, 0]
+        );
+        assert_eq!(
+            store
+                .getrange(b"sb_grow", (big_off - 1) as i64, big_off as i64, 100)
+                .unwrap(),
+            vec![0, 1]
+        );
+        assert!(store.getbit(b"sb_grow", bit_offset, 100).unwrap());
     }
 }
