@@ -45,8 +45,9 @@ use fr_repl::{
 use fr_store::{
     AclKeyPattern, ClientReplyState, ClientTrackingState, CommandRecordKind, DispatchAclLogContext,
     DispatchAclPermissionReason, DispatchAclPermissions, EvictionLoopFailure, EvictionLoopResult,
-    EvictionLoopStatus, EvictionSafetyGateState, HistSlot, MaxmemoryPolicy, PendingAclLogEvent,
-    SLOWLOG_ENTRY_MAX_STRING, Store, StoreError, StringBytes, encode_db_key, glob_match,
+    EvictionLoopStatus, EvictionSafetyGateState, HistSlot, KeyLifecycleWatch, MaxmemoryPolicy,
+    PendingAclLogEvent, SLOWLOG_ENTRY_MAX_STRING, Store, StoreError, StringBytes, encode_db_key,
+    glob_match,
 };
 
 /// Re-exported so a cross-partition INFO aggregate can hold and merge per-command
@@ -4219,10 +4220,20 @@ struct TransactionState {
     /// mstate.cmd_flags. Re-resolving scripts at EXEC can change this verdict
     /// after another client replaces a function library or flushes its cache.
     queued_has_write: bool,
-    /// (logical_db, logical_key, fingerprint, mod_count_at_watch_time, db_swap_epoch)
-    watched_keys: Vec<(usize, Vec<u8>, u64, u64, u64)>,
+    /// Value and lifetime observations for each watched logical key.
+    watched_keys: Vec<WatchedKey>,
     watch_dirty: bool,
     exec_abort: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WatchedKey {
+    logical_db: usize,
+    logical_key: Vec<u8>,
+    fingerprint: u64,
+    modification_count: u64,
+    swap_epoch: u64,
+    lifecycle: KeyLifecycleWatch,
 }
 
 impl Clone for TransactionState {
@@ -8775,6 +8786,9 @@ impl Runtime {
         // path mirrors the non-dataset context onto the replayed store.
         // (br-frankenredis-7epx)
         preserve_store_load_context(&mut self.server.store, &original_store);
+        self.server
+            .store
+            .inherit_key_lifecycle_watches(&mut original_store, now_ms);
         // Replaying persisted mutations reconstructs state, not new unsaved
         // work. Automatic RDB saves count only changes made after this load.
         self.server.store.dirty_at_last_save = self.server.store.dirty;
@@ -8817,6 +8831,7 @@ impl Runtime {
         preserve_store_load_context(&mut store, &self.server.store);
         store.dirty_at_last_save = store.dirty;
         store.mark_saved_at(now_ms);
+        store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
         self.server.store = store;
         self.mark_aof_dataset_replaced();
         Ok(counts.loaded)
@@ -8965,6 +8980,7 @@ impl Runtime {
                     // thresholds, eviction policy, keyspace notifications) and
                     // server identity across the reload — the RDB holds only data.
                     preserve_store_load_context(&mut store, &self.server.store);
+                    store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
                     self.server.store = store;
                     // (frankenredis-n01zc) Upstream rdbLoad repopulates the SAME
                     // server.db structs in place, so the calling client stays on its
@@ -9031,6 +9047,7 @@ impl Runtime {
         // (frankenredis-hpfey) Carry CONFIG SET state + server identity across the
         // in-memory reload — the RDB round-trip holds only data.
         preserve_store_load_context(&mut store, &self.server.store);
+        store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
         self.server.store = store;
         // (frankenredis-n01zc) Same rule as the rdb-path branch: the client keeps
         // its selected db across DEBUG RELOAD. The old `selected_db = 0` reset
@@ -9097,6 +9114,7 @@ impl Runtime {
                 u64::try_from(counts.expired).unwrap_or(u64::MAX);
             store.stat_rdb_last_load_keys_loaded = u64::try_from(counts.loaded).unwrap_or(u64::MAX);
             preserve_store_load_context(&mut store, &self.server.store);
+            store.inherit_key_lifecycle_watches(&mut self.server.store, load_ms);
             self.server.store = store;
             return RespFrame::SimpleString("OK".to_string());
         }
@@ -9776,6 +9794,7 @@ impl Runtime {
                     store.dirty = store.dirty.saturating_add(1);
                 }
                 self.discard_incomplete_replication_unit();
+                store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
                 self.server.store = store;
                 if saved_snapshot {
                     self.server.last_save_time_sec = self.server.store.last_save_time_sec;
@@ -10766,15 +10785,14 @@ impl Runtime {
                 bytes = bytes.saturating_add(argument.capacity());
             }
         }
-        bytes = bytes.saturating_add(state.watched_keys.capacity().saturating_mul(size_of::<(
-            usize,
-            Vec<u8>,
-            u64,
-            u64,
-            u64,
-        )>()));
-        for (_, key, _, _, _) in &state.watched_keys {
-            bytes = bytes.saturating_add(key.capacity());
+        bytes = bytes.saturating_add(
+            state
+                .watched_keys
+                .capacity()
+                .saturating_mul(size_of::<WatchedKey>()),
+        );
+        for watched in &state.watched_keys {
+            bytes = bytes.saturating_add(watched.logical_key.capacity());
         }
         for subscriptions in [
             &self.server.pubsub_client_channels,
@@ -23196,7 +23214,7 @@ impl Runtime {
             match parse_index(db1_arg, "ERR invalid first DB index") {
                 Ok(db1) => match parse_index(db2_arg, "ERR invalid second DB index") {
                     Ok(db2) => {
-                        self.server.store.swap_databases(db1, db2);
+                        self.server.store.swap_databases(db1, db2, now_ms);
                         None
                     }
                     Err(e) => Some(e),
@@ -26903,13 +26921,18 @@ impl Runtime {
         let fp = self.server.store.key_fingerprint(key, now_ms);
         let mod_count = self.server.store.key_modification_count(key, now_ms);
         let swap_epoch = self.server.store.db_swap_epoch(0);
-        self.session.transaction_state.watched_keys.push((
-            0,
-            key.to_vec(),
-            fp,
-            mod_count,
-            swap_epoch,
-        ));
+        let lifecycle = self.server.store.watch_key_lifecycle(0, key, now_ms);
+        self.session
+            .transaction_state
+            .watched_keys
+            .push(WatchedKey {
+                logical_db: 0,
+                logical_key: key.to_vec(),
+                fingerprint: fp,
+                modification_count: mod_count,
+                swap_epoch,
+                lifecycle,
+            });
         self.session.transaction_state.mark_active();
         if !suppress_reply {
             out.extend_from_slice(b"+OK\r\n");
@@ -51444,7 +51467,7 @@ impl Runtime {
                 RuntimeSpecialCommand::Sunsubscribe => Some(self.handle_sunsubscribe_command(argv)),
                 RuntimeSpecialCommand::Spublish => Some(self.handle_spublish_command(argv)),
                 RuntimeSpecialCommand::Select => Some(self.handle_select_command(argv)),
-                RuntimeSpecialCommand::Swapdb => Some(self.handle_swapdb_command(argv)),
+                RuntimeSpecialCommand::Swapdb => Some(self.handle_swapdb_command(argv, now_ms)),
                 _ => None,
             };
             if let Some(reply) = special_reply {
@@ -60835,7 +60858,7 @@ impl Runtime {
         RespFrame::SimpleString("OK".to_string())
     }
 
-    fn handle_swapdb_command(&mut self, argv: &[Vec<u8>]) -> RespFrame {
+    fn handle_swapdb_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
         if argv.len() != 3 {
             return CommandError::WrongArity("SWAPDB").to_resp();
         }
@@ -60879,7 +60902,7 @@ impl Runtime {
             Ok(n) => n,
             Err(e) => return e,
         };
-        self.server.store.swap_databases(db1, db2);
+        self.server.store.swap_databases(db1, db2, now_ms);
         self.capture_aof_record(argv);
         RespFrame::SimpleString("OK".to_string())
     }
@@ -63055,23 +63078,25 @@ replica_announced:1\r\n",
         // Check watched keys: if any were modified or swapped across databases, abort EXEC
         let watch_failed = self.session.transaction_state.watch_dirty || {
             let mut dirty = false;
-            for (logical_db, logical_key, original_fp, original_mod_count, original_swap_epoch) in
-                &self.session.transaction_state.watched_keys
-            {
+            for watched in &self.session.transaction_state.watched_keys {
+                if watched.lifecycle.changed() {
+                    dirty = true;
+                    break;
+                }
                 let physical = self
                     .server
                     .store
-                    .encode_logical_db_key_cow(*logical_db, logical_key);
+                    .encode_logical_db_key_cow(watched.logical_db, &watched.logical_key);
                 let current_fp = self.server.store.key_fingerprint(physical.as_ref(), now_ms);
                 let current_dirty = self
                     .server
                     .store
                     .key_modification_count(physical.as_ref(), now_ms);
-                let swapped_with_present_key = self.server.store.db_swap_epoch(*logical_db)
-                    != *original_swap_epoch
-                    && (*original_fp != 0 || current_fp != 0);
-                if current_fp != *original_fp
-                    || current_dirty != *original_mod_count
+                let swapped_with_present_key = self.server.store.db_swap_epoch(watched.logical_db)
+                    != watched.swap_epoch
+                    && (watched.fingerprint != 0 || current_fp != 0);
+                if current_fp != watched.fingerprint
+                    || current_dirty != watched.modification_count
                     || swapped_with_present_key
                 {
                     dirty = true;
@@ -63605,13 +63630,15 @@ replica_announced:1\r\n",
                 .server
                 .store
                 .key_modification_count(physical.as_ref(), now_ms);
-            self.session.transaction_state.watched_keys.push((
+            let lifecycle = self.server.store.watch_key_lifecycle(logical_db, key, now_ms);
+            self.session.transaction_state.watched_keys.push(WatchedKey {
                 logical_db,
-                key.clone(),
-                fp,
-                mod_count,
+                logical_key: key.clone(),
+                fingerprint: fp,
+                modification_count: mod_count,
                 swap_epoch,
-            ));
+                lifecycle,
+            });
         }
         self.session.transaction_state.mark_active();
         RespFrame::SimpleString("OK".to_string())
@@ -74056,7 +74083,14 @@ mod tests {
         authenticated
             .transaction_state
             .watched_keys
-            .push((5, b"watched".to_vec(), 7, 0, 0));
+            .push(WatchedKey {
+                logical_db: 5,
+                logical_key: b"watched".to_vec(),
+                fingerprint: 7,
+                modification_count: 0,
+                swap_epoch: 0,
+                lifecycle: server.store.watch_key_lifecycle(5, b"watched", 0),
+            });
         authenticated.transaction_state.mark_active();
         authenticated.cluster_state.mode = ClusterClientMode::ReadOnly;
         authenticated.cluster_state.asking = true;
@@ -78481,7 +78515,7 @@ mod tests {
             RespFrame::SimpleString("QUEUED".to_string())
         );
         // Simulate another client running SWAPDB 0 1 directly on the shared store.
-        assert_eq!(rt.server.store.swap_databases(0, 1), 4);
+        assert_eq!(rt.server.store.swap_databases(0, 1, 12), 4);
         assert_eq!(
             rt.execute_frame(command(&[b"EXEC"]), 12),
             RespFrame::Array(None),
@@ -78509,7 +78543,7 @@ mod tests {
             rt.execute_frame(command(&[b"GET", b"only0"]), 16),
             RespFrame::SimpleString("QUEUED".to_string())
         );
-        rt.server.store.swap_databases(0, 1); // back to identity
+        rt.server.store.swap_databases(0, 1, 17); // back to identity
         assert_eq!(
             rt.execute_frame(command(&[b"EXEC"]), 17),
             RespFrame::Array(Some(vec![RespFrame::BulkString(Some(b"v0".to_vec()))]))
@@ -95610,6 +95644,267 @@ redis.register_function{function_name='readfn', callback=function() return 2 end
         // EXEC should return null array (transaction aborted)
         let result = rt.execute_frame(command(&[b"EXEC"]), 5);
         assert_eq!(result, RespFrame::Array(None));
+    }
+
+    #[test]
+    fn watch_lifetime_round_trips_abort_across_clients() {
+        for scenario in [
+            "create-delete",
+            "script-create-delete",
+            "transaction-create-delete",
+            "delete-recreate",
+            "flushdb-recreate",
+            "flushall-recreate",
+            "rename-round-trip",
+            "move-round-trip",
+            "swap-round-trip",
+            "same-value-write",
+        ] {
+            let mut rt = Runtime::default_strict();
+            if scenario == "swap-round-trip" {
+                rt.execute_frame(command(&[b"SELECT", b"1"]), 0);
+                rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 0);
+                rt.execute_frame(command(&[b"SELECT", b"0"]), 0);
+            } else if !matches!(
+                scenario,
+                "create-delete" | "script-create-delete" | "transaction-create-delete"
+            ) {
+                rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 0);
+            }
+            assert_eq!(
+                rt.execute_frame(command(&[b"WATCH", b"watched"]), 1),
+                RespFrame::SimpleString("OK".to_string()),
+                "{scenario}"
+            );
+            let writer = rt.new_session();
+            let watching = rt.swap_session(writer);
+            match scenario {
+                "create-delete" => {
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 2);
+                    rt.execute_frame(command(&[b"DEL", b"watched"]), 3);
+                }
+                "script-create-delete" => {
+                    assert_eq!(
+                        rt.execute_frame(
+                            command(&[
+                                b"EVAL",
+                                b"redis.call('SET','watched','v'); redis.call('DEL','watched'); return 1",
+                                b"0",
+                            ]),
+                            2,
+                        ),
+                        RespFrame::Integer(1)
+                    );
+                }
+                "transaction-create-delete" => {
+                    rt.execute_frame(command(&[b"MULTI"]), 2);
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 2);
+                    rt.execute_frame(command(&[b"DEL", b"watched"]), 2);
+                    assert_eq!(
+                        rt.execute_frame(command(&[b"EXEC"]), 3),
+                        RespFrame::Array(Some(vec![
+                            RespFrame::SimpleString("OK".to_string()),
+                            RespFrame::Integer(1),
+                        ]))
+                    );
+                }
+                "delete-recreate" => {
+                    rt.execute_frame(command(&[b"DEL", b"watched"]), 2);
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 3);
+                }
+                "flushdb-recreate" | "flushall-recreate" => {
+                    let flush: &[u8] = if scenario == "flushdb-recreate" {
+                        b"FLUSHDB"
+                    } else {
+                        b"FLUSHALL"
+                    };
+                    rt.execute_frame(command(&[flush]), 2);
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 3);
+                }
+                "rename-round-trip" => {
+                    rt.execute_frame(command(&[b"RENAME", b"watched", b"temporary"]), 2);
+                    rt.execute_frame(command(&[b"RENAME", b"temporary", b"watched"]), 3);
+                }
+                "move-round-trip" => {
+                    rt.execute_frame(command(&[b"MOVE", b"watched", b"1"]), 2);
+                    rt.execute_frame(command(&[b"SELECT", b"1"]), 2);
+                    rt.execute_frame(command(&[b"MOVE", b"watched", b"0"]), 3);
+                }
+                "swap-round-trip" => {
+                    rt.execute_frame(command(&[b"SWAPDB", b"0", b"1"]), 2);
+                    rt.execute_frame(command(&[b"SWAPDB", b"0", b"1"]), 3);
+                }
+                "same-value-write" => {
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 2);
+                }
+                _ => unreachable!(),
+            }
+            rt.swap_session(watching);
+            rt.execute_frame(command(&[b"MULTI"]), 4);
+            rt.execute_frame(command(&[b"SET", b"committed", b"incorrect"]), 5);
+            assert_eq!(
+                rt.execute_frame(command(&[b"EXEC"]), 6),
+                RespFrame::Array(None),
+                "WATCH must remember {scenario} even when the final value is unchanged"
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"GET", b"committed"]), 7),
+                RespFrame::BulkString(None)
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_watch_observes_each_scalar_creation_fast_path() {
+        for path in 0..5 {
+            let mut rt = Runtime::default_strict();
+            let mut out = Vec::new();
+            assert_eq!(
+                rt.execute_plain_watch_borrowed_into(b"missing", 0, &mut out),
+                Some(())
+            );
+            match path {
+                0 => rt.server.store.set_plain_borrowed(b"missing", b"v", 1),
+                1 => {
+                    assert!(rt.server.store.setnx(b"missing", b"v", 1));
+                }
+                2 => {
+                    assert_eq!(rt.server.store.getset(b"missing", b"v", 1), Ok(None));
+                }
+                3 => {
+                    rt.server
+                        .store
+                        .getset_with(b"missing", b"v", 1, |value| assert!(value.is_none()))
+                        .unwrap();
+                }
+                4 => rt
+                    .server
+                    .store
+                    .set(b"missing".to_vec(), b"v".to_vec(), None, 1),
+                _ => unreachable!(),
+            }
+            assert_eq!(rt.server.store.del(&[b"missing".to_vec()], 2), 1);
+            rt.execute_frame(command(&[b"MULTI"]), 3);
+            rt.execute_frame(command(&[b"PING"]), 4);
+            assert_eq!(
+                rt.execute_frame(command(&[b"EXEC"]), 5),
+                RespFrame::Array(None),
+                "creation path {path} must invalidate an absent-key WATCH"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_ignores_unrelated_mutations_and_missing_key_swaps() {
+        let mut rt = Runtime::default_strict();
+        rt.execute_frame(command(&[b"SET", b"stable", b"v"]), 0);
+        rt.execute_frame(command(&[b"SELECT", b"1"]), 0);
+        rt.execute_frame(command(&[b"SET", b"other", b"v"]), 0);
+        rt.execute_frame(command(&[b"SELECT", b"0"]), 0);
+        rt.execute_frame(command(&[b"WATCH", b"stable", b"missing"]), 1);
+        rt.execute_frame(command(&[b"SETNX", b"stable", b"ignored"]), 2);
+        rt.execute_frame(command(&[b"SET", b"other", b"temporary"]), 2);
+        rt.execute_frame(command(&[b"DEL", b"other"]), 2);
+        rt.execute_frame(command(&[b"SELECT", b"1"]), 2);
+        rt.execute_frame(command(&[b"FLUSHDB"]), 2);
+        rt.execute_frame(command(&[b"MULTI"]), 3);
+        rt.execute_frame(command(&[b"PING"]), 4);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 5),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("PONG".to_string())]))
+        );
+
+        rt.execute_frame(command(&[b"SELECT", b"0"]), 6);
+        rt.execute_frame(command(&[b"WATCH", b"missing"]), 6);
+        // Both DBs can change identity while the watched name stays absent.
+        rt.execute_frame(command(&[b"SWAPDB", b"0", b"1"]), 7);
+        rt.execute_frame(command(&[b"SWAPDB", b"0", b"1"]), 8);
+        rt.execute_frame(command(&[b"MULTI"]), 9);
+        rt.execute_frame(command(&[b"PING"]), 10);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 11),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("PONG".to_string())]))
+        );
+    }
+
+    #[test]
+    fn watch_expired_missing_keys_ignore_reaping_but_detect_new_lifetimes() {
+        let mut rt = Runtime::default_strict();
+        rt.server.store.active_expire_enabled = false;
+        rt.execute_frame(command(&[b"SET", b"expired", b"v", b"PX", b"1"]), 0);
+        rt.execute_frame(command(&[b"WATCH", b"expired"]), 10);
+        let cycle = rt.server.store.run_active_expire_cycle(11, None, 20);
+        assert_eq!(cycle.evicted_keys, 1);
+        rt.execute_frame(command(&[b"MULTI"]), 12);
+        rt.execute_frame(command(&[b"PING"]), 13);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 14),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("PONG".to_string())]))
+        );
+
+        rt.execute_frame(command(&[b"WATCH", b"expired"]), 20);
+        rt.execute_frame(command(&[b"SET", b"expired", b"v", b"PX", b"1"]), 21);
+        // Even without a physical deletion, the new key is logically absent
+        // again at EXEC. Its creation must still invalidate the old WATCH.
+        rt.execute_frame(command(&[b"MULTI"]), 30);
+        rt.execute_frame(command(&[b"PING"]), 31);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 32),
+            RespFrame::Array(None)
+        );
+    }
+
+    #[test]
+    fn watch_registrations_follow_successful_reload_and_survive_failed_reload() {
+        let mut rt = Runtime::default_strict();
+        rt.set_enable_debug_command("yes");
+        rt.execute_frame(command(&[b"SET", b"stable", b"v"]), 0);
+        rt.execute_frame(command(&[b"WATCH", b"stable"]), 1);
+        // NOSAVE has no snapshot to load yet. Failure must keep the live
+        // dataset and the existing WATCH registration unchanged.
+        assert!(matches!(
+            rt.execute_frame(command(&[b"DEBUG", b"RELOAD", b"NOSAVE"]), 2),
+            RespFrame::Error(_)
+        ));
+        rt.execute_frame(command(&[b"MULTI"]), 3);
+        rt.execute_frame(command(&[b"PING"]), 4);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 5),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("PONG".to_string())]))
+        );
+
+        rt.execute_frame(command(&[b"WATCH", b"stable"]), 6);
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"RELOAD"]), 7),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.execute_frame(command(&[b"MULTI"]), 8);
+        rt.execute_frame(command(&[b"PING"]), 9);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 10),
+            RespFrame::Array(None)
+        );
+
+        // A name absent in both datasets stays clean, but its registration
+        // must follow the new Store and observe subsequent transient writes.
+        rt.execute_frame(command(&[b"WATCH", b"missing"]), 11);
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"RELOAD"]), 12),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(
+            !rt.session.transaction_state.watched_keys[0]
+                .lifecycle
+                .changed()
+        );
+        rt.execute_frame(command(&[b"SET", b"missing", b"v"]), 13);
+        rt.execute_frame(command(&[b"DEL", b"missing"]), 14);
+        rt.execute_frame(command(&[b"MULTI"]), 15);
+        rt.execute_frame(command(&[b"PING"]), 16);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 17),
+            RespFrame::Array(None)
+        );
     }
 
     #[test]

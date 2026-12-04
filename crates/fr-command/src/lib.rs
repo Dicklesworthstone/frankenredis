@@ -3126,7 +3126,7 @@ pub fn dispatch_argv_with_meta(
         Some(CommandId::Bgsave) => return bgsave_cmd(argv, store, now_ms),
         Some(CommandId::Bgrewriteaof) => return bgrewriteaof_cmd(argv, store),
         Some(CommandId::Lastsave) => return lastsave_cmd(argv, store),
-        Some(CommandId::Swapdb) => return swapdb_cmd(argv, store),
+        Some(CommandId::Swapdb) => return swapdb_cmd(argv, store, now_ms),
         Some(CommandId::Blpop) => return blpop(argv, store, now_ms),
         Some(CommandId::Brpop) => return brpop(argv, store, now_ms),
         Some(CommandId::Blmove) => return blmove(argv, store, now_ms),
@@ -31870,7 +31870,7 @@ fn normalize_weighted_score_cmd(score: f64, weight: f64) -> f64 {
     if s.is_nan() { 0.0 } else { s }
 }
 
-fn swapdb_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandError> {
+fn swapdb_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, CommandError> {
     // Mirrors fr-runtime::handle_swapdb_command. Upstream
     // db.c::swapdbCommand uses bespoke wording:
     //   - 'invalid first DB index'  for unparseable argv[1]
@@ -31911,7 +31911,7 @@ fn swapdb_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandE
     };
     let db1 = parse_index(&argv[1], "ERR invalid first DB index")?;
     let db2 = parse_index(&argv[2], "ERR invalid second DB index")?;
-    store.swap_databases(db1, db2);
+    store.swap_databases(db1, db2, now_ms);
     Ok(RespFrame::SimpleString("OK".to_string()))
 }
 

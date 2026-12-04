@@ -36,7 +36,10 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
 use indexmap::IndexMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -8166,6 +8169,129 @@ pub struct ClusterPeer {
     pub auxiliary: BTreeMap<String, String>,
 }
 
+type WatchedLifecycleKeys =
+    HashMap<Arc<[u8]>, Weak<KeyLifecycleState>, foldhash::quality::RandomState>;
+
+#[derive(Debug, Default)]
+struct KeyLifecycleRegistry {
+    keys: Mutex<WatchedLifecycleKeys>,
+    active_keys: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct KeyLifecycleState {
+    registry: Weak<KeyLifecycleRegistry>,
+    key: Arc<[u8]>,
+    creations: AtomicU64,
+    deletions: AtomicU64,
+}
+
+impl Drop for KeyLifecycleState {
+    fn drop(&mut self) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let mut keys = registry
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A concurrent last-token drop may overlap registration of a new
+        // watcher for the same name. Remove only our own registration.
+        if keys
+            .get(self.key.as_ref())
+            .is_some_and(|state| std::ptr::eq(state.as_ptr(), self))
+        {
+            keys.remove(self.key.as_ref());
+            registry.active_keys.fetch_sub(1, Ordering::Relaxed);
+            if keys.is_empty() {
+                keys.shrink_to_fit();
+            }
+        }
+    }
+}
+
+/// A WATCH registration for a logical key's lifetime, independent of its value.
+///
+/// Entry-local counters cannot detect create/delete or delete/recreate cycles.
+/// These counters exist only while at least one client watches the name; the
+/// final token drop unregisters it, including on disconnect, DISCARD and EXEC.
+#[derive(Debug, Clone)]
+pub struct KeyLifecycleWatch {
+    state: Arc<KeyLifecycleState>,
+    creations: u64,
+    deletions: u64,
+    was_present: bool,
+}
+
+impl KeyLifecycleWatch {
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.state.creations.load(Ordering::Relaxed) != self.creations
+            || (self.was_present && self.state.deletions.load(Ordering::Relaxed) != self.deletions)
+    }
+}
+
+impl KeyLifecycleRegistry {
+    fn watch(self: &Arc<Self>, key: Vec<u8>, was_present: bool) -> KeyLifecycleWatch {
+        let state = {
+            let mut keys = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(state) = keys.get(key.as_slice()).and_then(Weak::upgrade) {
+                state
+            } else {
+                let key: Arc<[u8]> = key.into();
+                let state = Arc::new(KeyLifecycleState {
+                    registry: Arc::downgrade(self),
+                    key: Arc::clone(&key),
+                    creations: AtomicU64::new(0),
+                    deletions: AtomicU64::new(0),
+                });
+                if keys.insert(key, Arc::downgrade(&state)).is_none() {
+                    self.active_keys.fetch_add(1, Ordering::Relaxed);
+                }
+                state
+            }
+        };
+        KeyLifecycleWatch {
+            creations: state.creations.load(Ordering::Relaxed),
+            deletions: state.deletions.load(Ordering::Relaxed),
+            state,
+            was_present,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.active_keys.load(Ordering::Relaxed) == 0
+    }
+
+    fn note_change(&self, key: &[u8], created: bool) {
+        let state = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .and_then(Weak::upgrade);
+        if let Some(state) = state {
+            if created {
+                state.creations.fetch_add(1, Ordering::Relaxed);
+            } else {
+                state.deletions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn watched_keys(&self) -> Vec<Arc<[u8]>> {
+        self.keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+}
+
 #[derive(Debug)]
 pub struct Store {
     /// The keyspace dict. Uses `foldhash` (a fast, HashDoS-resistant, pure-
@@ -8190,6 +8316,9 @@ pub struct Store {
     // RSS gap against Redis 7.2.4 lived. Serving both from the main table deletes
     // them outright.
     entries: KeyDict<Entry>,
+    /// Allocated only when WATCH is used. Logical names remain stable across
+    /// SWAPDB's physical-slot indirection; dropped watches leave no tombstones.
+    key_lifecycle_watches: Option<Arc<KeyLifecycleRegistry>>,
     // (frankenredis-uhthd) It is now a lazy side index: write-heavy keyspaces keep
     // it empty, and ordered consumers rebuild it from `entries` only when needed.
     // `Box<[u8]>` orders/hashes via `[u8]` (lexicographic), identical to the
@@ -9101,6 +9230,7 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             entries: KeyDict::new(),
+            key_lifecycle_watches: None,
             keyspace_generation: 0,
             zscan_cache: Vec::new(),
             hscan_cache: Vec::new(),
@@ -11973,6 +12103,7 @@ impl Store {
         hash: u32,
         bucket: usize,
     ) {
+        self.note_watched_key_lifecycle(key, true);
         self.entries.insert_not_found(key, entry, hash, bucket);
         self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
         let (phys_db, logical_key) = match decode_db_key(key) {
@@ -14545,6 +14676,7 @@ impl Store {
                 // the hash + bucket from `lookup(key)` so absent-key SETNX probes
                 // `entries` once instead of twice.
                 let new_entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
+                self.note_watched_key_lifecycle(key, true);
                 self.entries.insert_not_found(key, new_entry, hash, bucket);
                 self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
                 let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
@@ -14755,6 +14887,7 @@ impl Store {
             KeyLookup::NotFound { hash, bucket } => {
                 self.record_keyspace_miss(key);
                 let new_entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
+                self.note_watched_key_lifecycle(key, true);
                 self.entries.insert_not_found(key, new_entry, hash, bucket);
                 self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
                 let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
@@ -14845,6 +14978,7 @@ impl Store {
                 sink(None);
                 self.record_keyspace_miss(key);
                 let new_entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
+                self.note_watched_key_lifecycle(key, true);
                 self.entries.insert_not_found(key, new_entry, hash, bucket);
                 self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
                 let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
@@ -18316,6 +18450,7 @@ impl Store {
         entry: Entry,
         expires_deadline: Option<std::num::NonZeroU64>,
     ) {
+        self.note_watched_key_lifecycle(&key, true);
         if let Some(nonzero) = expires_deadline {
             self.expiry_deadlines
                 .insert(store_key_from_slice(key.as_slice()), nonzero);
@@ -18324,7 +18459,9 @@ impl Store {
     }
 
     fn remove_swapped_entry(&mut self, key: &[u8]) -> Option<Entry> {
-        self.entries.remove(key)
+        let entry = self.entries.remove(key)?;
+        self.note_watched_key_lifecycle(key, false);
+        Some(entry)
     }
 
     /// `internal_entries_insert_with_expiry` with a `const GATE` selecting whether the
@@ -18373,6 +18510,7 @@ impl Store {
         // For an OVERWRITE there was never an allocation: the value is replaced in
         // place below, keeping the node's existing key.
         if is_new_key {
+            self.note_watched_key_lifecycle(key, true);
             // (frankenredis-3e92e) Structural keyspace change invalidates SCAN
             // resume points.
             self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
@@ -18532,6 +18670,7 @@ impl Store {
 
     fn internal_entries_remove(&mut self, key: &[u8]) -> Option<Entry> {
         let entry = self.entries.remove(key)?;
+        self.note_watched_key_lifecycle(key, false);
         if !self.replica_local_expiring_keys.is_empty() {
             self.replica_local_expiring_keys.remove(key);
         }
@@ -19148,6 +19287,17 @@ impl Store {
     }
 
     pub fn flushdb(&mut self) {
+        if let Some(registry) = &self.key_lifecycle_watches
+            && !registry.is_empty()
+        {
+            for key in registry.watched_keys() {
+                let (db, logical_key) = decode_db_key(&key).unwrap_or((0, &key));
+                let physical = self.encode_logical_db_key_cow(db, logical_key);
+                if self.entries.contains_key(physical.as_ref()) {
+                    registry.note_change(&key, false);
+                }
+            }
+        }
         self.entries.clear();
         self.stream_groups.clear();
         self.stream_pel_summary_cache.clear();
@@ -19677,7 +19827,7 @@ impl Store {
     /// in `logical_to_physical_db` and updates its inverse `physical_to_logical_db`
     /// in O(1), leaving every entry, expiry deadline, stream side-map, hash-field
     /// TTL, and value cache untouched. (frankenredis-4f8vx)
-    pub fn swap_databases(&mut self, left_db: usize, right_db: usize) -> u64 {
+    pub fn swap_databases(&mut self, left_db: usize, right_db: usize, now_ms: u64) -> u64 {
         if left_db == right_db {
             self.dirty = self.dirty.saturating_add(1);
             return 0;
@@ -19687,6 +19837,33 @@ impl Store {
         if left_cap == 0 && right_cap == 0 {
             self.dirty = self.dirty.saturating_add(1);
             return 0;
+        }
+        // Invalidate logical names at each swap, not only when EXEC observes
+        // the final mapping. Two swaps can restore both the original value and
+        // absence. Expired incoming keys do not create a visible value.
+        if let Some(registry) = &self.key_lifecycle_watches
+            && !registry.is_empty()
+        {
+            for key in registry.watched_keys() {
+                let (db, logical_key) = decode_db_key(&key).unwrap_or((0, &key));
+                let other_db = if db == left_db {
+                    right_db
+                } else if db == right_db {
+                    left_db
+                } else {
+                    continue;
+                };
+                let outgoing = self.encode_logical_db_key_cow(db, logical_key);
+                if self.entries.contains_key(outgoing.as_ref()) {
+                    registry.note_change(&key, false);
+                }
+                let incoming = self.encode_logical_db_key_cow(other_db, logical_key);
+                if self.entries.contains_key(incoming.as_ref())
+                    && !self.key_is_logically_expired(incoming.as_ref(), now_ms)
+                {
+                    registry.note_change(&key, true);
+                }
+            }
         }
         let needed = left_db
             .max(right_db)
@@ -41786,6 +41963,64 @@ impl Store {
         self.dirty = self.dirty.saturating_add(stored.max(1));
     }
 
+    /// Register a client's WATCH on a logical name, including a missing name.
+    pub fn watch_key_lifecycle(
+        &mut self,
+        logical_db: usize,
+        key: &[u8],
+        now_ms: u64,
+    ) -> KeyLifecycleWatch {
+        let physical = self.encode_logical_db_key_cow(logical_db, key);
+        let was_present = self.entries.contains_key(physical.as_ref())
+            && !self.key_is_logically_expired(physical.as_ref(), now_ms);
+        self.key_lifecycle_watches
+            .get_or_insert_with(|| Arc::new(KeyLifecycleRegistry::default()))
+            .watch(encode_db_key(logical_db, key), was_present)
+    }
+
+    /// Carry active WATCH registrations into a successfully replaced dataset.
+    /// Call only after loading and validation have succeeded, so a failed
+    /// reload leaves the original transaction observations untouched.
+    pub fn inherit_key_lifecycle_watches(&mut self, previous: &mut Store, now_ms: u64) {
+        let Some(registry) = previous.key_lifecycle_watches.take() else {
+            return;
+        };
+        for key in registry.watched_keys() {
+            let (db, logical_key) = decode_db_key(&key).unwrap_or((0, &key));
+            let old_key = previous.encode_logical_db_key_cow(db, logical_key);
+            if previous.entries.contains_key(old_key.as_ref()) {
+                registry.note_change(&key, false);
+            }
+            let new_key = self.encode_logical_db_key_cow(db, logical_key);
+            // AOF replay runs with expiration disabled. The visibility of the
+            // published dataset still uses the caller's real clock.
+            if self.entries.contains_key(new_key.as_ref())
+                && self
+                    .expiry_ms(new_key.as_ref())
+                    .is_none_or(|deadline| now_ms <= deadline)
+            {
+                registry.note_change(&key, true);
+            }
+        }
+        self.key_lifecycle_watches = Some(registry);
+    }
+
+    #[inline]
+    fn note_watched_key_lifecycle(&self, physical_key: &[u8], created: bool) {
+        let Some(registry) = &self.key_lifecycle_watches else {
+            return;
+        };
+        if registry.is_empty() {
+            return;
+        }
+        if self.displaced_db_slots == 0 {
+            registry.note_change(physical_key, created);
+        } else {
+            let (logical_db, logical_key) = self.decode_logical_db_key(physical_key);
+            registry.note_change(&encode_db_key(logical_db, logical_key), created);
+        }
+    }
+
     /// Compute a fingerprint for a single key's current state.
     /// Returns 0 if the key does not exist or is expired.
     /// Used by WATCH/EXEC to detect key modifications.
@@ -56440,6 +56675,76 @@ mod tests {
     }
 
     #[test]
+    fn watch_lifecycle_tokens_release_registry_entries() {
+        let mut store = Store::new();
+        assert!(store.key_lifecycle_watches.is_none());
+        for index in 0..128 {
+            let key = format!("watched-{index}");
+            let watch = store.watch_key_lifecycle(0, key.as_bytes(), 0);
+            let cloned_session_watch = watch.clone();
+            let registry = store.key_lifecycle_watches.as_ref().unwrap();
+            assert_eq!(registry.watched_keys().len(), 1);
+            drop(watch);
+            assert!(!registry.is_empty());
+            drop(cloned_session_watch);
+            assert!(registry.is_empty());
+            assert!(registry.watched_keys().is_empty());
+        }
+    }
+
+    #[test]
+    fn watch_lifecycle_distinguishes_expired_observers_and_database_names() {
+        let mut store = Store::new();
+        store.set(b"key".to_vec(), b"value".to_vec(), Some(5), 0);
+        let live_watch = store.watch_key_lifecycle(0, b"key", 0);
+        let expired_watch = store.watch_key_lifecycle(0, b"key", 10);
+        let other_db_watch = store.watch_key_lifecycle(1, b"key", 10);
+
+        assert_eq!(store.run_active_expire_cycle(11, None, 20).evicted_keys, 1);
+        assert!(live_watch.changed());
+        assert!(!expired_watch.changed());
+        assert!(!other_db_watch.changed());
+
+        store.set_plain_borrowed(b"key", b"new lifetime", 12);
+        assert!(expired_watch.changed());
+        assert!(!other_db_watch.changed());
+        let current_watch = store.watch_key_lifecycle(0, b"key", 13);
+        assert!(
+            !current_watch.changed(),
+            "later WATCH starts a fresh observation"
+        );
+        store.flushdb();
+        assert!(current_watch.changed());
+        assert!(
+            !other_db_watch.changed(),
+            "FLUSHALL does not modify an absent name"
+        );
+    }
+
+    #[test]
+    fn watch_lifecycle_follows_logical_names_after_swap_and_ignores_expired_incoming_keys() {
+        let mut store = Store::new();
+        store.set(b"other".to_vec(), b"v".to_vec(), None, 0);
+        let missing_watch = store.watch_key_lifecycle(0, b"missing", 1);
+        store.swap_databases(0, 1, 2);
+        assert!(!missing_watch.changed());
+        let physical = store.encode_logical_db_key_cow(0, b"missing").into_owned();
+        store.set_plain_borrowed(&physical, b"v", 3);
+        store.del(&[physical], 4);
+        assert!(missing_watch.changed());
+
+        let expired = store.encode_logical_db_key_cow(1, b"elapsed").into_owned();
+        store.set(expired, b"v".to_vec(), Some(1), 0);
+        let elapsed_watch = store.watch_key_lifecycle(0, b"elapsed", 10);
+        store.swap_databases(0, 1, 11);
+        store.swap_databases(0, 1, 12);
+        assert!(
+            !elapsed_watch.changed(),
+            "swapping only already-expired values must not change a missing WATCH"
+        );
+    }
+
+    #[test]
     fn avg_ttl_in_db_reports_exact_volatile_mean() {
         // (frankenredis-xn7xr) INFO keyspace cannot reproduce Redis's sampled,
         // decaying avg_ttl byte-for-byte, but it should report a meaningful
@@ -65344,7 +65649,7 @@ mod tests {
             .expect("expand populated layout");
         assert_eq!(store.dbsize_in_db(31), 2);
         assert_eq!(store.expires_in_db(31), 1);
-        assert_eq!(store.swap_databases(31, 63), 2);
+        assert_eq!(store.swap_databases(31, 63, 0), 2);
         assert_eq!(store.dbsize_in_db(31), 0);
         assert_eq!(store.dbsize_in_db(63), 2);
         assert_eq!(store.expires_in_db(63), 1);
@@ -65385,7 +65690,7 @@ mod tests {
             .hash_field_expires
             .insert((other1, b"x".to_vec()), 88_888);
 
-        let touched = store.swap_databases(0, 1);
+        let touched = store.swap_databases(0, 1, 0);
         assert!(touched >= 2, "swap should touch both db0 + db1 keys");
 
         // Field TTL for db0:h must now be visible at logical db1:h
@@ -65463,7 +65768,7 @@ mod tests {
              observable, but it holds {buckets_before} buckets"
         );
 
-        store.swap_databases(0, 1);
+        store.swap_databases(0, 1, 0);
 
         assert_eq!(
             store.entries.bucket_count(),
@@ -65511,12 +65816,12 @@ mod tests {
         let mut store = Store::new();
         // 1. Swapping two empty DBs (when entire store is empty)
         let dirty_before = store.dirty;
-        assert_eq!(store.swap_databases(2, 3), 0);
+        assert_eq!(store.swap_databases(2, 3, 0), 0);
         assert_eq!(store.dirty, dirty_before + 1);
 
         // 2. Swapping same DB returns 0 and bumps dirty
         let dirty_before = store.dirty;
-        assert_eq!(store.swap_databases(2, 2), 0);
+        assert_eq!(store.swap_databases(2, 2, 0), 0);
         assert_eq!(store.dirty, dirty_before + 1);
 
         // 3. Put keys in other DBs (e.g. DB 5 and DB 0)
@@ -65526,7 +65831,7 @@ mod tests {
         // Swapping empty DB 2 and empty DB 3 when store has keys in DB 0 and 5:
         // Must return 0, bump dirty, and not touch other DBs
         let dirty_before = store.dirty;
-        assert_eq!(store.swap_databases(2, 3), 0);
+        assert_eq!(store.swap_databases(2, 3, 0), 0);
         assert_eq!(store.dirty, dirty_before + 1);
         assert!(store.exists_no_touch(&store.encode_logical_db_key(0, b"k0"), 1));
         assert!(store.exists_no_touch(&store.encode_logical_db_key(5, b"k5"), 1));
@@ -65538,7 +65843,7 @@ mod tests {
         assert_eq!(store.dbsize_in_db(1), 3);
         assert_eq!(store.dbsize_in_db(2), 0);
 
-        let touched = store.swap_databases(1, 2);
+        let touched = store.swap_databases(1, 2, 0);
         assert_eq!(touched, 3);
         assert_eq!(store.dbsize_in_db(1), 0);
         assert_eq!(store.dbsize_in_db(2), 3);
@@ -65549,7 +65854,7 @@ mod tests {
         // 5. Swap DB 2 with DB 0 (non-zero DB with DB 0)
         assert_eq!(store.dbsize_in_db(0), 1);
         assert_eq!(store.dbsize_in_db(2), 3);
-        let touched = store.swap_databases(0, 2);
+        let touched = store.swap_databases(0, 2, 0);
         assert_eq!(touched, 4);
         assert_eq!(store.dbsize_in_db(0), 3);
         assert_eq!(store.dbsize_in_db(2), 1);
@@ -65585,7 +65890,7 @@ mod tests {
         assert_eq!(store.expires_count, 3);
 
         // Swap DB 0 and DB 1
-        let touched = store.swap_databases(0, 1);
+        let touched = store.swap_databases(0, 1, 0);
         assert_eq!(touched, 6);
 
         // Counts must be cleanly swapped
@@ -65623,7 +65928,7 @@ mod tests {
         assert_eq!(store.expires_count, 2);
 
         // Second swap restores identity slot mapping
-        let touched = store.swap_databases(0, 1);
+        let touched = store.swap_databases(0, 1, 0);
         assert_eq!(touched, 5);
         assert!(store.db_slots_are_identity());
         assert_eq!(store.dbsize_in_db(0), 2);
@@ -65790,7 +66095,7 @@ mod tests {
 
         // 1. Swap DB 0 <-> DB 1
         let t1 = orig.swap_databases_orig(0, 1);
-        assert_eq!(cand.swap_databases(0, 1), t1);
+        assert_eq!(cand.swap_databases(0, 1, 0), t1);
         assert_eq!(in_place.swap_databases_in_place_ref(0, 1), t1);
         assert_eq!(
             cand.entries.storage_slots(),
@@ -65802,7 +66107,7 @@ mod tests {
 
         // 2. Swap DB 1 <-> DB 2 (3-cycle permutation)
         let t2 = orig.swap_databases_orig(1, 2);
-        assert_eq!(cand.swap_databases(1, 2), t2);
+        assert_eq!(cand.swap_databases(1, 2, 0), t2);
         assert_eq!(in_place.swap_databases_in_place_ref(1, 2), t2);
         assert_eq!(cand.entries.storage_slots(), slots_before);
         assert_eq!(in_place.entries, orig.entries);
@@ -65810,14 +66115,14 @@ mod tests {
 
         // 3. Swap DB 0 <-> DB 2
         let t3 = orig.swap_databases_orig(0, 2);
-        assert_eq!(cand.swap_databases(0, 2), t3);
+        assert_eq!(cand.swap_databases(0, 2, 0), t3);
         assert_eq!(in_place.swap_databases_in_place_ref(0, 2), t3);
         assert_eq!(cand.entries.storage_slots(), slots_before);
         assert_eq!(in_place.entries, orig.entries);
         assert_logical_parity(&mut cand, &mut orig, "swap 0<->2");
 
         // 4. Swap DB 1 <-> DB 2 back to identity and verify displaced_db_slots == 0
-        assert_eq!(cand.swap_databases(1, 2), orig.swap_databases_orig(1, 2));
+        assert_eq!(cand.swap_databases(1, 2, 0), orig.swap_databases_orig(1, 2));
         assert!(cand.db_slots_are_identity());
         assert_logical_parity(&mut cand, &mut orig, "swap 1<->2 back to identity");
     }
