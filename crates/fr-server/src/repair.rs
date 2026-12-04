@@ -54,10 +54,7 @@ fn parse(args: &[OsString]) -> Result<Option<RepairCommand>, String> {
         // be a password or configuration value that happens to match a flag.
         return Ok(None);
     };
-    if args.len() != 2
-        || args[1].is_empty()
-        || args[1].as_encoded_bytes().starts_with(b"-")
-    {
+    if args.len() != 2 || args[1].is_empty() || args[1].as_encoded_bytes().starts_with(b"-") {
         return Err(format!(
             "{USAGE}; prefix a filename beginning with '-' with './'"
         ));
@@ -140,7 +137,9 @@ mod tests {
             .expect("backup path");
         assert_eq!(std::fs::read(backup).expect("forensic backup"), damaged);
         let saved = std::fs::read(
-            receipt["proof_path"].as_str().expect("persisted receipt path"),
+            receipt["proof_path"]
+                .as_str()
+                .expect("persisted receipt path"),
         )
         .expect("read persisted receipt");
         let saved: serde_json::Value =
@@ -186,7 +185,10 @@ mod tests {
                 let error = run(&args(&values), 0)
                     .expect("repair mode")
                     .expect_err("reject combined or incomplete invocation");
-                assert!(error.contains("offline repair must be used alone"), "{error}");
+                assert!(
+                    error.contains("offline repair must be used alone"),
+                    "{error}"
+                );
             }
         }
         assert!(parse(&args(&["--repair-rdb", "./-dump.rdb"])).is_ok());
@@ -235,10 +237,8 @@ mod tests {
             ("rdb", AofBase::Rdb(&rdb), "rdb.1.base.rdb"),
             ("resp", AofBase::Resp(&resp), "resp.1.base.aof"),
         ] {
-            fr_persist::write_aof_manifest_dir_with_sidecar(
-                &dir, name, 1, base, &[], 1_000,
-            )
-            .expect("write multipart generation");
+            fr_persist::write_aof_manifest_dir_with_sidecar(&dir, name, 1, base, &[], 1_000)
+                .expect("write multipart generation");
             for path in [dir.join(base_name), dir.join(format!("{name}.manifest"))] {
                 let original = std::fs::read(&path).expect("original artifact");
                 assert_committed_repair("--repair-aof", &path, &original);
@@ -323,7 +323,10 @@ mod tests {
         std::fs::write(&unbound, &original).expect("write unversioned primary");
         let error = run_repair("--repair-rdb", &unbound).expect_err("missing generation authority");
         assert!(error.contains("offline repair of"), "{error}");
-        assert_eq!(std::fs::read(&unbound).expect("untouched primary"), original);
+        assert_eq!(
+            std::fs::read(&unbound).expect("untouched primary"),
+            original
+        );
         assert_no_recovery_publication(&dir);
 
         let error = run_repair("--repair-aof", &dir.join("unsupported.rdb"))
