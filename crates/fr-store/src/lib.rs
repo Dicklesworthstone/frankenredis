@@ -6638,6 +6638,12 @@ pub enum HashFieldPersistResult {
     WrongType,
 }
 
+#[derive(Default)]
+struct HashFieldExpiryMetadata {
+    deadlines: Vec<(Vec<u8>, u64)>,
+    expired_count: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     String,
@@ -12139,10 +12145,11 @@ impl Store {
         let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay_time = self.lfu_decay_time;
-        let (old_expiry, old_was_stream, old_cache_mask) = match self.entries.lookup(key) {
+        let (old_expiry, old_was_stream, old_was_hash, old_cache_mask) = match self.entries.lookup(key) {
             KeyLookup::Found(node_idx) => {
                 let entry = self.entries.node_value_mut(node_idx);
                 let old_was_stream = matches!(&entry.value, Value::Stream(_));
+                let old_was_hash = matches!(&entry.value, Value::Hash(_));
                 let old_cache_mask = value_side_cache_mask(&entry.value);
                 let next_lfu_freq = if lfu_tracking_enabled {
                     entry
@@ -12160,7 +12167,7 @@ impl Store {
                 if lfu_tracking_enabled {
                     entry.mark_redis_lfu_clock_field();
                 }
-                (old_expiry, old_was_stream, old_cache_mask)
+                (old_expiry, old_was_stream, old_was_hash, old_cache_mask)
             }
             KeyLookup::NotFound { hash, bucket } => {
                 let mut entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
@@ -12180,6 +12187,9 @@ impl Store {
         };
 
         self.invalidate_write_side_caches_for_mask(key, old_cache_mask);
+        if old_was_hash {
+            self.hash_field_ttl_clear_for_key(key);
+        }
 
         // (CrimsonHawk) These three only have an effect when the key actually carried a
         // TTL: set_existing_expiry_ms(None) is a no-op when no expiry is present,
@@ -12219,10 +12229,11 @@ impl Store {
 
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay_time = self.lfu_decay_time;
-        let (old_was_stream, old_cache_mask) = match self.entries.lookup(key) {
+        let (old_was_stream, old_was_hash, old_cache_mask) = match self.entries.lookup(key) {
             KeyLookup::Found(node_idx) => {
                 let entry = self.entries.node_value_mut(node_idx);
                 let old_was_stream = matches!(&entry.value, Value::Stream(_));
+                let old_was_hash = matches!(&entry.value, Value::Hash(_));
                 let old_cache_mask = value_side_cache_mask(&entry.value);
                 let next_lfu_freq = if lfu_tracking_enabled {
                     entry
@@ -12240,7 +12251,7 @@ impl Store {
                 if lfu_tracking_enabled {
                     entry.mark_redis_lfu_clock_field();
                 }
-                (old_was_stream, old_cache_mask)
+                (old_was_stream, old_was_hash, old_cache_mask)
             }
             KeyLookup::NotFound { hash, bucket } => {
                 let mut entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
@@ -12260,6 +12271,9 @@ impl Store {
         };
 
         self.invalidate_write_side_caches_for_mask(key, old_cache_mask);
+        if old_was_hash {
+            self.hash_field_ttl_clear_for_key(key);
+        }
 
         Self::mark_digest_stale_fields(&mut self.digest_stale, &mut self.digest_mutations);
         if old_was_stream {
@@ -13132,6 +13146,7 @@ impl Store {
                 }
                 let entry = self.entries.node_value_mut(node_idx);
                 let old_was_stream = matches!(&entry.value, Value::Stream(_));
+                let old_was_hash = matches!(&entry.value, Value::Hash(_));
                 let old_cache_mask = value_side_cache_mask(&entry.value);
                 let next_lfu_freq = if lfu_tracking_enabled {
                     entry
@@ -13150,6 +13165,9 @@ impl Store {
                     entry.mark_redis_lfu_clock_field();
                 }
                 self.invalidate_write_side_caches_for_mask(key, old_cache_mask);
+                if old_was_hash {
+                    self.hash_field_ttl_clear_for_key(key);
+                }
                 if old_was_stream {
                     self.drop_stream_side_metadata(key);
                     if !self.stream_entries_added.is_empty() {
@@ -13257,7 +13275,7 @@ impl Store {
         let db = decode_db_key(key.as_slice()).map(|(db, _)| db).unwrap_or(0);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay_time = self.lfu_decay_time;
-        let (old_expiry, old_was_stream) = {
+        let (old_expiry, old_was_stream, old_was_hash) = {
             let Some(entry) = self.entries.get_mut(key.as_slice()) else {
                 let mut entry = Entry::new(canonical_string_value(value), now_ms);
                 let lfu_tracking_enabled = self.lfu_tracking_enabled();
@@ -13275,6 +13293,7 @@ impl Store {
                 return;
             };
             let old_was_stream = matches!(&entry.value, Value::Stream(_));
+            let old_was_hash = matches!(&entry.value, Value::Hash(_));
             let next_lfu_freq = if lfu_tracking_enabled {
                 entry
                     .current_lfu_freq(now_ms, lfu_decay_time)
@@ -13291,9 +13310,12 @@ impl Store {
             if lfu_tracking_enabled {
                 entry.mark_redis_lfu_clock_field();
             }
-            (old_expiry, old_was_stream)
+            (old_expiry, old_was_stream, old_was_hash)
         };
 
+        if old_was_hash {
+            self.hash_field_ttl_clear_for_key(key.as_slice());
+        }
         // (CrimsonHawk) Same no-TTL guard as set_plain_borrowed: these three are no-ops
         // when the key carried no expiry — skip the three redundant hash-map probes on the
         // common SET-overwrite-of-a-no-TTL-key path (byte-identical).
@@ -14711,6 +14733,9 @@ impl Store {
         entry.modification_count = old_entry.modification_count.wrapping_add(1);
         let old = self.entries.replace_node_value(node_idx, entry);
         self.invalidate_write_side_caches_for_mask(key, value_side_cache_mask(&old.value));
+        if matches!(&old.value, Value::Hash(_)) {
+            self.hash_field_ttl_clear_for_key(key);
+        }
         if matches!(&old.value, Value::Stream(_)) {
             self.stream_groups.remove(key);
             self.stream_last_ids.remove(key);
@@ -17630,6 +17655,7 @@ impl Store {
         } else {
             None
         };
+        let moved_hash_expiry = self.hash_field_expiry_metadata(key);
         let Some(mut entry) = self.internal_entries_remove(key) else {
             return Err(StoreError::KeyNotFound);
         };
@@ -17642,6 +17668,7 @@ impl Store {
             self.stream_max_deleted_ids.remove(newkey);
         }
         self.internal_entries_insert_with_expiry(newkey, entry, moved_expiry);
+        self.replace_hash_field_expiry_metadata(newkey, moved_hash_expiry);
         if let Some(groups) = moved_groups {
             self.stream_groups.insert(newkey.to_vec(), groups);
         }
@@ -17711,11 +17738,13 @@ impl Store {
         } else {
             None
         };
+        let moved_hash_expiry = self.hash_field_expiry_metadata(key);
         let Some(mut entry) = self.internal_entries_remove(key) else {
             return Err(StoreError::KeyNotFound);
         };
         entry.refresh_db_add_metadata(now_ms);
         self.internal_entries_insert_with_expiry(newkey, entry, moved_expiry);
+        self.replace_hash_field_expiry_metadata(newkey, moved_hash_expiry);
         if let Some(groups) = moved_groups {
             self.stream_groups.insert(newkey.to_vec(), groups);
         }
@@ -18629,6 +18658,12 @@ impl Store {
         self.update_expiry_deadline(old_expiry, new_expiry.map(std::num::NonZeroU64::get));
         Self::mark_digest_stale_fields(&mut self.digest_stale, &mut self.digest_mutations);
         if let Some(old) = old_entry {
+            // Whole-value replacement invalidates field deadlines even when
+            // the new value is another hash. Copy/rename callers explicitly
+            // install the source hash's metadata after replacing the entry.
+            if matches!(&old.value, Value::Hash(_)) {
+                self.hash_field_ttl_clear_for_key(key);
+            }
             if matches!(&old.value, Value::Stream(_)) && !new_is_stream {
                 self.drop_stream_side_metadata(key);
                 if !self.stream_entries_added.is_empty() {
@@ -20597,6 +20632,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_field_overwrite(key, &field);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay = self.lfu_decay_time;
         let lfu_log_factor = self.lfu_log_factor;
@@ -20717,6 +20753,11 @@ impl Store {
         // (internal_entry below re-probes). Byte-identical; return value unused. See append.
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
+        }
+        if !self.hash_field_expires.is_empty() {
+            for (field, _) in &fields {
+                self.prepare_hash_field_overwrite(key, field);
+            }
         }
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
@@ -20944,6 +20985,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_fields_overwrite(key, pairs);
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
         let count = (pairs.len() / 2) as u64;
@@ -21011,6 +21053,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_fields_overwrite(key, pairs);
         let key_state = self.entries.get(key).map(|entry| match entry.value {
             Value::Hash(_) => Ok(()),
             _ => Err(StoreError::WrongType),
@@ -21116,6 +21159,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_fields_overwrite(key, pairs);
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
         let count = (pairs.len() / 2) as u64;
@@ -21197,6 +21241,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_field_overwrite(key, field);
 
         let count = values.len() as u64;
         let max_entries = self.hash_max_listpack_entries;
@@ -21293,6 +21338,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_field_overwrite(key, field);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
@@ -39352,6 +39398,64 @@ impl Store {
             .collect()
     }
 
+    fn prepare_hash_field_overwrite(&mut self, key: &[u8], field: &[u8]) {
+        // Redis 7.4 hsetCommand calls hashTypeSet without a lazy field lookup:
+        // physically present fields count as updates even after their deadline.
+        // Clear the assigned field's TTL without reaping it, preserving the hash
+        // and its whole-key TTL even when this is its last elapsed field.
+        self.hash_field_ttl_clear_for_field(key, field);
+    }
+
+    fn prepare_hash_fields_overwrite(&mut self, key: &[u8], pairs: &[&[u8]]) {
+        if !self.hash_field_expires.is_empty() {
+            for [field, _] in pairs.as_chunks::<2>().0 {
+                self.prepare_hash_field_overwrite(key, field);
+            }
+        }
+    }
+
+    /// Field deadlines belong to the hash value. Capture them before a rename
+    /// removes the source entry, or a COPY overwrites the destination entry.
+    /// Keep absolute times, including elapsed deadlines, so moving a key cannot
+    /// revive fields that have not yet been reaped by a hash read.
+    fn hash_field_expiry_metadata(&self, key: &[u8]) -> HashFieldExpiryMetadata {
+        if (self.hash_field_expires.is_empty() && self.hash_field_expired_counts.is_empty())
+            || !matches!(
+                self.entries.get(key).map(|entry| &entry.value),
+                Some(Value::Hash(_))
+            )
+        {
+            return HashFieldExpiryMetadata::default();
+        }
+        let deadlines = if self.hash_field_expires.is_empty() {
+            Vec::new()
+        } else {
+            self.hash_field_expires
+                .range((key.to_vec(), Vec::new())..)
+                .take_while(|((k, _), _)| k.as_slice() == key)
+                .map(|((_, field), &at)| (field.clone(), at))
+                .collect()
+        };
+        HashFieldExpiryMetadata {
+            deadlines,
+            expired_count: self.hash_field_expired_counts.get(key).copied(),
+        }
+    }
+
+    fn replace_hash_field_expiry_metadata(
+        &mut self,
+        key: &[u8],
+        metadata: HashFieldExpiryMetadata,
+    ) {
+        self.hash_field_ttl_clear_for_key(key);
+        for (field, at) in metadata.deadlines {
+            self.hash_field_expires.insert((key.to_vec(), field), at);
+        }
+        if let Some(count) = metadata.expired_count {
+            self.hash_field_expired_counts.insert(key.to_vec(), count);
+        }
+    }
+
     /// Cumulative count of per-field TTL reaps for `key` since the
     /// current incarnation of the key was created. Used by DEBUG OBJECT
     /// to report `hexpired_fields:<n>`. (br-frankenredis-25re)
@@ -41828,6 +41932,11 @@ impl Store {
             return Ok(false);
         }
 
+        let mut copied_hash_expiry = self.hash_field_expiry_metadata(source);
+        // COPY creates a new hash incarnation, while the field deadlines are
+        // copied verbatim. MOVE uses this path and then removes the source.
+        copied_hash_expiry.expired_count = None;
+
         // (BlackThrush) Stream consumer-group / last-id / entries-added /
         // max-deleted-id side-maps only ever hold entries for STREAM keys. The
         // previous code ran all 12 of these map ops (4 dest-removes + 4 source-gets
@@ -41866,6 +41975,7 @@ impl Store {
             }
         }
         self.internal_entries_insert_with_expiry(destination, entry, source_expiry);
+        self.replace_hash_field_expiry_metadata(destination, copied_hash_expiry);
         self.dirty = self.dirty.saturating_add(1);
         Ok(true)
     }

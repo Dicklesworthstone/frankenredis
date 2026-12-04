@@ -6,7 +6,7 @@
 
 use fr_store::{
     HashFieldPersistResult, HashFieldTtl, HashFieldTtlCondition, HashFieldTtlSet, HashFieldTtlUnit,
-    Store,
+    MaxmemoryPolicy, Store, encode_db_key,
 };
 
 const NOW: u64 = 1_700_000_000_000; // 2023-11-14
@@ -597,4 +597,654 @@ fn hash_field_ttl_carrier_count_tracks_distinct_keys() {
     store.hash_field_persist(b"h1", b"f");
     // h1 no longer carries a TTL; h2 still does.
     assert_eq!(store.hash_field_ttl_carrier_count(), 1);
+}
+
+#[test]
+fn rename_preserves_absolute_hash_field_deadlines_and_replaces_destination_metadata() {
+    let mut store = Store::new();
+    seed_hash(
+        &mut store,
+        b"source",
+        &[(b"timed", b"value"), (b"keep", b"persistent")],
+    );
+    seed_hash(
+        &mut store,
+        b"dest",
+        &[(b"timed", b"old"), (b"obsolete", b"old")],
+    );
+    store.hash_field_set_abs_expiry(
+        b"source",
+        b"timed",
+        NOW + 2_000,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+    store.hash_field_set_abs_expiry(
+        b"dest",
+        b"timed",
+        NOW + 500,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+    store.hash_field_set_abs_expiry(
+        b"dest",
+        b"obsolete",
+        NOW + 500,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+    store
+        .hash_field_expired_counts
+        .insert(b"source".to_vec(), 3);
+    store.hash_field_expired_counts.insert(b"dest".to_vec(), 9);
+    assert!(store.pexpire(b"source", 90_000, NOW));
+
+    store.rename(b"source", b"dest", NOW + 100).expect("rename");
+
+    assert_eq!(store.hash_field_ttls(b"source"), Vec::new());
+    assert_eq!(store.hash_field_expired_count(b"source"), 0);
+    assert_eq!(
+        store.hash_field_ttls(b"dest"),
+        vec![(b"timed".as_slice(), NOW + 2_000)]
+    );
+    assert_eq!(store.hash_field_expired_count(b"dest"), 3);
+    assert_eq!(
+        store.get_expires_at_ms(b"dest", NOW + 100),
+        Some(NOW + 90_000)
+    );
+    assert_eq!(
+        store.hget(b"dest", b"timed", NOW + 500).expect("hget"),
+        Some(b"value".to_vec())
+    );
+    assert_eq!(
+        store.hget(b"dest", b"timed", NOW + 2_000).expect("hget"),
+        None
+    );
+    assert_eq!(
+        store.hget(b"dest", b"keep", NOW + 2_000).expect("hget"),
+        Some(b"persistent".to_vec())
+    );
+}
+
+#[test]
+fn renamenx_and_failed_transfers_do_not_drop_hash_field_deadlines() {
+    let mut store = Store::new();
+    seed_hash(&mut store, b"source", &[(b"timed", b"value")]);
+    seed_hash(&mut store, b"occupied", &[(b"timed", b"other")]);
+    store.hash_field_set_abs_expiry(
+        b"source",
+        b"timed",
+        NOW + 2_000,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+    store.hash_field_set_abs_expiry(
+        b"occupied",
+        b"timed",
+        NOW + 5_000,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+    let before = store.hash_field_expires.clone();
+
+    store
+        .rename(b"source", b"source", NOW + 100)
+        .expect("same-key rename");
+    assert!(
+        !store
+            .renamenx(b"source", b"source", NOW + 100)
+            .expect("same-key renamenx")
+    );
+    assert!(
+        !store
+            .renamenx(b"source", b"occupied", NOW + 100)
+            .expect("occupied renamenx")
+    );
+    assert!(
+        !store
+            .copy(b"source", b"occupied", false, NOW + 100)
+            .expect("occupied copy")
+    );
+    assert!(
+        !store
+            .copy(b"missing", b"occupied", true, NOW + 100)
+            .expect("missing copy")
+    );
+    assert_eq!(store.hash_field_expires, before);
+
+    assert!(
+        store
+            .renamenx(b"source", b"dest", NOW + 100)
+            .expect("renamenx")
+    );
+    assert!(store.hash_field_ttls(b"source").is_empty());
+    assert_eq!(
+        store.hash_field_ttls(b"dest"),
+        vec![(b"timed".as_slice(), NOW + 2_000)]
+    );
+    assert_eq!(
+        store.hget(b"dest", b"timed", NOW + 2_000).expect("hget"),
+        None
+    );
+    assert_eq!(
+        store
+            .hget(b"occupied", b"timed", NOW + 2_000)
+            .expect("hget"),
+        Some(b"other".to_vec())
+    );
+}
+
+#[test]
+fn copy_across_databases_preserves_independent_hash_field_deadlines() {
+    let mut store = Store::new();
+    let source = encode_db_key(0, b"hash");
+    let dest = encode_db_key(2, b"hash");
+    seed_hash(
+        &mut store,
+        &source,
+        &[(b"first", b"one"), (b"second", b"two")],
+    );
+    store.hash_field_set_abs_expiry(
+        &source,
+        b"first",
+        NOW + 2_000,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+    store.hash_field_set_abs_expiry(
+        &source,
+        b"second",
+        NOW + 5_000,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+    assert!(store.pexpire(&source, 90_000, NOW));
+
+    assert!(store.copy(&source, &dest, false, NOW + 100).expect("copy"));
+    assert_eq!(store.hash_field_ttls(&source), store.hash_field_ttls(&dest));
+    assert_eq!(
+        store.get_expires_at_ms(&dest, NOW + 100),
+        Some(NOW + 90_000)
+    );
+    assert_eq!(
+        store.hash_field_persist(&dest, b"first"),
+        HashFieldPersistResult::Persisted
+    );
+    assert_eq!(
+        store
+            .hget(&source, b"first", NOW + 2_000)
+            .expect("hget source"),
+        None
+    );
+    assert_eq!(
+        store.hget(&dest, b"first", NOW + 2_000).expect("hget dest"),
+        Some(b"one".to_vec())
+    );
+    assert_eq!(
+        store
+            .hget(&source, b"second", NOW + 5_000)
+            .expect("hget source"),
+        None
+    );
+    assert_eq!(
+        store
+            .hget(&dest, b"second", NOW + 5_000)
+            .expect("hget dest"),
+        None
+    );
+    assert_eq!(
+        store
+            .hget(&dest, b"first", NOW + 5_000)
+            .expect("persistent copied field"),
+        Some(b"one".to_vec())
+    );
+}
+
+#[test]
+fn copy_replace_does_not_inherit_destination_hash_field_deadlines() {
+    let mut store = Store::new();
+    seed_hash(&mut store, b"source", &[(b"shared", b"new")]);
+    seed_hash(
+        &mut store,
+        b"dest",
+        &[(b"shared", b"old"), (b"obsolete", b"old")],
+    );
+    store.hash_field_set_abs_expiry(
+        b"dest",
+        b"shared",
+        NOW + 100,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+    store.hash_field_set_abs_expiry(
+        b"dest",
+        b"obsolete",
+        NOW + 200,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+
+    assert!(
+        store
+            .copy(b"source", b"dest", true, NOW + 10)
+            .expect("replace")
+    );
+    assert!(store.hash_field_ttls(b"dest").is_empty());
+    assert_eq!(
+        store.hget(b"dest", b"shared", NOW + 500).expect("hget"),
+        Some(b"new".to_vec())
+    );
+    assert_eq!(
+        store.hget(b"dest", b"obsolete", NOW + 500).expect("hget"),
+        None
+    );
+}
+
+#[test]
+fn move_across_databases_preserves_hash_field_deadlines() {
+    let mut store = Store::new();
+    let source = encode_db_key(0, b"hash");
+    let dest = encode_db_key(3, b"hash");
+    seed_hash(&mut store, &source, &[(b"timed", b"value")]);
+    store.hash_field_set_abs_expiry(
+        &source,
+        b"timed",
+        NOW + 2_000,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+
+    assert!(
+        store
+            .move_existing_no_stat(&source, &dest, NOW + 100)
+            .expect("move")
+    );
+    assert!(!store.exists_no_stat(&source, NOW + 100));
+    assert!(store.hash_field_ttls(&source).is_empty());
+    assert_eq!(
+        store.hash_field_ttls(&dest),
+        vec![(b"timed".as_slice(), NOW + 2_000)]
+    );
+    assert_eq!(
+        store.hget(&dest, b"timed", NOW + 2_000).expect("hget"),
+        None
+    );
+    assert!(!store.exists_no_stat(&dest, NOW + 2_000));
+}
+
+#[test]
+fn transferring_a_hash_with_only_elapsed_fields_does_not_revive_them() {
+    for operation in ["rename", "renamenx", "copy", "move"] {
+        let mut store = Store::new();
+        seed_hash(&mut store, b"source", &[(b"expired", b"value")]);
+        store.hash_field_set_abs_expiry(
+            b"source",
+            b"expired",
+            NOW + 100,
+            HashFieldTtlCondition::None,
+            NOW,
+        );
+        match operation {
+            "rename" => store.rename(b"source", b"dest", NOW + 200).expect("rename"),
+            "renamenx" => assert!(
+                store
+                    .renamenx(b"source", b"dest", NOW + 200)
+                    .expect("renamenx")
+            ),
+            "copy" => assert!(
+                store
+                    .copy(b"source", b"dest", false, NOW + 200)
+                    .expect("copy")
+            ),
+            "move" => assert!(
+                store
+                    .move_existing_no_stat(b"source", b"dest", NOW + 200)
+                    .expect("move")
+            ),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            store.hget(b"dest", b"expired", NOW + 200).expect("hget"),
+            None,
+            "{operation}"
+        );
+        assert!(!store.exists_no_stat(b"dest", NOW + 200), "{operation}");
+        assert!(store.hash_field_ttls(b"dest").is_empty(), "{operation}");
+    }
+}
+
+#[test]
+fn scalar_overwrites_clear_hash_field_expiration_metadata() {
+    type Overwrite = fn(&mut Store);
+    let overwrites: &[(&str, Overwrite)] = &[
+        ("plain borrowed", |store| {
+            store.set_plain_borrowed(b"h", b"string", NOW)
+        }),
+        ("plain owned", |store| {
+            store.set_plain_owned(b"h".to_vec(), b"string".to_vec(), NOW)
+        }),
+        ("keep ttl", |store| {
+            store.set_keep_ttl_borrowed(b"h", b"string", NOW)
+        }),
+        ("conditional expire", |store| {
+            assert!(store.set_cond_relexpire_borrowed(true, b"h", b"string", 90_000, NOW))
+        }),
+        ("xx", |store| assert!(store.setxx(b"h", b"string", NOW))),
+        ("set borrowed", |store| {
+            store.set_borrowed(b"h", b"string", Some(90_000), NOW)
+        }),
+        ("set owned", |store| {
+            store.set(b"h".to_vec(), b"string".to_vec(), Some(90_000), NOW)
+        }),
+        ("absolute expiry", |store| {
+            store.set_with_abs_expiry_borrowed(b"h", b"string", Some(NOW + 90_000), NOW)
+        }),
+    ];
+    for &(label, overwrite) in overwrites {
+        let mut store = Store::new();
+        seed_hash(&mut store, b"h", &[(b"field", b"old")]);
+        store.hash_field_set_abs_expiry(
+            b"h",
+            b"field",
+            NOW + 1_000,
+            HashFieldTtlCondition::None,
+            NOW,
+        );
+        store.hash_field_expired_counts.insert(b"h".to_vec(), 7);
+
+        overwrite(&mut store);
+
+        assert!(store.hash_field_ttls(b"h").is_empty(), "{label}");
+        assert_eq!(store.hash_field_expired_count(b"h"), 0, "{label}");
+        assert_eq!(
+            store.get(b"h", NOW).expect("get"),
+            Some(b"string".to_vec()),
+            "{label}"
+        );
+        assert_eq!(store.del(&[b"h".to_vec()], NOW), 1);
+        seed_hash(&mut store, b"h", &[(b"field", b"new")]);
+        assert_eq!(
+            store.hget(b"h", b"field", NOW + 2_000).expect("hget"),
+            Some(b"new".to_vec()),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn hset_variants_clear_deadlines_without_reaping_existing_fields() {
+    type WriteField = fn(&mut Store, u64) -> bool;
+    let writers: &[(&str, WriteField)] = &[
+        ("owned", |store, now| {
+            store
+                .hset(b"h", b"field".to_vec(), b"value".to_vec(), now)
+                .expect("hset")
+        }),
+        ("borrowed", |store, now| {
+            store
+                .hset_borrowed(b"h", b"field", b"value".to_vec(), now)
+                .expect("hset borrowed")
+        }),
+        ("slice", |store, now| {
+            store
+                .hset_borrowed_slice(b"h", b"field", b"value", now)
+                .expect("hset slice")
+        }),
+        ("coalesced", |store, now| {
+            store
+                .hset_same_field_many_borrowed(
+                    b"h",
+                    b"field",
+                    &[b"intermediate".as_slice(), b"value".as_slice()],
+                    now,
+                )
+                .expect("hset coalesced")
+        }),
+    ];
+    for &(label, write) in writers {
+        for policy in [MaxmemoryPolicy::Noeviction, MaxmemoryPolicy::AllkeysLfu] {
+            for elapsed in [false, true] {
+                let mut store = Store::new();
+                store.maxmemory_policy = policy;
+                seed_hash(
+                    &mut store,
+                    b"h",
+                    &[(b"field", b"value"), (b"untouched", b"keep")],
+                );
+                let deadline = if elapsed { NOW + 100 } else { NOW + 10_000 };
+                store.hash_field_set_abs_expiry(
+                    b"h",
+                    b"field",
+                    deadline,
+                    HashFieldTtlCondition::None,
+                    NOW,
+                );
+                store.hash_field_set_abs_expiry(
+                    b"h",
+                    b"untouched",
+                    NOW + 20_000,
+                    HashFieldTtlCondition::None,
+                    NOW,
+                );
+                assert!(store.pexpire(b"h", 90_000, NOW));
+
+                assert!(
+                    !write(&mut store, NOW + 1_000),
+                    "{label}, {policy:?}, elapsed={elapsed}"
+                );
+                assert_eq!(store.stat_expired_keys, 0, "{label}");
+                assert_eq!(store.hash_field_expired_count(b"h"), 0, "{label}");
+                assert_eq!(
+                    store.hash_field_ttls(b"h"),
+                    vec![(b"untouched".as_slice(), NOW + 20_000)],
+                    "{label}"
+                );
+                assert_eq!(
+                    store.get_expires_at_ms(b"h", NOW + 1_000),
+                    Some(NOW + 90_000),
+                    "{label}"
+                );
+                assert_eq!(
+                    store
+                        .hget(b"h", b"field", NOW + 10_000)
+                        .expect("persistent replacement"),
+                    Some(b"value".to_vec()),
+                    "{label}"
+                );
+                assert_eq!(
+                    store
+                        .hget(b"h", b"untouched", NOW + 20_000)
+                        .expect("untouched deadline"),
+                    None,
+                    "{label}"
+                );
+                assert_eq!(
+                    store
+                        .hget(b"h", b"field", NOW + 20_000)
+                        .expect("replacement survives"),
+                    Some(b"value".to_vec()),
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hash_batch_writes_clear_only_assigned_deadlines() {
+    for route in ["owned", "borrowed"] {
+        for policy in [MaxmemoryPolicy::Noeviction, MaxmemoryPolicy::AllkeysLfu] {
+            let mut store = Store::new();
+            store.maxmemory_policy = policy;
+            seed_hash(
+                &mut store,
+                b"h",
+                &[
+                    (b"live", b"old"),
+                    (b"elapsed", b"old"),
+                    (b"untouched", b"keep"),
+                ],
+            );
+            for (field, deadline) in [
+                (b"live".as_slice(), NOW + 10_000),
+                (b"elapsed".as_slice(), NOW + 100),
+                (b"untouched".as_slice(), NOW + 20_000),
+            ] {
+                store.hash_field_set_abs_expiry(
+                    b"h",
+                    field,
+                    deadline,
+                    HashFieldTtlCondition::None,
+                    NOW,
+                );
+            }
+            assert!(store.pexpire(b"h", 90_000, NOW));
+            let pairs: &[&[u8]] = &[
+                b"live", b"first", b"elapsed", b"revived", b"live", b"final", b"added", b"new",
+            ];
+            if route == "owned" {
+                let fields = pairs
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[field, value]| (field.to_vec(), value.to_vec()))
+                    .collect();
+                store
+                    .hset_many(b"h", fields, NOW + 1_000)
+                    .expect("owned batch");
+            } else {
+                assert_eq!(
+                    store
+                        .hset_borrowed_many(b"h", pairs, NOW + 1_000)
+                        .expect("borrowed batch"),
+                    1,
+                    "{policy:?}"
+                );
+            }
+
+            assert_eq!(store.stat_expired_keys, 0, "{route}, {policy:?}");
+            assert_eq!(store.hash_field_expired_count(b"h"), 0, "{route}");
+            assert_eq!(
+                store.get_expires_at_ms(b"h", NOW + 1_000),
+                Some(NOW + 90_000),
+                "{route}"
+            );
+            assert_eq!(
+                store.hash_field_ttls(b"h"),
+                vec![(b"untouched".as_slice(), NOW + 20_000)],
+                "{route}, {policy:?}"
+            );
+            assert_eq!(
+                store.hget(b"h", b"live", NOW + 10_000).expect("hget live"),
+                Some(b"final".to_vec()),
+                "{route}"
+            );
+            assert_eq!(
+                store
+                    .hget(b"h", b"elapsed", NOW + 10_000)
+                    .expect("hget elapsed"),
+                Some(b"revived".to_vec()),
+                "{route}"
+            );
+            assert_eq!(
+                store
+                    .hget(b"h", b"added", NOW + 10_000)
+                    .expect("hget added"),
+                Some(b"new".to_vec()),
+                "{route}"
+            );
+            assert_eq!(
+                store
+                    .hget(b"h", b"untouched", NOW + 20_000)
+                    .expect("hget untouched"),
+                None,
+                "{route}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hset_preserves_key_ttl_when_its_only_field_deadline_has_elapsed() {
+    for route in ["scalar", "batch"] {
+        for policy in [MaxmemoryPolicy::Noeviction, MaxmemoryPolicy::AllkeysLfu] {
+            let mut store = Store::new();
+            store.maxmemory_policy = policy;
+            seed_hash(&mut store, b"h", &[(b"field", b"old")]);
+            store.hash_field_set_abs_expiry(
+                b"h",
+                b"field",
+                NOW + 100,
+                HashFieldTtlCondition::None,
+                NOW,
+            );
+            assert!(store.pexpire(b"h", 90_000, NOW));
+
+            let added = if route == "scalar" {
+                usize::from(
+                    store
+                        .hset_borrowed_slice(b"h", b"field", b"new", NOW + 1_000)
+                        .expect("hset"),
+                )
+            } else {
+                store
+                    .hset_borrowed_many(
+                        b"h",
+                        &[b"field".as_slice(), b"new".as_slice()],
+                        NOW + 1_000,
+                    )
+                    .expect("batch hset")
+            };
+
+            assert_eq!(added, 0, "{route}, {policy:?}");
+            assert!(store.hash_field_ttls(b"h").is_empty(), "{route}");
+            assert_eq!(store.stat_expired_keys, 0, "{route}");
+            assert_eq!(store.hash_field_expired_count(b"h"), 0, "{route}");
+            assert_eq!(
+                store.get_expires_at_ms(b"h", NOW + 1_000),
+                Some(NOW + 90_000),
+                "{route}"
+            );
+            assert_eq!(
+                store.hget(b"h", b"field", NOW + 20_000).expect("hget"),
+                Some(b"new".to_vec()),
+                "{route}"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_hsetnx_preserves_the_existing_field_deadline() {
+    let mut store = Store::new();
+    seed_hash(&mut store, b"h", &[(b"field", b"old")]);
+    store.hash_field_set_abs_expiry(
+        b"h",
+        b"field",
+        NOW + 1_000,
+        HashFieldTtlCondition::None,
+        NOW,
+    );
+
+    assert!(
+        !store
+            .hsetnx_borrowed(b"h", b"field", b"new", NOW + 100)
+            .expect("hsetnx")
+    );
+    assert_eq!(
+        store.hash_field_ttls(b"h"),
+        vec![(b"field".as_slice(), NOW + 1_000)]
+    );
+    assert_eq!(
+        store
+            .hget(b"h", b"field", NOW + 100)
+            .expect("original field"),
+        Some(b"old".to_vec())
+    );
+    assert_eq!(
+        store
+            .hget(b"h", b"field", NOW + 1_000)
+            .expect("field expires"),
+        None
+    );
 }
