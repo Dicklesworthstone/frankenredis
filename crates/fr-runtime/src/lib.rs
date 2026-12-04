@@ -63748,15 +63748,21 @@ replica_announced:1\r\n",
                 .server
                 .store
                 .key_modification_count(physical.as_ref(), now_ms);
-            let lifecycle = self.server.store.watch_key_lifecycle(logical_db, key, now_ms);
-            self.session.transaction_state.watched_keys.push(WatchedKey {
-                logical_db,
-                logical_key: key.clone(),
-                fingerprint: fp,
-                modification_count: mod_count,
-                swap_epoch,
-                lifecycle,
-            });
+            let lifecycle = self
+                .server
+                .store
+                .watch_key_lifecycle(logical_db, key, now_ms);
+            self.session
+                .transaction_state
+                .watched_keys
+                .push(WatchedKey {
+                    logical_db,
+                    logical_key: key.clone(),
+                    fingerprint: fp,
+                    modification_count: mod_count,
+                    swap_epoch,
+                    lifecycle,
+                });
         }
         self.session.transaction_state.mark_active();
         RespFrame::SimpleString("OK".to_string())
@@ -74201,7 +74207,7 @@ mod tests {
         authenticated
             .transaction_state
             .watched_keys
-            .push(WatchedKey {
+            .push(crate::WatchedKey {
                 logical_db: 5,
                 logical_key: b"watched".to_vec(),
                 fingerprint: 7,
