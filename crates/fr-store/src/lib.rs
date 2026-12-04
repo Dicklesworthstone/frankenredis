@@ -12164,46 +12164,47 @@ impl Store {
         let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay_time = self.lfu_decay_time;
-        let (old_expiry, old_was_stream, old_was_hash, old_cache_mask) = match self.entries.lookup(key) {
-            KeyLookup::Found(node_idx) => {
-                let entry = self.entries.node_value_mut(node_idx);
-                let old_was_stream = matches!(&entry.value, Value::Stream(_));
-                let old_was_hash = matches!(&entry.value, Value::Hash(_));
-                let old_cache_mask = value_side_cache_mask(&entry.value);
-                let next_lfu_freq = if lfu_tracking_enabled {
-                    entry
-                        .current_lfu_freq(now_ms, lfu_decay_time)
-                        .saturating_add(1)
-                } else {
-                    0
-                };
-                assign_canonical_string_from_slice(&mut entry.value, value);
-                entry.last_access_ms = lru_access_millis(now_ms);
-                entry.lfu_freq = next_lfu_freq;
-                entry.lfu_last_touch_min = lfu_access_minutes(now_ms);
-                entry.modification_count = entry.modification_count.wrapping_add(1);
-                entry.clear_entry_flags();
-                if lfu_tracking_enabled {
-                    entry.mark_redis_lfu_clock_field();
+        let (old_expiry, old_was_stream, old_was_hash, old_cache_mask) =
+            match self.entries.lookup(key) {
+                KeyLookup::Found(node_idx) => {
+                    let entry = self.entries.node_value_mut(node_idx);
+                    let old_was_stream = matches!(&entry.value, Value::Stream(_));
+                    let old_was_hash = matches!(&entry.value, Value::Hash(_));
+                    let old_cache_mask = value_side_cache_mask(&entry.value);
+                    let next_lfu_freq = if lfu_tracking_enabled {
+                        entry
+                            .current_lfu_freq(now_ms, lfu_decay_time)
+                            .saturating_add(1)
+                    } else {
+                        0
+                    };
+                    assign_canonical_string_from_slice(&mut entry.value, value);
+                    entry.last_access_ms = lru_access_millis(now_ms);
+                    entry.lfu_freq = next_lfu_freq;
+                    entry.lfu_last_touch_min = lfu_access_minutes(now_ms);
+                    entry.modification_count = entry.modification_count.wrapping_add(1);
+                    entry.clear_entry_flags();
+                    if lfu_tracking_enabled {
+                        entry.mark_redis_lfu_clock_field();
+                    }
+                    (old_expiry, old_was_stream, old_was_hash, old_cache_mask)
                 }
-                (old_expiry, old_was_stream, old_was_hash, old_cache_mask)
-            }
-            KeyLookup::NotFound { hash, bucket } => {
-                let mut entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
-                entry.lfu_freq = if lfu_tracking_enabled {
-                    LFU_INIT_VAL
-                } else {
-                    0
-                };
-                entry.lfu_last_touch_min = lfu_access_minutes(now_ms);
-                if lfu_tracking_enabled {
-                    entry.mark_redis_lfu_clock_field();
+                KeyLookup::NotFound { hash, bucket } => {
+                    let mut entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
+                    entry.lfu_freq = if lfu_tracking_enabled {
+                        LFU_INIT_VAL
+                    } else {
+                        0
+                    };
+                    entry.lfu_last_touch_min = lfu_access_minutes(now_ms);
+                    if lfu_tracking_enabled {
+                        entry.mark_redis_lfu_clock_field();
+                    }
+                    self.insert_new_scalar_entry_not_found(key, entry, hash, bucket);
+                    self.dirty = self.dirty.saturating_add(1);
+                    return;
                 }
-                self.insert_new_scalar_entry_not_found(key, entry, hash, bucket);
-                self.dirty = self.dirty.saturating_add(1);
-                return;
-            }
-        };
+            };
 
         self.invalidate_write_side_caches_for_mask(key, old_cache_mask);
         if old_was_hash {
@@ -48798,12 +48799,6 @@ const REDIS_STREAM_NODE_MAX_ENTRIES: usize = 100;
 
 const REDIS_STREAM_ENTRY_ID_BYTES: usize = 16;
 
-fn estimate_entry_memory_usage_bytes(key: &[u8], entry: &Entry, has_expiry: bool) -> usize {
-    estimate_key_memory_usage_bytes(key)
-        .saturating_add(estimate_expiry_memory_usage_bytes(has_expiry))
-        .saturating_add(estimate_value_memory_usage_bytes(entry))
-}
-
 fn estimate_key_memory_usage_bytes(key: &[u8]) -> usize {
     REDIS_DICT_ENTRY_BYTES.saturating_add(estimate_sds_allocation_bytes(key.len()))
 }
@@ -48828,12 +48823,6 @@ fn estimate_value_memory_usage_bytes(entry: &Entry) -> usize {
     }
 }
 
-/// True when `entry`'s value is a large collection whose memory estimate costs
-/// an O(n) walk — the hashtable/skiplist (and large-stream) branches of the
-/// estimators. Small listpack-encoded collections and scalars are cheap to
-/// estimate directly, and lists already estimate in O(1) via `lp_bytes`, so
-/// those are never cached. Keeps the `mem_estimate_cache` bounded to the few
-/// genuinely large keys. (frankenredis-c3he2)
 /// Outcome of [`Store::xadd_auto_borrowed`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum XaddAutoOutcome {
@@ -48868,6 +48857,12 @@ fn value_side_cache_mask(value: &Value) -> u8 {
     }
 }
 
+/// True when `entry`'s value is a large collection whose memory estimate costs
+/// an O(n) walk — the hashtable/skiplist (and large-stream) branches of the
+/// estimators. Small listpack-encoded collections and scalars are cheap to
+/// estimate directly, and lists already estimate in O(1) via `lp_bytes`, so
+/// those are never cached. Keeps the `mem_estimate_cache` bounded to the few
+/// genuinely large keys. (frankenredis-c3he2)
 fn value_estimate_is_expensive(value: &Value) -> bool {
     const MEM_ESTIMATE_CACHE_MIN_LEN: usize = 128;
     match value {
