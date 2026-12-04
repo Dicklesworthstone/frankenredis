@@ -23,6 +23,9 @@ const OTHER_LEFT: &[u8] = b"{abc}:other";
 const LEFT_SLOT: u16 = 5061;
 const RIGHT_SLOT: u16 = 12182;
 const CROSSSLOT: &str = "CROSSSLOT Keys in request don't hash to the same slot";
+const REPLICA_ID: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const REPLICA_PORT: u16 = 7302;
+const SECOND_LEFT: &[u8] = b"{bar}:second";
 static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn run(runtime: &mut Runtime, parts: &[&[u8]]) -> RespFrame {
@@ -141,6 +144,52 @@ fn two_primaries() -> ([PathBuf; 2], [Runtime; 2]) {
         open_runtime(&directories[1], 1),
     ];
     (directories, runtimes)
+}
+
+fn open_static_replica(directory: &Path) -> Runtime {
+    let mut runtime = Runtime::default_strict();
+    runtime.set_server_port(REPLICA_PORT);
+    runtime.set_cluster_enabled(true);
+    runtime.initialize_cluster_config(directory).unwrap();
+    runtime
+}
+
+fn static_replica() -> (PathBuf, Runtime) {
+    let directory = directory("replica");
+    // Neither primary is local in this third node's persisted topology.
+    let mut topology = configuration(2);
+    let replica = format!(
+        "{REPLICA_ID} 127.0.0.3:{REPLICA_PORT}@17302,replica.cluster.test,shard-id={} myself,slave {} 0 0 0 connected\n",
+        IDS[0], IDS[0]
+    );
+    topology.insert_str(topology.find("vars ").unwrap(), &replica);
+    std::fs::write(directory.join("nodes.conf"), topology).unwrap();
+    let runtime = open_static_replica(&directory);
+    (directory, runtime)
+}
+
+fn sync_static_replica(replica: &mut Runtime) {
+    let (_, mut primaries) = two_primaries();
+    let primary = &mut primaries[0];
+    for (key, value) in [
+        (LEFT, b"left-value".as_slice()),
+        (SECOND_LEFT, b"second-value"),
+        (OTHER_LEFT, b"other-value"),
+    ] {
+        assert_eq!(run(primary, &[b"SET", key, value]), ok());
+    }
+    let library = b"#!lua name=replica_reads\nredis.register_function{function_name='read_parent', callback=function(keys,args) return redis.call('GET',keys[1]) end, flags={'no-writes'}}";
+    assert_eq!(
+        run(primary, &[b"FUNCTION", b"LOAD", library]),
+        bulk(b"replica_reads")
+    );
+    replica
+        .apply_replication_sync_payload(
+            &format!("FULLRESYNC {} 256", IDS[0]),
+            &primary.encoded_rdb_snapshot(1),
+            1,
+        )
+        .unwrap();
 }
 
 /// Follow the actual returned endpoint, just as a Cluster client would.
@@ -1063,4 +1112,428 @@ fn open_migration_survives_restart_and_final_ownership_clears_transient_routing(
         run(&mut reopened[1], &[b"GET", LEFT]),
         bulk(b"after-finalization")
     );
+}
+
+#[test]
+fn static_replica_startup_and_fullresync_preserve_role_and_discovery() {
+    let (directory, mut replica) = static_replica();
+    assert_eq!(
+        replica.replica_sync_target(),
+        Some((IPS[0].to_owned(), PORTS[0]))
+    );
+    let role = run(&mut replica, &[b"ROLE"]);
+    assert_eq!(
+        &array(&role)[..3],
+        &[
+            bulk(b"slave"),
+            bulk(IPS[0].as_bytes()),
+            RespFrame::Integer(i64::from(PORTS[0]))
+        ]
+    );
+    assert_info(
+        &mut replica,
+        &[
+            "cluster_state:ok",
+            "cluster_known_nodes:3",
+            "cluster_size:2",
+            "cluster_slots_assigned:16384",
+            "cluster_my_epoch:1",
+        ],
+    );
+    assert_eq!(
+        run(&mut replica, &[b"CLUSTER", b"MYID"]),
+        bulk(REPLICA_ID.as_bytes())
+    );
+    assert_eq!(
+        run(&mut replica, &[b"CLUSTER", b"MYSHARDID"]),
+        bulk(IDS[0].as_bytes())
+    );
+    let before_nodes = run(&mut replica, &[b"CLUSTER", b"NODES"]);
+    assert!(text(&before_nodes).contains(&format!("myself,slave {} 0 0 1 connected", IDS[0])));
+    let before_slots = run(&mut replica, &[b"CLUSTER", b"SLOTS"]);
+    assert!(
+        array(&before_slots)
+            .iter()
+            .all(|range| array(range).len() == 3)
+    );
+
+    sync_static_replica(&mut replica);
+    assert_eq!(replica.replication_primary_offset().0, 256);
+    assert!(replica.replica_sync_target().is_none());
+    assert_eq!(run(&mut replica, &[b"CLUSTER", b"NODES"]), before_nodes);
+    assert_eq!(
+        run(&mut replica, &[b"CLUSTER", b"MYID"]),
+        bulk(REPLICA_ID.as_bytes())
+    );
+    assert_eq!(
+        run(&mut replica, &[b"CLUSTER", b"MYSHARDID"]),
+        bulk(IDS[0].as_bytes())
+    );
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+    assert_eq!(run(&mut replica, &[b"READONLY"]), ok());
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), bulk(b"left-value"));
+
+    for protocol in [b"2".as_slice(), b"3"] {
+        assert!(!matches!(
+            run(&mut replica, &[b"HELLO", protocol]),
+            RespFrame::Error(_)
+        ));
+        let slots = run(&mut replica, &[b"CLUSTER", b"SLOTS"]);
+        let left = array(&array(&slots)[0]);
+        assert_eq!(left.len(), 4);
+        assert_eq!(array(&left[3])[2], bulk(REPLICA_ID.as_bytes()));
+        assert_eq!(array(&array(&slots)[1]).len(), 3);
+        let shards = run(&mut replica, &[b"CLUSTER", b"SHARDS"]);
+        assert_eq!(array(&shards).len(), 2);
+        let left_nodes = array(field(&array(&shards)[0], "nodes"));
+        assert_eq!(left_nodes.len(), 2);
+        let local = left_nodes
+            .iter()
+            .find(|node| text(field(node, "id")) == REPLICA_ID)
+            .unwrap();
+        assert_eq!(text(field(local, "role")), "replica");
+        assert_eq!(text(field(local, "health")), "online");
+        assert_eq!(field(local, "replication-offset"), &RespFrame::Integer(256));
+    }
+    replica.set_replica_connection_state("connecting");
+    let slots = run(&mut replica, &[b"CLUSTER", b"SLOTS"]);
+    assert_eq!(
+        array(&array(&slots)[0]).len(),
+        3,
+        "disconnected replicas stop being advertised for reads"
+    );
+    let shards = run(&mut replica, &[b"CLUSTER", b"SHARDS"]);
+    let nodes = array(field(&array(&shards)[0], "nodes"));
+    let local = nodes
+        .iter()
+        .find(|node| text(field(node, "id")) == REPLICA_ID)
+        .unwrap();
+    assert_eq!(text(field(local, "health")), "loading");
+
+    drop(replica);
+    let mut reopened = open_static_replica(&directory);
+    assert_eq!(
+        reopened.replica_sync_target(),
+        Some((IPS[0].to_owned(), PORTS[0]))
+    );
+    assert_eq!(run(&mut reopened, &[b"CLUSTER", b"NODES"]), before_nodes);
+    assert_eq!(run(&mut reopened, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+}
+
+#[test]
+fn static_replica_readonly_routes_reads_and_isolates_sessions_in_both_dispatch_paths() {
+    for use_bytes in [false, true] {
+        let (_, mut replica) = static_replica();
+        sync_static_replica(&mut replica);
+        let invoke = |runtime: &mut Runtime, parts: &[&[u8]]| {
+            if use_bytes {
+                run_bytes(runtime, parts)
+            } else {
+                run(runtime, parts)
+            }
+        };
+        assert_eq!(invoke(&mut replica, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+        assert_eq!(invoke(&mut replica, &[b"READONLY"]), ok());
+        assert_eq!(invoke(&mut replica, &[b"GET", LEFT]), bulk(b"left-value"));
+        assert_eq!(
+            invoke(&mut replica, &[b"MGET", LEFT, SECOND_LEFT]),
+            RespFrame::Array(Some(vec![bulk(b"left-value"), bulk(b"second-value")]))
+        );
+        assert_eq!(invoke(&mut replica, &[b"GET", RIGHT]), moved(RIGHT_SLOT, 1));
+        assert_eq!(
+            invoke(&mut replica, &[b"MGET", LEFT, RIGHT]),
+            error(CROSSSLOT)
+        );
+        assert_eq!(
+            invoke(&mut replica, &[b"MGET", LEFT, OTHER_LEFT]),
+            error(CROSSSLOT)
+        );
+        assert_eq!(
+            invoke(&mut replica, &[b"SET", LEFT, b"wrong"]),
+            moved(LEFT_SLOT, 0)
+        );
+        assert_eq!(
+            invoke(&mut replica, &[b"SPUBLISH", LEFT, b"message"]),
+            moved(LEFT_SLOT, 0)
+        );
+        assert_eq!(
+            invoke(&mut replica, &[b"SSUBSCRIBE", LEFT]),
+            moved(LEFT_SLOT, 0)
+        );
+        assert_eq!(invoke(&mut replica, &[b"GET", LEFT]), bulk(b"left-value"));
+
+        let ordinary = replica.new_session();
+        let readonly = replica.swap_session(ordinary);
+        assert_eq!(invoke(&mut replica, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+        assert_eq!(invoke(&mut replica, &[b"READWRITE"]), ok());
+        let ordinary = replica.swap_session(readonly);
+        assert_eq!(invoke(&mut replica, &[b"GET", LEFT]), bulk(b"left-value"));
+        assert_eq!(invoke(&mut replica, &[b"READWRITE"]), ok());
+        assert_eq!(invoke(&mut replica, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+        replica.swap_session(ordinary);
+        assert_eq!(invoke(&mut replica, &[b"GET", LEFT]), moved(LEFT_SLOT, 0));
+    }
+}
+
+#[test]
+fn static_replica_readonly_scripts_and_functions_use_parent_slot_permissions() {
+    let (_, mut replica) = static_replica();
+    sync_static_replica(&mut replica);
+    let read = b"return redis.call('GET',KEYS[1])";
+    assert_eq!(
+        run(&mut replica, &[b"EVAL_RO", read, b"1", LEFT]),
+        moved(LEFT_SLOT, 0)
+    );
+    assert_eq!(
+        run(&mut replica, &[b"FCALL_RO", b"read_parent", b"1", LEFT]),
+        moved(LEFT_SLOT, 0)
+    );
+    assert_eq!(run(&mut replica, &[b"READONLY"]), ok());
+    for script_command in [b"EVAL_RO".as_slice(), b"EVAL"] {
+        let script = if script_command == b"EVAL" {
+            b"#!lua flags=no-writes\nreturn redis.call('GET',KEYS[1])".as_slice()
+        } else {
+            read
+        };
+        assert_eq!(
+            run(&mut replica, &[script_command, script, b"1", LEFT]),
+            bulk(b"left-value")
+        );
+        assert_eq!(
+            run(&mut replica, &[script_command, script, b"1", RIGHT]),
+            moved(RIGHT_SLOT, 1)
+        );
+        assert_eq!(
+            run(&mut replica, &[script_command, script, b"2", LEFT, RIGHT]),
+            error(CROSSSLOT)
+        );
+    }
+    for function_command in [b"FCALL_RO".as_slice(), b"FCALL"] {
+        assert_eq!(
+            run(
+                &mut replica,
+                &[function_command, b"read_parent", b"1", LEFT]
+            ),
+            bulk(b"left-value")
+        );
+        assert_eq!(
+            run(
+                &mut replica,
+                &[function_command, b"read_parent", b"1", RIGHT]
+            ),
+            moved(RIGHT_SLOT, 1)
+        );
+    }
+    // Undeclared keys are checked by the inner script dispatcher as well.
+    assert_eq!(
+        run(
+            &mut replica,
+            &[b"EVAL_RO", b"return redis.call('GET',ARGV[1])", b"0", LEFT]
+        ),
+        bulk(b"left-value")
+    );
+    assert_eq!(
+        run(
+            &mut replica,
+            &[
+                b"EVAL_RO",
+                b"return redis.pcall('GET',ARGV[1]).err",
+                b"0",
+                RIGHT
+            ]
+        ),
+        bulk(b"ERR Script attempted to access a non local key in a cluster node")
+    );
+    let write = run(
+        &mut replica,
+        &[
+            b"EVAL_RO",
+            b"return redis.call('SET',KEYS[1],'wrong')",
+            b"1",
+            LEFT,
+        ],
+    );
+    assert!(
+        matches!(&write, RespFrame::Error(message) if message.contains("Write commands are not allowed from read-only scripts")),
+        "{write:?}"
+    );
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), bulk(b"left-value"));
+    assert_eq!(run(&mut replica, &[b"READWRITE"]), ok());
+    assert_eq!(
+        run(
+            &mut replica,
+            &[
+                b"EVAL_RO",
+                b"return redis.pcall('GET',ARGV[1]).err",
+                b"0",
+                LEFT
+            ]
+        ),
+        bulk(b"ERR Script attempted to access a non local key in a cluster node")
+    );
+}
+
+#[test]
+fn static_replica_readonly_exec_admits_one_parent_slot_and_uses_aggregate_flags() {
+    let (_, mut replica) = static_replica();
+    sync_static_replica(&mut replica);
+    assert_eq!(run(&mut replica, &[b"READONLY"]), ok());
+    let queued = RespFrame::SimpleString("QUEUED".to_owned());
+    assert_eq!(run(&mut replica, &[b"MULTI"]), ok());
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), queued);
+    assert_eq!(
+        run(&mut replica, &[b"FCALL_RO", b"read_parent", b"1", LEFT]),
+        queued
+    );
+    assert_eq!(
+        run(
+            &mut replica,
+            &[
+                b"EVAL_RO",
+                b"return redis.call('GET',KEYS[1])",
+                b"1",
+                SECOND_LEFT
+            ]
+        ),
+        queued
+    );
+    assert_eq!(
+        run(&mut replica, &[b"EXEC"]),
+        RespFrame::Array(Some(vec![
+            bulk(b"left-value"),
+            bulk(b"left-value"),
+            bulk(b"second-value")
+        ]))
+    );
+
+    assert_eq!(run(&mut replica, &[b"MULTI"]), ok());
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), queued);
+    assert_eq!(run(&mut replica, &[b"GET", OTHER_LEFT]), queued);
+    assert_eq!(run(&mut replica, &[b"EXEC"]), error(CROSSSLOT));
+    assert_eq!(run(&mut replica, &[b"MULTI"]), ok());
+    assert_eq!(run(&mut replica, &[b"GET", RIGHT]), moved(RIGHT_SLOT, 1));
+    assert_eq!(
+        run(&mut replica, &[b"EXEC"]),
+        error("EXECABORT Transaction discarded because of previous errors.")
+    );
+
+    // The cluster routing rule must prevent writes even when the ordinary
+    // replica-write policy is disabled and a write was queued successfully.
+    assert_eq!(
+        run(
+            &mut replica,
+            &[b"CONFIG", b"SET", b"replica-read-only", b"no"]
+        ),
+        ok()
+    );
+    assert_eq!(run(&mut replica, &[b"MULTI"]), ok());
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), queued);
+    assert_eq!(run(&mut replica, &[b"FLUSHDB"]), queued);
+    assert_eq!(run(&mut replica, &[b"EXEC"]), moved(LEFT_SLOT, 0));
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), bulk(b"left-value"));
+}
+
+#[test]
+fn static_replica_psync_failover_cannot_split_runtime_and_cluster_roles() {
+    let (directory, mut replica) = static_replica();
+    sync_static_replica(&mut replica);
+    let before_nodes = run(&mut replica, &[b"CLUSTER", b"NODES"]);
+    let before_config = std::fs::read(directory.join("nodes.conf")).unwrap();
+    assert_eq!(
+        run(
+            &mut replica,
+            &[b"PSYNC", IDS[0].as_bytes(), b"257", b"FAILOVER"]
+        ),
+        error("ERR PSYNC FAILOVER is not supported in cluster mode")
+    );
+    assert_eq!(array(&run(&mut replica, &[b"ROLE"]))[0], bulk(b"slave"));
+    assert_eq!(run(&mut replica, &[b"CLUSTER", b"NODES"]), before_nodes);
+    assert_eq!(
+        std::fs::read(directory.join("nodes.conf")).unwrap(),
+        before_config
+    );
+    assert_eq!(replica.replication_primary_offset().0, 256);
+    assert_eq!(run(&mut replica, &[b"READONLY"]), ok());
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), bulk(b"left-value"));
+}
+
+#[test]
+fn queued_cluster_replicate_and_reset_update_runtime_and_persisted_roles() {
+    let (directories, [mut local, mut primary]) = two_primaries();
+    let queued = RespFrame::SimpleString("QUEUED".to_owned());
+    // An empty primary can become a replica after releasing its slots.
+    assert_eq!(run(&mut local, &[b"CLUSTER", b"FLUSHSLOTS"]), ok());
+    assert_eq!(run(&mut local, &[b"MULTI"]), ok());
+    assert_eq!(
+        run(&mut local, &[b"CLUSTER", b"REPLICATE", IDS[1].as_bytes()]),
+        queued
+    );
+    assert_eq!(
+        run(&mut local, &[b"EXEC"]),
+        RespFrame::Array(Some(vec![ok()]))
+    );
+    assert_eq!(
+        local.replica_sync_target(),
+        Some((IPS[1].to_owned(), PORTS[1]))
+    );
+    assert_eq!(array(&run(&mut local, &[b"ROLE"]))[0], bulk(b"slave"));
+    assert!(text(&run(&mut local, &[b"INFO", b"replication"])).contains("role:slave\r\n"));
+    assert_eq!(
+        run(&mut local, &[b"CLUSTER", b"MYSHARDID"]),
+        bulk(IDS[1].as_bytes())
+    );
+
+    // EXEC must publish the new parent, not only mutate the in-memory Store.
+    drop(local);
+    let mut local = open_runtime(&directories[0], 0);
+    assert_eq!(
+        local.replica_sync_target(),
+        Some((IPS[1].to_owned(), PORTS[1]))
+    );
+    let description = run(&mut local, &[b"CLUSTER", b"NODES"]);
+    assert!(text(&description).contains(&format!("myself,slave {} ", IDS[1])));
+
+    assert_eq!(run(&mut primary, &[b"SET", RIGHT, b"replicated"]), ok());
+    local
+        .apply_replication_sync_payload(
+            &format!("FULLRESYNC {} 256", IDS[1]),
+            &primary.encoded_rdb_snapshot(1),
+            1,
+        )
+        .unwrap();
+    assert_eq!(run(&mut local, &[b"DBSIZE"]), RespFrame::Integer(1));
+    assert_eq!(run(&mut local, &[b"MULTI"]), ok());
+    assert_eq!(run(&mut local, &[b"CLUSTER", b"RESET", b"SOFT"]), queued);
+    assert_eq!(
+        run(&mut local, &[b"EXEC"]),
+        RespFrame::Array(Some(vec![ok()]))
+    );
+    assert!(local.replica_sync_target().is_none());
+    assert_eq!(array(&run(&mut local, &[b"ROLE"]))[0], bulk(b"master"));
+    assert!(text(&run(&mut local, &[b"INFO", b"replication"])).contains("role:master\r\n"));
+    assert_eq!(run(&mut local, &[b"DBSIZE"]), RespFrame::Integer(0));
+    assert_eq!(
+        run(&mut local, &[b"CLUSTER", b"MYID"]),
+        bulk(IDS[0].as_bytes())
+    );
+
+    // A child with the pre-reset history must receive the emptied snapshot.
+    // CONTINUE would leave its old keys alive after the parent flushed them.
+    let downstream = local.new_session();
+    let admin = local.swap_session(downstream);
+    let resync = run(&mut local, &[b"PSYNC", IDS[1].as_bytes(), b"257"]);
+    assert!(
+        matches!(&resync, RespFrame::SimpleString(reply) if reply.starts_with("FULLRESYNC ")),
+        "{resync:?}"
+    );
+    local.swap_session(admin);
+
+    drop(local);
+    let mut reopened = open_runtime(&directories[0], 0);
+    assert!(reopened.replica_sync_target().is_none());
+    assert_eq!(array(&run(&mut reopened, &[b"ROLE"]))[0], bulk(b"master"));
+    let nodes = run(&mut reopened, &[b"CLUSTER", b"NODES"]);
+    assert_eq!(text(&nodes).lines().count(), 1);
+    assert!(text(&nodes).contains("myself,master -"));
+    assert_eq!(run(&mut reopened, &[b"DBSIZE"]), RespFrame::Integer(0));
 }

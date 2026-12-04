@@ -90,7 +90,7 @@ The replica issues `PSYNC` / `FULLRESYNC` against the primary, streams the RDB s
 
 | Area | State | Detail |
 |---|---|---|
-| **Commands** | **All 242 Redis 7.2.4 top-level commands and 150 subcommands recognized.** Cluster mode supports static primary topologies, durable slot administration, `MOVED`/`ASK` routing, and live slot migration; operations that require the unimplemented cluster bus or cluster replicas return explicit errors. `SCRIPT DEBUG` and ten `DEBUG` subcommands retain documented stub behavior. The Redis 7.4 hash-field TTL commands are compiled but not exposed. | All command families: strings, hashes, lists, sets, sorted sets, streams, geo, hyperloglog, bitmap, pub/sub, scripting (EVAL/FCALL), server, cluster, connection, ACL, transactions, debug, function, memory, slowlog, latency, monitor. |
+| **Commands** | **All 242 Redis 7.2.4 top-level commands and 150 subcommands recognized.** Cluster mode supports static primary/replica topologies, replica reads, durable slot administration, `MOVED`/`ASK` routing, and live slot migration; operations that require the unimplemented cluster bus or automatic failover return explicit errors. `SCRIPT DEBUG` and ten `DEBUG` subcommands retain documented stub behavior. The Redis 7.4 hash-field TTL commands are compiled but not exposed. | All command families: strings, hashes, lists, sets, sorted sets, streams, geo, hyperloglog, bitmap, pub/sub, scripting (EVAL/FCALL), server, cluster, connection, ACL, transactions, debug, function, memory, slowlog, latency, monitor. |
 | **Wire protocol** | RESP2 native; RESP3 inbound parsing with downconversion. | `fr-protocol` enforces upstream `max_bulk_len = 512 MiB`, `max_array_len = 1M`, `max_recursion_depth = 128`, CRLF-injection sanitization on error/string bodies. RESP3 `Map`/`Set` emitted on the reply side when the client negotiates `protocol_version=3` (`HELLO 3`) for `CONFIG GET`, `HGETALL`, `XINFO STREAM/GROUPS/CONSUMERS`. |
 | **Persistence** | AOF + RDB v11, both round-trip-tested. | Manifest-based multi-part AOF with `everysec`/`always`/`no` fsync; AOF replay with bounded tail-repair policies. RDB v11 with LZF compression on strings >20 B, CRC64 footer, standalone listpack decoder for upstream macro-node entries, and decoder coverage for upstream compact type tags `RDB_TYPE_SET_INTSET` (11), `RDB_TYPE_HASH_LISTPACK` (16), `RDB_TYPE_ZSET_LISTPACK` (17), `RDB_TYPE_LIST_QUICKLIST_2` (18), `RDB_TYPE_STREAM_LISTPACKS_2` (19), `RDB_TYPE_SET_LISTPACK` (20), and `RDB_TYPE_STREAM_LISTPACKS_3` (21). `FUNCTION DUMP`/`RESTORE` wrapped in an upstream version + CRC64 envelope so functions round-trip through vendored servers. |
 | **Replication** | TCP end-to-end, both directions. | `--replicaof` and `REPLICAOF`/`SLAVEOF` from clients; `AUTH`/`REPLCONF`/`PSYNC` handshake (including `REPLCONF rdb-only` and `REPLCONF rdb-filter-only functions` for `redis-cli --rdb`/`--functions-rdb`); `FULLRESYNC` snapshot stream; `CONTINUE` backlog replay; `REPLCONF ACK` offset accounting; replica-of-replica chaining; `min-replicas-to-write` / `min-replicas-max-lag` write admission; reconnect with backoff. Integration tests prove legacy → FrankenRedis, password-protected legacy → FrankenRedis, and FrankenRedis → replica → downstream replica. |
@@ -1227,9 +1227,23 @@ Start each process with its own existing data directory:
 ./target/release/frankenredis --port 7001 --cluster-enabled yes --dir /srv/frankenredis/b
 ```
 
-The parser rejects conflicting slot ownership, duplicate IDs, unusable peer endpoints, malformed migration markers, and unsupported replica or failure records before replacing the configuration. Node identities, IPv4/IPv6 addresses, hostnames, endpoint metadata, epochs and local importing/migrating markers survive rewrites and RDB reloads. `cluster-preferred-endpoint-type` controls both redirects and topology discovery.
+The parser accepts healthy `master` and `slave` records with an optional `myself` flag. It rejects conflicting slot ownership, duplicate IDs, unusable peer endpoints, malformed migration markers, unknown replica parents, replica chains, and unsupported failure flags before replacing the configuration. Replicas cannot own slots or migration markers and must share their primary's shard ID. Node identities, IPv4/IPv6 addresses, hostnames, endpoint metadata, epochs, replica relationships and local importing/migrating markers survive rewrites and RDB reloads. `cluster-preferred-endpoint-type` controls both redirects and topology discovery.
 
 An empty slot can be reassigned with `CLUSTER SETSLOT <slot> NODE <node-id>` on each primary. A source that still holds keys in the slot refuses the handoff. Successful changes are saved automatically, and blocked key requests on the previous owner wake with the appropriate redirect. Moving a primary's final slot requires `CONFIG SET cluster-allow-replica-migration no`; automatic conversion into a cluster replica is not implemented.
+
+#### Static replicas and replica reads
+
+A configured replica automatically connects to its primary using the existing replication transport, receives a full snapshot, and follows subsequent writes. To add a replica of node A on port 7002, include this record in every node's configuration, adding `myself,` to its flags only in the replica's own file:
+
+```text
+eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 127.0.0.1:7002@17002,,shard-id=cccccccccccccccccccccccccccccccccccccccc slave aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0 0 1 connected
+```
+
+Start the replica with `--port 7002 --cluster-enabled yes --dir /srv/frankenredis/a-replica`. Its configuration supplies the upstream; standalone `REPLICAOF` is unavailable in cluster mode. `CLUSTER REPLICATE <primary-node-id>` changes that relationship and saves it automatically. An empty primary with no slots or configured replicas may become a replica. An existing replica may change primaries while retaining its current dataset until the replacement snapshot arrives.
+
+Connections to a replica receive `MOVED` by default. `READONLY` enables reads of its primary's slots for that connection, including read-only transactions, scripts/functions, and blocking `XREAD`. `READWRITE` restores redirects. Writes still redirect to the primary, and requests for another primary's slots and cross-slot requests retain the usual checks. Replica reads can lag the primary. Shard pub/sub continues routing to the primary because cluster-bus message propagation is not implemented.
+
+`CLUSTER NODES`, `CLUSTER REPLICAS`, `CLUSTER SLOTS` and `CLUSTER SHARDS` report replica roles and relationships. Readiness and replication offsets come from the local upstream or directly connected downstream replica. Without gossip, a replica belonging to another primary has no observed offset here: `SHARDS` reports it as loading, and `SLOTS` omits it until this node has direct evidence that it is ready. A replica's `CLUSTER RESET` clears its data, becomes a primary, and invalidates the previous replication history so downstream replicas must obtain a fresh snapshot.
 
 #### Live slot migration
 
@@ -1255,7 +1269,7 @@ redis-cli -p 7000 CLUSTER SETSLOT 5061 NODE bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 Successful transitions save the local migration markers automatically. They can resume after a restart alongside data recovered from the configured RDB/AOF persistence. Final ownership clears the relevant markers, redirects blocked clients on the old owner, and unsubscribes its shard-channel subscribers with `SUNSUBSCRIBE` notifications. `CLUSTER SETSLOT <slot> STABLE` clears local transition state without moving keys or changing ownership; reconcile any keys already transferred before using it to abandon a handoff.
 
-This topology is managed explicitly by the operator. There is no cluster-bus gossip, automatic failure detection, election, or propagation of ownership changes between nodes. Configure consistent peer records before startup and apply slot changes to every primary. `CLUSTER MEET` and cluster replication return explicit unsupported errors.
+This topology is managed explicitly by the operator. There is no cluster-bus gossip, automatic failure detection, election, or propagation of ownership changes between nodes. Configure consistent peer records before startup and apply slot changes to every primary. Replica configurations also need coordinated ownership updates and restart when their view changes; replicas reject slot-administration commands. `CLUSTER MEET` and `CLUSTER FAILOVER` return explicit unsupported errors.
 
 ---
 
@@ -1710,7 +1724,7 @@ In strict mode, the default decision for every threat class is `FailClosed` with
 | Differential test against canonical Redis | **yes (live diff in CI + upstream Tcl)** | n/a | no | no | no | implicit |
 | First-class strict/hardened mode split | **yes** | no | no | no | no | no |
 | Built-in Sentinel | **yes (`fr-sentinel`)** | yes (external binary) | yes | no (Raft built-in) | no | yes |
-| Cluster sharding | not yet | yes | yes | yes | partial | yes |
+| Cluster sharding | static topology | yes | yes | yes | partial | yes |
 | RaptorQ durability sidecar | authenticated sidecars and explicit in-place repair shipped (`fr-fec`); automatic DB repair open (#1) | no | no | no | no | no |
 | License | MIT | BSD-3 (≤7.2), then dual SSPLv1 / RSALv2 (7.4+) | BSD-3 | BSL 1.1 | MIT | BSD-3 (Linux Foundation Redis 7.2.4 fork) |
 
@@ -1722,7 +1736,7 @@ In strict mode, the default decision for every threat class is `FailClosed` with
 
 Honest list of what FrankenRedis does *not* do today. The roadmap below tracks closure.
 
-- **Cluster sharding uses static primary topology.** Multiple configured primaries have durable peer identity, disjoint slot ownership, complete topology discovery, and `MOVED` routing. Successful slot changes and `CLUSTER SAVECONFIG` publish `cluster-config-file` durably. Startup locks and validates every record. Live slot migration supports durable importing/migrating state, ASK/ASKING routing and MIGRATE transfers. Cluster-bus gossip, failure detection, cluster replicas and automatic failover remain unimplemented; see [Static cluster sharding](#static-cluster-sharding) for configuration and supported administration.
+- **Cluster sharding uses static topology.** Configured primaries and replicas have durable identity and relationships, disjoint primary slot ownership, topology discovery, `MOVED` routing, and per-connection replica reads. Successful configuration changes and `CLUSTER SAVECONFIG` publish `cluster-config-file` durably. Startup locks and validates every record. Live slot migration supports durable importing/migrating state, ASK/ASKING routing and MIGRATE transfers. Cluster-bus gossip, failure detection and automatic failover remain unimplemented; see [Static cluster sharding](#static-cluster-sharding) for configuration, visibility limits and supported administration.
 - **Wire-level TLS delegated to operational layer.** TLS configuration parsing and validation are wired through `fr-config` / `fr-runtime`, but the listener accepts plaintext only. **This is a deliberate scope decision:** TLS termination is a transport concern, not Redis protocol parity. All implemented commands behave identically over TLS or plaintext. Use `stunnel`, `spiped`, or your load balancer/reverse-proxy for TLS termination — this is the standard production pattern anyway.
 - **Hash-field TTL commands (Redis 7.4) ship behind a boot-only opt-in, off by default.** The `HEXPIRE`, `HTTL`, and `HPERSIST` executors in `fr-command` are registered but gated at dispatch by `--enable-hash-field-ttl yes` / the `enable-hash-field-ttl` config directive (bead `rc-hash-ttl-contract-lhgr6`, owner decision 2026-09-05). With the default `no`, FrankenRedis matches 7.2.4 exactly: unknown-command replies, and the family is invisible to `COMMAND`/`ACL CAT` introspection. The flag is deliberately not `CONFIG SET`-able so the static introspection surfaces cannot flap at runtime. Per-field TTL storage round-trips through RDB either way so a 7.4-produced file loads.
 - **Maxmemory eviction uses a persistent `EVPOOL_SIZE = 16` sorted candidate pool.** `sampled_eviction_candidate_keys` randomly samples up to `sample_limit` keys (default 5, matching upstream's `maxmemory-samples`), merges their idle scores into a 16-entry sorted eviction pool (`populate_eviction_pool`), and pops the highest-idle LRU/LFU/TTL candidate while retaining runner-up candidates across eviction rounds.
@@ -1734,7 +1748,7 @@ Honest list of what FrankenRedis does *not* do today. The roadmap below tracks c
 
 ## Roadmap
 
-1. **Complete cluster coordination**: cluster-bus discovery and gossip, failure detection, cluster replicas, and automatic failover. Static multi-primary ownership, MOVED/ASK routing, live slot migration, and durable slot administration are implemented.
+1. **Complete cluster coordination**: cluster-bus discovery and gossip, failure detection, and automatic failover. Static primary/replica topology, replica reads and reparenting, MOVED/ASK routing, live slot migration, and durable slot administration are implemented.
 2. **A benchmark client that is not the bottleneck.** A single-core `redis-benchmark` saturates at ~75k ops/s while the server still has headroom, so `pipeline=1` `ops/s` cannot currently show a server-side win. This is a prerequisite for any further unpipelined claim.
 3. ~~Multi-sentinel consensus~~ **Shipped 2026-09-03**: `is-master-down-by-addr` vote exchange and epoch leader election across peer sentinels work, quorum above one can fail over, and a three-sentinel quorum-2 automatic failover is covered by an end-to-end TCP test (bead `rc-sentinel-peer-votes`, closed).
 4. **Automatic RaptorQ persistence recovery.** Authenticated generation binding and explicit repair with preserved primaries and durable recovery receipts have shipped. Automatic database repair remains disabled; broader recovery integration and hardening are tracked in [issue #1](https://github.com/Dicklesworthstone/frankenredis/issues/1).
@@ -1918,7 +1932,7 @@ The combination of AOF (`appendfsync everysec`) and periodic RDB (`save 3600 1`)
 
 ### Is FrankenRedis production-ready?
 
-No. The workspace is pre-1.0 (`0.3.0`). The implemented surface is exercised by a 5,076-case bespoke differential corpus, pinned live Redis 7.2.4 oracle gates, Redis 7.2.4's own upstream Tcl tests, and 33 fuzz targets, but the complete upstream external-mode report must still be read as evidence rather than a blanket compatibility certificate. Cluster sharding currently requires static primary configuration and has no gossip or automatic failover, wire TLS is delegated to the operational layer, and separate upstream cluster/Sentinel/module-API test runners require their own topology/ABI-specific treatment.
+No. The workspace is pre-1.0 (`0.3.0`). The implemented surface is exercised by a 5,076-case bespoke differential corpus, pinned live Redis 7.2.4 oracle gates, Redis 7.2.4's own upstream Tcl tests, and 33 fuzz targets, but the complete upstream external-mode report must still be read as evidence rather than a blanket compatibility certificate. Cluster sharding currently requires static primary/replica configuration and has no gossip or automatic failover, wire TLS is delegated to the operational layer, and separate upstream cluster/Sentinel/module-API test runners require their own topology/ABI-specific treatment.
 
 ### Does it speak the regular Redis protocol?
 

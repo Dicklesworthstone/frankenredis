@@ -2649,6 +2649,15 @@ fn script_cluster_admission_error(
     let open_slot_migrate = (migrating_slot || importing_slot) && meta.canonical == Some("migrate");
     let importing_allowed = importing_slot
         && (store.cluster_command_asking || meta.canonical == Some("restore-asking"));
+    // The script client inherits READONLY just as it inherits ASKING. A
+    // replica can satisfy non-writing calls only for its own primary's slots;
+    // a read on another shard still has to fail as a nonlocal script access.
+    // Shard pub/sub stays on the primary until cluster-bus delivery exists.
+    let replica_read_allowed = store.cluster_command_readonly
+        && !shard_pubsub
+        && !meta.is_write_in_script()
+        && store.cluster_replica_of.is_some()
+        && store.cluster_replica_of.as_deref() == store.cluster_slot_owner(slot);
     let migrating_redirect = migrating_slot
         && missing_keys
         && (existing_keys
@@ -2656,7 +2665,7 @@ fn script_cluster_admission_error(
     if !open_slot_migrate
         && (migrating_redirect
             || (importing_allowed && multiple_keys && missing_keys)
-            || (!local_slot && !importing_allowed))
+            || (!local_slot && !importing_allowed && !replica_read_allowed))
     {
         return Some(CommandError::Custom(nonlocal.to_string()));
     }
@@ -3117,7 +3126,7 @@ pub fn dispatch_argv_with_meta(
         Some(CommandId::Bgsave) => return bgsave_cmd(argv, store, now_ms),
         Some(CommandId::Bgrewriteaof) => return bgrewriteaof_cmd(argv, store),
         Some(CommandId::Lastsave) => return lastsave_cmd(argv, store),
-        Some(CommandId::Swapdb) => return swapdb_cmd(argv, store),
+        Some(CommandId::Swapdb) => return swapdb_cmd(argv, store, now_ms),
         Some(CommandId::Blpop) => return blpop(argv, store, now_ms),
         Some(CommandId::Brpop) => return brpop(argv, store, now_ms),
         Some(CommandId::Blmove) => return blmove(argv, store, now_ms),
@@ -13254,8 +13263,10 @@ fn cluster_slot_range_frames(slots: &BTreeSet<u16>) -> Vec<RespFrame> {
     frames
 }
 
-struct ClusterPrimaryView<'a> {
+struct ClusterNodeView<'a> {
     node_id: &'a str,
+    replica_of: Option<&'a str>,
+    replication_offset: u64,
     ip: &'a str,
     port: u16,
     bus_port: u32,
@@ -13266,9 +13277,11 @@ struct ClusterPrimaryView<'a> {
     local: bool,
 }
 
-fn cluster_primary_views(store: &Store) -> impl Iterator<Item = ClusterPrimaryView<'_>> {
-    let local = ClusterPrimaryView {
+fn cluster_node_views(store: &Store) -> impl Iterator<Item = ClusterNodeView<'_>> {
+    let local = ClusterNodeView {
         node_id: &store.cluster_node_id,
+        replica_of: store.cluster_replica_of.as_deref(),
+        replication_offset: store.cluster_replication_offset,
         ip: &store.cluster_node_ip,
         port: store.server_port,
         bus_port: store
@@ -13281,8 +13294,10 @@ fn cluster_primary_views(store: &Store) -> impl Iterator<Item = ClusterPrimaryVi
         slots: &store.cluster_assigned_slots,
         local: true,
     };
-    std::iter::once(local).chain(store.cluster_peers.values().map(|peer| ClusterPrimaryView {
+    std::iter::once(local).chain(store.cluster_peers.values().map(|peer| ClusterNodeView {
         node_id: &peer.node_id,
+        replica_of: peer.replica_of.as_deref(),
+        replication_offset: peer.replication_offset,
         ip: &peer.ip,
         port: peer.port,
         bus_port: u32::from(peer.bus_port),
@@ -13294,7 +13309,7 @@ fn cluster_primary_views(store: &Store) -> impl Iterator<Item = ClusterPrimaryVi
     }))
 }
 
-fn cluster_primary_endpoint<'a>(store: &Store, node: &ClusterPrimaryView<'a>) -> &'a str {
+fn cluster_node_endpoint<'a>(store: &Store, node: &ClusterNodeView<'a>) -> &'a str {
     match store.cluster_preferred_endpoint_type.as_str() {
         "hostname" => node
             .hostname
@@ -13318,12 +13333,12 @@ fn cluster_map_reply(fields: Vec<(RespFrame, RespFrame)>, resp3: bool) -> RespFr
     }
 }
 
-fn cluster_slot_node_reply(store: &Store, node: &ClusterPrimaryView<'_>) -> RespFrame {
+fn cluster_slot_node_reply(store: &Store, node: &ClusterNodeView<'_>) -> RespFrame {
     // Redis 7.2 appends a metadata map even when no secondary endpoint exists.
     let endpoint = if store.cluster_preferred_endpoint_type == "unknown-endpoint" {
         RespFrame::BulkString(None)
     } else {
-        hello_bulk(cluster_primary_endpoint(store, node))
+        hello_bulk(cluster_node_endpoint(store, node))
     };
     let mut metadata = Vec::new();
     if store.cluster_preferred_endpoint_type != "ip" {
@@ -13345,43 +13360,140 @@ fn cluster_slot_node_reply(store: &Store, node: &ClusterPrimaryView<'_>) -> Resp
     ]))
 }
 
+fn cluster_node_config_epoch(store: &Store, node: &ClusterNodeView<'_>) -> u64 {
+    match node.replica_of {
+        Some(primary) if primary == store.cluster_node_id => store.cluster_my_config_epoch,
+        Some(primary) => store
+            .cluster_peers
+            .get(primary)
+            .map_or(node.config_epoch, |peer| peer.config_epoch),
+        None => node.config_epoch,
+    }
+}
+
+fn cluster_node_description(store: &Store, node: &ClusterNodeView<'_>) -> String {
+    let ip = if node.local && node.ip.is_empty() {
+        "127.0.0.1"
+    } else {
+        node.ip
+    };
+    let mut description = format!("{} {ip}:{}@{}", node.node_id, node.port, node.bus_port);
+    if let Some(hostname) = node.hostname.filter(|value| !value.is_empty()) {
+        let _ = write!(description, ",{hostname}");
+    }
+    let flags = match (node.local, node.replica_of.is_some()) {
+        (true, true) => "myself,slave",
+        (true, false) => "myself,master",
+        (false, true) => "slave",
+        (false, false) => "master",
+    };
+    // A configured peer and even an established replication socket do not
+    // constitute a cluster-bus link. Only the local node is connected here.
+    let link = if node.local {
+        "connected"
+    } else {
+        "disconnected"
+    };
+    let _ = write!(
+        description,
+        " {flags} {} 0 0 {} {link}",
+        node.replica_of.unwrap_or("-"),
+        cluster_node_config_epoch(store, node),
+    );
+    if node.replica_of.is_none() {
+        let ranges = cluster_slot_range_frames(node.slots);
+        for pair in ranges.as_chunks::<2>().0 {
+            if let [RespFrame::Integer(start), RespFrame::Integer(end)] = pair {
+                if start == end {
+                    let _ = write!(description, " {start}");
+                } else {
+                    let _ = write!(description, " {start}-{end}");
+                }
+            }
+        }
+        if node.local {
+            let open_slots: BTreeSet<u16> = store
+                .cluster_migrating_slots_to
+                .keys()
+                .chain(store.cluster_importing_slots_from.keys())
+                .copied()
+                .collect();
+            for slot in open_slots {
+                if let Some(target) = store.cluster_migrating_slots_to.get(&slot) {
+                    let _ = write!(description, " [{slot}->-{target}]");
+                } else if let Some(source) = store.cluster_importing_slots_from.get(&slot) {
+                    let _ = write!(description, " [{slot}-<-{source}]");
+                }
+            }
+        }
+    }
+    description
+}
+
+fn cluster_shard_node_reply(store: &Store, node: &ClusterNodeView<'_>) -> RespFrame {
+    let mut fields = vec![(hello_bulk("id"), hello_bulk(node.node_id))];
+    if node.port != 0 {
+        fields.push((hello_bulk("port"), RespFrame::Integer(i64::from(node.port))));
+    }
+    if let Some(port) = node
+        .auxiliary
+        .get("tls-port")
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+    {
+        fields.push((hello_bulk("tls-port"), RespFrame::Integer(i64::from(port))));
+    }
+    fields.push((hello_bulk("ip"), hello_bulk(node.ip)));
+    fields.push((
+        hello_bulk("endpoint"),
+        hello_bulk(cluster_node_endpoint(store, node)),
+    ));
+    if let Some(hostname) = node.hostname.filter(|value| !value.is_empty()) {
+        fields.push((hello_bulk("hostname"), hello_bulk(hostname)));
+    }
+    fields.push((
+        hello_bulk("role"),
+        hello_bulk(if node.replica_of.is_some() {
+            "replica"
+        } else {
+            "master"
+        }),
+    ));
+    fields.push((
+        hello_bulk("replication-offset"),
+        RespFrame::Integer(i64::try_from(node.replication_offset).unwrap_or(i64::MAX)),
+    ));
+    fields.push((
+        hello_bulk("health"),
+        hello_bulk(
+            if node.replica_of.is_some() && node.replication_offset == 0 {
+                "loading"
+            } else {
+                "online"
+            },
+        ),
+    ));
+    cluster_map_reply(fields, store.dispatch_client_ctx.resp_protocol_version == 3)
+}
+
 fn cluster_shards_reply(store: &Store) -> RespFrame {
     let resp3 = store.dispatch_client_ctx.resp_protocol_version == 3;
-    let shards = cluster_primary_views(store)
-        .map(|node| {
-            let mut fields = vec![(hello_bulk("id"), hello_bulk(node.node_id))];
-            if node.port != 0 {
-                fields.push((hello_bulk("port"), RespFrame::Integer(i64::from(node.port))));
-            }
-            if let Some(port) = node
-                .auxiliary
-                .get("tls-port")
-                .and_then(|value| value.parse::<u16>().ok())
-                .filter(|port| *port != 0)
-            {
-                fields.push((hello_bulk("tls-port"), RespFrame::Integer(i64::from(port))));
-            }
-            fields.push((hello_bulk("ip"), hello_bulk(node.ip)));
-            fields.push((
-                hello_bulk("endpoint"),
-                hello_bulk(cluster_primary_endpoint(store, &node)),
-            ));
-            if let Some(hostname) = node.hostname.filter(|value| !value.is_empty()) {
-                fields.push((hello_bulk("hostname"), hello_bulk(hostname)));
-            }
-            fields.push((hello_bulk("role"), hello_bulk("master")));
-            fields.push((hello_bulk("replication-offset"), RespFrame::Integer(0)));
-            fields.push((hello_bulk("health"), hello_bulk("online")));
+    let shards = cluster_node_views(store)
+        .filter(|node| node.replica_of.is_none())
+        .map(|primary| {
+            let mut nodes = vec![cluster_shard_node_reply(store, &primary)];
+            nodes.extend(
+                cluster_node_views(store)
+                    .filter(|node| node.replica_of == Some(primary.node_id))
+                    .map(|node| cluster_shard_node_reply(store, &node)),
+            );
             cluster_map_reply(
                 vec![
                     (
                         hello_bulk("slots"),
-                        RespFrame::Array(Some(cluster_slot_range_frames(node.slots))),
+                        RespFrame::Array(Some(cluster_slot_range_frames(primary.slots))),
                     ),
-                    (
-                        hello_bulk("nodes"),
-                        RespFrame::Array(Some(vec![cluster_map_reply(fields, resp3)])),
-                    ),
+                    (hello_bulk("nodes"), RespFrame::Array(Some(nodes))),
                 ],
                 resp3,
             )
@@ -13520,7 +13632,11 @@ fn cluster_cmd(
         let cluster_size = store.cluster_primary_count();
         let cluster_known_nodes = store.cluster_peers.len() + 1;
         let cluster_current_epoch = store.cluster_current_epoch;
-        let cluster_my_epoch = store.cluster_my_config_epoch;
+        let cluster_my_epoch = store
+            .cluster_replica_primary()
+            .map_or(store.cluster_my_config_epoch, |primary| {
+                primary.config_epoch
+            });
         let info = format!(
             "cluster_state:{cluster_state}\r\n\
              cluster_slots_assigned:{slots_assigned}\r\n\
@@ -13545,57 +13661,8 @@ fn cluster_cmd(
             return Err(cluster_disabled_error());
         }
         let mut description = String::new();
-        for node in cluster_primary_views(store) {
-            let ip = if node.local && node.ip.is_empty() {
-                "127.0.0.1"
-            } else {
-                node.ip
-            };
-            let _ = write!(
-                description,
-                "{} {ip}:{}@{}",
-                node.node_id, node.port, node.bus_port
-            );
-            if let Some(hostname) = node.hostname.filter(|value| !value.is_empty()) {
-                let _ = write!(description, ",{hostname}");
-            }
-            let flags = if node.local {
-                "myself,master"
-            } else {
-                "master"
-            };
-            // Importing a topology does not establish a cluster-bus link.
-            let link = if node.local {
-                "connected"
-            } else {
-                "disconnected"
-            };
-            let _ = write!(description, " {flags} - 0 0 {} {link}", node.config_epoch);
-            let ranges = cluster_slot_range_frames(node.slots);
-            for pair in ranges.as_chunks::<2>().0 {
-                if let [RespFrame::Integer(start), RespFrame::Integer(end)] = pair {
-                    if start == end {
-                        let _ = write!(description, " {start}");
-                    } else {
-                        let _ = write!(description, " {start}-{end}");
-                    }
-                }
-            }
-            if node.local {
-                let open_slots: BTreeSet<u16> = store
-                    .cluster_migrating_slots_to
-                    .keys()
-                    .chain(store.cluster_importing_slots_from.keys())
-                    .copied()
-                    .collect();
-                for slot in open_slots {
-                    if let Some(target) = store.cluster_migrating_slots_to.get(&slot) {
-                        let _ = write!(description, " [{slot}->-{target}]");
-                    } else if let Some(source) = store.cluster_importing_slots_from.get(&slot) {
-                        let _ = write!(description, " [{slot}-<-{source}]");
-                    }
-                }
-            }
+        for node in cluster_node_views(store) {
+            description.push_str(&cluster_node_description(store, &node));
             description.push('\n');
         }
         return Ok(RespFrame::BulkString(Some(description.into_bytes())));
@@ -13608,18 +13675,27 @@ fn cluster_cmd(
             return Err(cluster_disabled_error());
         }
         let mut entries = Vec::new();
-        for node in cluster_primary_views(store) {
+        for node in cluster_node_views(store).filter(|node| node.replica_of.is_none()) {
             let ranges = cluster_slot_range_frames(node.slots);
             for pair in ranges.as_chunks::<2>().0 {
                 if let [RespFrame::Integer(start), RespFrame::Integer(end)] = pair {
-                    entries.push((
-                        *start,
-                        RespFrame::Array(Some(vec![
-                            RespFrame::Integer(*start),
-                            RespFrame::Integer(*end),
-                            cluster_slot_node_reply(store, &node),
-                        ])),
-                    ));
+                    let mut range = vec![
+                        RespFrame::Integer(*start),
+                        RespFrame::Integer(*end),
+                        cluster_slot_node_reply(store, &node),
+                    ];
+                    // Redis omits replicas whose initial sync has not supplied
+                    // a nonzero offset. A nodes.conf entry alone proves neither
+                    // connectivity nor a usable dataset.
+                    range.extend(
+                        cluster_node_views(store)
+                            .filter(|replica| {
+                                replica.replica_of == Some(node.node_id)
+                                    && replica.replication_offset != 0
+                            })
+                            .map(|replica| cluster_slot_node_reply(store, &replica)),
+                    );
+                    entries.push((*start, RespFrame::Array(Some(range))));
                 }
             }
         }
@@ -13740,9 +13816,18 @@ fn cluster_cmd(
             false
         };
         let db_index = store.dispatch_client_ctx.db_index;
-        if store.dbsize_in_db(db_index) != 0 {
+        let was_replica = store.cluster_replica_of.is_some();
+        if !was_replica && store.dbsize_in_db(db_index) != 0 {
             return Err(cluster_reset_with_keys_error());
         }
+        // Redis resets a replica by leaving its primary and emptying the
+        // replicated dataset. Runtime tears down the upstream link and
+        // invalidates persistence and partial-sync history for the old data.
+        if was_replica {
+            store.flushdb();
+        }
+        store.cluster_replica_of = None;
+        store.cluster_replication_offset = 0;
         store.cluster_assigned_slots.clear();
         store.cluster_peers.clear();
         store.cluster_migrating_slots_to.clear();
@@ -13755,8 +13840,8 @@ fn cluster_cmd(
         }
         return Ok(RespFrame::SimpleString("OK".to_string()));
     }
-    // Static topology administration. Peer discovery and replica state changes
-    // require the cluster bus and must not report success without performing them.
+    // Static topology administration. Discovery still requires the cluster
+    // bus; configured replica relationships use the ordinary replication link.
     if sub.eq_ignore_ascii_case("MEET") {
         // CLUSTER MEET <host> <port> [cluster-bus-port]
         // Upstream commands.def declares arity -4 (min 4, no max),
@@ -13817,6 +13902,21 @@ fn cluster_cmd(
         }
         if store.cluster_peers.contains_key(node_id) {
             if sub.eq_ignore_ascii_case("FORGET") {
+                if store.cluster_replica_of.as_deref() == Some(node_id) {
+                    return Err(CommandError::Custom(
+                        "ERR Can't forget my master!".to_string(),
+                    ));
+                }
+                if store
+                    .cluster_peers
+                    .values()
+                    .any(|peer| peer.replica_of.as_deref() == Some(node_id))
+                {
+                    return Err(CommandError::Custom(
+                        "ERR Forget this node's replicas before forgetting their master"
+                            .to_string(),
+                    ));
+                }
                 store.cluster_peers.remove(node_id);
                 store
                     .cluster_migrating_slots_to
@@ -13826,23 +13926,49 @@ fn cluster_cmd(
                     .retain(|_, source| source.as_str() != node_id);
                 return Ok(RespFrame::SimpleString("OK".to_string()));
             }
-            if !store.cluster_assigned_slots.is_empty()
-                || store.dbsize_in_db(store.dispatch_client_ctx.db_index) != 0
+            let primary = &store.cluster_peers[node_id];
+            if primary.replica_of.is_some() {
+                return Err(CommandError::Custom(
+                    "ERR I can only replicate a master, not a replica.".to_string(),
+                ));
+            }
+            let shard_id = primary.shard_id.clone();
+            // Existing replicas can change primaries with a populated store;
+            // the subsequent FULLRESYNC replaces it atomically. A primary may
+            // not abandon keys or slots when it adopts a replica role.
+            if store.cluster_replica_of.is_none()
+                && (!store.cluster_assigned_slots.is_empty()
+                    || store.dbsize_in_db(store.dispatch_client_ctx.db_index) != 0)
             {
                 return Err(CommandError::Custom(
                     "ERR To set a master the node must be empty and without assigned slots."
                         .to_string(),
                 ));
             }
-            return Err(CommandError::Custom(
-                "ERR Cluster replica configuration is not supported yet".to_string(),
-            ));
+            if store
+                .cluster_peers
+                .values()
+                .any(|peer| peer.replica_of.as_deref() == Some(store.cluster_node_id.as_str()))
+            {
+                return Err(CommandError::Custom(
+                    "ERR Reconfigure this node's replicas before changing its master".to_string(),
+                ));
+            }
+            if store.cluster_replica_of.as_deref() != Some(node_id) {
+                store.cluster_replication_offset = 0;
+            }
+            store.cluster_replica_of = Some(node_id.to_string());
+            store.cluster_shard_id = shard_id;
+            store.cluster_assigned_slots.clear();
+            store.cluster_migrating_slots_to.clear();
+            store.cluster_importing_slots_from.clear();
+            return Ok(RespFrame::SimpleString("OK".to_string()));
         }
         return Err(CommandError::Custom(format!("ERR Unknown node {node_id}")));
     }
     if sub.eq_ignore_ascii_case("REPLICAS") || sub.eq_ignore_ascii_case("SLAVES") {
-        // CLUSTER REPLICAS <node-id> — upstream returns the replica array or
-        // "The specified node is not known or can't be a replica" error.
+        // CLUSTER REPLICAS <node-id> returns descriptions of the named
+        // primary's replicas, including those still completing initial sync.
         // SLAVES is upstream's deprecated alias for REPLICAS — see
         // legacy_redis_code/redis/src/commands/cluster-slaves.json.
         // (br-frankenredis-gcmq)
@@ -13854,12 +13980,22 @@ fn cluster_cmd(
         }
         let node_id =
             std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-        if store.cluster_known_node(node_id) {
-            return Ok(RespFrame::Array(Some(vec![])));
+        if !store.cluster_known_node(node_id) {
+            return Err(CommandError::Custom(format!("ERR Unknown node {node_id}")));
         }
-        return Err(CommandError::Custom(
-            "ERR The specified node is not known or can't be a replica".to_string(),
-        ));
+        if !store.cluster_node_is_primary(node_id) {
+            return Err(CommandError::Custom(
+                "ERR The specified node is not a master".to_string(),
+            ));
+        }
+        return Ok(RespFrame::Array(Some(
+            cluster_node_views(store)
+                .filter(|node| node.replica_of == Some(node_id))
+                .map(|node| {
+                    RespFrame::BulkString(Some(cluster_node_description(store, &node).into_bytes()))
+                })
+                .collect(),
+        )));
     }
     if sub.eq_ignore_ascii_case("FAILOVER") {
         // CLUSTER FAILOVER [FORCE|TAKEOVER] — upstream
@@ -13886,9 +14022,12 @@ fn cluster_cmd(
                 return Err(CommandError::SyntaxError);
             }
         }
-        // Upstream: "You should send CLUSTER FAILOVER to a replica" when
-        // issued on a master. We treat ourselves as master here (no replica
-        // role tracking at the Store layer yet).
+        if store.cluster_replica_of.is_some() {
+            return Err(CommandError::Custom(
+                "ERR Cluster failover requires cluster-bus coordination, which is not supported yet"
+                    .to_string(),
+            ));
+        }
         return Err(CommandError::Custom(
             "ERR You should send CLUSTER FAILOVER to a replica".to_string(),
         ));
@@ -13900,6 +14039,11 @@ fn cluster_cmd(
         }
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
+        }
+        if sub.eq_ignore_ascii_case("ADDSLOTS") && store.cluster_replica_of.is_some() {
+            return Err(CommandError::Custom(
+                "ERR Please use ADDSLOTS only with masters.".to_string(),
+            ));
         }
         let assigned_slots = store.cluster_all_assigned_slots();
         if sub.eq_ignore_ascii_case("ADDSLOTS") {
@@ -13934,6 +14078,11 @@ fn cluster_cmd(
         }
         if !argv.len().is_multiple_of(2) {
             return Err(cluster_wrong_subcommand_arity(sub));
+        }
+        if sub.eq_ignore_ascii_case("ADDSLOTSRANGE") && store.cluster_replica_of.is_some() {
+            return Err(CommandError::Custom(
+                "ERR Please use ADDSLOTSRANGE only with masters.".to_string(),
+            ));
         }
         let assigned_slots = store.cluster_all_assigned_slots();
         if sub.eq_ignore_ascii_case("ADDSLOTSRANGE") {
@@ -14059,6 +14208,11 @@ fn cluster_cmd(
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
         }
+        if store.cluster_replica_of.is_some() {
+            return Err(CommandError::Custom(
+                "ERR Please use SETSLOT only with masters.".to_string(),
+            ));
+        }
         let slot = parse_i64_arg(&argv[2])?;
         if !(0..=16383).contains(&slot) {
             return Err(CommandError::Custom("ERR Invalid slot".to_string()));
@@ -14106,6 +14260,11 @@ fn cluster_cmd(
                     format!("ERR I don't know about node {node_id}")
                 };
                 return Err(CommandError::Custom(msg));
+            }
+            if !store.cluster_node_is_primary(node_id) {
+                return Err(CommandError::Custom(
+                    "ERR Target node is not a master".to_string(),
+                ));
             }
             if action.eq_ignore_ascii_case("NODE") {
                 let key_count = store.count_keys_in_slot(slot, now_ms);
@@ -31711,7 +31870,7 @@ fn normalize_weighted_score_cmd(score: f64, weight: f64) -> f64 {
     if s.is_nan() { 0.0 } else { s }
 }
 
-fn swapdb_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandError> {
+fn swapdb_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, CommandError> {
     // Mirrors fr-runtime::handle_swapdb_command. Upstream
     // db.c::swapdbCommand uses bespoke wording:
     //   - 'invalid first DB index'  for unparseable argv[1]
@@ -31752,7 +31911,7 @@ fn swapdb_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandE
     };
     let db1 = parse_index(&argv[1], "ERR invalid first DB index")?;
     let db2 = parse_index(&argv[2], "ERR invalid second DB index")?;
-    store.swap_databases(db1, db2);
+    store.swap_databases(db1, db2, now_ms);
     Ok(RespFrame::SimpleString("OK".to_string()))
 }
 
@@ -73309,9 +73468,7 @@ mod tests {
                 0,
             )
             .unwrap_err(),
-            CommandError::Custom(
-                "ERR The specified node is not known or can't be a replica".to_string()
-            )
+            CommandError::Custom("ERR Unknown node unknownnode".to_string())
         );
         assert_eq!(
             dispatch_argv(

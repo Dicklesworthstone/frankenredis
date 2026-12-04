@@ -36,7 +36,10 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
 use indexmap::IndexMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -6648,6 +6651,12 @@ pub enum HashFieldPersistResult {
     WrongType,
 }
 
+#[derive(Default)]
+struct HashFieldExpiryMetadata {
+    deadlines: Vec<(Vec<u8>, u64)>,
+    expired_count: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     String,
@@ -8164,20 +8173,148 @@ struct EvictionPoolEntry {
     key: Vec<u8>,
 }
 
-/// A configured remote primary in a static Redis Cluster topology.
+/// A configured remote node in a static Redis Cluster topology.
 /// Local identity and ownership remain in Store's existing cluster fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClusterPeer {
     pub node_id: String,
     pub shard_id: String,
+    /// The owning primary's node ID for a replica; `None` denotes a primary.
+    pub replica_of: Option<String>,
     pub ip: String,
     pub port: u16,
     pub bus_port: u16,
     pub hostname: Option<String>,
     pub config_epoch: u64,
+    /// Last observed replication frontier, populated from live transport state.
+    /// This is not a durable nodes.conf field.
+    pub replication_offset: u64,
     pub slots: BTreeSet<u16>,
     /// Recognized nodes.conf endpoint metadata, preserved across rewrites.
     pub auxiliary: BTreeMap<String, String>,
+}
+
+type WatchedLifecycleKeys =
+    HashMap<Arc<[u8]>, Weak<KeyLifecycleState>, foldhash::quality::RandomState>;
+
+#[derive(Debug, Default)]
+struct KeyLifecycleRegistry {
+    keys: Mutex<WatchedLifecycleKeys>,
+    active_keys: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct KeyLifecycleState {
+    registry: Weak<KeyLifecycleRegistry>,
+    key: Arc<[u8]>,
+    creations: AtomicU64,
+    deletions: AtomicU64,
+}
+
+impl Drop for KeyLifecycleState {
+    fn drop(&mut self) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let mut keys = registry
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A concurrent last-token drop may overlap registration of a new
+        // watcher for the same name. Remove only our own registration.
+        if keys
+            .get(self.key.as_ref())
+            .is_some_and(|state| std::ptr::eq(state.as_ptr(), self))
+        {
+            keys.remove(self.key.as_ref());
+            registry.active_keys.fetch_sub(1, Ordering::Relaxed);
+            if keys.is_empty() {
+                keys.shrink_to_fit();
+            }
+        }
+    }
+}
+
+/// A WATCH registration for a logical key's lifetime, independent of its value.
+///
+/// Entry-local counters cannot detect create/delete or delete/recreate cycles.
+/// These counters exist only while at least one client watches the name; the
+/// final token drop unregisters it, including on disconnect, DISCARD and EXEC.
+#[derive(Debug, Clone)]
+pub struct KeyLifecycleWatch {
+    state: Arc<KeyLifecycleState>,
+    creations: u64,
+    deletions: u64,
+    was_present: bool,
+}
+
+impl KeyLifecycleWatch {
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.state.creations.load(Ordering::Relaxed) != self.creations
+            || (self.was_present && self.state.deletions.load(Ordering::Relaxed) != self.deletions)
+    }
+}
+
+impl KeyLifecycleRegistry {
+    fn watch(self: &Arc<Self>, key: Vec<u8>, was_present: bool) -> KeyLifecycleWatch {
+        let state = {
+            let mut keys = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(state) = keys.get(key.as_slice()).and_then(Weak::upgrade) {
+                state
+            } else {
+                let key: Arc<[u8]> = key.into();
+                let state = Arc::new(KeyLifecycleState {
+                    registry: Arc::downgrade(self),
+                    key: Arc::clone(&key),
+                    creations: AtomicU64::new(0),
+                    deletions: AtomicU64::new(0),
+                });
+                if keys.insert(key, Arc::downgrade(&state)).is_none() {
+                    self.active_keys.fetch_add(1, Ordering::Relaxed);
+                }
+                state
+            }
+        };
+        KeyLifecycleWatch {
+            creations: state.creations.load(Ordering::Relaxed),
+            deletions: state.deletions.load(Ordering::Relaxed),
+            state,
+            was_present,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.active_keys.load(Ordering::Relaxed) == 0
+    }
+
+    fn note_change(&self, key: &[u8], created: bool) {
+        let state = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .and_then(Weak::upgrade);
+        if let Some(state) = state {
+            if created {
+                state.creations.fetch_add(1, Ordering::Relaxed);
+            } else {
+                state.deletions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn watched_keys(&self) -> Vec<Arc<[u8]>> {
+        self.keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -8204,6 +8341,9 @@ pub struct Store {
     // RSS gap against Redis 7.2.4 lived. Serving both from the main table deletes
     // them outright.
     entries: KeyDict<Entry>,
+    /// Allocated only when WATCH is used. Logical names remain stable across
+    /// SWAPDB's physical-slot indirection; dropped watches leave no tombstones.
+    key_lifecycle_watches: Option<Arc<KeyLifecycleRegistry>>,
     // (frankenredis-uhthd) It is now a lazy side index: write-heavy keyspaces keep
     // it empty, and ordered consumers rebuild it from `entries` only when needed.
     // `Box<[u8]>` orders/hashes via `[u8]` (lexicographic), identical to the
@@ -8311,10 +8451,15 @@ pub struct Store {
     /// Number of databases (configurable at startup, default 16).
     pub database_count: usize,
     pub cluster_enabled: bool,
+    /// The configured upstream primary in cluster mode. Replicas never own slots;
+    /// READONLY clients may read slots owned by this node's primary.
+    pub cluster_replica_of: Option<String>,
+    /// Local replication frontier for cluster discovery, refreshed by runtime.
+    pub cluster_replication_offset: u64,
     /// Hash slots assigned to this node in cluster mode. Empty on startup,
     /// matching Redis until CLUSTER ADDSLOTS/ADDSLOTSRANGE assigns ranges.
     pub cluster_assigned_slots: BTreeSet<u16>,
-    /// Remote primary identity, endpoint and disjoint slot ownership.
+    /// Remote primary/replica identity, endpoint and primary slot ownership.
     pub cluster_peers: BTreeMap<String, ClusterPeer>,
     /// Local in-flight slot handoffs, persisted independently of ownership.
     pub cluster_migrating_slots_to: BTreeMap<u16, String>,
@@ -8334,6 +8479,8 @@ pub struct Store {
     pub cluster_command_slot: Option<u16>,
     /// Ephemeral ASKING permission inherited by nested script/EXEC requests.
     pub cluster_command_asking: bool,
+    /// Ephemeral READONLY permission inherited by nested script/EXEC requests.
+    pub cluster_command_readonly: bool,
     /// Cluster-down policies shared by client and nested script admission.
     pub cluster_allow_reads_when_down: bool,
     pub cluster_allow_pubsubshard_when_down: bool,
@@ -9108,6 +9255,7 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             entries: KeyDict::new(),
+            key_lifecycle_watches: None,
             keyspace_generation: 0,
             zscan_cache: Vec::new(),
             hscan_cache: Vec::new(),
@@ -9136,6 +9284,8 @@ impl Default for Store {
             db_swap_epochs: vec![0; DEFAULT_NUM_DATABASES],
             database_count: DEFAULT_NUM_DATABASES,
             cluster_enabled: false,
+            cluster_replica_of: None,
+            cluster_replication_offset: 0,
             cluster_assigned_slots: BTreeSet::new(),
             cluster_peers: BTreeMap::new(),
             cluster_migrating_slots_to: BTreeMap::new(),
@@ -9149,6 +9299,7 @@ impl Default for Store {
             cluster_require_full_coverage: true,
             cluster_command_slot: None,
             cluster_command_asking: false,
+            cluster_command_readonly: false,
             cluster_allow_reads_when_down: false,
             cluster_allow_pubsubshard_when_down: true,
             cluster_current_epoch: 0,
@@ -9432,29 +9583,43 @@ impl Store {
 
     #[must_use]
     pub fn cluster_slot_owner(&self, slot: u16) -> Option<&str> {
-        if self.cluster_assigned_slots.contains(&slot) {
+        if self.cluster_replica_of.is_none() && self.cluster_assigned_slots.contains(&slot) {
             return Some(&self.cluster_node_id);
         }
         self.cluster_peers
             .values()
-            .find(|peer| peer.slots.contains(&slot))
+            .find(|peer| peer.replica_of.is_none() && peer.slots.contains(&slot))
             .map(|peer| peer.node_id.as_str())
     }
 
     #[must_use]
     pub fn cluster_assigned_slot_count(&self) -> usize {
-        self.cluster_assigned_slots.len()
+        let local_count = if self.cluster_replica_of.is_none() {
+            self.cluster_assigned_slots.len()
+        } else {
+            0
+        };
+        local_count
             + self
                 .cluster_peers
                 .values()
+                .filter(|peer| peer.replica_of.is_none())
                 .map(|peer| peer.slots.len())
                 .sum::<usize>()
     }
 
     #[must_use]
     pub fn cluster_all_assigned_slots(&self) -> BTreeSet<u16> {
-        let mut slots = self.cluster_assigned_slots.clone();
-        for peer in self.cluster_peers.values() {
+        let mut slots = if self.cluster_replica_of.is_none() {
+            self.cluster_assigned_slots.clone()
+        } else {
+            BTreeSet::new()
+        };
+        for peer in self
+            .cluster_peers
+            .values()
+            .filter(|peer| peer.replica_of.is_none())
+        {
             slots.extend(peer.slots.iter().copied());
         }
         slots
@@ -9465,14 +9630,34 @@ impl Store {
         node_id == self.cluster_node_id || self.cluster_peers.contains_key(node_id)
     }
 
+    #[must_use]
+    pub fn cluster_node_is_primary(&self, node_id: &str) -> bool {
+        if node_id == self.cluster_node_id {
+            return self.cluster_replica_of.is_none();
+        }
+        self.cluster_peers
+            .get(node_id)
+            .is_some_and(|peer| peer.replica_of.is_none())
+    }
+
+    /// Resolve only a valid configured primary. Malformed in-memory topology
+    /// must not turn a replica chain into an upstream connection target.
+    #[must_use]
+    pub fn cluster_replica_primary(&self) -> Option<&ClusterPeer> {
+        self.cluster_replica_of
+            .as_ref()
+            .and_then(|node_id| self.cluster_peers.get(node_id))
+            .filter(|peer| peer.replica_of.is_none())
+    }
+
     /// Number of configured primaries that own at least one hash slot.
     #[must_use]
     pub fn cluster_primary_count(&self) -> usize {
-        usize::from(!self.cluster_assigned_slots.is_empty())
+        usize::from(self.cluster_replica_of.is_none() && !self.cluster_assigned_slots.is_empty())
             + self
                 .cluster_peers
                 .values()
-                .filter(|peer| !peer.slots.is_empty())
+                .filter(|peer| peer.replica_of.is_none() && !peer.slots.is_empty())
                 .count()
     }
 
@@ -9487,7 +9672,7 @@ impl Store {
     /// Change the owner only after validating the target. Every successful
     /// transition retains exactly one owner, including remote-to-remote moves.
     pub fn cluster_reassign_slot(&mut self, slot: u16, node_id: &str) -> bool {
-        if slot >= 16384 || !self.cluster_known_node(node_id) {
+        if slot >= 16384 || !self.cluster_node_is_primary(node_id) {
             return false;
         }
         self.cluster_unassign_slot(slot);
@@ -10454,10 +10639,7 @@ impl Store {
     #[doc(hidden)]
     #[inline(never)]
     pub fn bench_force_memory_estimate_stale(&self) {
-        let mutations = self
-            .dirty
-            .saturating_add(self.stat_evicted_keys)
-            .saturating_add(self.stat_expired_keys);
+        let mutations = self.dirty;
         self.cached_memory_usage_bytes
             .set(self.cached_memory_usage_bytes.get().max(1));
         self.cached_memory_usage_dirty
@@ -11946,6 +12128,7 @@ impl Store {
         hash: u32,
         bucket: usize,
     ) {
+        self.note_watched_key_lifecycle(key, true);
         self.entries.insert_not_found(key, entry, hash, bucket);
         self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
         let (phys_db, logical_key) = match decode_db_key(key) {
@@ -11981,10 +12164,11 @@ impl Store {
         let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay_time = self.lfu_decay_time;
-        let (old_expiry, old_was_stream, old_cache_mask) = match self.entries.lookup(key) {
+        let (old_expiry, old_was_stream, old_was_hash, old_cache_mask) = match self.entries.lookup(key) {
             KeyLookup::Found(node_idx) => {
                 let entry = self.entries.node_value_mut(node_idx);
                 let old_was_stream = matches!(&entry.value, Value::Stream(_));
+                let old_was_hash = matches!(&entry.value, Value::Hash(_));
                 let old_cache_mask = value_side_cache_mask(&entry.value);
                 let next_lfu_freq = if lfu_tracking_enabled {
                     entry
@@ -12002,7 +12186,7 @@ impl Store {
                 if lfu_tracking_enabled {
                     entry.mark_redis_lfu_clock_field();
                 }
-                (old_expiry, old_was_stream, old_cache_mask)
+                (old_expiry, old_was_stream, old_was_hash, old_cache_mask)
             }
             KeyLookup::NotFound { hash, bucket } => {
                 let mut entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
@@ -12022,6 +12206,9 @@ impl Store {
         };
 
         self.invalidate_write_side_caches_for_mask(key, old_cache_mask);
+        if old_was_hash {
+            self.hash_field_ttl_clear_for_key(key);
+        }
 
         // (CrimsonHawk) These three only have an effect when the key actually carried a
         // TTL: set_existing_expiry_ms(None) is a no-op when no expiry is present,
@@ -12061,10 +12248,11 @@ impl Store {
 
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay_time = self.lfu_decay_time;
-        let (old_was_stream, old_cache_mask) = match self.entries.lookup(key) {
+        let (old_was_stream, old_was_hash, old_cache_mask) = match self.entries.lookup(key) {
             KeyLookup::Found(node_idx) => {
                 let entry = self.entries.node_value_mut(node_idx);
                 let old_was_stream = matches!(&entry.value, Value::Stream(_));
+                let old_was_hash = matches!(&entry.value, Value::Hash(_));
                 let old_cache_mask = value_side_cache_mask(&entry.value);
                 let next_lfu_freq = if lfu_tracking_enabled {
                     entry
@@ -12082,7 +12270,7 @@ impl Store {
                 if lfu_tracking_enabled {
                     entry.mark_redis_lfu_clock_field();
                 }
-                (old_was_stream, old_cache_mask)
+                (old_was_stream, old_was_hash, old_cache_mask)
             }
             KeyLookup::NotFound { hash, bucket } => {
                 let mut entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
@@ -12102,6 +12290,9 @@ impl Store {
         };
 
         self.invalidate_write_side_caches_for_mask(key, old_cache_mask);
+        if old_was_hash {
+            self.hash_field_ttl_clear_for_key(key);
+        }
 
         Self::mark_digest_stale_fields(&mut self.digest_stale, &mut self.digest_mutations);
         if old_was_stream {
@@ -12974,6 +13165,7 @@ impl Store {
                 }
                 let entry = self.entries.node_value_mut(node_idx);
                 let old_was_stream = matches!(&entry.value, Value::Stream(_));
+                let old_was_hash = matches!(&entry.value, Value::Hash(_));
                 let old_cache_mask = value_side_cache_mask(&entry.value);
                 let next_lfu_freq = if lfu_tracking_enabled {
                     entry
@@ -12992,6 +13184,9 @@ impl Store {
                     entry.mark_redis_lfu_clock_field();
                 }
                 self.invalidate_write_side_caches_for_mask(key, old_cache_mask);
+                if old_was_hash {
+                    self.hash_field_ttl_clear_for_key(key);
+                }
                 if old_was_stream {
                     self.drop_stream_side_metadata(key);
                     if !self.stream_entries_added.is_empty() {
@@ -13099,7 +13294,7 @@ impl Store {
         let db = decode_db_key(key.as_slice()).map(|(db, _)| db).unwrap_or(0);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay_time = self.lfu_decay_time;
-        let (old_expiry, old_was_stream) = {
+        let (old_expiry, old_was_stream, old_was_hash) = {
             let Some(entry) = self.entries.get_mut(key.as_slice()) else {
                 let mut entry = Entry::new(canonical_string_value(value), now_ms);
                 let lfu_tracking_enabled = self.lfu_tracking_enabled();
@@ -13117,6 +13312,7 @@ impl Store {
                 return;
             };
             let old_was_stream = matches!(&entry.value, Value::Stream(_));
+            let old_was_hash = matches!(&entry.value, Value::Hash(_));
             let next_lfu_freq = if lfu_tracking_enabled {
                 entry
                     .current_lfu_freq(now_ms, lfu_decay_time)
@@ -13133,9 +13329,12 @@ impl Store {
             if lfu_tracking_enabled {
                 entry.mark_redis_lfu_clock_field();
             }
-            (old_expiry, old_was_stream)
+            (old_expiry, old_was_stream, old_was_hash)
         };
 
+        if old_was_hash {
+            self.hash_field_ttl_clear_for_key(key.as_slice());
+        }
         // (CrimsonHawk) Same no-TTL guard as set_plain_borrowed: these three are no-ops
         // when the key carried no expiry — skip the three redundant hash-map probes on the
         // common SET-overwrite-of-a-no-TTL-key path (byte-identical).
@@ -14518,6 +14717,7 @@ impl Store {
                 // the hash + bucket from `lookup(key)` so absent-key SETNX probes
                 // `entries` once instead of twice.
                 let new_entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
+                self.note_watched_key_lifecycle(key, true);
                 self.entries.insert_not_found(key, new_entry, hash, bucket);
                 self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
                 let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
@@ -14552,6 +14752,9 @@ impl Store {
         entry.modification_count = old_entry.modification_count.wrapping_add(1);
         let old = self.entries.replace_node_value(node_idx, entry);
         self.invalidate_write_side_caches_for_mask(key, value_side_cache_mask(&old.value));
+        if matches!(&old.value, Value::Hash(_)) {
+            self.hash_field_ttl_clear_for_key(key);
+        }
         if matches!(&old.value, Value::Stream(_)) {
             self.stream_groups.remove(key);
             self.stream_last_ids.remove(key);
@@ -14728,6 +14931,7 @@ impl Store {
             KeyLookup::NotFound { hash, bucket } => {
                 self.record_keyspace_miss(key);
                 let new_entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
+                self.note_watched_key_lifecycle(key, true);
                 self.entries.insert_not_found(key, new_entry, hash, bucket);
                 self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
                 let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
@@ -14818,6 +15022,7 @@ impl Store {
                 sink(None);
                 self.record_keyspace_miss(key);
                 let new_entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
+                self.note_watched_key_lifecycle(key, true);
                 self.entries.insert_not_found(key, new_entry, hash, bucket);
                 self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
                 let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
@@ -14905,12 +15110,13 @@ impl Store {
             None if is_replica => false,
             None => return Ok(None),
         };
+        let memory_removal = self.prepare_cached_memory_removal(key);
         let Some(entry) = self.internal_entries_remove(key) else {
             return Ok(None);
         };
         self.drop_stream_side_metadata(key);
         self.dirty = self.dirty.saturating_add(1);
-        self.adjust_cached_memory_usage_after_remove(key, &entry);
+        self.adjust_cached_memory_usage_after_remove(memory_removal);
         if !visible {
             return Ok(None);
         }
@@ -14943,13 +15149,14 @@ impl Store {
                 return Ok(());
             }
         };
+        let memory_removal = self.prepare_cached_memory_removal(key);
         let Some(entry) = self.internal_entries_remove(key) else {
             sink(None);
             return Ok(());
         };
         self.drop_stream_side_metadata(key);
         self.dirty = self.dirty.saturating_add(1);
-        self.adjust_cached_memory_usage_after_remove(key, &entry);
+        self.adjust_cached_memory_usage_after_remove(memory_removal);
         if !visible {
             sink(None);
             return Ok(());
@@ -17492,6 +17699,7 @@ impl Store {
         } else {
             None
         };
+        let moved_hash_expiry = self.hash_field_expiry_metadata(key);
         let Some(mut entry) = self.internal_entries_remove(key) else {
             return Err(StoreError::KeyNotFound);
         };
@@ -17504,6 +17712,7 @@ impl Store {
             self.stream_max_deleted_ids.remove(newkey);
         }
         self.internal_entries_insert_with_expiry(newkey, entry, moved_expiry);
+        self.replace_hash_field_expiry_metadata(newkey, moved_hash_expiry);
         if let Some(groups) = moved_groups {
             self.stream_groups.insert(newkey.to_vec(), groups);
         }
@@ -17573,11 +17782,13 @@ impl Store {
         } else {
             None
         };
+        let moved_hash_expiry = self.hash_field_expiry_metadata(key);
         let Some(mut entry) = self.internal_entries_remove(key) else {
             return Err(StoreError::KeyNotFound);
         };
         entry.refresh_db_add_metadata(now_ms);
         self.internal_entries_insert_with_expiry(newkey, entry, moved_expiry);
+        self.replace_hash_field_expiry_metadata(newkey, moved_hash_expiry);
         if let Some(groups) = moved_groups {
             self.stream_groups.insert(newkey.to_vec(), groups);
         }
@@ -18312,6 +18523,7 @@ impl Store {
         entry: Entry,
         expires_deadline: Option<std::num::NonZeroU64>,
     ) {
+        self.note_watched_key_lifecycle(&key, true);
         if let Some(nonzero) = expires_deadline {
             self.expiry_deadlines
                 .insert(store_key_from_slice(key.as_slice()), nonzero);
@@ -18320,7 +18532,9 @@ impl Store {
     }
 
     fn remove_swapped_entry(&mut self, key: &[u8]) -> Option<Entry> {
-        self.entries.remove(key)
+        let entry = self.entries.remove(key)?;
+        self.note_watched_key_lifecycle(key, false);
+        Some(entry)
     }
 
     /// `internal_entries_insert_with_expiry` with a `const GATE` selecting whether the
@@ -18369,6 +18583,7 @@ impl Store {
         // For an OVERWRITE there was never an allocation: the value is replaced in
         // place below, keeping the node's existing key.
         if is_new_key {
+            self.note_watched_key_lifecycle(key, true);
             // (frankenredis-3e92e) Structural keyspace change invalidates SCAN
             // resume points.
             self.keyspace_generation = self.keyspace_generation.wrapping_add(1);
@@ -18487,6 +18702,12 @@ impl Store {
         self.update_expiry_deadline(old_expiry, new_expiry.map(std::num::NonZeroU64::get));
         Self::mark_digest_stale_fields(&mut self.digest_stale, &mut self.digest_mutations);
         if let Some(old) = old_entry {
+            // Whole-value replacement invalidates field deadlines even when
+            // the new value is another hash. Copy/rename callers explicitly
+            // install the source hash's metadata after replacing the entry.
+            if matches!(&old.value, Value::Hash(_)) {
+                self.hash_field_ttl_clear_for_key(key);
+            }
             if matches!(&old.value, Value::Stream(_)) && !new_is_stream {
                 self.drop_stream_side_metadata(key);
                 if !self.stream_entries_added.is_empty() {
@@ -18528,6 +18749,7 @@ impl Store {
 
     fn internal_entries_remove(&mut self, key: &[u8]) -> Option<Entry> {
         let entry = self.entries.remove(key)?;
+        self.note_watched_key_lifecycle(key, false);
         if !self.replica_local_expiring_keys.is_empty() {
             self.replica_local_expiring_keys.remove(key);
         }
@@ -18914,6 +19136,7 @@ impl Store {
                 let Some(candidate) = self.select_eviction_candidate(now_ms, sample_limit) else {
                     break;
                 };
+                let memory_removal = self.prepare_cached_memory_removal(candidate.as_slice());
                 if let Some(evicted_entry) = self.internal_entries_remove(candidate.as_slice()) {
                     // (frankenredis-53w9n-sib) Only a stream key ever populates these two maps, so
                     // on a no-stream DB (the common maxmemory-cache case) the pair are wasted
@@ -18923,6 +19146,7 @@ impl Store {
                     self.drop_stream_side_metadata(candidate.as_slice());
                     evicted_keys = evicted_keys.saturating_add(1);
                     self.stat_evicted_keys = self.stat_evicted_keys.saturating_add(1);
+                    self.dirty = self.dirty.saturating_add(1);
                     // (CrimsonHawk) Decrement the cached used_memory by exactly
                     // this entry in O(1) rather than `set(0)` — the old
                     // invalidation forced the very next classify_maxmemory_pressure
@@ -18933,10 +19157,8 @@ impl Store {
                     // cache was refreshed and the fast decrement path applies; if
                     // the cache was not fresh it no-ops and the normal periodic
                     // O(N) recompute still corrects it.
-                    self.adjust_cached_memory_usage_after_remove(
-                        candidate.as_slice(),
-                        &evicted_entry,
-                    );
+                    self.adjust_cached_memory_usage_after_remove(memory_removal);
+                    drop(evicted_entry);
                     // Emit evicted keyspace notification (use logical key)
                     // (cc_fr) borrow the logical key from the local `candidate` (used only in
                     // this by-ref notify, its last use) — the owned copy was redundant.
@@ -19097,8 +19319,15 @@ impl Store {
                 self.notify_keyspace_event(NOTIFY_EXPIRED, "expired", logical_key, db);
                 let latency_threshold_ms = self.latency_tracker.threshold_ms;
                 let del_started = (latency_threshold_ms > 0).then(std::time::Instant::now);
-                self.internal_entries_remove(key);
+                let memory_removal = self.prepare_cached_memory_removal(key);
+                let Some(expired_entry) = self.internal_entries_remove(key) else {
+                    continue;
+                };
                 self.drop_stream_side_metadata(key.as_slice());
+                self.dirty = self.dirty.saturating_add(1);
+                self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
+                self.adjust_cached_memory_usage_after_remove(memory_removal);
+                drop(expired_entry);
                 if let Some(started) = del_started {
                     let del_elapsed_ms = started.elapsed().as_millis() as u64;
                     if del_elapsed_ms >= latency_threshold_ms {
@@ -19106,7 +19335,6 @@ impl Store {
                     }
                 }
                 evicted_keys = evicted_keys.saturating_add(1);
-                self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
                 // (frankenredis-wqrb6) Record the logical-db-encoded key so the runtime
                 // can propagate the expiry deletion to replicas + AOF.
                 evicted_db_keys.push(propagated_key);
@@ -19138,6 +19366,17 @@ impl Store {
     }
 
     pub fn flushdb(&mut self) {
+        if let Some(registry) = &self.key_lifecycle_watches
+            && !registry.is_empty()
+        {
+            for key in registry.watched_keys() {
+                let (db, logical_key) = decode_db_key(&key).unwrap_or((0, &key));
+                let physical = self.encode_logical_db_key_cow(db, logical_key);
+                if self.entries.contains_key(physical.as_ref()) {
+                    registry.note_change(&key, false);
+                }
+            }
+        }
         self.entries.clear();
         self.stream_groups.clear();
         self.stream_pel_summary_cache.clear();
@@ -19667,7 +19906,7 @@ impl Store {
     /// in `logical_to_physical_db` and updates its inverse `physical_to_logical_db`
     /// in O(1), leaving every entry, expiry deadline, stream side-map, hash-field
     /// TTL, and value cache untouched. (frankenredis-4f8vx)
-    pub fn swap_databases(&mut self, left_db: usize, right_db: usize) -> u64 {
+    pub fn swap_databases(&mut self, left_db: usize, right_db: usize, now_ms: u64) -> u64 {
         if left_db == right_db {
             self.dirty = self.dirty.saturating_add(1);
             return 0;
@@ -19677,6 +19916,33 @@ impl Store {
         if left_cap == 0 && right_cap == 0 {
             self.dirty = self.dirty.saturating_add(1);
             return 0;
+        }
+        // Invalidate logical names at each swap, not only when EXEC observes
+        // the final mapping. Two swaps can restore both the original value and
+        // absence. Expired incoming keys do not create a visible value.
+        if let Some(registry) = &self.key_lifecycle_watches
+            && !registry.is_empty()
+        {
+            for key in registry.watched_keys() {
+                let (db, logical_key) = decode_db_key(&key).unwrap_or((0, &key));
+                let other_db = if db == left_db {
+                    right_db
+                } else if db == right_db {
+                    left_db
+                } else {
+                    continue;
+                };
+                let outgoing = self.encode_logical_db_key_cow(db, logical_key);
+                if self.entries.contains_key(outgoing.as_ref()) {
+                    registry.note_change(&key, false);
+                }
+                let incoming = self.encode_logical_db_key_cow(other_db, logical_key);
+                if self.entries.contains_key(incoming.as_ref())
+                    && !self.key_is_logically_expired(incoming.as_ref(), now_ms)
+                {
+                    registry.note_change(&key, true);
+                }
+            }
         }
         let needed = left_db
             .max(right_db)
@@ -20410,6 +20676,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_field_overwrite(key, &field);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay = self.lfu_decay_time;
         let lfu_log_factor = self.lfu_log_factor;
@@ -20530,6 +20797,11 @@ impl Store {
         // (internal_entry below re-probes). Byte-identical; return value unused. See append.
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
+        }
+        if !self.hash_field_expires.is_empty() {
+            for (field, _) in &fields {
+                self.prepare_hash_field_overwrite(key, field);
+            }
         }
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
@@ -20757,6 +21029,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_fields_overwrite(key, pairs);
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
         let count = (pairs.len() / 2) as u64;
@@ -20824,6 +21097,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_fields_overwrite(key, pairs);
         let key_state = self.entries.get(key).map(|entry| match entry.value {
             Value::Hash(_) => Ok(()),
             _ => Err(StoreError::WrongType),
@@ -20929,6 +21203,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_fields_overwrite(key, pairs);
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
         let count = (pairs.len() / 2) as u64;
@@ -21010,6 +21285,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_field_overwrite(key, field);
 
         let count = values.len() as u64;
         let max_entries = self.hash_max_listpack_entries;
@@ -21106,6 +21382,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
+        self.prepare_hash_field_overwrite(key, field);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
@@ -39169,6 +39446,64 @@ impl Store {
             .collect()
     }
 
+    fn prepare_hash_field_overwrite(&mut self, key: &[u8], field: &[u8]) {
+        // Redis 7.4 hsetCommand calls hashTypeSet without a lazy field lookup:
+        // physically present fields count as updates even after their deadline.
+        // Clear the assigned field's TTL without reaping it, preserving the hash
+        // and its whole-key TTL even when this is its last elapsed field.
+        self.hash_field_ttl_clear_for_field(key, field);
+    }
+
+    fn prepare_hash_fields_overwrite(&mut self, key: &[u8], pairs: &[&[u8]]) {
+        if !self.hash_field_expires.is_empty() {
+            for [field, _] in pairs.as_chunks::<2>().0 {
+                self.prepare_hash_field_overwrite(key, field);
+            }
+        }
+    }
+
+    /// Field deadlines belong to the hash value. Capture them before a rename
+    /// removes the source entry, or a COPY overwrites the destination entry.
+    /// Keep absolute times, including elapsed deadlines, so moving a key cannot
+    /// revive fields that have not yet been reaped by a hash read.
+    fn hash_field_expiry_metadata(&self, key: &[u8]) -> HashFieldExpiryMetadata {
+        if (self.hash_field_expires.is_empty() && self.hash_field_expired_counts.is_empty())
+            || !matches!(
+                self.entries.get(key).map(|entry| &entry.value),
+                Some(Value::Hash(_))
+            )
+        {
+            return HashFieldExpiryMetadata::default();
+        }
+        let deadlines = if self.hash_field_expires.is_empty() {
+            Vec::new()
+        } else {
+            self.hash_field_expires
+                .range((key.to_vec(), Vec::new())..)
+                .take_while(|((k, _), _)| k.as_slice() == key)
+                .map(|((_, field), &at)| (field.clone(), at))
+                .collect()
+        };
+        HashFieldExpiryMetadata {
+            deadlines,
+            expired_count: self.hash_field_expired_counts.get(key).copied(),
+        }
+    }
+
+    fn replace_hash_field_expiry_metadata(
+        &mut self,
+        key: &[u8],
+        metadata: HashFieldExpiryMetadata,
+    ) {
+        self.hash_field_ttl_clear_for_key(key);
+        for (field, at) in metadata.deadlines {
+            self.hash_field_expires.insert((key.to_vec(), field), at);
+        }
+        if let Some(count) = metadata.expired_count {
+            self.hash_field_expired_counts.insert(key.to_vec(), count);
+        }
+    }
+
     /// Cumulative count of per-field TTL reaps for `key` since the
     /// current incarnation of the key was created. Used by DEBUG OBJECT
     /// to report `hexpired_fields:<n>`. (br-frankenredis-25re)
@@ -41670,6 +42005,11 @@ impl Store {
             return Ok(false);
         }
 
+        let mut copied_hash_expiry = self.hash_field_expiry_metadata(source);
+        // COPY creates a new hash incarnation, while the field deadlines are
+        // copied verbatim. MOVE uses this path and then removes the source.
+        copied_hash_expiry.expired_count = None;
+
         // (BlackThrush) Stream consumer-group / last-id / entries-added /
         // max-deleted-id side-maps only ever hold entries for STREAM keys. The
         // previous code ran all 12 of these map ops (4 dest-removes + 4 source-gets
@@ -41708,6 +42048,7 @@ impl Store {
             }
         }
         self.internal_entries_insert_with_expiry(destination, entry, source_expiry);
+        self.replace_hash_field_expiry_metadata(destination, copied_hash_expiry);
         self.dirty = self.dirty.saturating_add(1);
         Ok(true)
     }
@@ -41803,6 +42144,64 @@ impl Store {
             Entry::new(Value::List(Box::new(elements.into_iter().collect())), 0),
         );
         self.dirty = self.dirty.saturating_add(stored.max(1));
+    }
+
+    /// Register a client's WATCH on a logical name, including a missing name.
+    pub fn watch_key_lifecycle(
+        &mut self,
+        logical_db: usize,
+        key: &[u8],
+        now_ms: u64,
+    ) -> KeyLifecycleWatch {
+        let physical = self.encode_logical_db_key_cow(logical_db, key);
+        let was_present = self.entries.contains_key(physical.as_ref())
+            && !self.key_is_logically_expired(physical.as_ref(), now_ms);
+        self.key_lifecycle_watches
+            .get_or_insert_with(|| Arc::new(KeyLifecycleRegistry::default()))
+            .watch(encode_db_key(logical_db, key), was_present)
+    }
+
+    /// Carry active WATCH registrations into a successfully replaced dataset.
+    /// Call only after loading and validation have succeeded, so a failed
+    /// reload leaves the original transaction observations untouched.
+    pub fn inherit_key_lifecycle_watches(&mut self, previous: &mut Store, now_ms: u64) {
+        let Some(registry) = previous.key_lifecycle_watches.take() else {
+            return;
+        };
+        for key in registry.watched_keys() {
+            let (db, logical_key) = decode_db_key(&key).unwrap_or((0, &key));
+            let old_key = previous.encode_logical_db_key_cow(db, logical_key);
+            if previous.entries.contains_key(old_key.as_ref()) {
+                registry.note_change(&key, false);
+            }
+            let new_key = self.encode_logical_db_key_cow(db, logical_key);
+            // AOF replay runs with expiration disabled. The visibility of the
+            // published dataset still uses the caller's real clock.
+            if self.entries.contains_key(new_key.as_ref())
+                && self
+                    .expiry_ms(new_key.as_ref())
+                    .is_none_or(|deadline| now_ms <= deadline)
+            {
+                registry.note_change(&key, true);
+            }
+        }
+        self.key_lifecycle_watches = Some(registry);
+    }
+
+    #[inline]
+    fn note_watched_key_lifecycle(&self, physical_key: &[u8], created: bool) {
+        let Some(registry) = &self.key_lifecycle_watches else {
+            return;
+        };
+        if registry.is_empty() {
+            return;
+        }
+        if self.displaced_db_slots == 0 {
+            registry.note_change(physical_key, created);
+        } else {
+            let (logical_db, logical_key) = self.decode_logical_db_key(physical_key);
+            registry.note_change(&encode_db_key(logical_db, logical_key), created);
+        }
     }
 
     /// Compute a fingerprint for a single key's current state.
@@ -42066,10 +42465,11 @@ impl Store {
         let cached_bytes = self.cached_memory_usage_bytes.get();
         let cached_dirty = self.cached_memory_usage_dirty.get();
 
-        let mutations = self
-            .dirty
-            .saturating_add(self.stat_evicted_keys)
-            .saturating_add(self.stat_expired_keys);
+        // Every deletion, including active expiry and maxmemory eviction, is
+        // now a dirty mutation. Do not count their statistics a second time:
+        // one removal must advance the cache stamp once, and RESETSTAT must
+        // not make that stamp run backwards.
+        let mutations = self.dirty;
 
         // Return cached value if we haven't mutated much since last calculation.
         // We recompute roughly every 64 mutations to amortize O(N) cost while staying accurate.
@@ -42111,23 +42511,26 @@ impl Store {
         usage
     }
 
-    fn adjust_cached_memory_usage_after_remove(&self, key: &[u8], entry: &Entry) {
+    /// Capture an exact cache update while the key's expiry and memoized value
+    /// size still exist. Removing the entry invalidates both, and estimating a
+    /// large collection afterwards would repeat its full sizing walk.
+    fn prepare_cached_memory_removal(&self, key: &[u8]) -> Option<(u64, usize)> {
         let cached_bytes = self.cached_memory_usage_bytes.get();
-        if cached_bytes == 0 {
-            return;
+        if cached_bytes == 0 || self.cached_memory_usage_dirty.get() != self.dirty {
+            return None;
         }
-        let cached_dirty = self.cached_memory_usage_dirty.get();
-        let mutations = self
-            .dirty
-            .saturating_add(self.stat_evicted_keys)
-            .saturating_add(self.stat_expired_keys);
-        if cached_dirty.saturating_add(1) != mutations {
-            return;
+        let entry = self.entries.get(key)?;
+        let removed_bytes = self.cached_entry_memory_usage_bytes(key, entry);
+        Some((self.dirty, cached_bytes.saturating_sub(removed_bytes)))
+    }
+
+    fn adjust_cached_memory_usage_after_remove(&self, removal: Option<(u64, usize)>) {
+        if let Some((before, remaining_bytes)) = removal
+            && before.saturating_add(1) == self.dirty
+        {
+            self.cached_memory_usage_bytes.set(remaining_bytes);
+            self.cached_memory_usage_dirty.set(self.dirty);
         }
-        let removed_bytes = estimate_entry_memory_usage_bytes(key, entry, self.key_has_expiry(key));
-        self.cached_memory_usage_bytes
-            .set(cached_bytes.saturating_sub(removed_bytes));
-        self.cached_memory_usage_dirty.set(mutations);
     }
 
     fn sampled_eviction_candidate_keys(
@@ -52336,6 +52739,68 @@ mod tests {
         assert!(!store.cluster_is_down());
     }
 
+    #[test]
+    fn cluster_replicas_share_primary_ownership_without_owning_slots() {
+        let mut store = super::Store::new();
+        let local = store.cluster_node_id.clone();
+        let primary = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_replica = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        store.cluster_replica_of = Some(primary.to_string());
+        store.cluster_peers.insert(
+            primary.to_string(),
+            super::ClusterPeer {
+                node_id: primary.to_string(),
+                slots: (0..16384).collect(),
+                ..super::ClusterPeer::default()
+            },
+        );
+        store.cluster_peers.insert(
+            other_replica.to_string(),
+            super::ClusterPeer {
+                node_id: other_replica.to_string(),
+                replica_of: Some(primary.to_string()),
+                ..super::ClusterPeer::default()
+            },
+        );
+        assert!(store.cluster_known_node(&local));
+        assert!(store.cluster_known_node(other_replica));
+        assert!(store.cluster_node_is_primary(primary));
+        assert!(!store.cluster_node_is_primary(&local));
+        assert!(!store.cluster_node_is_primary(other_replica));
+        assert!(!store.cluster_node_is_primary("missing"));
+        assert_eq!(store.cluster_replica_primary().unwrap().node_id, primary);
+        assert_eq!(store.cluster_slot_owner(42), Some(primary));
+        assert_eq!(store.cluster_assigned_slot_count(), 16384);
+        assert_eq!(store.cluster_all_assigned_slots().len(), 16384);
+        assert_eq!(store.cluster_primary_count(), 1);
+        assert!(!store.cluster_is_down());
+
+        assert!(!store.cluster_reassign_slot(42, &local));
+        assert!(!store.cluster_reassign_slot(42, other_replica));
+        assert_eq!(store.cluster_slot_owner(42), Some(primary));
+
+        // Even an invalid in-memory replica slot set cannot change routing or
+        // coverage. Durable topology loading rejects this state entirely.
+        store.cluster_assigned_slots.insert(42);
+        store
+            .cluster_peers
+            .get_mut(other_replica)
+            .unwrap()
+            .slots
+            .insert(42);
+        assert_eq!(store.cluster_slot_owner(42), Some(primary));
+        assert_eq!(store.cluster_assigned_slot_count(), 16384);
+        assert_eq!(store.cluster_primary_count(), 1);
+        assert!(store.cluster_unassign_slot(42));
+        assert_eq!(store.cluster_slot_owner(42), None);
+        assert!(store.cluster_is_down());
+
+        store.cluster_replica_of = Some(other_replica.to_string());
+        assert!(store.cluster_replica_primary().is_none());
+        store.cluster_replica_of = Some("missing".to_string());
+        assert!(store.cluster_replica_primary().is_none());
+    }
+
     /// (frankenredis-qj6jn) `emit_list_range` skips the `take` adapter when the range is the whole
     /// list. The two arms must agree for EVERY range, so this drives both against a reference that
     /// is the `take` form written out by hand — including the ranges where the fast arm must NOT
@@ -56397,6 +56862,76 @@ mod tests {
     }
 
     #[test]
+    fn watch_lifecycle_tokens_release_registry_entries() {
+        let mut store = Store::new();
+        assert!(store.key_lifecycle_watches.is_none());
+        for index in 0..128 {
+            let key = format!("watched-{index}");
+            let watch = store.watch_key_lifecycle(0, key.as_bytes(), 0);
+            let cloned_session_watch = watch.clone();
+            let registry = store.key_lifecycle_watches.as_ref().unwrap();
+            assert_eq!(registry.watched_keys().len(), 1);
+            drop(watch);
+            assert!(!registry.is_empty());
+            drop(cloned_session_watch);
+            assert!(registry.is_empty());
+            assert!(registry.watched_keys().is_empty());
+        }
+    }
+
+    #[test]
+    fn watch_lifecycle_distinguishes_expired_observers_and_database_names() {
+        let mut store = Store::new();
+        store.set(b"key".to_vec(), b"value".to_vec(), Some(5), 0);
+        let live_watch = store.watch_key_lifecycle(0, b"key", 0);
+        let expired_watch = store.watch_key_lifecycle(0, b"key", 10);
+        let other_db_watch = store.watch_key_lifecycle(1, b"key", 10);
+
+        assert_eq!(store.run_active_expire_cycle(11, None, 20).evicted_keys, 1);
+        assert!(live_watch.changed());
+        assert!(!expired_watch.changed());
+        assert!(!other_db_watch.changed());
+
+        store.set_plain_borrowed(b"key", b"new lifetime", 12);
+        assert!(expired_watch.changed());
+        assert!(!other_db_watch.changed());
+        let current_watch = store.watch_key_lifecycle(0, b"key", 13);
+        assert!(
+            !current_watch.changed(),
+            "later WATCH starts a fresh observation"
+        );
+        store.flushdb();
+        assert!(current_watch.changed());
+        assert!(
+            !other_db_watch.changed(),
+            "FLUSHALL does not modify an absent name"
+        );
+    }
+
+    #[test]
+    fn watch_lifecycle_follows_logical_names_after_swap_and_ignores_expired_incoming_keys() {
+        let mut store = Store::new();
+        store.set(b"other".to_vec(), b"v".to_vec(), None, 0);
+        let missing_watch = store.watch_key_lifecycle(0, b"missing", 1);
+        store.swap_databases(0, 1, 2);
+        assert!(!missing_watch.changed());
+        let physical = store.encode_logical_db_key_cow(0, b"missing").into_owned();
+        store.set_plain_borrowed(&physical, b"v", 3);
+        store.del(&[physical], 4);
+        assert!(missing_watch.changed());
+
+        let expired = store.encode_logical_db_key_cow(1, b"elapsed").into_owned();
+        store.set(expired, b"v".to_vec(), Some(1), 0);
+        let elapsed_watch = store.watch_key_lifecycle(0, b"elapsed", 10);
+        store.swap_databases(0, 1, 11);
+        store.swap_databases(0, 1, 12);
+        assert!(
+            !elapsed_watch.changed(),
+            "swapping only already-expired values must not change a missing WATCH"
+        );
+    }
+
+    #[test]
     fn avg_ttl_in_db_reports_exact_volatile_mean() {
         // (frankenredis-xn7xr) INFO keyspace cannot reproduce Redis's sampled,
         // decaying avg_ttl byte-for-byte, but it should report a meaningful
@@ -56465,6 +57000,87 @@ mod tests {
         assert!(!store.entries.contains_key(b"a".as_slice()));
         assert!(store.entries.contains_key(b"b".as_slice()));
         assert!(store.entries.contains_key(b"c".as_slice()));
+    }
+
+    #[test]
+    fn active_expire_accounts_for_each_unsaved_deletion_once() {
+        let mut store = Store::new();
+        store.set(b"expired".to_vec(), b"v".to_vec(), Some(100), 0);
+        store.set(encode_db_key(1, b"expired"), b"v".to_vec(), Some(100), 0);
+        store.set(b"live".to_vec(), b"v".to_vec(), Some(1_000), 0);
+        store.mark_saved_at(0);
+        let saved_dirty = store.dirty_at_last_save;
+
+        let boundary = store.run_active_expire_cycle(100, None, 10);
+        assert_eq!(boundary.evicted_keys, 0);
+        assert_eq!(store.dirty, saved_dirty);
+
+        let expired = store.run_active_expire_cycle(101, None, 10);
+        assert_eq!(expired.evicted_keys, 2);
+        assert_eq!(store.dirty - store.dirty_at_last_save, 2);
+        assert_eq!(store.stat_expired_keys, 2);
+
+        let repeated = store.run_active_expire_cycle(102, None, 10);
+        assert_eq!(repeated.evicted_keys, 0);
+        assert_eq!(store.dirty - store.dirty_at_last_save, 2);
+        assert_eq!(store.entries.len(), 1);
+    }
+
+    #[test]
+    fn removal_memory_cache_preserves_expiry_and_logical_key_accounting() {
+        for db in [0, 3] {
+            for removal in ["expire", "evict", "getdel", "getdel-with"] {
+                let mut store = Store::new();
+                let removed = encode_db_key(db, b"k");
+                let retained = encode_db_key(db, b"s");
+                store.set(removed.clone(), vec![b'x'; 512], Some(100), 0);
+                store.set(retained.clone(), vec![b'y'; 512], None, 0);
+                let before = store.estimate_memory_usage_bytes();
+                let expected = store.cached_entry_memory_usage_bytes(
+                    &retained,
+                    store.entries.get(retained.as_slice()).unwrap(),
+                );
+                assert!(before > expected);
+
+                match removal {
+                    "expire" => {
+                        assert_eq!(store.run_active_expire_cycle(101, None, 5).evicted_keys, 1);
+                    }
+                    "evict" => {
+                        store.maxmemory_policy = MaxmemoryPolicy::VolatileTtl;
+                        let result = store.run_bounded_eviction_loop(
+                            50,
+                            expected,
+                            0,
+                            5,
+                            4,
+                            EvictionSafetyGateState::default(),
+                        );
+                        assert_eq!(result.status, EvictionLoopStatus::Ok);
+                        assert_eq!(result.evicted_keys, 1);
+                    }
+                    "getdel" => {
+                        assert_eq!(store.getdel(&removed, 50).unwrap(), Some(vec![b'x'; 512]));
+                    }
+                    "getdel-with" => {
+                        store
+                            .getdel_with(&removed, 50, |value| {
+                                assert_eq!(value, Some([b'x'; 512].as_slice()));
+                            })
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(store.entries.len(), 1, "{removal} in DB {db}");
+                assert_eq!(
+                    store.cached_memory_usage_bytes.get(),
+                    expected,
+                    "{removal} in DB {db}"
+                );
+                assert_eq!(store.cached_memory_usage_dirty.get(), store.dirty);
+                assert_eq!(store.estimate_memory_usage_bytes(), expected);
+            }
+        }
     }
 
     #[test]
@@ -56616,6 +57232,43 @@ mod tests {
         assert!(result.evicted_keys >= 1);
         assert_eq!(store.stat_evicted_keys, result.evicted_keys as u64);
         assert_eq!(result.bytes_to_free_after, 0);
+    }
+
+    #[test]
+    fn maxmemory_accounts_for_expired_and_evicted_deletions_once() {
+        let mut store = Store::new();
+        store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+        store.set(b"expired".to_vec(), vec![b'x'; 512], Some(100), 0);
+        store.set(b"evicted".to_vec(), vec![b'y'; 512], None, 0);
+        store.mark_saved_at(0);
+
+        let (result, deletions) = store.run_bounded_eviction_loop_with_deletions(
+            101,
+            64,
+            0,
+            5,
+            16,
+            EvictionSafetyGateState::default(),
+        );
+        assert_eq!(result.status, EvictionLoopStatus::Ok);
+        assert_eq!(result.evicted_keys, 2);
+        assert_eq!(store.stat_expired_keys, 1);
+        assert_eq!(store.stat_evicted_keys, 1);
+        assert_eq!(store.dirty - store.dirty_at_last_save, 2);
+        assert_eq!(deletions.len(), 2);
+        assert!(matches!(
+            &deletions[0],
+            MaxmemoryDeletion::Expired(key) if key == b"expired"
+        ));
+        assert!(matches!(
+            &deletions[1],
+            MaxmemoryDeletion::Evicted(key) if key == b"evicted"
+        ));
+
+        let repeated =
+            store.run_bounded_eviction_loop(102, 64, 0, 5, 16, EvictionSafetyGateState::default());
+        assert_eq!(repeated.evicted_keys, 0);
+        assert_eq!(store.dirty - store.dirty_at_last_save, 2);
     }
 
     /// (frankenredis-uhthd) DIAGNOSTIC for the measured `-OOM` divergence: with
@@ -65183,7 +65836,7 @@ mod tests {
             .expect("expand populated layout");
         assert_eq!(store.dbsize_in_db(31), 2);
         assert_eq!(store.expires_in_db(31), 1);
-        assert_eq!(store.swap_databases(31, 63), 2);
+        assert_eq!(store.swap_databases(31, 63, 0), 2);
         assert_eq!(store.dbsize_in_db(31), 0);
         assert_eq!(store.dbsize_in_db(63), 2);
         assert_eq!(store.expires_in_db(63), 1);
@@ -65224,7 +65877,7 @@ mod tests {
             .hash_field_expires
             .insert((other1, b"x".to_vec()), 88_888);
 
-        let touched = store.swap_databases(0, 1);
+        let touched = store.swap_databases(0, 1, 0);
         assert!(touched >= 2, "swap should touch both db0 + db1 keys");
 
         // Field TTL for db0:h must now be visible at logical db1:h
@@ -65302,7 +65955,7 @@ mod tests {
              observable, but it holds {buckets_before} buckets"
         );
 
-        store.swap_databases(0, 1);
+        store.swap_databases(0, 1, 0);
 
         assert_eq!(
             store.entries.bucket_count(),
@@ -65350,12 +66003,12 @@ mod tests {
         let mut store = Store::new();
         // 1. Swapping two empty DBs (when entire store is empty)
         let dirty_before = store.dirty;
-        assert_eq!(store.swap_databases(2, 3), 0);
+        assert_eq!(store.swap_databases(2, 3, 0), 0);
         assert_eq!(store.dirty, dirty_before + 1);
 
         // 2. Swapping same DB returns 0 and bumps dirty
         let dirty_before = store.dirty;
-        assert_eq!(store.swap_databases(2, 2), 0);
+        assert_eq!(store.swap_databases(2, 2, 0), 0);
         assert_eq!(store.dirty, dirty_before + 1);
 
         // 3. Put keys in other DBs (e.g. DB 5 and DB 0)
@@ -65365,7 +66018,7 @@ mod tests {
         // Swapping empty DB 2 and empty DB 3 when store has keys in DB 0 and 5:
         // Must return 0, bump dirty, and not touch other DBs
         let dirty_before = store.dirty;
-        assert_eq!(store.swap_databases(2, 3), 0);
+        assert_eq!(store.swap_databases(2, 3, 0), 0);
         assert_eq!(store.dirty, dirty_before + 1);
         assert!(store.exists_no_touch(&store.encode_logical_db_key(0, b"k0"), 1));
         assert!(store.exists_no_touch(&store.encode_logical_db_key(5, b"k5"), 1));
@@ -65377,7 +66030,7 @@ mod tests {
         assert_eq!(store.dbsize_in_db(1), 3);
         assert_eq!(store.dbsize_in_db(2), 0);
 
-        let touched = store.swap_databases(1, 2);
+        let touched = store.swap_databases(1, 2, 0);
         assert_eq!(touched, 3);
         assert_eq!(store.dbsize_in_db(1), 0);
         assert_eq!(store.dbsize_in_db(2), 3);
@@ -65388,7 +66041,7 @@ mod tests {
         // 5. Swap DB 2 with DB 0 (non-zero DB with DB 0)
         assert_eq!(store.dbsize_in_db(0), 1);
         assert_eq!(store.dbsize_in_db(2), 3);
-        let touched = store.swap_databases(0, 2);
+        let touched = store.swap_databases(0, 2, 0);
         assert_eq!(touched, 4);
         assert_eq!(store.dbsize_in_db(0), 3);
         assert_eq!(store.dbsize_in_db(2), 1);
@@ -65424,7 +66077,7 @@ mod tests {
         assert_eq!(store.expires_count, 3);
 
         // Swap DB 0 and DB 1
-        let touched = store.swap_databases(0, 1);
+        let touched = store.swap_databases(0, 1, 0);
         assert_eq!(touched, 6);
 
         // Counts must be cleanly swapped
@@ -65462,7 +66115,7 @@ mod tests {
         assert_eq!(store.expires_count, 2);
 
         // Second swap restores identity slot mapping
-        let touched = store.swap_databases(0, 1);
+        let touched = store.swap_databases(0, 1, 0);
         assert_eq!(touched, 5);
         assert!(store.db_slots_are_identity());
         assert_eq!(store.dbsize_in_db(0), 2);
@@ -65629,7 +66282,7 @@ mod tests {
 
         // 1. Swap DB 0 <-> DB 1
         let t1 = orig.swap_databases_orig(0, 1);
-        assert_eq!(cand.swap_databases(0, 1), t1);
+        assert_eq!(cand.swap_databases(0, 1, 0), t1);
         assert_eq!(in_place.swap_databases_in_place_ref(0, 1), t1);
         assert_eq!(
             cand.entries.storage_slots(),
@@ -65641,7 +66294,7 @@ mod tests {
 
         // 2. Swap DB 1 <-> DB 2 (3-cycle permutation)
         let t2 = orig.swap_databases_orig(1, 2);
-        assert_eq!(cand.swap_databases(1, 2), t2);
+        assert_eq!(cand.swap_databases(1, 2, 0), t2);
         assert_eq!(in_place.swap_databases_in_place_ref(1, 2), t2);
         assert_eq!(cand.entries.storage_slots(), slots_before);
         assert_eq!(in_place.entries, orig.entries);
@@ -65649,14 +66302,14 @@ mod tests {
 
         // 3. Swap DB 0 <-> DB 2
         let t3 = orig.swap_databases_orig(0, 2);
-        assert_eq!(cand.swap_databases(0, 2), t3);
+        assert_eq!(cand.swap_databases(0, 2, 0), t3);
         assert_eq!(in_place.swap_databases_in_place_ref(0, 2), t3);
         assert_eq!(cand.entries.storage_slots(), slots_before);
         assert_eq!(in_place.entries, orig.entries);
         assert_logical_parity(&mut cand, &mut orig, "swap 0<->2");
 
         // 4. Swap DB 1 <-> DB 2 back to identity and verify displaced_db_slots == 0
-        assert_eq!(cand.swap_databases(1, 2), orig.swap_databases_orig(1, 2));
+        assert_eq!(cand.swap_databases(1, 2, 0), orig.swap_databases_orig(1, 2));
         assert!(cand.db_slots_are_identity());
         assert_logical_parity(&mut cand, &mut orig, "swap 1<->2 back to identity");
     }

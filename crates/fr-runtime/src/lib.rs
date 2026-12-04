@@ -45,8 +45,9 @@ use fr_repl::{
 use fr_store::{
     AclKeyPattern, ClientReplyState, ClientTrackingState, CommandRecordKind, DispatchAclLogContext,
     DispatchAclPermissionReason, DispatchAclPermissions, EvictionLoopFailure, EvictionLoopResult,
-    EvictionLoopStatus, EvictionSafetyGateState, HistSlot, MaxmemoryPolicy, PendingAclLogEvent,
-    SLOWLOG_ENTRY_MAX_STRING, Store, StoreError, StringBytes, encode_db_key, glob_match,
+    EvictionLoopStatus, EvictionSafetyGateState, HistSlot, KeyLifecycleWatch, MaxmemoryPolicy,
+    PendingAclLogEvent, SLOWLOG_ENTRY_MAX_STRING, Store, StoreError, StringBytes, encode_db_key,
+    glob_match,
 };
 
 /// Re-exported so a cross-partition INFO aggregate can hold and merge per-command
@@ -4219,10 +4220,20 @@ struct TransactionState {
     /// mstate.cmd_flags. Re-resolving scripts at EXEC can change this verdict
     /// after another client replaces a function library or flushes its cache.
     queued_has_write: bool,
-    /// (logical_db, logical_key, fingerprint, mod_count_at_watch_time, db_swap_epoch)
-    watched_keys: Vec<(usize, Vec<u8>, u64, u64, u64)>,
+    /// Value and lifetime observations for each watched logical key.
+    watched_keys: Vec<WatchedKey>,
     watch_dirty: bool,
     exec_abort: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WatchedKey {
+    logical_db: usize,
+    logical_key: Vec<u8>,
+    fingerprint: u64,
+    modification_count: u64,
+    swap_epoch: u64,
+    lifecycle: KeyLifecycleWatch,
 }
 
 impl Clone for TransactionState {
@@ -7098,6 +7109,11 @@ impl ClientSession {
         self.cluster_state.asking
     }
 
+    #[must_use]
+    pub fn is_cluster_readonly(&self) -> bool {
+        self.cluster_state.mode == ClusterClientMode::ReadOnly
+    }
+
     /// Preserve ASKING while a socket command is parked, or consume it when
     /// that connection's blocked invocation actually completes.
     pub fn set_cluster_asking(&mut self, asking: bool) {
@@ -7457,6 +7473,24 @@ impl ExecutionSource {
     }
 }
 
+/// Errors remain errors when EXEC or a script embeds them in a structured
+/// reply. Recovery must inspect the entire reply before publishing a dataset,
+/// including byte-preserving errors whose bodies are not valid UTF-8.
+fn first_reply_error(reply: &RespFrame) -> Option<&[u8]> {
+    match reply {
+        RespFrame::Error(message) => Some(message.as_bytes()),
+        RespFrame::ErrorBytes(message) => Some(message),
+        RespFrame::Array(Some(replies))
+        | RespFrame::Set(Some(replies))
+        | RespFrame::Push(replies)
+        | RespFrame::Sequence(replies) => replies.iter().find_map(first_reply_error),
+        RespFrame::Map(Some(entries)) | RespFrame::Attribute(entries) => entries
+            .iter()
+            .find_map(|(key, value)| first_reply_error(key).or_else(|| first_reply_error(value))),
+        _ => None,
+    }
+}
+
 /// Distinguish a genuinely absent AOF target from a broken link or an I/O
 /// failure. A missing filename beneath a dangling directory symlink is not a
 /// fresh database either, so inspect the nearest existing ancestor on ENOENT.
@@ -7648,6 +7682,10 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement
         .cluster_peers
         .clone_from(&original.cluster_peers);
+    replacement
+        .cluster_replica_of
+        .clone_from(&original.cluster_replica_of);
+    replacement.cluster_replication_offset = original.cluster_replication_offset;
     replacement
         .cluster_node_ip
         .clone_from(&original.cluster_node_ip);
@@ -8077,8 +8115,87 @@ impl Runtime {
         self.server.store.cluster_bus_port = Some(bus_port);
         self.server.cluster_last_vote_epoch = state.last_vote_epoch;
         self.server.cluster_config = Some(file);
+        self.sync_cluster_replication_role();
         self.server.pending_cluster_topology_change = true;
         Ok(())
+    }
+
+    /// Static cluster membership selects the same upstream transport used by
+    /// REPLICAOF. Install the role before loading persistence so replica expiry
+    /// ownership is also correct during startup and FULLRESYNC replacement.
+    fn sync_cluster_replication_role(&mut self) {
+        let target = self
+            .server
+            .store
+            .cluster_replica_primary()
+            .map(|primary| (primary.ip.clone(), primary.port));
+        let Some((host, port)) = target else {
+            if self.server.store.cluster_replica_of.is_none() {
+                self.promote_to_primary();
+            }
+            return;
+        };
+        if matches!(
+            &self.server.replication_runtime_state.role,
+            ReplicationRoleState::Replica {
+                host: current_host,
+                port: current_port,
+                ..
+            } if *current_host == host && *current_port == port
+        ) {
+            return;
+        }
+        self.server.replication_runtime_state.role = ReplicationRoleState::Replica {
+            host,
+            port,
+            state: "connecting",
+        };
+        self.server.replication_runtime_state.primary_last_io_ms = None;
+        self.server.replication_runtime_state.last_heartbeat_ms = None;
+        self.server.store.cluster_replication_offset = 0;
+        self.refresh_store_replica_expiry_policy();
+        self.disconnect_downstream_replicas();
+        self.disconnect_blocked_clients_on_role_change();
+        self.server.replica_reconfigure_requested = true;
+    }
+
+    /// Without gossip, only this node and its directly connected replicas have
+    /// an observed replication frontier. A configured address alone must never
+    /// make an uninitialized replica look ready in SLOTS or SHARDS.
+    fn refresh_cluster_replication_offsets(&mut self) {
+        self.server.store.cluster_replication_offset =
+            match self.server.replication_runtime_state.role {
+                ReplicationRoleState::Master
+                | ReplicationRoleState::Replica {
+                    state: "connected", ..
+                } => self.server.replication_ack_state.primary_offset.0,
+                ReplicationRoleState::Replica { .. } => 0,
+            };
+        for peer in self.server.store.cluster_peers.values_mut() {
+            peer.replication_offset = 0;
+            if peer.replica_of.as_deref() != Some(self.server.store.cluster_node_id.as_str()) {
+                continue;
+            }
+            let peer_ip = peer.ip.parse::<std::net::IpAddr>().ok();
+            peer.replication_offset = self
+                .server
+                .replication_runtime_state
+                .replicas
+                .values()
+                .filter(|replica| {
+                    !replica.snapshot_pending
+                        && replica.ack_received
+                        && replica.listening_port == peer.port
+                        && replica.ip_address.as_deref().is_some_and(|address| {
+                            address == peer.ip
+                                || peer_ip.is_some()
+                                    && address.parse::<std::net::IpAddr>().ok() == peer_ip
+                        })
+                })
+                .map(|replica| replica.ack_offset.0)
+                .max()
+                .unwrap_or(0);
+        }
     }
 
     fn cluster_config_ports(&self) -> std::io::Result<(u16, u16)> {
@@ -8558,7 +8675,20 @@ impl Runtime {
                 runtime.suppress_propagation_capture = previous;
                 out
             });
-            if matches!(reply, RespFrame::Error(_)) {
+            // EXEC returns an array even when one of its commands failed.
+            // Redis's panic policy applies to those errors too: reject before
+            // publishing partial state or repairing a torn source. The default
+            // ignore policy still permits individual EXEC failures, as upstream
+            // does. Preserve the existing fail-closed top-level error boundary
+            // for both textual and byte-preserving errors.
+            let panic_on_error = self
+                .server
+                .config_overrides
+                .get("propagation-error-behavior")
+                .is_some_and(|policy| policy == "panic");
+            if matches!(&reply, RespFrame::Error(_) | RespFrame::ErrorBytes(_))
+                || (panic_on_error && first_reply_error(&reply).is_some())
+            {
                 original_store.stat_total_error_replies = original_store
                     .stat_total_error_replies
                     .saturating_add(self.server.store.stat_total_error_replies);
@@ -8656,6 +8786,9 @@ impl Runtime {
         // path mirrors the non-dataset context onto the replayed store.
         // (br-frankenredis-7epx)
         preserve_store_load_context(&mut self.server.store, &original_store);
+        self.server
+            .store
+            .inherit_key_lifecycle_watches(&mut original_store, now_ms);
         // Replaying persisted mutations reconstructs state, not new unsaved
         // work. Automatic RDB saves count only changes made after this load.
         self.server.store.dirty_at_last_save = self.server.store.dirty;
@@ -8698,6 +8831,7 @@ impl Runtime {
         preserve_store_load_context(&mut store, &self.server.store);
         store.dirty_at_last_save = store.dirty;
         store.mark_saved_at(now_ms);
+        store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
         self.server.store = store;
         self.mark_aof_dataset_replaced();
         Ok(counts.loaded)
@@ -8846,6 +8980,7 @@ impl Runtime {
                     // thresholds, eviction policy, keyspace notifications) and
                     // server identity across the reload — the RDB holds only data.
                     preserve_store_load_context(&mut store, &self.server.store);
+                    store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
                     self.server.store = store;
                     // (frankenredis-n01zc) Upstream rdbLoad repopulates the SAME
                     // server.db structs in place, so the calling client stays on its
@@ -8912,6 +9047,7 @@ impl Runtime {
         // (frankenredis-hpfey) Carry CONFIG SET state + server identity across the
         // in-memory reload — the RDB round-trip holds only data.
         preserve_store_load_context(&mut store, &self.server.store);
+        store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
         self.server.store = store;
         // (frankenredis-n01zc) Same rule as the rdb-path branch: the client keeps
         // its selected db across DEBUG RELOAD. The old `selected_db = 0` reset
@@ -8978,6 +9114,7 @@ impl Runtime {
                 u64::try_from(counts.expired).unwrap_or(u64::MAX);
             store.stat_rdb_last_load_keys_loaded = u64::try_from(counts.loaded).unwrap_or(u64::MAX);
             preserve_store_load_context(&mut store, &self.server.store);
+            store.inherit_key_lifecycle_watches(&mut self.server.store, load_ms);
             self.server.store = store;
             return RespFrame::SimpleString("OK".to_string());
         }
@@ -9657,6 +9794,7 @@ impl Runtime {
                     store.dirty = store.dirty.saturating_add(1);
                 }
                 self.discard_incomplete_replication_unit();
+                store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
                 self.server.store = store;
                 if saved_snapshot {
                     self.server.last_save_time_sec = self.server.store.last_save_time_sec;
@@ -10647,15 +10785,14 @@ impl Runtime {
                 bytes = bytes.saturating_add(argument.capacity());
             }
         }
-        bytes = bytes.saturating_add(state.watched_keys.capacity().saturating_mul(size_of::<(
-            usize,
-            Vec<u8>,
-            u64,
-            u64,
-            u64,
-        )>()));
-        for (_, key, _, _, _) in &state.watched_keys {
-            bytes = bytes.saturating_add(key.capacity());
+        bytes = bytes.saturating_add(
+            state
+                .watched_keys
+                .capacity()
+                .saturating_mul(size_of::<WatchedKey>()),
+        );
+        for watched in &state.watched_keys {
+            bytes = bytes.saturating_add(watched.logical_key.capacity());
         }
         for subscriptions in [
             &self.server.pubsub_client_channels,
@@ -23077,7 +23214,7 @@ impl Runtime {
             match parse_index(db1_arg, "ERR invalid first DB index") {
                 Ok(db1) => match parse_index(db2_arg, "ERR invalid second DB index") {
                     Ok(db2) => {
-                        self.server.store.swap_databases(db1, db2);
+                        self.server.store.swap_databases(db1, db2, now_ms);
                         None
                     }
                     Err(e) => Some(e),
@@ -26788,13 +26925,18 @@ impl Runtime {
         let fp = self.server.store.key_fingerprint(key, now_ms);
         let mod_count = self.server.store.key_modification_count(key, now_ms);
         let swap_epoch = self.server.store.db_swap_epoch(0);
-        self.session.transaction_state.watched_keys.push((
-            0,
-            key.to_vec(),
-            fp,
-            mod_count,
-            swap_epoch,
-        ));
+        let lifecycle = self.server.store.watch_key_lifecycle(0, key, now_ms);
+        self.session
+            .transaction_state
+            .watched_keys
+            .push(WatchedKey {
+                logical_db: 0,
+                logical_key: key.to_vec(),
+                fingerprint: fp,
+                modification_count: mod_count,
+                swap_epoch,
+                lifecycle,
+            });
         self.session.transaction_state.mark_active();
         if !suppress_reply {
             out.extend_from_slice(b"+OK\r\n");
@@ -50165,6 +50307,7 @@ impl Runtime {
     fn complete_cluster_command(&mut self, asking_command: bool) {
         self.server.store.cluster_command_slot = None;
         self.server.store.cluster_command_asking = false;
+        self.server.store.cluster_command_readonly = false;
         // Redis resetClient retains ASKING for ASKING itself (even an arity
         // error), and throughout MULTI. Socket parking is decided after the
         // initial dispatch; the server restores the saved flag if it blocks.
@@ -50633,6 +50776,29 @@ impl Runtime {
             }
             return None;
         }
+        let contains_shard_pubsub = shard_pubsub
+            || (matches!(special_command, Some(RuntimeSpecialCommand::Exec))
+                && self
+                    .session
+                    .transaction_state
+                    .command_queue
+                    .iter()
+                    .any(|queued| {
+                        queued.argv.first().is_some_and(|name| {
+                            name.eq_ignore_ascii_case(b"SPUBLISH")
+                                || name.eq_ignore_ascii_case(b"SSUBSCRIBE")
+                                || name.eq_ignore_ascii_case(b"SUNSUBSCRIBE")
+                        })
+                    }));
+        if self.session.cluster_state.mode == ClusterClientMode::ReadOnly
+            && !contains_shard_pubsub
+            && self.server.store.cluster_replica_of.is_some()
+            && self.server.store.cluster_slot_owner(slot)
+                == self.server.store.cluster_replica_of.as_deref()
+            && !self.command_has_write_flag(argv, special_command, Some(resolved_meta))
+        {
+            return None;
+        }
         // A known remote owner is redirected only after checking every key
         // and the cluster-down policy. Allowed reads while down still redirect.
         self.cluster_moved_reply(slot)
@@ -50669,7 +50835,11 @@ impl Runtime {
     /// cluster must wake even read-only blockers: a write may be needed to
     /// satisfy them. All keys were checked for one slot before blocking.
     #[must_use]
-    pub fn blocked_cluster_redirect(&self, keys: &[Vec<u8>]) -> Option<RespFrame> {
+    pub fn blocked_cluster_redirect(
+        &self,
+        keys: &[Vec<u8>],
+        allow_replica_read: bool,
+    ) -> Option<RespFrame> {
         if !self.server.store.cluster_enabled {
             return None;
         }
@@ -50691,6 +50861,13 @@ impl Runtime {
             return Some(RespFrame::Error(
                 "CLUSTERDOWN Hash slot not served".to_string(),
             ));
+        }
+        if allow_replica_read
+            && self.server.store.cluster_replica_of.is_some()
+            && self.server.store.cluster_slot_owner(slot)
+                == self.server.store.cluster_replica_of.as_deref()
+        {
+            return None;
         }
         self.cluster_moved_reply(slot)
     }
@@ -50830,6 +51007,8 @@ impl Runtime {
     ) -> RespFrame {
         self.server.store.cluster_command_slot = None;
         self.server.store.cluster_command_asking = self.session.cluster_state.asking;
+        self.server.store.cluster_command_readonly =
+            self.session.cluster_state.mode == ClusterClientMode::ReadOnly;
         self.server.refresh_expiry_deletion_pause(now_ms);
         let resolved_arity_ok = resolved_meta.map(|m| m.arity_ok);
         let resolved_parent_arity_ok = resolved_meta.map(|m| m.parent_arity_ok);
@@ -51406,7 +51585,7 @@ impl Runtime {
                 RuntimeSpecialCommand::Sunsubscribe => Some(self.handle_sunsubscribe_command(argv)),
                 RuntimeSpecialCommand::Spublish => Some(self.handle_spublish_command(argv)),
                 RuntimeSpecialCommand::Select => Some(self.handle_select_command(argv)),
-                RuntimeSpecialCommand::Swapdb => Some(self.handle_swapdb_command(argv)),
+                RuntimeSpecialCommand::Swapdb => Some(self.handle_swapdb_command(argv, now_ms)),
                 _ => None,
             };
             if let Some(reply) = special_reply {
@@ -54012,6 +54191,9 @@ impl Runtime {
                 _ => {}
             },
             7 => match pack_cmd_u64(command) {
+                x if x == pack_cmd_u64(b"CLUSTER") => {
+                    return Ok(self.handle_cluster_command(argv, now_ms));
+                }
                 x if x == pack_cmd_u64(b"FLUSHDB") => {
                     return self.handle_flushdb_command(argv);
                 }
@@ -60794,7 +60976,7 @@ impl Runtime {
         RespFrame::SimpleString("OK".to_string())
     }
 
-    fn handle_swapdb_command(&mut self, argv: &[Vec<u8>]) -> RespFrame {
+    fn handle_swapdb_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
         if argv.len() != 3 {
             return CommandError::WrongArity("SWAPDB").to_resp();
         }
@@ -60838,7 +61020,7 @@ impl Runtime {
             Ok(n) => n,
             Err(e) => return e,
         };
-        self.server.store.swap_databases(db1, db2);
+        self.server.store.swap_databases(db1, db2, now_ms);
         self.capture_aof_record(argv);
         RespFrame::SimpleString("OK".to_string())
     }
@@ -61822,6 +62004,8 @@ replica_announced:1\r\n",
     }
 
     fn handle_cluster_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
+        self.refresh_cluster_replication_offsets();
+        let previous_replica_of = self.server.store.cluster_replica_of.clone();
         let subcommand = argv.get(1);
         let changes_configuration = subcommand.is_some_and(|subcommand| {
             [
@@ -61835,6 +62019,7 @@ replica_announced:1\r\n",
                 b"SET-CONFIG-EPOCH".as_slice(),
                 b"RESET".as_slice(),
                 b"FORGET".as_slice(),
+                b"REPLICATE".as_slice(),
             ]
             .iter()
             .any(|name| subcommand.eq_ignore_ascii_case(name))
@@ -61871,6 +62056,24 @@ replica_announced:1\r\n",
         let Some(subcommand) = subcommand else {
             return reply;
         };
+        if subcommand.eq_ignore_ascii_case(b"REPLICATE")
+            || subcommand.eq_ignore_ascii_case(b"RESET")
+        {
+            self.sync_cluster_replication_role();
+            if subcommand.eq_ignore_ascii_case(b"RESET") && previous_replica_of.is_some() {
+                // RESET promotes and empties a replica. Its inherited AOF must
+                // not resurrect the old parent's dataset on the next restart.
+                self.mark_aof_dataset_replaced();
+                // Ordinary promotion preserves the previous replication ID
+                // and backlog prefix. RESET discarded that dataset, so even
+                // an otherwise valid old PSYNC must receive a fresh snapshot.
+                self.server
+                    .replication_runtime_state
+                    .reset_backlog_history(self.server.replication_ack_state.primary_offset);
+                self.server.trim_replication_backlog();
+                self.disconnect_blocked_clients_on_role_change();
+            }
+        }
         let reassigned_slot = if subcommand.eq_ignore_ascii_case(b"SETSLOT")
             && argv
                 .get(3)
@@ -62636,6 +62839,14 @@ replica_announced:1\r\n",
                     );
                 }
                 ReplicationRoleState::Replica { .. } => {
+                    // The standalone handoff protocol changes only the
+                    // replication role. A cluster promotion also needs slot,
+                    // epoch and peer coordination, which is not implemented.
+                    if self.server.store.cluster_enabled {
+                        return RespFrame::Error(
+                            "ERR PSYNC FAILOVER is not supported in cluster mode".to_string(),
+                        );
+                    }
                     let our_replid = self
                         .server
                         .replication_runtime_state
@@ -62985,23 +63196,25 @@ replica_announced:1\r\n",
         // Check watched keys: if any were modified or swapped across databases, abort EXEC
         let watch_failed = self.session.transaction_state.watch_dirty || {
             let mut dirty = false;
-            for (logical_db, logical_key, original_fp, original_mod_count, original_swap_epoch) in
-                &self.session.transaction_state.watched_keys
-            {
+            for watched in &self.session.transaction_state.watched_keys {
+                if watched.lifecycle.changed() {
+                    dirty = true;
+                    break;
+                }
                 let physical = self
                     .server
                     .store
-                    .encode_logical_db_key_cow(*logical_db, logical_key);
+                    .encode_logical_db_key_cow(watched.logical_db, &watched.logical_key);
                 let current_fp = self.server.store.key_fingerprint(physical.as_ref(), now_ms);
                 let current_dirty = self
                     .server
                     .store
                     .key_modification_count(physical.as_ref(), now_ms);
-                let swapped_with_present_key = self.server.store.db_swap_epoch(*logical_db)
-                    != *original_swap_epoch
-                    && (*original_fp != 0 || current_fp != 0);
-                if current_fp != *original_fp
-                    || current_dirty != *original_mod_count
+                let swapped_with_present_key = self.server.store.db_swap_epoch(watched.logical_db)
+                    != watched.swap_epoch
+                    && (watched.fingerprint != 0 || current_fp != 0);
+                if current_fp != watched.fingerprint
+                    || current_dirty != watched.modification_count
                     || swapped_with_present_key
                 {
                     dirty = true;
@@ -63061,6 +63274,8 @@ replica_announced:1\r\n",
             // decision belongs to this execution unit, not the replacement store.
             self.server.store.cluster_command_slot = cluster_slot;
             self.server.store.cluster_command_asking = self.session.cluster_state.asking;
+            self.server.store.cluster_command_readonly =
+                self.session.cluster_state.mode == ClusterClientMode::ReadOnly;
             let queued_meta = entry.meta;
             if let Some(permission_error) =
                 self.acl_permission_error(argv, Some(queued_meta.parent_arity_ok))
@@ -63533,13 +63748,15 @@ replica_announced:1\r\n",
                 .server
                 .store
                 .key_modification_count(physical.as_ref(), now_ms);
-            self.session.transaction_state.watched_keys.push((
+            let lifecycle = self.server.store.watch_key_lifecycle(logical_db, key, now_ms);
+            self.session.transaction_state.watched_keys.push(WatchedKey {
                 logical_db,
-                key.clone(),
-                fp,
-                mod_count,
+                logical_key: key.clone(),
+                fingerprint: fp,
+                modification_count: mod_count,
                 swap_epoch,
-            ));
+                lifecycle,
+            });
         }
         self.session.transaction_state.mark_active();
         RespFrame::SimpleString("OK".to_string())
@@ -73984,7 +74201,14 @@ mod tests {
         authenticated
             .transaction_state
             .watched_keys
-            .push((5, b"watched".to_vec(), 7, 0, 0));
+            .push(WatchedKey {
+                logical_db: 5,
+                logical_key: b"watched".to_vec(),
+                fingerprint: 7,
+                modification_count: 0,
+                swap_epoch: 0,
+                lifecycle: server.store.watch_key_lifecycle(5, b"watched", 0),
+            });
         authenticated.transaction_state.mark_active();
         authenticated.cluster_state.mode = ClusterClientMode::ReadOnly;
         authenticated.cluster_state.asking = true;
@@ -78409,7 +78633,7 @@ mod tests {
             RespFrame::SimpleString("QUEUED".to_string())
         );
         // Simulate another client running SWAPDB 0 1 directly on the shared store.
-        assert_eq!(rt.server.store.swap_databases(0, 1), 4);
+        assert_eq!(rt.server.store.swap_databases(0, 1, 12), 4);
         assert_eq!(
             rt.execute_frame(command(&[b"EXEC"]), 12),
             RespFrame::Array(None),
@@ -78437,7 +78661,7 @@ mod tests {
             rt.execute_frame(command(&[b"GET", b"only0"]), 16),
             RespFrame::SimpleString("QUEUED".to_string())
         );
-        rt.server.store.swap_databases(0, 1); // back to identity
+        rt.server.store.swap_databases(0, 1, 17); // back to identity
         assert_eq!(
             rt.execute_frame(command(&[b"EXEC"]), 17),
             RespFrame::Array(Some(vec![RespFrame::BulkString(Some(b"v0".to_vec()))]))
@@ -80717,6 +80941,30 @@ mod tests {
                 .iter()
                 .any(|argv| argv.first().is_some_and(|c| c.eq_ignore_ascii_case(b"DEL"))),
             "a replica must not generate expiry DELs, got {rnew:?}"
+        );
+    }
+
+    #[test]
+    fn active_expiry_does_not_propagate_a_following_noop_write() {
+        let mut rt = Runtime::default_strict();
+        rt.server.replication_runtime_state.ensure_replica(42);
+        rt.execute_frame(command(&[b"SET", b"expired", b"v", b"PX", b"100"]), 0);
+        rt.execute_frame(command(&[b"SET", b"retained", b"original"]), 0);
+        let before_records = rt.aof_records().len();
+        let before_dirty = rt.server.store.dirty;
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"retained", b"ignored", b"NX"]), 101),
+            RespFrame::BulkString(None)
+        );
+        assert_eq!(rt.server.store.dirty, before_dirty + 1);
+        assert_eq!(
+            rt.aof_records()[before_records..]
+                .iter()
+                .map(|record| record.argv.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![b"DEL".to_vec(), b"expired".to_vec()]],
+            "background expiry must propagate its deletion without journaling a no-op SET"
         );
     }
 
@@ -95517,6 +95765,267 @@ redis.register_function{function_name='readfn', callback=function() return 2 end
     }
 
     #[test]
+    fn watch_lifetime_round_trips_abort_across_clients() {
+        for scenario in [
+            "create-delete",
+            "script-create-delete",
+            "transaction-create-delete",
+            "delete-recreate",
+            "flushdb-recreate",
+            "flushall-recreate",
+            "rename-round-trip",
+            "move-round-trip",
+            "swap-round-trip",
+            "same-value-write",
+        ] {
+            let mut rt = Runtime::default_strict();
+            if scenario == "swap-round-trip" {
+                rt.execute_frame(command(&[b"SELECT", b"1"]), 0);
+                rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 0);
+                rt.execute_frame(command(&[b"SELECT", b"0"]), 0);
+            } else if !matches!(
+                scenario,
+                "create-delete" | "script-create-delete" | "transaction-create-delete"
+            ) {
+                rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 0);
+            }
+            assert_eq!(
+                rt.execute_frame(command(&[b"WATCH", b"watched"]), 1),
+                RespFrame::SimpleString("OK".to_string()),
+                "{scenario}"
+            );
+            let writer = rt.new_session();
+            let watching = rt.swap_session(writer);
+            match scenario {
+                "create-delete" => {
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 2);
+                    rt.execute_frame(command(&[b"DEL", b"watched"]), 3);
+                }
+                "script-create-delete" => {
+                    assert_eq!(
+                        rt.execute_frame(
+                            command(&[
+                                b"EVAL",
+                                b"redis.call('SET','watched','v'); redis.call('DEL','watched'); return 1",
+                                b"0",
+                            ]),
+                            2,
+                        ),
+                        RespFrame::Integer(1)
+                    );
+                }
+                "transaction-create-delete" => {
+                    rt.execute_frame(command(&[b"MULTI"]), 2);
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 2);
+                    rt.execute_frame(command(&[b"DEL", b"watched"]), 2);
+                    assert_eq!(
+                        rt.execute_frame(command(&[b"EXEC"]), 3),
+                        RespFrame::Array(Some(vec![
+                            RespFrame::SimpleString("OK".to_string()),
+                            RespFrame::Integer(1),
+                        ]))
+                    );
+                }
+                "delete-recreate" => {
+                    rt.execute_frame(command(&[b"DEL", b"watched"]), 2);
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 3);
+                }
+                "flushdb-recreate" | "flushall-recreate" => {
+                    let flush: &[u8] = if scenario == "flushdb-recreate" {
+                        b"FLUSHDB"
+                    } else {
+                        b"FLUSHALL"
+                    };
+                    rt.execute_frame(command(&[flush]), 2);
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 3);
+                }
+                "rename-round-trip" => {
+                    rt.execute_frame(command(&[b"RENAME", b"watched", b"temporary"]), 2);
+                    rt.execute_frame(command(&[b"RENAME", b"temporary", b"watched"]), 3);
+                }
+                "move-round-trip" => {
+                    rt.execute_frame(command(&[b"MOVE", b"watched", b"1"]), 2);
+                    rt.execute_frame(command(&[b"SELECT", b"1"]), 2);
+                    rt.execute_frame(command(&[b"MOVE", b"watched", b"0"]), 3);
+                }
+                "swap-round-trip" => {
+                    rt.execute_frame(command(&[b"SWAPDB", b"0", b"1"]), 2);
+                    rt.execute_frame(command(&[b"SWAPDB", b"0", b"1"]), 3);
+                }
+                "same-value-write" => {
+                    rt.execute_frame(command(&[b"SET", b"watched", b"value"]), 2);
+                }
+                _ => unreachable!(),
+            }
+            rt.swap_session(watching);
+            rt.execute_frame(command(&[b"MULTI"]), 4);
+            rt.execute_frame(command(&[b"SET", b"committed", b"incorrect"]), 5);
+            assert_eq!(
+                rt.execute_frame(command(&[b"EXEC"]), 6),
+                RespFrame::Array(None),
+                "WATCH must remember {scenario} even when the final value is unchanged"
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"GET", b"committed"]), 7),
+                RespFrame::BulkString(None)
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_watch_observes_each_scalar_creation_fast_path() {
+        for path in 0..5 {
+            let mut rt = Runtime::default_strict();
+            let mut out = Vec::new();
+            assert_eq!(
+                rt.execute_plain_watch_borrowed_into(b"missing", 0, &mut out),
+                Some(())
+            );
+            match path {
+                0 => rt.server.store.set_plain_borrowed(b"missing", b"v", 1),
+                1 => {
+                    assert!(rt.server.store.setnx(b"missing", b"v", 1));
+                }
+                2 => {
+                    assert_eq!(rt.server.store.getset(b"missing", b"v", 1), Ok(None));
+                }
+                3 => {
+                    rt.server
+                        .store
+                        .getset_with(b"missing", b"v", 1, |value| assert!(value.is_none()))
+                        .unwrap();
+                }
+                4 => rt
+                    .server
+                    .store
+                    .set(b"missing".to_vec(), b"v".to_vec(), None, 1),
+                _ => unreachable!(),
+            }
+            assert_eq!(rt.server.store.del(&[b"missing".to_vec()], 2), 1);
+            rt.execute_frame(command(&[b"MULTI"]), 3);
+            rt.execute_frame(command(&[b"PING"]), 4);
+            assert_eq!(
+                rt.execute_frame(command(&[b"EXEC"]), 5),
+                RespFrame::Array(None),
+                "creation path {path} must invalidate an absent-key WATCH"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_ignores_unrelated_mutations_and_missing_key_swaps() {
+        let mut rt = Runtime::default_strict();
+        rt.execute_frame(command(&[b"SET", b"stable", b"v"]), 0);
+        rt.execute_frame(command(&[b"SELECT", b"1"]), 0);
+        rt.execute_frame(command(&[b"SET", b"other", b"v"]), 0);
+        rt.execute_frame(command(&[b"SELECT", b"0"]), 0);
+        rt.execute_frame(command(&[b"WATCH", b"stable", b"missing"]), 1);
+        rt.execute_frame(command(&[b"SETNX", b"stable", b"ignored"]), 2);
+        rt.execute_frame(command(&[b"SET", b"other", b"temporary"]), 2);
+        rt.execute_frame(command(&[b"DEL", b"other"]), 2);
+        rt.execute_frame(command(&[b"SELECT", b"1"]), 2);
+        rt.execute_frame(command(&[b"FLUSHDB"]), 2);
+        rt.execute_frame(command(&[b"MULTI"]), 3);
+        rt.execute_frame(command(&[b"PING"]), 4);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 5),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("PONG".to_string())]))
+        );
+
+        rt.execute_frame(command(&[b"SELECT", b"0"]), 6);
+        rt.execute_frame(command(&[b"WATCH", b"missing"]), 6);
+        // Both DBs can change identity while the watched name stays absent.
+        rt.execute_frame(command(&[b"SWAPDB", b"0", b"1"]), 7);
+        rt.execute_frame(command(&[b"SWAPDB", b"0", b"1"]), 8);
+        rt.execute_frame(command(&[b"MULTI"]), 9);
+        rt.execute_frame(command(&[b"PING"]), 10);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 11),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("PONG".to_string())]))
+        );
+    }
+
+    #[test]
+    fn watch_expired_missing_keys_ignore_reaping_but_detect_new_lifetimes() {
+        let mut rt = Runtime::default_strict();
+        rt.server.store.active_expire_enabled = false;
+        rt.execute_frame(command(&[b"SET", b"expired", b"v", b"PX", b"1"]), 0);
+        rt.execute_frame(command(&[b"WATCH", b"expired"]), 10);
+        let cycle = rt.server.store.run_active_expire_cycle(11, None, 20);
+        assert_eq!(cycle.evicted_keys, 1);
+        rt.execute_frame(command(&[b"MULTI"]), 12);
+        rt.execute_frame(command(&[b"PING"]), 13);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 14),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("PONG".to_string())]))
+        );
+
+        rt.execute_frame(command(&[b"WATCH", b"expired"]), 20);
+        rt.execute_frame(command(&[b"SET", b"expired", b"v", b"PX", b"1"]), 21);
+        // Even without a physical deletion, the new key is logically absent
+        // again at EXEC. Its creation must still invalidate the old WATCH.
+        rt.execute_frame(command(&[b"MULTI"]), 30);
+        rt.execute_frame(command(&[b"PING"]), 31);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 32),
+            RespFrame::Array(None)
+        );
+    }
+
+    #[test]
+    fn watch_registrations_follow_successful_reload_and_survive_failed_reload() {
+        let mut rt = Runtime::default_strict();
+        rt.set_enable_debug_command("yes");
+        rt.execute_frame(command(&[b"SET", b"stable", b"v"]), 0);
+        rt.execute_frame(command(&[b"WATCH", b"stable"]), 1);
+        // NOSAVE has no snapshot to load yet. Failure must keep the live
+        // dataset and the existing WATCH registration unchanged.
+        assert!(matches!(
+            rt.execute_frame(command(&[b"DEBUG", b"RELOAD", b"NOSAVE"]), 2),
+            RespFrame::Error(_)
+        ));
+        rt.execute_frame(command(&[b"MULTI"]), 3);
+        rt.execute_frame(command(&[b"PING"]), 4);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 5),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("PONG".to_string())]))
+        );
+
+        rt.execute_frame(command(&[b"WATCH", b"stable"]), 6);
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"RELOAD"]), 7),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.execute_frame(command(&[b"MULTI"]), 8);
+        rt.execute_frame(command(&[b"PING"]), 9);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 10),
+            RespFrame::Array(None)
+        );
+
+        // A name absent in both datasets stays clean, but its registration
+        // must follow the new Store and observe subsequent transient writes.
+        rt.execute_frame(command(&[b"WATCH", b"missing"]), 11);
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"RELOAD"]), 12),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(
+            !rt.session.transaction_state.watched_keys[0]
+                .lifecycle
+                .changed()
+        );
+        rt.execute_frame(command(&[b"SET", b"missing", b"v"]), 13);
+        rt.execute_frame(command(&[b"DEL", b"missing"]), 14);
+        rt.execute_frame(command(&[b"MULTI"]), 15);
+        rt.execute_frame(command(&[b"PING"]), 16);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 17),
+            RespFrame::Array(None)
+        );
+    }
+
+    #[test]
     fn watch_nonexistent_key_aborts_on_creation() {
         let mut rt = Runtime::default_strict();
         // WATCH a key that doesn't exist
@@ -103424,6 +103933,63 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
 
     #[test]
     #[cfg(unix)]
+    fn background_deletions_trigger_automatic_rdb_save() {
+        for expire in [false, true] {
+            let path = unique_temp_path("fr_runtime_background_deletion_rdb", "rdb");
+            let mut rt = Runtime::default_strict();
+            rt.set_rdb_path(path.clone());
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"save", b"1 1"]), 0);
+            rt.server.store.set(
+                b"removed".to_vec(),
+                vec![b'v'; 512],
+                expire.then_some(100),
+                0,
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"SAVE"]), 0),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(rt.partition_rdb_changes_since_last_save(), 0);
+
+            if expire {
+                let stats = rt.run_server_cron_active_expire_cycle(2_000);
+                assert_eq!(stats.evicted_keys, 1);
+            } else {
+                rt.server.maxmemory_bytes = 64;
+                rt.server.store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+                rt.server.background_eviction_pending = true;
+                rt.run_background_eviction(2_000);
+                assert_eq!(rt.server.store.stat_evicted_keys, 1);
+            }
+            assert_eq!(rt.partition_rdb_changes_since_last_save(), 1);
+            let RespFrame::BulkString(Some(info)) =
+                rt.execute_frame(command(&[b"INFO", b"persistence"]), 2_000)
+            else {
+                panic!("expected INFO persistence");
+            };
+            assert!(
+                String::from_utf8(info)
+                    .expect("INFO text")
+                    .contains("rdb_changes_since_last_save:1\r\n")
+            );
+
+            rt.check_child_processes(2_000);
+            assert!(
+                rt.server.rdb_bgsave_pid.is_some(),
+                "a background deletion must satisfy the configured save threshold"
+            );
+            reap_rdb_at(&mut rt, 3_000);
+            assert_eq!(rt.partition_rdb_changes_since_last_save(), 0);
+            let (entries, _) = fr_persist::read_rdb_file(&path).expect("read saved deletions");
+            assert!(
+                entries.is_empty(),
+                "the deleted key must not survive the save"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn automatic_rdb_save_obeys_thresholds_and_credits_only_the_child_snapshot() {
         let path = unique_temp_path("fr_runtime_automatic_rdb", "rdb");
         let mut rt = Runtime::default_strict();
@@ -107253,6 +107819,175 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert_eq!(server.aof_current_seq, 3);
         assert_eq!(server.aof_selected_db, 3);
         assert_eq!(std::fs::read(incremental).unwrap(), kept);
+    }
+
+    #[test]
+    fn load_aof_panic_rejects_failed_exec_before_repair_or_publication() {
+        let record = |parts: &[&[u8]]| AofRecord {
+            argv: parts.iter().map(|part| part.to_vec()).collect(),
+        };
+        let failing_commands: &[&[&[u8]]] = &[
+            &[b"LPUSH", b"counter", b"member"],
+            &[b"INCRBY", b"counter", b"not-an-integer"],
+            &[b"PEXPIRE", b"counter", b"1000", b"\xff"],
+        ];
+        for layout in 0..3 {
+            for torn_tail in [false, true] {
+                for failed_command in failing_commands {
+                    let dir = unique_temp_path("fr_runtime_aof_exec_error", "dir");
+                    std::fs::create_dir_all(&dir).expect("create recovery directory");
+                    let path = dir.join("appendonly.aof");
+                    let records = vec![
+                        record(&[b"SET", b"counter", b"10"]),
+                        record(&[b"MULTI"]),
+                        record(&[b"SET", b"partial-before", b"value"]),
+                        record(failed_command),
+                        record(&[b"SELECT", b"3"]),
+                        record(&[b"SET", b"partial-after", b"value"]),
+                        record(&[b"EXEC"]),
+                    ];
+                    let preamble = fr_persist::encode_rdb(
+                        &[RdbEntry {
+                            db: 0,
+                            key: b"snapshot".to_vec(),
+                            value: RdbValue::String(b"base".to_vec()),
+                            expire_ms: None,
+                        }],
+                        &[],
+                    );
+                    let source_path = if layout == 2 {
+                        fr_persist::write_aof_manifest_dir(
+                            &dir,
+                            "appendonly.aof",
+                            7,
+                            fr_persist::AofBase::Rdb(&preamble),
+                            &records,
+                        )
+                        .expect("write multipart AOF");
+                        dir.join("appendonly.aof.7.incr.aof")
+                    } else {
+                        let mut bytes = if layout == 1 { preamble } else { Vec::new() };
+                        bytes.extend_from_slice(&fr_persist::encode_aof_stream(&records));
+                        std::fs::write(&path, bytes).expect("write legacy AOF");
+                        path.clone()
+                    };
+                    let mut source_bytes = std::fs::read(&source_path).expect("read AOF source");
+                    if torn_tail {
+                        source_bytes.extend_from_slice(b"*2\r\n$4\r\nINCR\r\n$7\r\ncoun");
+                        std::fs::write(&source_path, &source_bytes).expect("append torn command");
+                    }
+
+                    let mut rt = Runtime::default_strict();
+                    rt.set_aof_path(path);
+                    assert_eq!(
+                        rt.execute_frame(
+                            command(&[b"CONFIG", b"SET", b"propagation-error-behavior", b"panic"]),
+                            0,
+                        ),
+                        RespFrame::SimpleString("OK".to_string())
+                    );
+                    rt.execute_frame(command(&[b"SET", b"keep", b"safe"]), 1);
+                    rt.execute_frame(command(&[b"SELECT", b"7"]), 2);
+                    rt.execute_frame(command(&[b"WATCH", b"caller-watch"]), 3);
+                    rt.execute_frame(command(&[b"MULTI"]), 4);
+                    rt.execute_frame(command(&[b"INCR", b"caller-queue"]), 5);
+                    let original_session = format!("{:?}", rt.session);
+                    let original_records = rt.aof_records().to_vec();
+                    let original_targets = rt.server.aof_record_targets.clone();
+
+                    assert_eq!(rt.load_aof(100), Err(PersistError::InvalidFrame));
+                    assert_eq!(format!("{:?}", rt.session), original_session);
+                    assert_eq!(rt.aof_records(), original_records.as_slice());
+                    assert_eq!(rt.server.aof_record_targets, original_targets);
+                    assert_eq!(rt.server.aof_current_seq, 0);
+                    assert_eq!(rt.execution_source, super::ExecutionSource::Client);
+                    assert!(!rt.server.store.must_obey_client);
+                    assert!(!rt.server.store.executing_aof_client);
+                    assert_eq!(
+                        rt.server.store.get(b"keep", 101),
+                        Ok(Some(b"safe".to_vec()))
+                    );
+                    for key in [b"counter".as_slice(), b"snapshot", b"partial-before"] {
+                        assert_eq!(rt.server.store.get(key, 101), Ok(None));
+                    }
+                    assert_eq!(
+                        rt.server
+                            .store
+                            .get(&encode_db_key(3, b"partial-after"), 101),
+                        Ok(None)
+                    );
+                    assert_eq!(
+                        std::fs::read(&source_path).expect("unmodified recovery source"),
+                        source_bytes,
+                        "semantic replay failure must precede torn-tail repair"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn load_aof_nonfatal_policies_preserve_exec_error_semantics() {
+        for policy in [b"ignore".as_slice(), b"panic-on-replicas"] {
+            let path = unique_temp_path("fr_runtime_aof_exec_ignore", "aof");
+            let records = [
+                &[b"SET".as_slice(), b"counter", b"10"][..],
+                &[b"MULTI".as_slice()][..],
+                &[b"INCR".as_slice(), b"counter"][..],
+                &[b"LPUSH".as_slice(), b"counter", b"member"][..],
+                &[b"INCR".as_slice(), b"counter"][..],
+                &[b"EXEC".as_slice()][..],
+            ]
+            .iter()
+            .map(|parts| AofRecord {
+                argv: parts.iter().map(|part| part.to_vec()).collect(),
+            })
+            .collect::<Vec<_>>();
+            write_aof_file(&path, &records).expect("write nonfatal replay");
+            let mut rt = Runtime::default_strict();
+            rt.set_aof_path(path);
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[b"CONFIG", b"SET", b"propagation-error-behavior", policy]),
+                    0,
+                ),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(rt.load_aof(100), Ok(records.len()));
+            assert_eq!(
+                rt.execute_frame(command(&[b"GET", b"counter"]), 101),
+                RespFrame::BulkString(Some(b"12".to_vec()))
+            );
+        }
+    }
+
+    #[test]
+    fn load_aof_rejects_byte_preserving_errors_without_publishing_state() {
+        let path = unique_temp_path("fr_runtime_aof_binary_error", "aof");
+        let records = vec![
+            AofRecord {
+                argv: vec![b"SET".to_vec(), b"partial".to_vec(), b"value".to_vec()],
+            },
+            AofRecord {
+                argv: vec![b"NOT-A-COMMAND-\xff".to_vec()],
+            },
+        ];
+        write_aof_file(&path, &records).expect("write binary command name");
+        let source_bytes = std::fs::read(&path).expect("read AOF source");
+        let mut rt = Runtime::default_strict();
+        rt.set_aof_path(path.clone());
+        rt.execute_frame(command(&[b"SET", b"keep", b"safe"]), 0);
+        assert!(matches!(
+            rt.execute_frame(command(&[b"NOT-A-COMMAND-\xff"]), 1),
+            RespFrame::ErrorBytes(_)
+        ));
+        assert_eq!(rt.load_aof(100), Err(PersistError::InvalidFrame));
+        assert_eq!(
+            rt.server.store.get(b"keep", 101),
+            Ok(Some(b"safe".to_vec()))
+        );
+        assert_eq!(rt.server.store.get(b"partial", 101), Ok(None));
+        assert_eq!(std::fs::read(path).expect("unmodified AOF"), source_bytes);
     }
 
     #[test]

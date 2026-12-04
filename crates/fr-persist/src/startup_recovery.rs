@@ -623,8 +623,8 @@ mod tests {
         ] {
             let directory = directory("invalid_quicklist_candidate");
             let path = directory.join(name);
-            let mut node = crate::encode_listpack_strings_blob(&[b"value"])
-                .expect("valid listpack fixture");
+            let mut node =
+                crate::encode_listpack_strings_blob(&[b"value"]).expect("valid listpack fixture");
             // The outer RDB CRC is generated after corrupting the node count.
             // An authenticated generation and a valid CRC must not bypass the
             // embedded data-structure validation before recovery publication.
