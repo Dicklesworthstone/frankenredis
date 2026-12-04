@@ -25769,8 +25769,13 @@ fn try_dispatch_floor_classified_action(
                 *read_gate_cache
                     .get_or_insert_with(|| runtime.plain_borrowed_default_key_read_gate(ts)),
             );
-            if let Some(packet) = parse_borrowed_plain_smismember2_packet(unparsed, &parser_config)
-                && runtime
+            // Each parser handles a disjoint member-count range: 2, 3, 4..=32, and
+            // {1} U {33..}. Once a packet matches its range parser, a runtime decline
+            // (e.g. MULTI/ACL/monitor) falls straight through without re-parsing.
+            let executed = if let Some(packet) =
+                parse_borrowed_plain_smismember2_packet(unparsed, &parser_config)
+            {
+                runtime
                     .execute_plain_smismember_borrowed_into(
                         packet.key,
                         &[packet.start, packet.end],
@@ -25778,14 +25783,11 @@ fn try_dispatch_floor_classified_action(
                         out,
                         default_read_allowed,
                     )
-                    .is_some()
-            {
-                Ok(BorrowedMultibulkAction::FastEncodedReply {
-                    consumed: packet.consumed,
-                })
+                    .map(|()| packet.consumed)
             } else if let Some(packet) =
                 parse_borrowed_plain_smismember3_packet(unparsed, &parser_config)
-                && runtime
+            {
+                runtime
                     .execute_plain_smismember_borrowed_into(
                         packet.key,
                         &[packet.f1, packet.f2, packet.f3],
@@ -25793,14 +25795,11 @@ fn try_dispatch_floor_classified_action(
                         out,
                         default_read_allowed,
                     )
-                    .is_some()
-            {
-                Ok(BorrowedMultibulkAction::FastEncodedReply {
-                    consumed: packet.consumed,
-                })
+                    .map(|()| packet.consumed)
             } else if let Some(packet) =
                 parse_borrowed_plain_smismember_multi_packet(unparsed, &parser_config)
-                && runtime
+            {
+                runtime
                     .execute_plain_smismember_borrowed_into(
                         packet.key,
                         &packet.members[..packet.len],
@@ -25808,14 +25807,11 @@ fn try_dispatch_floor_classified_action(
                         out,
                         default_read_allowed,
                     )
-                    .is_some()
-            {
-                Ok(BorrowedMultibulkAction::FastEncodedReply {
-                    consumed: packet.consumed,
-                })
+                    .map(|()| packet.consumed)
             } else if let Some(packet) =
                 parse_borrowed_plain_smismember_var_packet(unparsed, &parser_config)
-                && runtime
+            {
+                runtime
                     .execute_plain_smismember_borrowed_into(
                         packet.key,
                         packet.members.as_slice(),
@@ -25823,11 +25819,12 @@ fn try_dispatch_floor_classified_action(
                         out,
                         default_read_allowed,
                     )
-                    .is_some()
-            {
-                Ok(BorrowedMultibulkAction::FastEncodedReply {
-                    consumed: packet.consumed,
-                })
+                    .map(|()| packet.consumed)
+            } else {
+                None
+            };
+            if let Some(consumed) = executed {
+                Ok(BorrowedMultibulkAction::FastEncodedReply { consumed })
             } else {
                 parse_borrowed_multibulk_action(
                     unparsed,
@@ -37487,6 +37484,11 @@ fn parse_borrowed_plain_smismember_var_packet<'a>(
         return None;
     }
     let nmembers = arr_len - 2;
+    // Keep member counts disjoint from the stack-only 2/3/4..=32 parsers so a
+    // malformed or runtime-declined small SMISMEMBER never re-parses onto the heap.
+    if (2..=SMISMEMBER_MULTI_MAX).contains(&nmembers) {
+        return None;
+    }
     let mut cursor = 1 + i + 2;
     if input.get(cursor..cursor + 17) == Some(b"$10\r\nSMISMEMBER\r\n") {
         cursor += 17;
@@ -53894,7 +53896,14 @@ mod tests {
         assert_eq!(p.members.as_slice(), &[b"a".as_slice()]);
         assert_eq!(p.consumed, lower.len());
 
-        // Leading-zero array length, truncated huge array, and max_array_len violation defer.
+        // Leading-zero array length, truncated huge array, max_array_len violation, and
+        // stack-parser arities (2..=32) defer without re-parsing onto the heap.
+        for stack_nm in [2usize, 3, 4, 32] {
+            assert!(
+                crate::parse_borrowed_plain_smismember_var_packet(&build(stack_nm), &cfg).is_none(),
+                "{stack_nm} members belong to stack-only parsers, not var_packet"
+            );
+        }
         assert!(
             crate::parse_borrowed_plain_smismember_var_packet(
                 b"*03\r\n$10\r\nSMISMEMBER\r\n$1\r\ns\r\n$1\r\na\r\n",
