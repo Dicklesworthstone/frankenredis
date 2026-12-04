@@ -10484,10 +10484,7 @@ impl Store {
     #[doc(hidden)]
     #[inline(never)]
     pub fn bench_force_memory_estimate_stale(&self) {
-        let mutations = self
-            .dirty
-            .saturating_add(self.stat_evicted_keys)
-            .saturating_add(self.stat_expired_keys);
+        let mutations = self.dirty;
         self.cached_memory_usage_bytes
             .set(self.cached_memory_usage_bytes.get().max(1));
         self.cached_memory_usage_dirty
@@ -14935,12 +14932,13 @@ impl Store {
             None if is_replica => false,
             None => return Ok(None),
         };
+        let memory_removal = self.prepare_cached_memory_removal(key);
         let Some(entry) = self.internal_entries_remove(key) else {
             return Ok(None);
         };
         self.drop_stream_side_metadata(key);
         self.dirty = self.dirty.saturating_add(1);
-        self.adjust_cached_memory_usage_after_remove(key, &entry);
+        self.adjust_cached_memory_usage_after_remove(memory_removal);
         if !visible {
             return Ok(None);
         }
@@ -14973,13 +14971,14 @@ impl Store {
                 return Ok(());
             }
         };
+        let memory_removal = self.prepare_cached_memory_removal(key);
         let Some(entry) = self.internal_entries_remove(key) else {
             sink(None);
             return Ok(());
         };
         self.drop_stream_side_metadata(key);
         self.dirty = self.dirty.saturating_add(1);
-        self.adjust_cached_memory_usage_after_remove(key, &entry);
+        self.adjust_cached_memory_usage_after_remove(memory_removal);
         if !visible {
             sink(None);
             return Ok(());
@@ -18919,6 +18918,7 @@ impl Store {
                 let Some(candidate) = self.select_eviction_candidate(now_ms, sample_limit) else {
                     break;
                 };
+                let memory_removal = self.prepare_cached_memory_removal(candidate.as_slice());
                 if let Some(evicted_entry) = self.internal_entries_remove(candidate.as_slice()) {
                     // (frankenredis-53w9n-sib) Only a stream key ever populates these two maps, so
                     // on a no-stream DB (the common maxmemory-cache case) the pair are wasted
@@ -18928,6 +18928,7 @@ impl Store {
                     self.drop_stream_side_metadata(candidate.as_slice());
                     evicted_keys = evicted_keys.saturating_add(1);
                     self.stat_evicted_keys = self.stat_evicted_keys.saturating_add(1);
+                    self.dirty = self.dirty.saturating_add(1);
                     // (CrimsonHawk) Decrement the cached used_memory by exactly
                     // this entry in O(1) rather than `set(0)` — the old
                     // invalidation forced the very next classify_maxmemory_pressure
@@ -18938,10 +18939,8 @@ impl Store {
                     // cache was refreshed and the fast decrement path applies; if
                     // the cache was not fresh it no-ops and the normal periodic
                     // O(N) recompute still corrects it.
-                    self.adjust_cached_memory_usage_after_remove(
-                        candidate.as_slice(),
-                        &evicted_entry,
-                    );
+                    self.adjust_cached_memory_usage_after_remove(memory_removal);
+                    drop(evicted_entry);
                     // Emit evicted keyspace notification (use logical key)
                     // (cc_fr) borrow the logical key from the local `candidate` (used only in
                     // this by-ref notify, its last use) — the owned copy was redundant.
@@ -19102,8 +19101,15 @@ impl Store {
                 self.notify_keyspace_event(NOTIFY_EXPIRED, "expired", logical_key, db);
                 let latency_threshold_ms = self.latency_tracker.threshold_ms;
                 let del_started = (latency_threshold_ms > 0).then(std::time::Instant::now);
-                self.internal_entries_remove(key);
+                let memory_removal = self.prepare_cached_memory_removal(key);
+                let Some(expired_entry) = self.internal_entries_remove(key) else {
+                    continue;
+                };
                 self.drop_stream_side_metadata(key.as_slice());
+                self.dirty = self.dirty.saturating_add(1);
+                self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
+                self.adjust_cached_memory_usage_after_remove(memory_removal);
+                drop(expired_entry);
                 if let Some(started) = del_started {
                     let del_elapsed_ms = started.elapsed().as_millis() as u64;
                     if del_elapsed_ms >= latency_threshold_ms {
@@ -19111,7 +19117,6 @@ impl Store {
                     }
                 }
                 evicted_keys = evicted_keys.saturating_add(1);
-                self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
                 // (frankenredis-wqrb6) Record the logical-db-encoded key so the runtime
                 // can propagate the expiry deletion to replicas + AOF.
                 evicted_db_keys.push(propagated_key);
@@ -42042,10 +42047,11 @@ impl Store {
         let cached_bytes = self.cached_memory_usage_bytes.get();
         let cached_dirty = self.cached_memory_usage_dirty.get();
 
-        let mutations = self
-            .dirty
-            .saturating_add(self.stat_evicted_keys)
-            .saturating_add(self.stat_expired_keys);
+        // Every deletion, including active expiry and maxmemory eviction, is
+        // now a dirty mutation. Do not count their statistics a second time:
+        // one removal must advance the cache stamp once, and RESETSTAT must
+        // not make that stamp run backwards.
+        let mutations = self.dirty;
 
         // Return cached value if we haven't mutated much since last calculation.
         // We recompute roughly every 64 mutations to amortize O(N) cost while staying accurate.
@@ -42087,23 +42093,26 @@ impl Store {
         usage
     }
 
-    fn adjust_cached_memory_usage_after_remove(&self, key: &[u8], entry: &Entry) {
+    /// Capture an exact cache update while the key's expiry and memoized value
+    /// size still exist. Removing the entry invalidates both, and estimating a
+    /// large collection afterwards would repeat its full sizing walk.
+    fn prepare_cached_memory_removal(&self, key: &[u8]) -> Option<(u64, usize)> {
         let cached_bytes = self.cached_memory_usage_bytes.get();
-        if cached_bytes == 0 {
-            return;
+        if cached_bytes == 0 || self.cached_memory_usage_dirty.get() != self.dirty {
+            return None;
         }
-        let cached_dirty = self.cached_memory_usage_dirty.get();
-        let mutations = self
-            .dirty
-            .saturating_add(self.stat_evicted_keys)
-            .saturating_add(self.stat_expired_keys);
-        if cached_dirty.saturating_add(1) != mutations {
-            return;
+        let entry = self.entries.get(key)?;
+        let removed_bytes = self.cached_entry_memory_usage_bytes(key, entry);
+        Some((self.dirty, cached_bytes.saturating_sub(removed_bytes)))
+    }
+
+    fn adjust_cached_memory_usage_after_remove(&self, removal: Option<(u64, usize)>) {
+        if let Some((before, remaining_bytes)) = removal
+            && before.saturating_add(1) == self.dirty
+        {
+            self.cached_memory_usage_bytes.set(remaining_bytes);
+            self.cached_memory_usage_dirty.set(self.dirty);
         }
-        let removed_bytes = estimate_entry_memory_usage_bytes(key, entry, self.key_has_expiry(key));
-        self.cached_memory_usage_bytes
-            .set(cached_bytes.saturating_sub(removed_bytes));
-        self.cached_memory_usage_dirty.set(mutations);
     }
 
     fn sampled_eviction_candidate_keys(
@@ -56502,6 +56511,87 @@ mod tests {
     }
 
     #[test]
+    fn active_expire_accounts_for_each_unsaved_deletion_once() {
+        let mut store = Store::new();
+        store.set(b"expired".to_vec(), b"v".to_vec(), Some(100), 0);
+        store.set(encode_db_key(1, b"expired"), b"v".to_vec(), Some(100), 0);
+        store.set(b"live".to_vec(), b"v".to_vec(), Some(1_000), 0);
+        store.mark_saved_at(0);
+        let saved_dirty = store.dirty_at_last_save;
+
+        let boundary = store.run_active_expire_cycle(100, None, 10);
+        assert_eq!(boundary.evicted_keys, 0);
+        assert_eq!(store.dirty, saved_dirty);
+
+        let expired = store.run_active_expire_cycle(101, None, 10);
+        assert_eq!(expired.evicted_keys, 2);
+        assert_eq!(store.dirty - store.dirty_at_last_save, 2);
+        assert_eq!(store.stat_expired_keys, 2);
+
+        let repeated = store.run_active_expire_cycle(102, None, 10);
+        assert_eq!(repeated.evicted_keys, 0);
+        assert_eq!(store.dirty - store.dirty_at_last_save, 2);
+        assert_eq!(store.entries.len(), 1);
+    }
+
+    #[test]
+    fn removal_memory_cache_preserves_expiry_and_logical_key_accounting() {
+        for db in [0, 3] {
+            for removal in ["expire", "evict", "getdel", "getdel-with"] {
+                let mut store = Store::new();
+                let removed = encode_db_key(db, b"k");
+                let retained = encode_db_key(db, b"s");
+                store.set(removed.clone(), vec![b'x'; 512], Some(100), 0);
+                store.set(retained.clone(), vec![b'y'; 512], None, 0);
+                let before = store.estimate_memory_usage_bytes();
+                let expected = store.cached_entry_memory_usage_bytes(
+                    &retained,
+                    store.entries.get(retained.as_slice()).unwrap(),
+                );
+                assert!(before > expected);
+
+                match removal {
+                    "expire" => {
+                        assert_eq!(store.run_active_expire_cycle(101, None, 5).evicted_keys, 1);
+                    }
+                    "evict" => {
+                        store.maxmemory_policy = MaxmemoryPolicy::VolatileTtl;
+                        let result = store.run_bounded_eviction_loop(
+                            50,
+                            expected,
+                            0,
+                            5,
+                            4,
+                            EvictionSafetyGateState::default(),
+                        );
+                        assert_eq!(result.status, EvictionLoopStatus::Ok);
+                        assert_eq!(result.evicted_keys, 1);
+                    }
+                    "getdel" => {
+                        assert_eq!(store.getdel(&removed, 50).unwrap(), Some(vec![b'x'; 512]));
+                    }
+                    "getdel-with" => {
+                        store
+                            .getdel_with(&removed, 50, |value| {
+                                assert_eq!(value, Some([b'x'; 512].as_slice()));
+                            })
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(store.entries.len(), 1, "{removal} in DB {db}");
+                assert_eq!(
+                    store.cached_memory_usage_bytes.get(),
+                    expected,
+                    "{removal} in DB {db}"
+                );
+                assert_eq!(store.cached_memory_usage_dirty.get(), store.dirty);
+                assert_eq!(store.estimate_memory_usage_bytes(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn active_expire_cycle_skips_until_earliest_deadline_is_due() {
         let mut store = Store::new();
         store.set(b"a".to_vec(), b"1".to_vec(), Some(10_000), 0);
@@ -56650,6 +56740,43 @@ mod tests {
         assert!(result.evicted_keys >= 1);
         assert_eq!(store.stat_evicted_keys, result.evicted_keys as u64);
         assert_eq!(result.bytes_to_free_after, 0);
+    }
+
+    #[test]
+    fn maxmemory_accounts_for_expired_and_evicted_deletions_once() {
+        let mut store = Store::new();
+        store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+        store.set(b"expired".to_vec(), vec![b'x'; 512], Some(100), 0);
+        store.set(b"evicted".to_vec(), vec![b'y'; 512], None, 0);
+        store.mark_saved_at(0);
+
+        let (result, deletions) = store.run_bounded_eviction_loop_with_deletions(
+            101,
+            64,
+            0,
+            5,
+            16,
+            EvictionSafetyGateState::default(),
+        );
+        assert_eq!(result.status, EvictionLoopStatus::Ok);
+        assert_eq!(result.evicted_keys, 2);
+        assert_eq!(store.stat_expired_keys, 1);
+        assert_eq!(store.stat_evicted_keys, 1);
+        assert_eq!(store.dirty - store.dirty_at_last_save, 2);
+        assert_eq!(deletions.len(), 2);
+        assert!(matches!(
+            &deletions[0],
+            MaxmemoryDeletion::Expired(key) if key == b"expired"
+        ));
+        assert!(matches!(
+            &deletions[1],
+            MaxmemoryDeletion::Evicted(key) if key == b"evicted"
+        ));
+
+        let repeated =
+            store.run_bounded_eviction_loop(102, 64, 0, 5, 16, EvictionSafetyGateState::default());
+        assert_eq!(repeated.evicted_keys, 0);
+        assert_eq!(store.dirty - store.dirty_at_last_save, 2);
     }
 
     /// (frankenredis-uhthd) DIAGNOSTIC for the measured `-OOM` divergence: with

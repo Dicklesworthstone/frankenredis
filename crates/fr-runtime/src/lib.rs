@@ -80792,6 +80792,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn active_expiry_does_not_propagate_a_following_noop_write() {
+        let mut rt = Runtime::default_strict();
+        rt.server.replication_runtime_state.ensure_replica(42);
+        rt.execute_frame(command(&[b"SET", b"expired", b"v", b"PX", b"100"]), 0);
+        rt.execute_frame(command(&[b"SET", b"retained", b"original"]), 0);
+        let before_records = rt.aof_records().len();
+        let before_dirty = rt.server.store.dirty;
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"retained", b"ignored", b"NX"]), 101),
+            RespFrame::BulkString(None)
+        );
+        assert_eq!(rt.server.store.dirty, before_dirty + 1);
+        assert_eq!(
+            rt.aof_records()[before_records..]
+                .iter()
+                .map(|record| record.argv.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![b"DEL".to_vec(), b"expired".to_vec()]],
+            "background expiry must propagate its deletion without journaling a no-op SET"
+        );
+    }
+
     /// (frankenredis-ah4gx) A READ that reaps an expired hash FIELD must not be
     /// treated as a write.
     ///
@@ -103491,6 +103515,63 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             if rt.server.rdb_bgsave_pid.is_some() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn background_deletions_trigger_automatic_rdb_save() {
+        for expire in [false, true] {
+            let path = unique_temp_path("fr_runtime_background_deletion_rdb", "rdb");
+            let mut rt = Runtime::default_strict();
+            rt.set_rdb_path(path.clone());
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"save", b"1 1"]), 0);
+            rt.server.store.set(
+                b"removed".to_vec(),
+                vec![b'v'; 512],
+                expire.then_some(100),
+                0,
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"SAVE"]), 0),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(rt.partition_rdb_changes_since_last_save(), 0);
+
+            if expire {
+                let stats = rt.run_server_cron_active_expire_cycle(2_000);
+                assert_eq!(stats.evicted_keys, 1);
+            } else {
+                rt.server.maxmemory_bytes = 64;
+                rt.server.store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+                rt.server.background_eviction_pending = true;
+                rt.run_background_eviction(2_000);
+                assert_eq!(rt.server.store.stat_evicted_keys, 1);
+            }
+            assert_eq!(rt.partition_rdb_changes_since_last_save(), 1);
+            let RespFrame::BulkString(Some(info)) =
+                rt.execute_frame(command(&[b"INFO", b"persistence"]), 2_000)
+            else {
+                panic!("expected INFO persistence");
+            };
+            assert!(
+                String::from_utf8(info)
+                    .expect("INFO text")
+                    .contains("rdb_changes_since_last_save:1\r\n")
+            );
+
+            rt.check_child_processes(2_000);
+            assert!(
+                rt.server.rdb_bgsave_pid.is_some(),
+                "a background deletion must satisfy the configured save threshold"
+            );
+            reap_rdb_at(&mut rt, 3_000);
+            assert_eq!(rt.partition_rdb_changes_since_last_save(), 0);
+            let (entries, _) = fr_persist::read_rdb_file(&path).expect("read saved deletions");
+            assert!(
+                entries.is_empty(),
+                "the deleted key must not survive the save"
+            );
         }
     }
 
