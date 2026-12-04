@@ -4558,7 +4558,9 @@ fn static_cluster_replica_sync_readonly_discovery_and_restart() {
             panic!("expected a RESP2 map, got {frame:?}");
         };
         values
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .find(|pair| matches!(&pair[0], RespFrame::BulkString(Some(key)) if key == field))
             .map(|pair| &pair[1])
             .unwrap_or_else(|| panic!("missing {field:?} in {frame:?}"))
