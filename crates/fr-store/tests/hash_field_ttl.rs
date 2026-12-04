@@ -637,7 +637,7 @@ fn rename_preserves_absolute_hash_field_deadlines_and_replaces_destination_metad
         .hash_field_expired_counts
         .insert(b"source".to_vec(), 3);
     store.hash_field_expired_counts.insert(b"dest".to_vec(), 9);
-    assert!(store.pexpire(b"source", 90_000, NOW));
+    assert!(store.expire_milliseconds(b"source", 90_000, NOW));
 
     store.rename(b"source", b"dest", NOW + 100).expect("rename");
 
@@ -758,7 +758,7 @@ fn copy_across_databases_preserves_independent_hash_field_deadlines() {
         HashFieldTtlCondition::None,
         NOW,
     );
-    assert!(store.pexpire(&source, 90_000, NOW));
+    assert!(store.expire_milliseconds(&source, 90_000, NOW));
 
     assert!(store.copy(&source, &dest, false, NOW + 100).expect("copy"));
     assert_eq!(store.hash_field_ttls(&source), store.hash_field_ttls(&dest));
@@ -1026,7 +1026,7 @@ fn hset_variants_clear_deadlines_without_reaping_existing_fields() {
                     HashFieldTtlCondition::None,
                     NOW,
                 );
-                assert!(store.pexpire(b"h", 90_000, NOW));
+                assert!(store.expire_milliseconds(b"h", 90_000, NOW));
 
                 assert!(
                     !write(&mut store, NOW + 1_000),
@@ -1098,7 +1098,7 @@ fn hash_batch_writes_clear_only_assigned_deadlines() {
                     NOW,
                 );
             }
-            assert!(store.pexpire(b"h", 90_000, NOW));
+            assert!(store.expire_milliseconds(b"h", 90_000, NOW));
             let pairs: &[&[u8]] = &[
                 b"live", b"first", b"elapsed", b"revived", b"live", b"final", b"added", b"new",
             ];
@@ -1178,7 +1178,7 @@ fn hset_preserves_key_ttl_when_its_only_field_deadline_has_elapsed() {
                 HashFieldTtlCondition::None,
                 NOW,
             );
-            assert!(store.pexpire(b"h", 90_000, NOW));
+            assert!(store.expire_milliseconds(b"h", 90_000, NOW));
 
             let added = if route == "scalar" {
                 usize::from(

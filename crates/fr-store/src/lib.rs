@@ -57003,7 +57003,7 @@ mod tests {
         store.set(b"expired".to_vec(), b"v".to_vec(), Some(100), 0);
         store.set(encode_db_key(1, b"expired"), b"v".to_vec(), Some(100), 0);
         store.set(b"live".to_vec(), b"v".to_vec(), Some(1_000), 0);
-        store.mark_saved_at(0);
+        store.record_save(0, false);
         let saved_dirty = store.dirty_at_last_save;
 
         let boundary = store.run_active_expire_cycle(100, None, 10);
@@ -57235,7 +57235,7 @@ mod tests {
         store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
         store.set(b"expired".to_vec(), vec![b'x'; 512], Some(100), 0);
         store.set(b"evicted".to_vec(), vec![b'y'; 512], None, 0);
-        store.mark_saved_at(0);
+        store.record_save(0, false);
 
         let (result, deletions) = store.run_bounded_eviction_loop_with_deletions(
             101,
@@ -57253,11 +57253,11 @@ mod tests {
         assert_eq!(deletions.len(), 2);
         assert!(matches!(
             &deletions[0],
-            MaxmemoryDeletion::Expired(key) if key == b"expired"
+            super::MaxmemoryDeletion::Expired(key) if key == b"expired"
         ));
         assert!(matches!(
             &deletions[1],
-            MaxmemoryDeletion::Evicted(key) if key == b"evicted"
+            super::MaxmemoryDeletion::Evicted(key) if key == b"evicted"
         ));
 
         let repeated =
