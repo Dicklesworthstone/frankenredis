@@ -1,9 +1,10 @@
-//! Durable Redis Cluster identity and static primary slot ownership.
+//! Durable Redis Cluster identity and static primary/replica topology.
 //!
-//! Healthy primary records from Redis 7.2 nodes.conf form a static topology.
-//! Local importing/migrating slots survive restarts alongside static ownership.
-//! Replica and failure records remain rejected rather than silently losing state
-//! that requires the cluster bus and failover machinery.
+//! Primary and replica records from Redis 7.2 nodes.conf form a static topology.
+//! Accepted flags are `master` or `slave`, optionally accompanied by `myself`.
+//! Additional flags, including `nofailover` and failure state, are rejected rather
+//! than silently discarded. Local importing/migrating slots survive restarts
+//! alongside static ownership; cluster-bus discovery and failover remain separate.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +24,7 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(super) struct ClusterConfig {
     node_id: String,
     shard_id: String,
+    replica_of: Option<String>,
     ip: String,
     hostname: Option<String>,
     auxiliary: BTreeMap<String, String>,
@@ -137,9 +139,9 @@ fn parse_address(value: &str, local: bool) -> io::Result<ClusterPeer> {
         port,
         bus_port,
         hostname,
-        // Older nodes.conf versions predate shard-id. Assign once and persist
-        // it during initialization, as Redis 7.2 does for every known primary.
-        shard_id: shard_id.unwrap_or_else(fr_store::generate_run_id_hex),
+        // Resolve old-format IDs after reading the whole topology, so replicas
+        // inherit their primary's shard even when their record appears first.
+        shard_id: shard_id.unwrap_or_default(),
         auxiliary,
         ..ClusterPeer::default()
     })
@@ -168,13 +170,20 @@ fn encode_node(
     node_id: &str,
     address: &str,
     local: bool,
+    replica_of: Option<&str>,
     config_epoch: u64,
     slots: &BTreeSet<u16>,
 ) {
-    let flags = if local { "myself,master" } else { "master" };
+    let flags = match (local, replica_of.is_some()) {
+        (true, true) => "myself,slave",
+        (true, false) => "myself,master",
+        (false, true) => "slave",
+        (false, false) => "master",
+    };
+    let primary = replica_of.unwrap_or("-");
     let _ = write!(
         out,
-        "{node_id} {address} {flags} - 0 0 {config_epoch} connected"
+        "{node_id} {address} {flags} {primary} 0 0 {config_epoch} connected"
     );
     let mut slots = slots.iter().copied();
     if let Some(mut start) = slots.next() {
@@ -197,9 +206,19 @@ fn encode_node(
 
 impl ClusterConfig {
     pub(super) fn from_store(store: &Store, last_vote_epoch: u64) -> Self {
+        let peers = store
+            .cluster_peers
+            .iter()
+            .map(|(id, peer)| {
+                let mut peer = peer.clone();
+                peer.replication_offset = 0;
+                (id.clone(), peer)
+            })
+            .collect();
         Self {
             node_id: store.cluster_node_id.clone(),
             shard_id: store.cluster_shard_id.clone(),
+            replica_of: store.cluster_replica_of.clone(),
             ip: store.cluster_node_ip.clone(),
             hostname: store.cluster_node_hostname.clone(),
             auxiliary: store.cluster_node_auxiliary.clone(),
@@ -207,7 +226,7 @@ impl ClusterConfig {
             config_epoch: store.cluster_my_config_epoch,
             last_vote_epoch,
             slots: store.cluster_assigned_slots.clone(),
-            peers: store.cluster_peers.clone(),
+            peers,
             migrating_slots_to: store.cluster_migrating_slots_to.clone(),
             importing_slots_from: store.cluster_importing_slots_from.clone(),
         }
@@ -216,6 +235,7 @@ impl ClusterConfig {
     pub(super) fn apply(&self, store: &mut Store) {
         store.cluster_node_id.clone_from(&self.node_id);
         store.cluster_shard_id.clone_from(&self.shard_id);
+        store.cluster_replica_of.clone_from(&self.replica_of);
         store.cluster_node_ip.clone_from(&self.ip);
         store.cluster_node_hostname.clone_from(&self.hostname);
         store.cluster_node_auxiliary.clone_from(&self.auxiliary);
@@ -243,7 +263,6 @@ impl ClusterConfig {
         let mut local = None;
         let mut peers = BTreeMap::new();
         let mut node_ids = BTreeSet::new();
-        let mut shard_ids = BTreeSet::new();
         let mut assigned_slots = BTreeSet::new();
         let mut migrating_slots_to = BTreeMap::new();
         let mut importing_slots_from = BTreeMap::new();
@@ -285,25 +304,33 @@ impl ClusterConfig {
             }
             let flags: Vec<_> = fields[2].split(',').collect();
             let is_local = flags.contains(&"myself");
-            if !flags.contains(&"master")
+            let is_replica = flags.contains(&"slave");
+            if flags.contains(&"master") == is_replica
                 || flags.len() != if is_local { 2 } else { 1 }
                 || flags
                     .iter()
-                    .any(|flag| !matches!(*flag, "myself" | "master"))
-                || fields[3] != "-"
+                    .any(|flag| !matches!(*flag, "myself" | "master" | "slave"))
             {
                 return Err(invalid(
-                    "only primary cluster records without failure flags are supported",
+                    "only primary and replica cluster records without failure flags are supported",
                 ));
+            }
+            let replica_of = if is_replica {
+                Some(node_id(fields[3])?)
+            } else if fields[3] == "-" {
+                None
+            } else {
+                return Err(invalid("cluster primary cannot have an upstream node"));
+            };
+            if is_replica && fields.len() != 8 {
+                return Err(invalid("cluster replica cannot own slots or slot handoffs"));
             }
             if is_local && local.is_some() {
                 return Err(invalid("cluster configuration has multiple local nodes"));
             }
             let mut node = parse_address(fields[1], is_local)?;
-            if !shard_ids.insert(node.shard_id.clone()) {
-                return Err(invalid("multiple primary nodes share a cluster shard ID"));
-            }
             node.node_id = id;
+            node.replica_of = replica_of;
             unsigned(fields[4])?;
             unsigned(fields[5])?;
             let config_epoch = unsigned(fields[6])?;
@@ -357,6 +384,7 @@ impl ClusterConfig {
                 local = Some(Self {
                     node_id: node.node_id,
                     shard_id: node.shard_id,
+                    replica_of: node.replica_of,
                     ip: node.ip,
                     hostname: node.hostname,
                     auxiliary: node.auxiliary,
@@ -378,6 +406,66 @@ impl ClusterConfig {
         local.current_epoch = current_epoch.unwrap_or(0).max(highest_config_epoch);
         local.last_vote_epoch = last_vote_epoch.unwrap_or(0);
         local.peers = peers;
+        let mut primary_shards = BTreeMap::<String, String>::new();
+        for (id, replica_of, shard) in std::iter::once((
+            local.node_id.as_str(),
+            local.replica_of.as_deref(),
+            local.shard_id.as_str(),
+        ))
+        .chain(local.peers.values().map(|peer| {
+            (
+                peer.node_id.as_str(),
+                peer.replica_of.as_deref(),
+                peer.shard_id.as_str(),
+            )
+        })) {
+            let primary = if let Some(primary) = replica_of {
+                if primary == id {
+                    return Err(invalid("cluster replica cannot replicate itself"));
+                }
+                let upstream_is_primary = if primary == local.node_id {
+                    local.replica_of.is_none()
+                } else {
+                    local
+                        .peers
+                        .get(primary)
+                        .ok_or_else(|| invalid("cluster replica references an unknown primary"))?
+                        .replica_of
+                        .is_none()
+                };
+                if !upstream_is_primary {
+                    return Err(invalid("cluster replica upstream must be a primary"));
+                }
+                primary
+            } else {
+                id
+            };
+            let shared_shard = primary_shards.entry(primary.to_string()).or_default();
+            if !shard.is_empty() {
+                if !shared_shard.is_empty() && shared_shard.as_str() != shard {
+                    return Err(invalid("cluster primary and replica shard IDs disagree"));
+                }
+                if shared_shard.is_empty() {
+                    shard.clone_into(shared_shard);
+                }
+            }
+        }
+        // Old-format topologies need one new ID per primary, shared by every
+        // replica. Explicit IDs, wherever first supplied, are never replaced.
+        for shard in primary_shards.values_mut() {
+            if shard.is_empty() {
+                *shard = fr_store::generate_run_id_hex();
+            }
+        }
+        if primary_shards.values().collect::<BTreeSet<_>>().len() != primary_shards.len() {
+            return Err(invalid("multiple primary nodes share a cluster shard ID"));
+        }
+        local.shard_id =
+            primary_shards[local.replica_of.as_deref().unwrap_or(&local.node_id)].clone();
+        for peer in local.peers.values_mut() {
+            peer.shard_id =
+                primary_shards[peer.replica_of.as_deref().unwrap_or(&peer.node_id)].clone();
+        }
         // A valid target may occur after the local row. Ownership is separate:
         // DELSLOTS intentionally leaves migration state on an unassigned slot.
         for target in migrating_slots_to
@@ -386,6 +474,14 @@ impl ClusterConfig {
         {
             if !node_ids.contains(target) {
                 return Err(invalid("cluster slot handoff references an unknown node"));
+            }
+            if (target == &local.node_id && local.replica_of.is_some())
+                || local
+                    .peers
+                    .get(target)
+                    .is_some_and(|peer| peer.replica_of.is_some())
+            {
+                return Err(invalid("cluster slot handoff must reference a primary"));
             }
         }
         local.migrating_slots_to = migrating_slots_to;
@@ -416,6 +512,7 @@ impl ClusterConfig {
                 &local_auxiliary,
             ),
             true,
+            self.replica_of.as_deref(),
             self.config_epoch,
             &self.slots,
         );
@@ -449,6 +546,7 @@ impl ClusterConfig {
                     &peer.auxiliary,
                 ),
                 false,
+                peer.replica_of.as_deref(),
                 peer.config_epoch,
                 &peer.slots,
             );
@@ -709,6 +807,185 @@ mod tests {
         assert_eq!(store.cluster_slot_owner(8192), Some(PEER));
         assert_eq!(store.cluster_slot_owner(16383), Some(other_id));
         assert_eq!(ClusterConfig::from_store(&store, 8), state);
+    }
+
+    #[test]
+    fn cluster_config_roundtrips_local_replica_and_shared_shard_topology() {
+        let sibling = "dddddddddddddddddddddddddddddddddddddddd";
+        let local = fixture("")
+            .replace(SHARD, PEER_SHARD)
+            .replace("myself,master -", &format!("myself,slave {PEER}"));
+        let sibling_record = format!(
+            "{sibling} 192.0.2.3:6381@16381,,shard-id={PEER_SHARD} slave {PEER} 0 0 23 disconnected\n"
+        );
+        // Both replicas precede their primary, as a real nodes.conf may do.
+        let state = ClusterConfig::parse(&format!(
+            "{sibling_record}{local}{}",
+            peer_fixture("0-16383")
+        ))
+        .unwrap();
+        assert_eq!(state.replica_of.as_deref(), Some(PEER));
+        assert_eq!(state.shard_id, PEER_SHARD);
+        assert!(state.slots.is_empty());
+        assert_eq!(state.peers[sibling].replica_of.as_deref(), Some(PEER));
+        assert!(state.peers[PEER].replica_of.is_none());
+        let encoded = state.encode(6379, 16379);
+        assert!(encoded.contains(&format!("myself,slave {PEER} 0 0 7 connected\n")));
+        assert!(encoded.contains(&format!("slave {PEER} 0 0 23 connected\n")));
+        assert_eq!(ClusterConfig::parse(&encoded).unwrap(), state);
+
+        let mut store = fr_store::Store::new();
+        state.apply(&mut store);
+        assert_eq!(store.cluster_replica_of.as_deref(), Some(PEER));
+        assert_eq!(store.cluster_replica_primary().unwrap().node_id, PEER);
+        assert_eq!(store.cluster_slot_owner(42), Some(PEER));
+        assert_eq!(store.cluster_primary_count(), 1);
+        assert_eq!(store.cluster_assigned_slot_count(), 16384);
+        assert!(!store.cluster_is_down());
+        assert_eq!(ClusterConfig::from_store(&store, 8), state);
+
+        // Discovery frontiers are live observations, never evidence that a
+        // replica is ready after loading a saved configuration.
+        store.cluster_replication_offset = 123;
+        store
+            .cluster_peers
+            .get_mut(sibling)
+            .unwrap()
+            .replication_offset = 123;
+        assert_eq!(ClusterConfig::from_store(&store, 8), state);
+    }
+
+    #[test]
+    fn cluster_config_accepts_replicas_of_the_local_primary() {
+        let replica = peer_fixture("")
+            .replace(PEER_SHARD, SHARD)
+            .replace(" master -", &format!(" slave {NODE}"));
+        let state = ClusterConfig::parse(&format!("{replica}{}", fixture("0-16383"))).unwrap();
+        assert!(state.replica_of.is_none());
+        assert_eq!(state.peers[PEER].replica_of.as_deref(), Some(NODE));
+        assert_eq!(state.peers[PEER].shard_id, SHARD);
+        assert!(state.peers[PEER].slots.is_empty());
+        assert_eq!(
+            ClusterConfig::parse(&state.encode(6379, 16379)).unwrap(),
+            state
+        );
+    }
+
+    #[test]
+    fn cluster_config_legacy_replicas_inherit_one_durable_primary_shard_id() {
+        for explicit_replica_shard in [false, true] {
+            let shard_field = if explicit_replica_shard {
+                format!(",,shard-id={PEER_SHARD}")
+            } else {
+                String::new()
+            };
+            let input = format!(
+                "{NODE} :6379{shard_field} myself,slave {PEER} 0 0 7 connected\n\
+                 {PEER} 127.0.0.1:6380 master - 0 0 23 connected 0-16383\n\
+                 vars currentEpoch 23 lastVoteEpoch 0\n"
+            );
+            let state = ClusterConfig::parse(&input).unwrap();
+            assert_eq!(state.shard_id.len(), 40);
+            assert_eq!(state.shard_id, state.peers[PEER].shard_id);
+            if explicit_replica_shard {
+                assert_eq!(state.shard_id, PEER_SHARD);
+            }
+            assert_eq!(
+                ClusterConfig::parse(&state.encode(6379, 16379)).unwrap(),
+                state
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_config_rejects_ambiguous_replica_roles_and_upstream_graphs() {
+        let local = fixture("")
+            .replace(SHARD, PEER_SHARD)
+            .replace("myself,master -", &format!("myself,slave {PEER}"));
+        let primary = peer_fixture("0-16383");
+        let unknown = "dddddddddddddddddddddddddddddddddddddddd";
+        for input in [
+            format!(
+                "{}{}",
+                local.replace(&format!("slave {PEER}"), &format!("slave {NODE}")),
+                primary
+            ),
+            format!(
+                "{}{}",
+                local.replace(&format!("slave {PEER}"), &format!("slave {unknown}")),
+                primary
+            ),
+            format!(
+                "{local}{}",
+                primary.replace(" master -", &format!(" master {NODE}"))
+            ),
+            format!(
+                "{}{}",
+                local.replace("myself,slave", "myself,master,slave"),
+                primary
+            ),
+            format!("{}{}", local.replace(PEER_SHARD, SHARD), primary),
+            format!(
+                "{}{}",
+                local.replace("connected \n", "connected 42\n"),
+                primary
+            ),
+            format!(
+                "{}{}",
+                local.replace("connected \n", &format!("connected [42-<-{PEER}]\n")),
+                primary
+            ),
+            format!(
+                "{}{}",
+                local.replace("connected \n", &format!("connected [42->-{PEER}]\n")),
+                primary
+            ),
+            local.clone(),
+        ] {
+            assert!(ClusterConfig::parse(&input).is_err(), "accepted {input:?}");
+        }
+
+        let cycle = format!(
+            "{local}{}",
+            peer_fixture("").replace(" master -", &format!(" slave {NODE}"))
+        );
+        assert_eq!(
+            ClusterConfig::parse(&cycle).unwrap_err().to_string(),
+            "cluster replica upstream must be a primary"
+        );
+        // A chain remains invalid even when it eventually reaches a primary.
+        let intermediate = format!(
+            "{unknown} 192.0.2.3:6381@16381,,shard-id={PEER_SHARD} slave {PEER} 0 0 23 connected\n"
+        );
+        let chain = format!(
+            "{}{}{}",
+            local.replace(&format!("slave {PEER}"), &format!("slave {unknown}")),
+            intermediate,
+            primary
+        );
+        assert_eq!(
+            ClusterConfig::parse(&chain).unwrap_err().to_string(),
+            "cluster replica upstream must be a primary"
+        );
+    }
+
+    #[test]
+    fn cluster_config_rejects_handoffs_to_replica_nodes() {
+        let replica = "dddddddddddddddddddddddddddddddddddddddd";
+        let replica_record = format!(
+            "{replica} 192.0.2.3:6381@16381,,shard-id={PEER_SHARD} slave {PEER} 0 0 23 connected\n"
+        );
+        for marker in [format!("[42->-{replica}]"), format!("[8192-<-{replica}]")] {
+            let input = format!(
+                "{}{}{replica_record}",
+                fixture(&format!("0-8191 {marker}")),
+                peer_fixture("8192-16383")
+            );
+            assert_eq!(
+                ClusterConfig::parse(&input).unwrap_err().to_string(),
+                "cluster slot handoff must reference a primary"
+            );
+        }
     }
 
     #[test]

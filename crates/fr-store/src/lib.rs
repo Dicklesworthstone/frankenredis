@@ -8145,17 +8145,22 @@ struct EvictionPoolEntry {
     key: Vec<u8>,
 }
 
-/// A configured remote primary in a static Redis Cluster topology.
+/// A configured remote node in a static Redis Cluster topology.
 /// Local identity and ownership remain in Store's existing cluster fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClusterPeer {
     pub node_id: String,
     pub shard_id: String,
+    /// The owning primary's node ID for a replica; `None` denotes a primary.
+    pub replica_of: Option<String>,
     pub ip: String,
     pub port: u16,
     pub bus_port: u16,
     pub hostname: Option<String>,
     pub config_epoch: u64,
+    /// Last observed replication frontier, populated from live transport state.
+    /// This is not a durable nodes.conf field.
+    pub replication_offset: u64,
     pub slots: BTreeSet<u16>,
     /// Recognized nodes.conf endpoint metadata, preserved across rewrites.
     pub auxiliary: BTreeMap<String, String>,
@@ -8292,10 +8297,15 @@ pub struct Store {
     /// Number of databases (configurable at startup, default 16).
     pub database_count: usize,
     pub cluster_enabled: bool,
+    /// The configured upstream primary in cluster mode. Replicas never own slots;
+    /// READONLY clients may read slots owned by this node's primary.
+    pub cluster_replica_of: Option<String>,
+    /// Local replication frontier for cluster discovery, refreshed by runtime.
+    pub cluster_replication_offset: u64,
     /// Hash slots assigned to this node in cluster mode. Empty on startup,
     /// matching Redis until CLUSTER ADDSLOTS/ADDSLOTSRANGE assigns ranges.
     pub cluster_assigned_slots: BTreeSet<u16>,
-    /// Remote primary identity, endpoint and disjoint slot ownership.
+    /// Remote primary/replica identity, endpoint and primary slot ownership.
     pub cluster_peers: BTreeMap<String, ClusterPeer>,
     /// Local in-flight slot handoffs, persisted independently of ownership.
     pub cluster_migrating_slots_to: BTreeMap<u16, String>,
@@ -8315,6 +8325,8 @@ pub struct Store {
     pub cluster_command_slot: Option<u16>,
     /// Ephemeral ASKING permission inherited by nested script/EXEC requests.
     pub cluster_command_asking: bool,
+    /// Ephemeral READONLY permission inherited by nested script/EXEC requests.
+    pub cluster_command_readonly: bool,
     /// Cluster-down policies shared by client and nested script admission.
     pub cluster_allow_reads_when_down: bool,
     pub cluster_allow_pubsubshard_when_down: bool,
@@ -9117,6 +9129,8 @@ impl Default for Store {
             db_swap_epochs: vec![0; DEFAULT_NUM_DATABASES],
             database_count: DEFAULT_NUM_DATABASES,
             cluster_enabled: false,
+            cluster_replica_of: None,
+            cluster_replication_offset: 0,
             cluster_assigned_slots: BTreeSet::new(),
             cluster_peers: BTreeMap::new(),
             cluster_migrating_slots_to: BTreeMap::new(),
@@ -9130,6 +9144,7 @@ impl Default for Store {
             cluster_require_full_coverage: true,
             cluster_command_slot: None,
             cluster_command_asking: false,
+            cluster_command_readonly: false,
             cluster_allow_reads_when_down: false,
             cluster_allow_pubsubshard_when_down: true,
             cluster_current_epoch: 0,
@@ -9413,29 +9428,43 @@ impl Store {
 
     #[must_use]
     pub fn cluster_slot_owner(&self, slot: u16) -> Option<&str> {
-        if self.cluster_assigned_slots.contains(&slot) {
+        if self.cluster_replica_of.is_none() && self.cluster_assigned_slots.contains(&slot) {
             return Some(&self.cluster_node_id);
         }
         self.cluster_peers
             .values()
-            .find(|peer| peer.slots.contains(&slot))
+            .find(|peer| peer.replica_of.is_none() && peer.slots.contains(&slot))
             .map(|peer| peer.node_id.as_str())
     }
 
     #[must_use]
     pub fn cluster_assigned_slot_count(&self) -> usize {
-        self.cluster_assigned_slots.len()
+        let local_count = if self.cluster_replica_of.is_none() {
+            self.cluster_assigned_slots.len()
+        } else {
+            0
+        };
+        local_count
             + self
                 .cluster_peers
                 .values()
+                .filter(|peer| peer.replica_of.is_none())
                 .map(|peer| peer.slots.len())
                 .sum::<usize>()
     }
 
     #[must_use]
     pub fn cluster_all_assigned_slots(&self) -> BTreeSet<u16> {
-        let mut slots = self.cluster_assigned_slots.clone();
-        for peer in self.cluster_peers.values() {
+        let mut slots = if self.cluster_replica_of.is_none() {
+            self.cluster_assigned_slots.clone()
+        } else {
+            BTreeSet::new()
+        };
+        for peer in self
+            .cluster_peers
+            .values()
+            .filter(|peer| peer.replica_of.is_none())
+        {
             slots.extend(peer.slots.iter().copied());
         }
         slots
@@ -9446,14 +9475,34 @@ impl Store {
         node_id == self.cluster_node_id || self.cluster_peers.contains_key(node_id)
     }
 
+    #[must_use]
+    pub fn cluster_node_is_primary(&self, node_id: &str) -> bool {
+        if node_id == self.cluster_node_id {
+            return self.cluster_replica_of.is_none();
+        }
+        self.cluster_peers
+            .get(node_id)
+            .is_some_and(|peer| peer.replica_of.is_none())
+    }
+
+    /// Resolve only a valid configured primary. Malformed in-memory topology
+    /// must not turn a replica chain into an upstream connection target.
+    #[must_use]
+    pub fn cluster_replica_primary(&self) -> Option<&ClusterPeer> {
+        self.cluster_replica_of
+            .as_ref()
+            .and_then(|node_id| self.cluster_peers.get(node_id))
+            .filter(|peer| peer.replica_of.is_none())
+    }
+
     /// Number of configured primaries that own at least one hash slot.
     #[must_use]
     pub fn cluster_primary_count(&self) -> usize {
-        usize::from(!self.cluster_assigned_slots.is_empty())
+        usize::from(self.cluster_replica_of.is_none() && !self.cluster_assigned_slots.is_empty())
             + self
                 .cluster_peers
                 .values()
-                .filter(|peer| !peer.slots.is_empty())
+                .filter(|peer| peer.replica_of.is_none() && !peer.slots.is_empty())
                 .count()
     }
 
@@ -9468,7 +9517,7 @@ impl Store {
     /// Change the owner only after validating the target. Every successful
     /// transition retains exactly one owner, including remote-to-remote moves.
     pub fn cluster_reassign_slot(&mut self, slot: u16, node_id: &str) -> bool {
-        if slot >= 16384 || !self.cluster_known_node(node_id) {
+        if slot >= 16384 || !self.cluster_node_is_primary(node_id) {
             return false;
         }
         self.cluster_unassign_slot(slot);
@@ -52257,6 +52306,68 @@ mod tests {
         assert!(store.cluster_is_down());
         store.cluster_require_full_coverage = false;
         assert!(!store.cluster_is_down());
+    }
+
+    #[test]
+    fn cluster_replicas_share_primary_ownership_without_owning_slots() {
+        let mut store = super::Store::new();
+        let local = store.cluster_node_id.clone();
+        let primary = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_replica = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        store.cluster_replica_of = Some(primary.to_string());
+        store.cluster_peers.insert(
+            primary.to_string(),
+            super::ClusterPeer {
+                node_id: primary.to_string(),
+                slots: (0..16384).collect(),
+                ..super::ClusterPeer::default()
+            },
+        );
+        store.cluster_peers.insert(
+            other_replica.to_string(),
+            super::ClusterPeer {
+                node_id: other_replica.to_string(),
+                replica_of: Some(primary.to_string()),
+                ..super::ClusterPeer::default()
+            },
+        );
+        assert!(store.cluster_known_node(&local));
+        assert!(store.cluster_known_node(other_replica));
+        assert!(store.cluster_node_is_primary(primary));
+        assert!(!store.cluster_node_is_primary(&local));
+        assert!(!store.cluster_node_is_primary(other_replica));
+        assert!(!store.cluster_node_is_primary("missing"));
+        assert_eq!(store.cluster_replica_primary().unwrap().node_id, primary);
+        assert_eq!(store.cluster_slot_owner(42), Some(primary));
+        assert_eq!(store.cluster_assigned_slot_count(), 16384);
+        assert_eq!(store.cluster_all_assigned_slots().len(), 16384);
+        assert_eq!(store.cluster_primary_count(), 1);
+        assert!(!store.cluster_is_down());
+
+        assert!(!store.cluster_reassign_slot(42, &local));
+        assert!(!store.cluster_reassign_slot(42, other_replica));
+        assert_eq!(store.cluster_slot_owner(42), Some(primary));
+
+        // Even an invalid in-memory replica slot set cannot change routing or
+        // coverage. Durable topology loading rejects this state entirely.
+        store.cluster_assigned_slots.insert(42);
+        store
+            .cluster_peers
+            .get_mut(other_replica)
+            .unwrap()
+            .slots
+            .insert(42);
+        assert_eq!(store.cluster_slot_owner(42), Some(primary));
+        assert_eq!(store.cluster_assigned_slot_count(), 16384);
+        assert_eq!(store.cluster_primary_count(), 1);
+        assert!(store.cluster_unassign_slot(42));
+        assert_eq!(store.cluster_slot_owner(42), None);
+        assert!(store.cluster_is_down());
+
+        store.cluster_replica_of = Some(other_replica.to_string());
+        assert!(store.cluster_replica_primary().is_none());
+        store.cluster_replica_of = Some("missing".to_string());
+        assert!(store.cluster_replica_primary().is_none());
     }
 
     /// (frankenredis-qj6jn) `emit_list_range` skips the `take` adapter when the range is the whole

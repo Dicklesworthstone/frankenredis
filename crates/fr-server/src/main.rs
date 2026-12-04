@@ -42927,7 +42927,11 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
                 if keys.is_empty() {
                     None
                 } else {
-                    runtime.blocked_cluster_redirect(&keys)
+                    runtime.blocked_cluster_redirect(
+                        &keys,
+                        conn.session.is_cluster_readonly()
+                            && matches!(&blocked.op, BlockingOp::BXread { .. }),
+                    )
                 }
             } else {
                 None

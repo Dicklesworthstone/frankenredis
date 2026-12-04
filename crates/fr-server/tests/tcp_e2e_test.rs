@@ -4514,6 +4514,487 @@ fn static_cluster_routes_two_primaries_and_persists_slot_handoffs() {
     assert_eq!(b.send_command(&[b"DBSIZE"]), RespFrame::Integer(2));
 }
 
+#[test]
+fn static_cluster_replica_sync_readonly_discovery_and_restart() {
+    const PRIMARY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const REPLICA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SHARD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    fn wait_for_value(client: &mut BufferedTcpClient, key: &[u8], value: &[u8]) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let reply = client.send_command(&[b"GET", key]);
+            if reply == RespFrame::BulkString(Some(value.to_vec())) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cluster replica never received {value:?}: {reply:?}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_for_replica_discovery(client: &mut BufferedTcpClient) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let reply = client.send_command(&[b"CLUSTER", b"SLOTS"]);
+            if let RespFrame::Array(Some(ranges)) = &reply
+                && ranges.len() == 1
+                && matches!(&ranges[0], RespFrame::Array(Some(range)) if range.len() == 4)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cluster discovery never advertised the synchronized replica: {reply:?}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn map_field<'a>(frame: &'a RespFrame, field: &[u8]) -> &'a RespFrame {
+        let RespFrame::Array(Some(values)) = frame else {
+            panic!("expected a RESP2 map, got {frame:?}");
+        };
+        values
+            .chunks_exact(2)
+            .find(|pair| matches!(&pair[0], RespFrame::BulkString(Some(key)) if key == field))
+            .map(|pair| &pair[1])
+            .unwrap_or_else(|| panic!("missing {field:?} in {frame:?}"))
+    }
+
+    fn assert_replica_record(record: &str) {
+        let fields: Vec<_> = record.split_ascii_whitespace().collect();
+        assert!(fields.len() >= 8, "invalid node record: {record}");
+        assert_eq!(fields[0], REPLICA);
+        assert!(fields[2].split(',').any(|flag| flag == "slave"));
+        assert_eq!(fields[3], PRIMARY);
+    }
+
+    let primary_port = reserve_cluster_port();
+    let replica_port = reserve_cluster_port();
+    let primary_dir = unique_temp_dir("frankenredis-static-cluster-primary");
+    let replica_dir = unique_temp_dir("frankenredis-static-cluster-replica");
+    let primary_config = primary_dir.join("frankenredis.conf");
+    let replica_config = replica_dir.join("frankenredis.conf");
+    for (directory, config, local_id) in [
+        (&primary_dir, &primary_config, PRIMARY),
+        (&replica_dir, &replica_config, REPLICA),
+    ] {
+        std::fs::write(
+            config,
+            format!(
+                "cluster-enabled yes\ncluster-config-file nodes.conf\nsave \"\"\ndir {}\n",
+                directory.display()
+            ),
+        )
+        .unwrap();
+        let mut nodes = String::new();
+        for (id, port, role, parent, slots) in [
+            (PRIMARY, primary_port, "master", "-", "0-16383"),
+            (REPLICA, replica_port, "slave", PRIMARY, ""),
+        ] {
+            let myself = if id == local_id { "myself," } else { "" };
+            nodes.push_str(&format!(
+                "{id} 127.0.0.1:{port}@{},,shard-id={SHARD} {myself}{role} {parent} 0 0 1 connected {slots}\n",
+                port + 10_000
+            ));
+        }
+        nodes.push_str("vars currentEpoch 1 lastVoteEpoch 0\n");
+        std::fs::write(directory.join("nodes.conf"), nodes).unwrap();
+    }
+
+    let _primary_server =
+        spawn_frankenredis_with_config(primary_port, primary_config.to_str().unwrap());
+    let mut primary = BufferedTcpClient::connect(primary_port);
+    let key = b"{replicated}:value";
+    let hash = b"{replicated}:hash";
+    let stream = b"{replicated}:stream";
+    let ok = RespFrame::SimpleString("OK".to_string());
+    let moved = RespFrame::Error(format!(
+        "MOVED {} 127.0.0.1:{primary_port}",
+        fr_store::crc16_slot(key)
+    ));
+    // These values must arrive through the initial RDB snapshot, before there
+    // is a streaming link or a client-issued REPLICAOF command.
+    assert_eq!(primary.send_command(&[b"SET", key, b"snapshot"]), ok);
+    assert_eq!(
+        primary.send_command(&[b"HSET", hash, b"field", b"snapshot-hash"]),
+        RespFrame::Integer(1)
+    );
+    let replica_server =
+        spawn_frankenredis_with_config(replica_port, replica_config.to_str().unwrap());
+    wait_for_replica_sync(replica_port, Duration::from_secs(15));
+    let mut replica = BufferedTcpClient::connect(replica_port);
+    let mut ordinary = BufferedTcpClient::connect(replica_port);
+    let info = parse_field_block(&replica.send_command(&[b"INFO", b"replication"]));
+    assert_eq!(info.get("role").map(String::as_str), Some("slave"));
+    assert_eq!(
+        info.get("master_host").map(String::as_str),
+        Some("127.0.0.1")
+    );
+    assert_eq!(info.get("master_port"), Some(&primary_port.to_string()));
+    assert_eq!(replica.send_command(&[b"GET", key]), moved);
+    assert_eq!(replica.send_command(&[b"READONLY"]), ok);
+    wait_for_value(&mut replica, key, b"snapshot");
+    assert_eq!(
+        replica.send_command(&[b"HGET", hash, b"field"]),
+        RespFrame::BulkString(Some(b"snapshot-hash".to_vec()))
+    );
+    assert_eq!(ordinary.send_command(&[b"GET", key]), moved);
+
+    // A later write must traverse the live replication stream. WAIT also
+    // proves the primary sees this connection as an acknowledged replica.
+    assert_eq!(primary.send_command(&[b"SET", key, b"streamed"]), ok);
+    assert_eq!(
+        primary.send_command(&[b"WAIT", b"1", b"5000"]),
+        RespFrame::Integer(1)
+    );
+    wait_for_value(&mut replica, key, b"streamed");
+    let mut pipeline = Vec::new();
+    for argv in [
+        vec![b"READWRITE".as_slice()],
+        vec![b"GET".as_slice(), key],
+        vec![b"READONLY".as_slice()],
+        vec![b"SET".as_slice(), key, b"must-not-write"],
+        vec![b"GET".as_slice(), key],
+    ] {
+        pipeline.extend(encode_command(&argv));
+    }
+    replica.write_all(&pipeline);
+    assert_eq!(
+        replica.read_responses(5),
+        vec![
+            ok.clone(),
+            moved.clone(),
+            ok.clone(),
+            moved.clone(),
+            RespFrame::BulkString(Some(b"streamed".to_vec())),
+        ]
+    );
+    assert_eq!(
+        primary.send_command(&[b"GET", key]),
+        RespFrame::BulkString(Some(b"streamed".to_vec()))
+    );
+
+    // Blocking stream reads must retain their own session's READONLY grant
+    // across event-loop wakeups, including when another connection most
+    // recently selected READWRITE. A normal connection must still redirect.
+    assert_eq!(
+        ordinary.send_command(&[b"XREAD", b"BLOCK", b"1", b"STREAMS", stream, b"0-0"]),
+        moved
+    );
+    let reader_id = blocked_wakeup_client_id(&mut replica);
+    replica.write_all(&encode_command(&[
+        b"XREAD", b"BLOCK", b"10000", b"STREAMS", stream, b"0-0",
+    ]));
+    wait_for_blocked_wakeup_client(&mut ordinary, reader_id);
+    assert_eq!(ordinary.send_command(&[b"READONLY"]), ok);
+    assert_eq!(ordinary.send_command(&[b"READWRITE"]), ok);
+    assert_blocked_wakeup_has_no_reply(&mut replica, Duration::from_millis(50));
+    assert_eq!(
+        primary.send_command(&[b"XADD", stream, b"1-0", b"field", b"stream-value"]),
+        RespFrame::BulkString(Some(b"1-0".to_vec()))
+    );
+    assert_eq!(
+        replica.read_response(),
+        RespFrame::Array(Some(vec![RespFrame::Array(Some(vec![
+            RespFrame::BulkString(Some(stream.to_vec())),
+            RespFrame::Array(Some(vec![RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"1-0".to_vec())),
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"field".to_vec())),
+                    RespFrame::BulkString(Some(b"stream-value".to_vec())),
+                ])),
+            ]))])),
+        ]))]))
+    );
+    assert_eq!(
+        ordinary.send_command(&[b"XREAD", b"STREAMS", stream, b"0-0"]),
+        moved
+    );
+
+    for client in [&mut primary, &mut replica] {
+        wait_for_replica_discovery(client);
+        let info = parse_field_block(&client.send_command(&[b"CLUSTER", b"INFO"]));
+        for (field, expected) in [
+            ("cluster_state", "ok"),
+            ("cluster_known_nodes", "2"),
+            ("cluster_size", "1"),
+            ("cluster_slots_assigned", "16384"),
+        ] {
+            assert_eq!(info.get(field).map(String::as_str), Some(expected));
+        }
+        let RespFrame::BulkString(Some(nodes)) = client.send_command(&[b"CLUSTER", b"NODES"])
+        else {
+            panic!("CLUSTER NODES must return node records");
+        };
+        let nodes = std::str::from_utf8(&nodes).unwrap();
+        assert_replica_record(
+            nodes
+                .lines()
+                .find(|line| line.starts_with(REPLICA))
+                .unwrap(),
+        );
+        let RespFrame::Array(Some(replicas)) =
+            client.send_command(&[b"CLUSTER", b"REPLICAS", PRIMARY.as_bytes()])
+        else {
+            panic!("CLUSTER REPLICAS must return the configured replica");
+        };
+        assert_eq!(replicas.len(), 1);
+        let RespFrame::BulkString(Some(record)) = &replicas[0] else {
+            panic!("replica record must be a bulk string");
+        };
+        assert_replica_record(std::str::from_utf8(record).unwrap());
+
+        let RespFrame::Array(Some(shards)) = client.send_command(&[b"CLUSTER", b"SHARDS"]) else {
+            panic!("CLUSTER SHARDS must return shard maps");
+        };
+        assert_eq!(
+            shards.len(),
+            1,
+            "a replica must not become a separate shard"
+        );
+        let RespFrame::Array(Some(nodes)) = map_field(&shards[0], b"nodes") else {
+            panic!("shard must contain its primary and replica");
+        };
+        assert_eq!(nodes.len(), 2);
+        let replica_node = nodes
+            .iter()
+            .find(|node| {
+                map_field(node, b"id") == &RespFrame::BulkString(Some(REPLICA.as_bytes().to_vec()))
+            })
+            .expect("replica included in shard discovery");
+        assert_eq!(
+            map_field(replica_node, b"role"),
+            &RespFrame::BulkString(Some(b"replica".to_vec()))
+        );
+        assert_eq!(
+            map_field(replica_node, b"port"),
+            &RespFrame::Integer(i64::from(replica_port))
+        );
+        assert_eq!(
+            map_field(replica_node, b"health"),
+            &RespFrame::BulkString(Some(b"online".to_vec()))
+        );
+        assert!(matches!(
+            map_field(replica_node, b"replication-offset"),
+            RespFrame::Integer(offset) if *offset > 0
+        ));
+        let RespFrame::Array(Some(ranges)) = client.send_command(&[b"CLUSTER", b"SLOTS"]) else {
+            panic!("CLUSTER SLOTS must include the synchronized replica");
+        };
+        assert_eq!(ranges.len(), 1);
+        let RespFrame::Array(Some(range)) = &ranges[0] else {
+            panic!("slot range must be an array");
+        };
+        assert_eq!(range[0], RespFrame::Integer(0));
+        assert_eq!(range[1], RespFrame::Integer(16383));
+        assert_eq!(
+            range.len(),
+            4,
+            "slot range must include primary and replica"
+        );
+        for (node, port, id) in [
+            (&range[2], primary_port, PRIMARY),
+            (&range[3], replica_port, REPLICA),
+        ] {
+            let RespFrame::Array(Some(endpoint)) = node else {
+                panic!("slot endpoint must be an array");
+            };
+            assert_eq!(endpoint[1], RespFrame::Integer(i64::from(port)));
+            assert_eq!(
+                endpoint[2],
+                RespFrame::BulkString(Some(id.as_bytes().to_vec()))
+            );
+        }
+    }
+
+    // Exercise the nodes.conf serializer, then restart only the replica. A
+    // newer primary value must replace its old snapshot without losing the
+    // configured cluster role, slot map, or identity during FULLRESYNC.
+    assert_eq!(replica.send_command(&[b"CLUSTER", b"SAVECONFIG"]), ok);
+    let saved_nodes = std::fs::read_to_string(replica_dir.join("nodes.conf")).unwrap();
+    assert_replica_record(
+        saved_nodes
+            .lines()
+            .find(|line| line.starts_with(REPLICA))
+            .unwrap(),
+    );
+    drop(replica);
+    drop(ordinary);
+    drop(replica_server);
+    assert_eq!(primary.send_command(&[b"SET", key, b"while-offline"]), ok);
+    let _restarted = spawn_frankenredis_with_config(replica_port, replica_config.to_str().unwrap());
+    wait_for_replica_sync(replica_port, Duration::from_secs(15));
+    let mut replica = BufferedTcpClient::connect(replica_port);
+    assert_eq!(
+        replica.send_command(&[b"CLUSTER", b"MYID"]),
+        RespFrame::BulkString(Some(REPLICA.as_bytes().to_vec()))
+    );
+    assert_eq!(replica.send_command(&[b"GET", key]), moved);
+    assert_eq!(replica.send_command(&[b"READONLY"]), ok);
+    wait_for_value(&mut replica, key, b"while-offline");
+    assert_eq!(primary.send_command(&[b"SET", key, b"after-restart"]), ok);
+    wait_for_value(&mut replica, key, b"after-restart");
+    assert_eq!(
+        replica.send_command(&[b"HGET", hash, b"field"]),
+        RespFrame::BulkString(Some(b"snapshot-hash".to_vec()))
+    );
+    let info = parse_field_block(&replica.send_command(&[b"INFO", b"replication"]));
+    assert_eq!(info.get("role").map(String::as_str), Some("slave"));
+    assert_eq!(info.get("master_port"), Some(&primary_port.to_string()));
+}
+
+#[test]
+fn static_cluster_replica_reparents_replaces_data_and_persists_new_primary() {
+    const PRIMARY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PRIMARY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const REPLICA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const SHARD_A: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const SHARD_B: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    fn wait_for_upstream_value(
+        replica: &mut BufferedTcpClient,
+        primary_port: u16,
+        key: &[u8],
+        value: &[u8],
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let port = primary_port.to_string();
+        loop {
+            let info = parse_field_block(&replica.send_command(&[b"INFO", b"replication"]));
+            let reply = replica.send_command(&[b"GET", key]);
+            if info.get("master_port") == Some(&port)
+                && info.get("master_link_status").map(String::as_str) == Some("up")
+                && reply == RespFrame::BulkString(Some(value.to_vec()))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replica did not receive {value:?} from port {port}: {info:?}, {reply:?}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    let a_port = reserve_cluster_port();
+    let b_port = reserve_cluster_port();
+    let replica_port = reserve_cluster_port();
+    let a_dir = unique_temp_dir("frankenredis-reparent-a");
+    let b_dir = unique_temp_dir("frankenredis-reparent-b");
+    let replica_dir = unique_temp_dir("frankenredis-reparent-replica");
+    let a_config = a_dir.join("frankenredis.conf");
+    let b_config = b_dir.join("frankenredis.conf");
+    let replica_config = replica_dir.join("frankenredis.conf");
+    for (directory, config, local_id) in [
+        (&a_dir, &a_config, PRIMARY_A),
+        (&b_dir, &b_config, PRIMARY_B),
+        (&replica_dir, &replica_config, REPLICA),
+    ] {
+        std::fs::write(
+            config,
+            format!(
+                "cluster-enabled yes\ncluster-config-file nodes.conf\nsave \"\"\ndir {}\n",
+                directory.display()
+            ),
+        )
+        .unwrap();
+        let mut nodes = String::new();
+        for (id, port, role, parent, shard, slots) in [
+            (PRIMARY_A, a_port, "master", "-", SHARD_A, "0-8191"),
+            (PRIMARY_B, b_port, "master", "-", SHARD_B, "8192-16383"),
+            (REPLICA, replica_port, "slave", PRIMARY_A, SHARD_A, ""),
+        ] {
+            let myself = if id == local_id { "myself," } else { "" };
+            nodes.push_str(&format!(
+                "{id} 127.0.0.1:{port}@{},,shard-id={shard} {myself}{role} {parent} 0 0 1 connected {slots}\n",
+                port + 10_000
+            ));
+        }
+        nodes.push_str("vars currentEpoch 1 lastVoteEpoch 0\n");
+        std::fs::write(directory.join("nodes.conf"), nodes).unwrap();
+    }
+
+    let _a_server = spawn_frankenredis_with_config(a_port, a_config.to_str().unwrap());
+    let _b_server = spawn_frankenredis_with_config(b_port, b_config.to_str().unwrap());
+    let mut a = BufferedTcpClient::connect(a_port);
+    let mut b = BufferedTcpClient::connect(b_port);
+    let a_key = (0..16384)
+        .map(|index| format!("reparent-a-{index}").into_bytes())
+        .find(|key| fr_store::crc16_slot(key) < 8192)
+        .unwrap();
+    let b_key = (0..16384)
+        .map(|index| format!("reparent-b-{index}").into_bytes())
+        .find(|key| fr_store::crc16_slot(key) >= 8192)
+        .unwrap();
+    let ok = RespFrame::SimpleString("OK".to_string());
+    let a_moved = RespFrame::Error(format!(
+        "MOVED {} 127.0.0.1:{a_port}",
+        fr_store::crc16_slot(&a_key)
+    ));
+    let b_moved = RespFrame::Error(format!(
+        "MOVED {} 127.0.0.1:{b_port}",
+        fr_store::crc16_slot(&b_key)
+    ));
+    assert_eq!(a.send_command(&[b"SET", &a_key, b"old-shard"]), ok);
+    assert_eq!(b.send_command(&[b"SET", &b_key, b"new-shard"]), ok);
+    let replica_server =
+        spawn_frankenredis_with_config(replica_port, replica_config.to_str().unwrap());
+    let mut replica = BufferedTcpClient::connect(replica_port);
+    assert_eq!(replica.send_command(&[b"READONLY"]), ok);
+    wait_for_upstream_value(&mut replica, a_port, &a_key, b"old-shard");
+    assert_eq!(replica.send_command(&[b"GET", &b_key]), b_moved);
+
+    // Existing replicas may change primaries with a populated store. The
+    // client's READONLY mode must follow the new parent's slots, and the
+    // subsequent FULLRESYNC must replace the old shard's dataset.
+    assert_eq!(
+        replica.send_command(&[b"CLUSTER", b"REPLICATE", PRIMARY_B.as_bytes()]),
+        ok
+    );
+    wait_for_upstream_value(&mut replica, b_port, &b_key, b"new-shard");
+    assert_eq!(replica.send_command(&[b"GET", &a_key]), a_moved);
+    assert_eq!(replica.send_command(&[b"DBSIZE"]), RespFrame::Integer(1));
+    assert_eq!(
+        replica.send_command(&[b"SET", &b_key, b"must-not-write"]),
+        b_moved
+    );
+    assert_eq!(b.send_command(&[b"SET", &b_key, b"new-stream"]), ok);
+    wait_for_upstream_value(&mut replica, b_port, &b_key, b"new-stream");
+    assert_eq!(
+        a.send_command(&[b"GET", &a_key]),
+        RespFrame::BulkString(Some(b"old-shard".to_vec()))
+    );
+
+    // REPLICATE itself must make the parent and shard durable. An explicit
+    // SAVECONFIG here would hide a missing automatic configuration save.
+    let saved_nodes = std::fs::read_to_string(replica_dir.join("nodes.conf")).unwrap();
+    let saved_replica = saved_nodes
+        .lines()
+        .find(|line| line.starts_with(REPLICA))
+        .unwrap();
+    let fields: Vec<_> = saved_replica.split_ascii_whitespace().collect();
+    assert!(fields[1].contains(&format!("shard-id={SHARD_B}")));
+    assert!(fields[2].split(',').any(|flag| flag == "slave"));
+    assert_eq!(fields[3], PRIMARY_B);
+    drop(replica);
+    drop(replica_server);
+    assert_eq!(b.send_command(&[b"SET", &b_key, b"new-after-restart"]), ok);
+    let _restarted = spawn_frankenredis_with_config(replica_port, replica_config.to_str().unwrap());
+    let mut replica = BufferedTcpClient::connect(replica_port);
+    assert_eq!(replica.send_command(&[b"READONLY"]), ok);
+    wait_for_upstream_value(&mut replica, b_port, &b_key, b"new-after-restart");
+    assert_eq!(replica.send_command(&[b"GET", &a_key]), a_moved);
+    assert_eq!(replica.send_command(&[b"DBSIZE"]), RespFrame::Integer(1));
+    assert_eq!(
+        replica.send_command(&[b"CLUSTER", b"MYID"]),
+        RespFrame::BulkString(Some(REPLICA.as_bytes().to_vec()))
+    );
+}
+
 const MIGRATION_NODE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MIGRATION_NODE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 

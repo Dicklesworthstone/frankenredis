@@ -7098,6 +7098,11 @@ impl ClientSession {
         self.cluster_state.asking
     }
 
+    #[must_use]
+    pub fn is_cluster_readonly(&self) -> bool {
+        self.cluster_state.mode == ClusterClientMode::ReadOnly
+    }
+
     /// Preserve ASKING while a socket command is parked, or consume it when
     /// that connection's blocked invocation actually completes.
     pub fn set_cluster_asking(&mut self, asking: bool) {
@@ -7649,6 +7654,10 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
         .cluster_peers
         .clone_from(&original.cluster_peers);
     replacement
+        .cluster_replica_of
+        .clone_from(&original.cluster_replica_of);
+    replacement.cluster_replication_offset = original.cluster_replication_offset;
+    replacement
         .cluster_node_ip
         .clone_from(&original.cluster_node_ip);
     replacement
@@ -8077,8 +8086,87 @@ impl Runtime {
         self.server.store.cluster_bus_port = Some(bus_port);
         self.server.cluster_last_vote_epoch = state.last_vote_epoch;
         self.server.cluster_config = Some(file);
+        self.sync_cluster_replication_role();
         self.server.pending_cluster_topology_change = true;
         Ok(())
+    }
+
+    /// Static cluster membership selects the same upstream transport used by
+    /// REPLICAOF. Install the role before loading persistence so replica expiry
+    /// ownership is also correct during startup and FULLRESYNC replacement.
+    fn sync_cluster_replication_role(&mut self) {
+        let target = self
+            .server
+            .store
+            .cluster_replica_primary()
+            .map(|primary| (primary.ip.clone(), primary.port));
+        let Some((host, port)) = target else {
+            if self.server.store.cluster_replica_of.is_none() {
+                self.promote_to_primary();
+            }
+            return;
+        };
+        if matches!(
+            &self.server.replication_runtime_state.role,
+            ReplicationRoleState::Replica {
+                host: current_host,
+                port: current_port,
+                ..
+            } if *current_host == host && *current_port == port
+        ) {
+            return;
+        }
+        self.server.replication_runtime_state.role = ReplicationRoleState::Replica {
+            host,
+            port,
+            state: "connecting",
+        };
+        self.server.replication_runtime_state.primary_last_io_ms = None;
+        self.server.replication_runtime_state.last_heartbeat_ms = None;
+        self.server.store.cluster_replication_offset = 0;
+        self.refresh_store_replica_expiry_policy();
+        self.disconnect_downstream_replicas();
+        self.disconnect_blocked_clients_on_role_change();
+        self.server.replica_reconfigure_requested = true;
+    }
+
+    /// Without gossip, only this node and its directly connected replicas have
+    /// an observed replication frontier. A configured address alone must never
+    /// make an uninitialized replica look ready in SLOTS or SHARDS.
+    fn refresh_cluster_replication_offsets(&mut self) {
+        self.server.store.cluster_replication_offset =
+            match self.server.replication_runtime_state.role {
+                ReplicationRoleState::Master
+                | ReplicationRoleState::Replica {
+                    state: "connected", ..
+                } => self.server.replication_ack_state.primary_offset.0,
+                ReplicationRoleState::Replica { .. } => 0,
+            };
+        for peer in self.server.store.cluster_peers.values_mut() {
+            peer.replication_offset = 0;
+            if peer.replica_of.as_deref() != Some(self.server.store.cluster_node_id.as_str()) {
+                continue;
+            }
+            let peer_ip = peer.ip.parse::<std::net::IpAddr>().ok();
+            peer.replication_offset = self
+                .server
+                .replication_runtime_state
+                .replicas
+                .values()
+                .filter(|replica| {
+                    !replica.snapshot_pending
+                        && replica.ack_received
+                        && replica.listening_port == peer.port
+                        && replica.ip_address.as_deref().is_some_and(|address| {
+                            address == peer.ip
+                                || peer_ip.is_some()
+                                    && address.parse::<std::net::IpAddr>().ok() == peer_ip
+                        })
+                })
+                .map(|replica| replica.ack_offset.0)
+                .max()
+                .unwrap_or(0);
+        }
     }
 
     fn cluster_config_ports(&self) -> std::io::Result<(u16, u16)> {
@@ -50047,6 +50135,7 @@ impl Runtime {
     fn complete_cluster_command(&mut self, asking_command: bool) {
         self.server.store.cluster_command_slot = None;
         self.server.store.cluster_command_asking = false;
+        self.server.store.cluster_command_readonly = false;
         // Redis resetClient retains ASKING for ASKING itself (even an arity
         // error), and throughout MULTI. Socket parking is decided after the
         // initial dispatch; the server restores the saved flag if it blocks.
@@ -50515,6 +50604,29 @@ impl Runtime {
             }
             return None;
         }
+        let contains_shard_pubsub = shard_pubsub
+            || (matches!(special_command, Some(RuntimeSpecialCommand::Exec))
+                && self
+                    .session
+                    .transaction_state
+                    .command_queue
+                    .iter()
+                    .any(|queued| {
+                        queued.argv.first().is_some_and(|name| {
+                            name.eq_ignore_ascii_case(b"SPUBLISH")
+                                || name.eq_ignore_ascii_case(b"SSUBSCRIBE")
+                                || name.eq_ignore_ascii_case(b"SUNSUBSCRIBE")
+                        })
+                    }));
+        if self.session.cluster_state.mode == ClusterClientMode::ReadOnly
+            && !contains_shard_pubsub
+            && self.server.store.cluster_replica_of.is_some()
+            && self.server.store.cluster_slot_owner(slot)
+                == self.server.store.cluster_replica_of.as_deref()
+            && !self.command_has_write_flag(argv, special_command, Some(resolved_meta))
+        {
+            return None;
+        }
         // A known remote owner is redirected only after checking every key
         // and the cluster-down policy. Allowed reads while down still redirect.
         self.cluster_moved_reply(slot)
@@ -50551,7 +50663,11 @@ impl Runtime {
     /// cluster must wake even read-only blockers: a write may be needed to
     /// satisfy them. All keys were checked for one slot before blocking.
     #[must_use]
-    pub fn blocked_cluster_redirect(&self, keys: &[Vec<u8>]) -> Option<RespFrame> {
+    pub fn blocked_cluster_redirect(
+        &self,
+        keys: &[Vec<u8>],
+        allow_replica_read: bool,
+    ) -> Option<RespFrame> {
         if !self.server.store.cluster_enabled {
             return None;
         }
@@ -50573,6 +50689,13 @@ impl Runtime {
             return Some(RespFrame::Error(
                 "CLUSTERDOWN Hash slot not served".to_string(),
             ));
+        }
+        if allow_replica_read
+            && self.server.store.cluster_replica_of.is_some()
+            && self.server.store.cluster_slot_owner(slot)
+                == self.server.store.cluster_replica_of.as_deref()
+        {
+            return None;
         }
         self.cluster_moved_reply(slot)
     }
@@ -50712,6 +50835,8 @@ impl Runtime {
     ) -> RespFrame {
         self.server.store.cluster_command_slot = None;
         self.server.store.cluster_command_asking = self.session.cluster_state.asking;
+        self.server.store.cluster_command_readonly =
+            self.session.cluster_state.mode == ClusterClientMode::ReadOnly;
         self.server.refresh_expiry_deletion_pause(now_ms);
         let resolved_arity_ok = resolved_meta.map(|m| m.arity_ok);
         let resolved_parent_arity_ok = resolved_meta.map(|m| m.parent_arity_ok);
@@ -53894,6 +54019,9 @@ impl Runtime {
                 _ => {}
             },
             7 => match pack_cmd_u64(command) {
+                x if x == pack_cmd_u64(b"CLUSTER") => {
+                    return Ok(self.handle_cluster_command(argv, now_ms));
+                }
                 x if x == pack_cmd_u64(b"FLUSHDB") => {
                     return self.handle_flushdb_command(argv);
                 }
@@ -61704,6 +61832,8 @@ replica_announced:1\r\n",
     }
 
     fn handle_cluster_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
+        self.refresh_cluster_replication_offsets();
+        let previous_replica_of = self.server.store.cluster_replica_of.clone();
         let subcommand = argv.get(1);
         let changes_configuration = subcommand.is_some_and(|subcommand| {
             [
@@ -61717,6 +61847,7 @@ replica_announced:1\r\n",
                 b"SET-CONFIG-EPOCH".as_slice(),
                 b"RESET".as_slice(),
                 b"FORGET".as_slice(),
+                b"REPLICATE".as_slice(),
             ]
             .iter()
             .any(|name| subcommand.eq_ignore_ascii_case(name))
@@ -61753,6 +61884,24 @@ replica_announced:1\r\n",
         let Some(subcommand) = subcommand else {
             return reply;
         };
+        if subcommand.eq_ignore_ascii_case(b"REPLICATE")
+            || subcommand.eq_ignore_ascii_case(b"RESET")
+        {
+            self.sync_cluster_replication_role();
+            if subcommand.eq_ignore_ascii_case(b"RESET") && previous_replica_of.is_some() {
+                // RESET promotes and empties a replica. Its inherited AOF must
+                // not resurrect the old parent's dataset on the next restart.
+                self.mark_aof_dataset_replaced();
+                // Ordinary promotion preserves the previous replication ID
+                // and backlog prefix. RESET discarded that dataset, so even
+                // an otherwise valid old PSYNC must receive a fresh snapshot.
+                self.server
+                    .replication_runtime_state
+                    .reset_backlog_history(self.server.replication_ack_state.primary_offset);
+                self.server.trim_replication_backlog();
+                self.disconnect_blocked_clients_on_role_change();
+            }
+        }
         let reassigned_slot = if subcommand.eq_ignore_ascii_case(b"SETSLOT")
             && argv
                 .get(3)
@@ -62518,6 +62667,14 @@ replica_announced:1\r\n",
                     );
                 }
                 ReplicationRoleState::Replica { .. } => {
+                    // The standalone handoff protocol changes only the
+                    // replication role. A cluster promotion also needs slot,
+                    // epoch and peer coordination, which is not implemented.
+                    if self.server.store.cluster_enabled {
+                        return RespFrame::Error(
+                            "ERR PSYNC FAILOVER is not supported in cluster mode".to_string(),
+                        );
+                    }
                     let our_replid = self
                         .server
                         .replication_runtime_state
@@ -62943,6 +63100,8 @@ replica_announced:1\r\n",
             // decision belongs to this execution unit, not the replacement store.
             self.server.store.cluster_command_slot = cluster_slot;
             self.server.store.cluster_command_asking = self.session.cluster_state.asking;
+            self.server.store.cluster_command_readonly =
+                self.session.cluster_state.mode == ClusterClientMode::ReadOnly;
             let queued_meta = entry.meta;
             if let Some(permission_error) =
                 self.acl_permission_error(argv, Some(queued_meta.parent_arity_ok))
