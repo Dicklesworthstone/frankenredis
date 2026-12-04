@@ -7462,6 +7462,24 @@ impl ExecutionSource {
     }
 }
 
+/// Errors remain errors when EXEC or a script embeds them in a structured
+/// reply. Recovery must inspect the entire reply before publishing a dataset,
+/// including byte-preserving errors whose bodies are not valid UTF-8.
+fn first_reply_error(reply: &RespFrame) -> Option<&[u8]> {
+    match reply {
+        RespFrame::Error(message) => Some(message.as_bytes()),
+        RespFrame::ErrorBytes(message) => Some(message),
+        RespFrame::Array(Some(replies))
+        | RespFrame::Set(Some(replies))
+        | RespFrame::Push(replies)
+        | RespFrame::Sequence(replies) => replies.iter().find_map(first_reply_error),
+        RespFrame::Map(Some(entries)) | RespFrame::Attribute(entries) => entries
+            .iter()
+            .find_map(|(key, value)| first_reply_error(key).or_else(|| first_reply_error(value))),
+        _ => None,
+    }
+}
+
 /// Distinguish a genuinely absent AOF target from a broken link or an I/O
 /// failure. A missing filename beneath a dangling directory symlink is not a
 /// fresh database either, so inspect the nearest existing ancestor on ENOENT.
@@ -8646,7 +8664,20 @@ impl Runtime {
                 runtime.suppress_propagation_capture = previous;
                 out
             });
-            if matches!(reply, RespFrame::Error(_)) {
+            // EXEC returns an array even when one of its commands failed.
+            // Redis's panic policy applies to those errors too: reject before
+            // publishing partial state or repairing a torn source. The default
+            // ignore policy still permits individual EXEC failures, as upstream
+            // does. Preserve the existing fail-closed top-level error boundary
+            // for both textual and byte-preserving errors.
+            let panic_on_error = self
+                .server
+                .config_overrides
+                .get("propagation-error-behavior")
+                .is_some_and(|policy| policy == "panic");
+            if matches!(&reply, RespFrame::Error(_) | RespFrame::ErrorBytes(_))
+                || (panic_on_error && first_reply_error(&reply).is_some())
+            {
                 original_store.stat_total_error_replies = original_store
                     .stat_total_error_replies
                     .saturating_add(self.server.store.stat_total_error_replies);
@@ -107294,6 +107325,175 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert_eq!(server.aof_current_seq, 3);
         assert_eq!(server.aof_selected_db, 3);
         assert_eq!(std::fs::read(incremental).unwrap(), kept);
+    }
+
+    #[test]
+    fn load_aof_panic_rejects_failed_exec_before_repair_or_publication() {
+        let record = |parts: &[&[u8]]| AofRecord {
+            argv: parts.iter().map(|part| part.to_vec()).collect(),
+        };
+        let failing_commands: &[&[&[u8]]] = &[
+            &[b"LPUSH", b"counter", b"member"],
+            &[b"INCRBY", b"counter", b"not-an-integer"],
+            &[b"PEXPIRE", b"counter", b"1000", b"\xff"],
+        ];
+        for layout in 0..3 {
+            for torn_tail in [false, true] {
+                for failed_command in failing_commands {
+                    let dir = unique_temp_path("fr_runtime_aof_exec_error", "dir");
+                    std::fs::create_dir_all(&dir).expect("create recovery directory");
+                    let path = dir.join("appendonly.aof");
+                    let records = vec![
+                        record(&[b"SET", b"counter", b"10"]),
+                        record(&[b"MULTI"]),
+                        record(&[b"SET", b"partial-before", b"value"]),
+                        record(failed_command),
+                        record(&[b"SELECT", b"3"]),
+                        record(&[b"SET", b"partial-after", b"value"]),
+                        record(&[b"EXEC"]),
+                    ];
+                    let preamble = fr_persist::encode_rdb(
+                        &[RdbEntry {
+                            db: 0,
+                            key: b"snapshot".to_vec(),
+                            value: RdbValue::String(b"base".to_vec()),
+                            expire_ms: None,
+                        }],
+                        &[],
+                    );
+                    let source_path = if layout == 2 {
+                        fr_persist::write_aof_manifest_dir(
+                            &dir,
+                            "appendonly.aof",
+                            7,
+                            fr_persist::AofBase::Rdb(&preamble),
+                            &records,
+                        )
+                        .expect("write multipart AOF");
+                        dir.join("appendonly.aof.7.incr.aof")
+                    } else {
+                        let mut bytes = if layout == 1 { preamble } else { Vec::new() };
+                        bytes.extend_from_slice(&fr_persist::encode_aof_stream(&records));
+                        std::fs::write(&path, bytes).expect("write legacy AOF");
+                        path.clone()
+                    };
+                    let mut source_bytes = std::fs::read(&source_path).expect("read AOF source");
+                    if torn_tail {
+                        source_bytes.extend_from_slice(b"*2\r\n$4\r\nINCR\r\n$7\r\ncoun");
+                        std::fs::write(&source_path, &source_bytes).expect("append torn command");
+                    }
+
+                    let mut rt = Runtime::default_strict();
+                    rt.set_aof_path(path);
+                    assert_eq!(
+                        rt.execute_frame(
+                            command(&[b"CONFIG", b"SET", b"propagation-error-behavior", b"panic"]),
+                            0,
+                        ),
+                        RespFrame::SimpleString("OK".to_string())
+                    );
+                    rt.execute_frame(command(&[b"SET", b"keep", b"safe"]), 1);
+                    rt.execute_frame(command(&[b"SELECT", b"7"]), 2);
+                    rt.execute_frame(command(&[b"WATCH", b"caller-watch"]), 3);
+                    rt.execute_frame(command(&[b"MULTI"]), 4);
+                    rt.execute_frame(command(&[b"INCR", b"caller-queue"]), 5);
+                    let original_session = format!("{:?}", rt.session);
+                    let original_records = rt.aof_records().to_vec();
+                    let original_targets = rt.server.aof_record_targets.clone();
+
+                    assert_eq!(rt.load_aof(100), Err(PersistError::InvalidFrame));
+                    assert_eq!(format!("{:?}", rt.session), original_session);
+                    assert_eq!(rt.aof_records(), original_records.as_slice());
+                    assert_eq!(rt.server.aof_record_targets, original_targets);
+                    assert_eq!(rt.server.aof_current_seq, 0);
+                    assert_eq!(rt.execution_source, super::ExecutionSource::Client);
+                    assert!(!rt.server.store.must_obey_client);
+                    assert!(!rt.server.store.executing_aof_client);
+                    assert_eq!(
+                        rt.server.store.get(b"keep", 101),
+                        Ok(Some(b"safe".to_vec()))
+                    );
+                    for key in [b"counter".as_slice(), b"snapshot", b"partial-before"] {
+                        assert_eq!(rt.server.store.get(key, 101), Ok(None));
+                    }
+                    assert_eq!(
+                        rt.server
+                            .store
+                            .get(&encode_db_key(3, b"partial-after"), 101),
+                        Ok(None)
+                    );
+                    assert_eq!(
+                        std::fs::read(&source_path).expect("unmodified recovery source"),
+                        source_bytes,
+                        "semantic replay failure must precede torn-tail repair"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn load_aof_nonfatal_policies_preserve_exec_error_semantics() {
+        for policy in [b"ignore".as_slice(), b"panic-on-replicas"] {
+            let path = unique_temp_path("fr_runtime_aof_exec_ignore", "aof");
+            let records = [
+                &[b"SET".as_slice(), b"counter", b"10"][..],
+                &[b"MULTI".as_slice()][..],
+                &[b"INCR".as_slice(), b"counter"][..],
+                &[b"LPUSH".as_slice(), b"counter", b"member"][..],
+                &[b"INCR".as_slice(), b"counter"][..],
+                &[b"EXEC".as_slice()][..],
+            ]
+            .iter()
+            .map(|parts| AofRecord {
+                argv: parts.iter().map(|part| part.to_vec()).collect(),
+            })
+            .collect::<Vec<_>>();
+            write_aof_file(&path, &records).expect("write nonfatal replay");
+            let mut rt = Runtime::default_strict();
+            rt.set_aof_path(path);
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[b"CONFIG", b"SET", b"propagation-error-behavior", policy]),
+                    0,
+                ),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(rt.load_aof(100), Ok(records.len()));
+            assert_eq!(
+                rt.execute_frame(command(&[b"GET", b"counter"]), 101),
+                RespFrame::BulkString(Some(b"12".to_vec()))
+            );
+        }
+    }
+
+    #[test]
+    fn load_aof_rejects_byte_preserving_errors_without_publishing_state() {
+        let path = unique_temp_path("fr_runtime_aof_binary_error", "aof");
+        let records = vec![
+            AofRecord {
+                argv: vec![b"SET".to_vec(), b"partial".to_vec(), b"value".to_vec()],
+            },
+            AofRecord {
+                argv: vec![b"NOT-A-COMMAND-\xff".to_vec()],
+            },
+        ];
+        write_aof_file(&path, &records).expect("write binary command name");
+        let source_bytes = std::fs::read(&path).expect("read AOF source");
+        let mut rt = Runtime::default_strict();
+        rt.set_aof_path(path.clone());
+        rt.execute_frame(command(&[b"SET", b"keep", b"safe"]), 0);
+        assert!(matches!(
+            rt.execute_frame(command(&[b"NOT-A-COMMAND-\xff"]), 1),
+            RespFrame::ErrorBytes(_)
+        ));
+        assert_eq!(rt.load_aof(100), Err(PersistError::InvalidFrame));
+        assert_eq!(
+            rt.server.store.get(b"keep", 101),
+            Ok(Some(b"safe".to_vec()))
+        );
+        assert_eq!(rt.server.store.get(b"partial", 101), Ok(None));
+        assert_eq!(std::fs::read(path).expect("unmodified AOF"), source_bytes);
     }
 
     #[test]
