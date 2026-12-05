@@ -47,7 +47,24 @@ pub fn recover_aof_file_for_startup(
     path: &Path,
     now_unix_ms: u64,
 ) -> Result<Vec<InPlaceRecoveryProof>, String> {
-    recover_single_for_startup(path, ArtifactKind::AofBase, now_unix_ms)
+    recover_aof_file_if_present_for_startup(path, now_unix_ms).map(Option::unwrap_or_default)
+}
+
+/// Like [`recover_aof_file_for_startup`], returning `Ok(None)` only when `path`
+/// is absent and unprotected so startup callers can check a legacy fallback.
+/// Missing protected primaries still fail closed with `Err(...)`.
+pub fn recover_aof_file_if_present_for_startup(
+    path: &Path,
+    now_unix_ms: u64,
+) -> Result<Option<Vec<InPlaceRecoveryProof>>, String> {
+    let (present, repaired) = preflight_artifact(
+        path,
+        ArtifactKind::AofBase,
+        false,
+        now_unix_ms,
+        &mut BTreeSet::new(),
+    )?;
+    Ok(present.then(|| repaired.into_iter().collect()))
 }
 
 /// Verify the manifest first, then only its active base and ordered incrementals.
@@ -61,6 +78,18 @@ pub fn recover_aof_manifest_for_startup(
     manifest_path: &Path,
     now_unix_ms: u64,
 ) -> Result<Vec<InPlaceRecoveryProof>, String> {
+    recover_aof_manifest_if_present_for_startup(manifest_path, now_unix_ms)
+        .map(Option::unwrap_or_default)
+}
+
+/// Like [`recover_aof_manifest_for_startup`], returning `Ok(None)` only when
+/// `manifest_path` is absent and unprotected so callers can distinguish a
+/// multipart generation from a legacy single-file AOF. Missing protected
+/// manifests still fail closed with `Err(...)`.
+pub fn recover_aof_manifest_if_present_for_startup(
+    manifest_path: &Path,
+    now_unix_ms: u64,
+) -> Result<Option<Vec<InPlaceRecoveryProof>>, String> {
     let mut attempted = BTreeSet::new();
     let (present, repaired) = preflight_artifact(
         manifest_path,
@@ -71,7 +100,7 @@ pub fn recover_aof_manifest_for_startup(
     )?;
     let mut recoveries: Vec<_> = repaired.into_iter().collect();
     if !present {
-        return Ok(recoveries);
+        return Ok(None);
     }
 
     // Parse only after any authenticated manifest repair. Never use references
@@ -109,7 +138,7 @@ pub fn recover_aof_manifest_for_startup(
             .map_err(|error| with_completed_recoveries(error, &recoveries))?;
         recoveries.extend(repaired);
     }
-    Ok(recoveries)
+    Ok(Some(recoveries))
 }
 
 fn recover_single_for_startup(

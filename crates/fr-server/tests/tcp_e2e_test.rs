@@ -11889,3 +11889,165 @@ fn tcp_disconnected_client_clears_pipelined_brpoplpush_tf0vm() {
         RespFrame::BulkString(Some(b"ok_val".to_vec()))
     );
 }
+
+#[test]
+fn startup_raptorq_recovery_repairs_corrupted_rdb_and_aof_across_server_restarts() {
+    let ok = RespFrame::SimpleString("OK".to_string());
+
+    // 1. Protected RDB: SAVE with `rdb-fec yes`, corrupt `dump.rdb`, restart server,
+    // verify automatic RaptorQ in-place recovery + receipt + restored keyspace.
+    let rdb_dir = unique_temp_dir("fr-e2e-startup-rdb-fec");
+    let rdb_conf = rdb_dir.join("redis.conf");
+    std::fs::write(
+        &rdb_conf,
+        format!("dir {}\nsave \"\"\nrdb-fec yes\n", rdb_dir.display()),
+    )
+    .expect("write rdb config");
+    let rdb_port = free_port();
+    {
+        let _server = spawn_frankenredis_with_config(rdb_port, rdb_conf.to_str().unwrap());
+        let mut client = connect_client(rdb_port);
+        assert_eq!(
+            send_command(&mut client, &[b"SET", b"fec_rdb_key", b"recovered_rdb_val"]),
+            ok
+        );
+        assert_eq!(send_command(&mut client, &[b"SAVE"]), ok);
+        let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = client.read(&mut eof);
+    }
+    let dump_path = rdb_dir.join("dump.rdb");
+    let original_rdb = std::fs::read(&dump_path).expect("read protected dump.rdb");
+    assert!(
+        rdb_dir.join("dump.rdb.generation.json").is_file(),
+        "rdb-fec yes must publish an authenticated generation record"
+    );
+    let mut damaged_rdb = original_rdb.clone();
+    damaged_rdb[0] ^= 0xff;
+    std::fs::write(&dump_path, &damaged_rdb).expect("corrupt dump.rdb");
+
+    let rdb_restart_port = free_port();
+    {
+        let _server = spawn_frankenredis_with_config(rdb_restart_port, rdb_conf.to_str().unwrap());
+        let mut client = connect_client(rdb_restart_port);
+        assert_eq!(
+            send_command(&mut client, &[b"GET", b"fec_rdb_key"]),
+            RespFrame::BulkString(Some(b"recovered_rdb_val".to_vec()))
+        );
+    }
+    assert_eq!(
+        std::fs::read(&dump_path).expect("repaired dump.rdb"),
+        original_rdb
+    );
+    assert!(
+        std::fs::read_dir(&rdb_dir)
+            .expect("list rdb dir")
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".recovery-proof.")),
+        "startup RDB recovery must persist a recovery proof receipt"
+    );
+
+    // 2. Protected multipart AOF: BGREWRITEAOF with `rdb-fec yes`, corrupt both
+    // manifest and base RDB, restart server, verify automatic recovery + receipts.
+    let aof_dir = unique_temp_dir("fr-e2e-startup-aof-fec");
+    let aof_conf = aof_dir.join("redis.conf");
+    std::fs::write(
+        &aof_conf,
+        format!(
+            "dir {}\nsave \"\"\nappendonly yes\nappendfsync always\nrdb-fec yes\n",
+            aof_dir.display()
+        ),
+    )
+    .expect("write aof config");
+    let appendonlydir = aof_dir.join("appendonlydir");
+    let manifest_path = appendonlydir.join("appendonly.aof.manifest");
+    let active_base_name = || -> Option<String> {
+        let text = std::fs::read_to_string(&manifest_path).ok()?;
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() == 6 && parts[0] == "file" && parts[4] == "type" && parts[5] == "b" {
+                let seq: u64 = parts[3].parse().ok()?;
+                if seq >= 2 {
+                    return Some(parts[1].to_string());
+                }
+            }
+        }
+        None
+    };
+    let aof_port = free_port();
+    let base_name = {
+        let _server = spawn_frankenredis_with_config(aof_port, aof_conf.to_str().unwrap());
+        let mut client = connect_client(aof_port);
+        assert_eq!(
+            send_command(&mut client, &[b"SET", b"fec_aof_key", b"recovered_aof_val"]),
+            ok
+        );
+        let bg = send_command(&mut client, &[b"BGREWRITEAOF"]);
+        assert!(
+            matches!(bg, RespFrame::SimpleString(_)),
+            "BGREWRITEAOF failed: {bg:?}"
+        );
+        wait_until(
+            Duration::from_secs(5),
+            || {
+                let info = send_command(&mut client, &[b"INFO", b"persistence"]);
+                let RespFrame::BulkString(Some(bytes)) = info else {
+                    return false;
+                };
+                let text = String::from_utf8_lossy(&bytes);
+                text.contains("aof_rewrite_in_progress:0")
+                    && active_base_name().is_some_and(|name| {
+                        appendonlydir
+                            .join(format!("{name}.generation.json"))
+                            .is_file()
+                    })
+            },
+            "BGREWRITEAOF did not publish protected rewritten generation",
+        );
+        let base_name = active_base_name().expect("rewritten base entry in manifest");
+        let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = client.read(&mut eof);
+        base_name
+    };
+    let base_path = appendonlydir.join(&base_name);
+    let original_manifest = std::fs::read(&manifest_path).expect("read manifest");
+    let original_base = std::fs::read(&base_path).expect("read base");
+    std::fs::write(&manifest_path, b"damaged manifest").expect("corrupt manifest");
+    std::fs::write(&base_path, b"damaged base").expect("corrupt base");
+
+    let aof_restart_port = free_port();
+    {
+        let _server = spawn_frankenredis_with_config(aof_restart_port, aof_conf.to_str().unwrap());
+        let mut client = connect_client(aof_restart_port);
+        assert_eq!(
+            send_command(&mut client, &[b"GET", b"fec_aof_key"]),
+            RespFrame::BulkString(Some(b"recovered_aof_val".to_vec()))
+        );
+    }
+    assert_eq!(
+        std::fs::read(&manifest_path).expect("repaired manifest"),
+        original_manifest
+    );
+    assert_eq!(
+        std::fs::read(&base_path).expect("repaired base"),
+        original_base
+    );
+    let receipt_count = std::fs::read_dir(&appendonlydir)
+        .expect("list appendonlydir")
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".recovery-proof.")
+        })
+        .count();
+    assert!(
+        receipt_count >= 2,
+        "expected recovery receipts for both manifest and base, found {receipt_count}"
+    );
+}

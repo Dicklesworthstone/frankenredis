@@ -6096,6 +6096,20 @@ fn main() -> ExitCode {
     if let Some(path) = &aof_path {
         let aof = std::path::PathBuf::from(path);
         runtime.set_aof_path(aof);
+        match runtime.preflight_startup_aof_recovery(now_ms()) {
+            Ok(proofs) => {
+                for proof in proofs {
+                    eprintln!(
+                        "AOF: recovered protected artifact {} via RaptorQ FEC (receipt: {})",
+                        proof.source_artifact, proof.proof_path
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!("error: failed to load AOF from {path}: startup recovery failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
         match runtime.load_aof(now_ms()) {
             Ok(0) => eprintln!("AOF: no existing file or empty (will create on first write)"),
             Ok(n) => eprintln!("AOF: replayed {n} records from {path}"),
@@ -6145,6 +6159,22 @@ fn main() -> ExitCode {
     if let Some(path) = &rdb_path {
         runtime.set_rdb_path(std::path::PathBuf::from(path));
         if aof_path.is_none() {
+            match runtime.preflight_startup_rdb_recovery(now_ms()) {
+                Ok(proofs) => {
+                    for proof in proofs {
+                        eprintln!(
+                            "RDB: recovered protected artifact {} via RaptorQ FEC (receipt: {})",
+                            proof.source_artifact, proof.proof_path
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "error: failed to load RDB from {path}: startup recovery failed: {err}"
+                    );
+                    return ExitCode::from(1);
+                }
+            }
             match runtime.load_rdb(now_ms()) {
                 Ok(0) => eprintln!("RDB: no existing file or empty (will create on SAVE/BGSAVE)"),
                 Ok(n) => eprintln!("RDB: loaded {n} entries from {path}"),

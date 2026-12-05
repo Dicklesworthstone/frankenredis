@@ -5375,7 +5375,16 @@ impl ServerState {
             .config_overrides
             .get("appendfilename")
             .map_or("appendonly.aof", String::as_str);
-        std::path::PathBuf::from(dirname).join(filename)
+        let relative = std::path::PathBuf::from(dirname).join(filename);
+        match self
+            .rdb_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            Some(dir) if !relative.is_absolute() => dir.join(relative),
+            _ => relative,
+        }
     }
 
     /// Resolve the Redis <= 6.2 legacy single-file AOF path (`<dir>/<appendfilename>`)
@@ -5409,6 +5418,12 @@ impl ServerState {
         }
         let mut parent_components = path.parent()?.components();
         let mut dir_components = dirname_path.components();
+        while matches!(
+            dir_components.clone().next(),
+            Some(std::path::Component::CurDir)
+        ) {
+            dir_components.next();
+        }
         while let Some(expected) = dir_components.next_back() {
             if parent_components.next_back() != Some(expected) {
                 return None;
@@ -8512,6 +8527,111 @@ impl Runtime {
         self.server
             .store
             .sentinel_apply_failover_io_result(io, ok, now_ms);
+    }
+
+    /// Verify and, if needed, recover a protected AOF generation (multipart
+    /// manifest + active members, configured single file, or Redis <= 6.2
+    /// `<dir>/<appendfilename>` fallback) before ordinary startup replay runs.
+    ///
+    /// Unprotected or absent-unprotected files are a no-op; missing or tampered
+    /// protected artifacts fail closed without resurrecting deleted files.
+    pub fn preflight_startup_aof_recovery(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<fr_persist::startup_recovery::InPlaceRecoveryProof>, String> {
+        let Some(path) = &self.server.aof_path else {
+            return Ok(Vec::new());
+        };
+        if path.extension().and_then(|e| e.to_str()) == Some("manifest") {
+            return fr_persist::startup_recovery::recover_aof_manifest_for_startup(path, now_ms);
+        }
+        let path_metadata = aof_path_metadata(path);
+        if matches!(path_metadata.as_ref(), Ok(Some(metadata)) if metadata.is_dir()) {
+            return match resolve_aof_manifest(path) {
+                Ok(Some(manifest_path)) => {
+                    fr_persist::startup_recovery::recover_aof_manifest_for_startup(
+                        &manifest_path,
+                        now_ms,
+                    )
+                }
+                Ok(None) => {
+                    if let Ok(entries) = std::fs::read_dir(path) {
+                        for entry in entries.flatten() {
+                            if entry
+                                .file_name()
+                                .to_string_lossy()
+                                .ends_with(".manifest.generation.json")
+                            {
+                                return Err(format!(
+                                    "missing primary startup AOF manifest for generation record {}; startup recovery will not resurrect it",
+                                    entry.path().display()
+                                ));
+                            }
+                        }
+                    }
+                    Ok(Vec::new())
+                }
+                Err(error) => Err(format!(
+                    "inspect startup AOF directory {}: {error:?}",
+                    path.display()
+                )),
+            };
+        }
+        // Check the sibling manifest first (and catch dangling ancestor/manifest
+        // symlinks) before inspecting `path`, so a valid manifest takes precedence
+        // over any stale/broken legacy link.
+        let sibling = aof_manifest_path(path);
+        aof_path_metadata(&sibling).map_err(|error| {
+            format!(
+                "inspect startup AOF manifest {}: {error}",
+                sibling.display()
+            )
+        })?;
+        if let Some(proofs) =
+            fr_persist::startup_recovery::recover_aof_manifest_if_present_for_startup(
+                &sibling, now_ms,
+            )?
+        {
+            return Ok(proofs);
+        }
+        path_metadata
+            .map_err(|error| format!("inspect startup AOF {}: {error}", path.display()))?;
+        if let Some(proofs) =
+            fr_persist::startup_recovery::recover_aof_file_if_present_for_startup(path, now_ms)?
+        {
+            return Ok(proofs);
+        }
+        if let Some(candidate) = self.server.legacy_single_file_aof_candidate(path) {
+            aof_path_metadata(&candidate).map_err(|error| {
+                format!(
+                    "inspect startup legacy AOF {}: {error}",
+                    candidate.display()
+                )
+            })?;
+            if let Some(proofs) =
+                fr_persist::startup_recovery::recover_aof_file_if_present_for_startup(
+                    &candidate, now_ms,
+                )?
+            {
+                return Ok(proofs);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Verify and, if needed, recover a protected RDB snapshot before ordinary
+    /// startup loading runs.
+    ///
+    /// Unprotected or absent-unprotected snapshots are a no-op; missing or
+    /// tampered protected snapshots fail closed without resurrecting files.
+    pub fn preflight_startup_rdb_recovery(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<fr_persist::startup_recovery::InPlaceRecoveryProof>, String> {
+        let Some(path) = &self.server.rdb_path else {
+            return Ok(Vec::new());
+        };
+        fr_persist::startup_recovery::recover_rdb_for_startup(path, now_ms)
     }
 
     /// Load and replay AOF records from the configured path, restoring store state.
@@ -56092,6 +56212,7 @@ impl Runtime {
                 .as_ref()
                 .and_then(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned())
+                .or_else(|| self.server.config_overrides.get("appendfilename").cloned())
                 .unwrap_or_else(|| "appendonly.aof".to_string());
             entries.push(RespFrame::BulkString(Some(filename.into_bytes())));
         }
@@ -56110,6 +56231,7 @@ impl Runtime {
                         .as_ref()
                         .map(|_| ".".to_string())
                 })
+                .or_else(|| self.server.config_overrides.get("appenddirname").cloned())
                 .unwrap_or_else(|| "appendonlydir".to_string());
             entries.push(RespFrame::BulkString(Some(dirname.into_bytes())));
         }
@@ -106592,6 +106714,183 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
+    fn preflight_startup_recovery_repairs_protected_rdb_multipart_and_legacy_aof() {
+        // 1. Protected RDB bit-rot is auto-recovered in place before load_rdb.
+        let rdb_dir = unique_temp_path("fr_runtime_startup_rdb_fec", "dir");
+        std::fs::create_dir_all(&rdb_dir).expect("create rdb dir");
+        let rdb_path = rdb_dir.join("dump.rdb");
+        let mut writer = Runtime::default_strict();
+        writer.set_rdb_path(rdb_path.clone());
+        writer.set_rdb_fec(true);
+        assert_eq!(
+            writer.execute_frame(command(&[b"SET", b"rdb-key", b"rdb-val"]), 10),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            writer.execute_frame(command(&[b"SAVE"]), 11),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let original_rdb = std::fs::read(&rdb_path).expect("read original protected rdb");
+        let mut corrupt_rdb = original_rdb.clone();
+        corrupt_rdb[0] ^= 0xff;
+        std::fs::write(&rdb_path, &corrupt_rdb).expect("corrupt rdb");
+
+        let mut rdb_restarted = Runtime::default_strict();
+        rdb_restarted.set_rdb_path(rdb_path.clone());
+        let rdb_proofs = rdb_restarted
+            .preflight_startup_rdb_recovery(100)
+            .expect("preflight recovers corrupted protected RDB");
+        assert_eq!(rdb_proofs.len(), 1);
+        assert_eq!(
+            std::fs::read(&rdb_path).expect("repaired rdb"),
+            original_rdb
+        );
+        assert_eq!(rdb_restarted.load_rdb(101).expect("load repaired RDB"), 1);
+        assert_eq!(
+            rdb_restarted.execute_frame(command(&[b"GET", b"rdb-key"]), 102),
+            RespFrame::BulkString(Some(b"rdb-val".to_vec()))
+        );
+
+        // 2. Protected multipart AOF recovers BOTH corrupted manifest and base,
+        // and fails closed if the protected manifest is deleted.
+        let aof_dir = unique_temp_path("fr_runtime_startup_aof_fec", "dir");
+        let appendonlydir = aof_dir.join("appendonlydir");
+        std::fs::create_dir_all(&appendonlydir).expect("create appendonlydir");
+        let aof_path = appendonlydir.join("appendonly.aof");
+        let mut aof_writer = Runtime::default_strict();
+        aof_writer.set_aof_path(aof_path.clone());
+        aof_writer.set_rdb_fec(true);
+        assert_eq!(
+            aof_writer.execute_frame(command(&[b"SET", b"aof-key", b"aof-val"]), 20),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        aof_writer.flush_aof_to_disk(21);
+        drop(aof_writer);
+
+        let manifest_path = super::aof_manifest_path(&aof_path);
+        let base_path = appendonlydir.join("appendonly.aof.1.base.rdb");
+        let original_manifest = std::fs::read(&manifest_path).expect("read manifest");
+        let original_base = std::fs::read(&base_path).expect("read base");
+        std::fs::write(&manifest_path, b"corrupt manifest bytes").expect("corrupt manifest");
+        std::fs::write(&base_path, b"corrupt base bytes").expect("corrupt base");
+
+        let mut aof_restarted = Runtime::default_strict();
+        aof_restarted.set_aof_path(aof_path.clone());
+        let aof_proofs = aof_restarted
+            .preflight_startup_aof_recovery(200)
+            .expect("preflight recovers corrupted manifest and base");
+        assert_eq!(aof_proofs.len(), 2);
+        assert_eq!(
+            std::fs::read(&manifest_path).expect("repaired manifest"),
+            original_manifest
+        );
+        assert_eq!(
+            std::fs::read(&base_path).expect("repaired base"),
+            original_base
+        );
+        assert_eq!(aof_restarted.load_aof(201).expect("load repaired AOF"), 1);
+        assert_eq!(
+            aof_restarted.execute_frame(command(&[b"GET", b"aof-key"]), 202),
+            RespFrame::BulkString(Some(b"aof-val".to_vec()))
+        );
+
+        // Missing a protected manifest must fail closed instead of falling back.
+        std::fs::rename(&manifest_path, aof_dir.join("removed-manifest.bak"))
+            .expect("move protected manifest aside");
+        let missing_err = aof_restarted
+            .preflight_startup_aof_recovery(203)
+            .expect_err("missing protected manifest must fail closed");
+        assert!(missing_err.contains("missing primary artifact"));
+
+        // 3. Protected Redis 6 legacy `<dir>/appendonly.aof` with valid-RESP
+        // tampering is detected via digest and repaired before load_aof.
+        let legacy_dir = unique_temp_path("fr_runtime_startup_legacy_fec", "dir");
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        let legacy_path = legacy_dir.join("appendonly.aof");
+        let original_legacy = fr_persist::encode_aof_stream(&[AofRecord {
+            argv: vec![b"SET".to_vec(), b"legacy".to_vec(), b"good".to_vec()],
+        }]);
+        fr_persist::write_rdb_bytes_with_sidecar(&legacy_path, &original_legacy, 300)
+            .expect("write protected legacy AOF");
+        let tampered_valid_resp = fr_persist::encode_aof_stream(&[AofRecord {
+            argv: vec![b"SET".to_vec(), b"legacy".to_vec(), b"evil".to_vec()],
+        }]);
+        std::fs::write(&legacy_path, &tampered_valid_resp).expect("tamper legacy with valid RESP");
+
+        let mut legacy_rt = Runtime::default_strict();
+        legacy_rt.set_aof_path(legacy_dir.join("appendonlydir").join("appendonly.aof"));
+        let legacy_proofs = legacy_rt
+            .preflight_startup_aof_recovery(301)
+            .expect("preflight recovers tampered protected legacy AOF");
+        assert_eq!(legacy_proofs.len(), 1);
+        assert_eq!(
+            std::fs::read(&legacy_path).expect("repaired legacy"),
+            original_legacy
+        );
+        assert_eq!(
+            legacy_rt.load_aof(302).expect("load repaired legacy AOF"),
+            1
+        );
+        assert_eq!(
+            legacy_rt.execute_frame(command(&[b"GET", b"legacy"]), 303),
+            RespFrame::BulkString(Some(b"good".to_vec()))
+        );
+    }
+
+    #[test]
+    fn default_aof_config_path_anchors_under_dir_and_honors_startup_overrides_and_dot_slash() {
+        let dir = unique_temp_path("fr_runtime_dir_anchored_aof", "dir");
+        std::fs::create_dir_all(&dir).expect("create data dir");
+        let committed = fr_persist::encode_aof_stream(&[AofRecord {
+            argv: vec![b"SET".to_vec(), b"k".to_vec(), b"v".to_vec()],
+        }]);
+        std::fs::write(dir.join("custom.aof"), &committed).expect("write legacy custom.aof");
+
+        let mut rt = Runtime::default_strict();
+        assert_eq!(
+            rt.execute_startup_config_directive(b"dir", dir.to_string_lossy().as_bytes(), 10),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"appenddirname", b"./customdir", 11),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"appendfilename", b"custom.aof", 12),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // With AOF disabled, CONFIG GET still reports the startup overrides.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"GET", b"appendfilename", b"appenddirname"]),
+                13
+            ),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"appendfilename".to_vec())),
+                RespFrame::BulkString(Some(b"custom.aof".to_vec())),
+                RespFrame::BulkString(Some(b"appenddirname".to_vec())),
+                RespFrame::BulkString(Some(b"./customdir".to_vec())),
+            ]))
+        );
+
+        // Enabling AOF at runtime anchors inside `<dir>` instead of process CWD.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"appendonly", b"yes"]), 14),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let expected_aof = dir.join("./customdir").join("custom.aof");
+        assert_eq!(rt.server.aof_path.as_ref(), Some(&expected_aof));
+
+        // Leading `./` in `appenddirname` still discovers `<dir>/custom.aof`.
+        assert_eq!(rt.load_aof(15).expect("load legacy via ./customdir"), 1);
+        assert_eq!(
+            rt.execute_frame(command(&[b"GET", b"k"]), 16),
+            RespFrame::BulkString(Some(b"v".to_vec()))
+        );
+    }
+
+    #[test]
     fn load_aof_missing_file_returns_empty() {
         let mut rt = Runtime::default_strict();
         rt.set_aof_path(std::path::PathBuf::from(
@@ -106768,9 +107067,10 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
 
     #[test]
     fn expired_corrupt_quicklist_cannot_replace_live_dataset() {
-        // The envelope has a valid checksum, but its packed quicklist node
-        // has no listpack header. An elapsed TTL must not let the loader skip
-        // structural validation and publish the rest of this corrupt snapshot.
+        // The envelope has a valid checksum and listpack framing header, but
+        // claims 1 element before immediate EOF. An elapsed TTL must not let
+        // the loader skip structural validation and publish this corrupt snapshot.
+        let corrupt_listpack = vec![7, 0, 0, 0, 1, 0, 0xff];
         let entries = [
             RdbEntry {
                 db: 0,
@@ -106781,7 +107081,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             RdbEntry {
                 db: 0,
                 key: b"expired-list".to_vec(),
-                value: RdbValue::ListQuicklist2Packed(vec![vec![0xff]]),
+                value: RdbValue::ListQuicklist2Packed(vec![corrupt_listpack]),
                 expire_ms: Some(1),
             },
         ];
