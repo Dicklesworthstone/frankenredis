@@ -11903,7 +11903,7 @@ fn startup_raptorq_recovery_repairs_corrupted_rdb_and_aof_across_server_restarts
         format!("dir {}\nsave \"\"\nrdb-fec yes\n", rdb_dir.display()),
     )
     .expect("write rdb config");
-    let rdb_port = free_port();
+    let rdb_port = reserve_port();
     {
         let _server = spawn_frankenredis_with_config(rdb_port, rdb_conf.to_str().unwrap());
         let mut client = connect_client(rdb_port);
@@ -11926,7 +11926,7 @@ fn startup_raptorq_recovery_repairs_corrupted_rdb_and_aof_across_server_restarts
     damaged_rdb[0] ^= 0xff;
     std::fs::write(&dump_path, &damaged_rdb).expect("corrupt dump.rdb");
 
-    let rdb_restart_port = free_port();
+    let rdb_restart_port = reserve_port();
     {
         let _server = spawn_frankenredis_with_config(rdb_restart_port, rdb_conf.to_str().unwrap());
         let mut client = connect_client(rdb_restart_port);
@@ -11977,7 +11977,7 @@ fn startup_raptorq_recovery_repairs_corrupted_rdb_and_aof_across_server_restarts
         }
         None
     };
-    let aof_port = free_port();
+    let aof_port = reserve_port();
     let base_name = {
         let _server = spawn_frankenredis_with_config(aof_port, aof_conf.to_str().unwrap());
         let mut client = connect_client(aof_port);
@@ -12019,7 +12019,7 @@ fn startup_raptorq_recovery_repairs_corrupted_rdb_and_aof_across_server_restarts
     std::fs::write(&manifest_path, b"damaged manifest").expect("corrupt manifest");
     std::fs::write(&base_path, b"damaged base").expect("corrupt base");
 
-    let aof_restart_port = free_port();
+    let aof_restart_port = reserve_port();
     {
         let _server = spawn_frankenredis_with_config(aof_restart_port, aof_conf.to_str().unwrap());
         let mut client = connect_client(aof_restart_port);
