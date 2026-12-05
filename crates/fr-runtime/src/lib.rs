@@ -5378,6 +5378,71 @@ impl ServerState {
         std::path::PathBuf::from(dirname).join(filename)
     }
 
+    /// Resolve the Redis <= 6.2 legacy single-file AOF path (`<dir>/<appendfilename>`)
+    /// corresponding to a Redis 7 multipart target (`<dir>/<appenddirname>/<appendfilename>`).
+    ///
+    /// Returns `Some(legacy_path)` only when `path` ends with the configured
+    /// `<appenddirname>/<appendfilename>` suffix (with at least one real directory
+    /// component in `appenddirname`), so explicit `--aof /custom/file.aof` paths
+    /// never silently search their parent directory.
+    fn legacy_single_file_aof_candidate(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        let dirname = self
+            .config_overrides
+            .get("appenddirname")
+            .map_or("appendonlydir", String::as_str);
+        let filename = self
+            .config_overrides
+            .get("appendfilename")
+            .map_or("appendonly.aof", String::as_str);
+        let dirname_path = std::path::Path::new(dirname);
+        if !dirname_path
+            .components()
+            .any(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        if path.file_name()? != std::ffi::OsStr::new(filename) {
+            return None;
+        }
+        let mut parent_components = path.parent()?.components();
+        let mut dir_components = dirname_path.components();
+        while let Some(expected) = dir_components.next_back() {
+            if parent_components.next_back() != Some(expected) {
+                return None;
+            }
+        }
+        let base_dir = parent_components.as_path();
+        let candidate = if base_dir.as_os_str().is_empty() {
+            std::path::PathBuf::from(filename)
+        } else {
+            base_dir.join(filename)
+        };
+        (candidate != path).then_some(candidate)
+    }
+
+    /// Resolve an existing single-file AOF when no multipart manifest is present:
+    /// prefer `path` itself, and if absent fall back to the Redis <= 6.2 legacy
+    /// `<dir>/<appendfilename>` sibling when `path` targets `<dir>/<appenddirname>/<appendfilename>`.
+    fn resolve_single_file_aof_source(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<std::path::PathBuf>, PersistError> {
+        if let Some(metadata) = aof_path_metadata(path)? {
+            validate_aof_file_metadata(path, Some(&metadata))?;
+            return Ok(Some(path.to_path_buf()));
+        }
+        if let Some(candidate) = self.legacy_single_file_aof_candidate(path)
+            && let Some(metadata) = aof_path_metadata(&candidate)?
+        {
+            validate_aof_file_metadata(&candidate, Some(&metadata))?;
+            return Ok(Some(candidate));
+        }
+        Ok(None)
+    }
+
     pub fn set_aof_path(&mut self, path: std::path::PathBuf) {
         if self.aof_path.as_ref() != Some(&path) || !self.store.aof_enabled {
             self.replication_ack_state.local_fsync_offset = ReplOffset(0);
@@ -8565,14 +8630,25 @@ impl Runtime {
             None => {
                 // Legacy single-file AOF: the next rewrite/flush migrates it to
                 // the manifest layout starting at seq 1. (frankenredis-oe6qt)
+                //
+                // Upstream Redis 7 checks `<dir>/<appendfilename>` when neither
+                // the multipart manifest nor `<dir>/<appenddirname>/<appendfilename>`
+                // exists yet (aof.c: loadAppendOnlyFiles -> aofUpgradePrepare).
+                // Keep `loaded_path = path` (`<dir>/<appenddirname>/<appendfilename>`)
+                // so the next flush/rewrite publishes the migrated multipart
+                // generation inside `appenddirname`.
+                let source_path = self
+                    .server
+                    .resolve_single_file_aof_source(&path)?
+                    .unwrap_or_else(|| path.clone());
                 // Redis loadSingleAppendOnlyFile accepts RESP and an RDB
                 // preamble followed by RESP. Validate both parts before replacing
                 // the live store, including snapshot-only and empty AOF files.
                 let (replay, tail_truncation) =
-                    fr_persist::read_aof_file_for_replay(&path, allow_truncated)?;
+                    fr_persist::read_aof_file_for_replay(&source_path, allow_truncated)?;
                 let size = match &tail_truncation {
                     Some(plan) => plan.valid_length,
-                    None => match std::fs::metadata(&path) {
+                    None => match std::fs::metadata(&source_path) {
                         Ok(metadata) => metadata.len(),
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
                         Err(error) => return Err(error.into()),
@@ -8882,7 +8958,14 @@ impl Runtime {
         // must not report a successful reload when there is nothing to load.
         match resolve_aof_manifest(&path) {
             Err(_) => return load_error(),
-            Ok(None) if !path.is_file() => return load_error(),
+            Ok(None)
+                if !matches!(
+                    self.server.resolve_single_file_aof_source(&path),
+                    Ok(Some(_))
+                ) =>
+            {
+                return load_error();
+            }
             Ok(_) => {}
         }
         let aof_enabled = self.server.store.aof_enabled;
@@ -106368,6 +106451,144 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert!(!rt.server.store.aof_enabled);
         assert!(manifest.is_dir());
         assert_eq!(std::fs::read(&path).expect("retain legacy AOF"), legacy);
+    }
+
+    #[test]
+    fn load_aof_discovers_redis6_legacy_file_under_data_dir_and_migrates_to_appendonlydir() {
+        for precreate_empty_appendonlydir in [false, true] {
+            let dir = unique_temp_path("fr_runtime_redis6_legacy_aof", "dir");
+            std::fs::create_dir_all(&dir).expect("create data dir");
+            let appendonlydir = dir.join("appendonlydir");
+            if precreate_empty_appendonlydir {
+                std::fs::create_dir_all(&appendonlydir).expect("create empty appendonlydir");
+            }
+            let legacy_path = dir.join("appendonly.aof");
+            let configured_path = appendonlydir.join("appendonly.aof");
+            let legacy_bytes = fr_persist::encode_aof_stream(&[
+                AofRecord {
+                    argv: vec![b"SET".to_vec(), b"counter".to_vec(), b"1".to_vec()],
+                },
+                AofRecord {
+                    argv: vec![b"INCR".to_vec(), b"counter".to_vec()],
+                },
+            ]);
+            std::fs::write(&legacy_path, &legacy_bytes).expect("write legacy AOF");
+
+            let mut rt = Runtime::default_strict();
+            rt.set_aof_path(configured_path.clone());
+            assert_eq!(rt.load_aof(100).expect("load legacy AOF from data dir"), 2);
+            assert_eq!(
+                rt.execute_frame(command(&[b"GET", b"counter"]), 101),
+                RespFrame::BulkString(Some(b"2".to_vec()))
+            );
+            assert_eq!(rt.server.aof_path.as_ref(), Some(&configured_path));
+            assert_eq!(rt.server.aof_current_seq, 0);
+
+            // DEBUG LOADAOF before migration also discovers the legacy file
+            // without requiring an appendonlydir manifest to exist yet.
+            let mut debug_rt = Runtime::default_strict();
+            debug_rt.set_aof_path(configured_path.clone());
+            debug_rt.set_aof_enabled(false);
+            assert_eq!(
+                debug_rt.handle_debug_loadaof_command(102),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(
+                debug_rt.execute_frame(command(&[b"GET", b"counter"]), 103),
+                RespFrame::BulkString(Some(b"2".to_vec()))
+            );
+            assert!(!super::aof_manifest_path(&configured_path).exists());
+
+            // Flushing migrates the replayed state into appendonlydir; subsequent
+            // writes append to seq 1 and survive a strict restart that ignores
+            // the old legacy file.
+            rt.flush_aof_to_disk(104);
+            assert!(super::aof_manifest_path(&configured_path).is_file());
+            assert_eq!(
+                rt.execute_frame(command(&[b"INCR", b"counter"]), 105),
+                RespFrame::Integer(3)
+            );
+            rt.flush_aof_to_disk(106);
+
+            let mut restarted = Runtime::default_strict();
+            restarted.set_aof_path(configured_path);
+            restarted
+                .load_aof(200)
+                .expect("reload migrated multipart AOF");
+            assert_eq!(
+                restarted.execute_frame(command(&[b"GET", b"counter"]), 201),
+                RespFrame::BulkString(Some(b"3".to_vec()))
+            );
+        }
+    }
+
+    #[test]
+    fn load_aof_legacy_fallback_honors_truncation_policy_custom_names_and_explicit_paths() {
+        let dir = unique_temp_path("fr_runtime_redis6_legacy_edges", "dir");
+        std::fs::create_dir_all(&dir).expect("create data dir");
+        let legacy_path = dir.join("appendonly.aof");
+        let configured_path = dir.join("appendonlydir").join("appendonly.aof");
+        let committed = fr_persist::encode_aof_stream(&[AofRecord {
+            argv: vec![b"SET".to_vec(), b"counter".to_vec(), b"2".to_vec()],
+        }]);
+        let mut torn = committed.clone();
+        torn.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$4\r\ntorn\r\n$5\r\nva");
+        std::fs::write(&legacy_path, &torn).expect("write truncated legacy AOF");
+
+        // Explicit non-matching path must NOT silently fall back to `<dir>/appendonly.aof`.
+        let mut explicit = Runtime::default_strict();
+        explicit.set_aof_path(dir.join("otherdir").join("appendonly.aof"));
+        assert_eq!(
+            explicit.load_aof(50).expect("non-matching parent is fresh"),
+            0
+        );
+
+        // `aof-load-truncated no` rejects the torn legacy file without modifying it.
+        let mut strict = Runtime::default_strict();
+        assert_eq!(
+            strict.execute_startup_config_directive(b"aof-load-truncated", b"no", 60),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        strict.set_aof_path(configured_path.clone());
+        assert!(strict.load_aof(61).is_err());
+        assert_eq!(
+            std::fs::read(&legacy_path).expect("retain torn legacy"),
+            torn
+        );
+        assert!(!dir.join("appendonlydir").exists());
+
+        // `aof-load-truncated yes` repairs the legacy file in place and loads the committed prefix.
+        let mut repair = Runtime::default_strict();
+        repair.set_aof_path(configured_path);
+        assert_eq!(repair.load_aof(70).expect("repair torn legacy AOF"), 1);
+        assert_eq!(
+            repair.execute_frame(command(&[b"GET", b"counter"]), 71),
+            RespFrame::BulkString(Some(b"2".to_vec()))
+        );
+        assert_eq!(
+            std::fs::read(&legacy_path).expect("repaired legacy bytes"),
+            committed
+        );
+
+        // Custom `appenddirname` and `appendfilename` resolve `<dir>/<appendfilename>`.
+        let custom_dir = unique_temp_path("fr_runtime_redis6_legacy_custom", "dir");
+        std::fs::create_dir_all(&custom_dir).expect("create custom data dir");
+        std::fs::write(custom_dir.join("custom.aof"), &committed).expect("write custom legacy");
+        let mut custom = Runtime::default_strict();
+        assert_eq!(
+            custom.execute_startup_config_directive(b"appenddirname", b"customdir", 80),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            custom.execute_startup_config_directive(b"appendfilename", b"custom.aof", 81),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        custom.set_aof_path(custom_dir.join("customdir").join("custom.aof"));
+        assert_eq!(custom.load_aof(82).expect("load custom legacy AOF"), 1);
+        assert_eq!(
+            custom.execute_frame(command(&[b"GET", b"counter"]), 83),
+            RespFrame::BulkString(Some(b"2".to_vec()))
+        );
     }
 
     #[test]
