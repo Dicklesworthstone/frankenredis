@@ -58683,7 +58683,13 @@ impl Runtime {
             self.server.store.notify_keyspace_events = flags;
         }
         if rdb_path_changed {
+            let previous_default_aof = self.server.default_aof_config_path();
             self.server.rdb_path = Some(next_rdb_path);
+            if (!self.server.store.aof_enabled || next_appendonly == Some(false))
+                && self.server.aof_config_path.as_ref() == Some(&previous_default_aof)
+            {
+                self.server.aof_config_path = None;
+            }
         }
         self.server.acl_file_path = next_acl_file_path;
         if let Some(mode) = next_appendfsync {
@@ -106888,6 +106894,35 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             rt.execute_frame(command(&[b"GET", b"k"]), 16),
             RespFrame::BulkString(Some(b"v".to_vec()))
         );
+
+        // Disabling AOF and switching `dir` re-anchors the next runtime AOF enable
+        // into the new directory instead of sticking to the previous `dir`.
+        let dir2 = unique_temp_path("fr_runtime_dir_reanchor_target", "dir");
+        std::fs::create_dir_all(&dir2).expect("create second data dir");
+        assert_eq!(
+            rt.execute_startup_config_directive(b"enable-protected-configs", b"yes", 17),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"CONFIG",
+                    b"SET",
+                    b"appendonly",
+                    b"no",
+                    b"dir",
+                    dir2.to_string_lossy().as_bytes(),
+                ]),
+                18,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"appendonly", b"yes"]), 19),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let expected_aof2 = dir2.join("./customdir").join("custom.aof");
+        assert_eq!(rt.server.aof_path.as_ref(), Some(&expected_aof2));
     }
 
     #[test]

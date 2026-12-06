@@ -5249,27 +5249,96 @@ struct StartupConfig {
 }
 
 impl StartupConfig {
+    #[cfg(test)]
     fn configured_rdb_path(&self) -> Option<String> {
-        if self.dir.is_none() && self.dbfilename.is_none() {
-            return None;
+        resolve_startup_persistence(Some(self), &[], None, None).rdb_path
+    }
+
+    #[cfg(test)]
+    fn configured_aof_path(&self) -> Option<String> {
+        resolve_startup_persistence(Some(self), &[], None, None).aof_path
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EffectiveStartupPersistence {
+    /// Config-file `appenddirname`/`appendfilename` directives to install on
+    /// `Runtime` before `cli_passthrough` runs, so `CONFIG GET`, runtime
+    /// `CONFIG SET appendonly yes`, and Redis 6 legacy AOF fallback honor them
+    /// unless overridden by CLI flags.
+    config_aof_name_directives: Vec<(&'static str, String)>,
+    rdb_path: Option<String>,
+    aof_path: Option<String>,
+}
+
+fn resolve_startup_persistence(
+    startup_config: Option<&StartupConfig>,
+    cli_passthrough: &[(String, String)],
+    cli_rdb: Option<&str>,
+    cli_aof: Option<&str>,
+) -> EffectiveStartupPersistence {
+    let cli_value = |name: &str| -> Option<&str> {
+        cli_passthrough
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    let config_dir = startup_config.and_then(|cfg| cfg.dir.as_deref());
+    let config_dbfilename = startup_config.and_then(|cfg| cfg.dbfilename.as_deref());
+    let config_appendonly = startup_config.and_then(|cfg| cfg.appendonly);
+    let config_appenddirname = startup_config.and_then(|cfg| cfg.appenddirname.as_deref());
+    let config_appendfilename = startup_config.and_then(|cfg| cfg.appendfilename.as_deref());
+
+    let cli_dir = cli_value("dir");
+    let cli_dbfilename = cli_value("dbfilename");
+    let cli_appendonly = cli_value("appendonly").and_then(|value| {
+        if value.eq_ignore_ascii_case("yes") {
+            Some(true)
+        } else if value.eq_ignore_ascii_case("no") {
+            Some(false)
+        } else {
+            None
         }
-        let dir = self.dir.as_deref().unwrap_or(".");
-        let filename = self.dbfilename.as_deref().unwrap_or("dump.rdb");
+    });
+    let cli_appenddirname = cli_value("appenddirname");
+    let cli_appendfilename = cli_value("appendfilename");
+
+    let effective_dir = cli_dir.or(config_dir);
+    let effective_dbfilename = cli_dbfilename.or(config_dbfilename);
+    let effective_appendonly = cli_appendonly.or(config_appendonly);
+    let effective_appenddirname = cli_appenddirname.or(config_appenddirname);
+    let effective_appendfilename = cli_appendfilename.or(config_appendfilename);
+
+    let mut config_aof_name_directives = Vec::new();
+    if let Some(dirname) = config_appenddirname {
+        config_aof_name_directives.push(("appenddirname", dirname.to_string()));
+    }
+    if let Some(filename) = config_appendfilename {
+        config_aof_name_directives.push(("appendfilename", filename.to_string()));
+    }
+
+    let rdb_path = if let Some(explicit) = cli_rdb {
+        Some(explicit.to_string())
+    } else if effective_dir.is_some() || effective_dbfilename.is_some() {
+        let dir = effective_dir.unwrap_or(".");
+        let filename = effective_dbfilename.unwrap_or("dump.rdb");
         Some(
             std::path::PathBuf::from(dir)
                 .join(filename)
                 .to_string_lossy()
                 .into_owned(),
         )
-    }
+    } else {
+        None
+    };
 
-    fn configured_aof_path(&self) -> Option<String> {
-        if self.appendonly != Some(true) {
-            return None;
-        }
-        let dir = self.dir.as_deref().unwrap_or(".");
-        let dirname = self.appenddirname.as_deref().unwrap_or("appendonlydir");
-        let filename = self.appendfilename.as_deref().unwrap_or("appendonly.aof");
+    let aof_path = if let Some(explicit) = cli_aof {
+        Some(explicit.to_string())
+    } else if effective_appendonly == Some(true) {
+        let dir = effective_dir.unwrap_or(".");
+        let dirname = effective_appenddirname.unwrap_or("appendonlydir");
+        let filename = effective_appendfilename.unwrap_or("appendonly.aof");
         Some(
             std::path::PathBuf::from(dir)
                 .join(dirname)
@@ -5277,6 +5346,14 @@ impl StartupConfig {
                 .to_string_lossy()
                 .into_owned(),
         )
+    } else {
+        None
+    };
+
+    EffectiveStartupPersistence {
+        config_aof_name_directives,
+        rdb_path,
+        aof_path,
     }
 }
 
@@ -5835,6 +5912,7 @@ fn main() -> ExitCode {
     let mut config_enable_hash_field_ttl: Option<String> = None;
     let mut config_cluster_enabled = false;
     let mut config_cluster_dir: Option<String> = None;
+    let mut loaded_startup_config: Option<StartupConfig> = None;
     if let Some(path) = &config_path {
         let startup_config = match load_startup_config_file(path) {
             Ok(config) => config,
@@ -5850,33 +5928,34 @@ fn main() -> ExitCode {
         // (frankenredis-4ib91) Hoisted out of this block so it survives to the
         // CONFIG SET application below; `startup_config` itself is scoped here.
         file_passthrough = startup_config.passthrough.clone();
-        let config_rdb_path = startup_config.configured_rdb_path();
-        let config_aof_path = startup_config.configured_aof_path();
-        if !cli_bind_addr && let Some(config_bind_addr) = startup_config.bind_addr {
+        if !cli_bind_addr && let Some(config_bind_addr) = startup_config.bind_addr.clone() {
             bind_addr = config_bind_addr;
         }
         if !cli_port && let Some(config_port) = startup_config.port {
             port = config_port;
         }
-        if !cli_replicaof && let Some(config_replicaof) = startup_config.replicaof {
+        if !cli_replicaof && let Some(config_replicaof) = startup_config.replicaof.clone() {
             replicaof = config_replicaof;
         }
-        if !cli_masteruser && let Some(config_masteruser) = startup_config.masteruser {
+        if !cli_masteruser && let Some(config_masteruser) = startup_config.masteruser.clone() {
             masteruser = config_masteruser;
         }
-        if !cli_masterauth && let Some(config_masterauth) = startup_config.masterauth {
+        if !cli_masterauth && let Some(config_masterauth) = startup_config.masterauth.clone() {
             masterauth = config_masterauth;
         }
-        if !cli_rdb && let Some(config_path) = config_rdb_path {
-            rdb_path = Some(config_path);
-        }
-        if !cli_aof && let Some(config_path) = config_aof_path {
-            aof_path = Some(config_path);
-        }
-        aclfile_path = startup_config.aclfile;
-        startup_acl_users = startup_config.acl_users;
-        requirepass = startup_config.requirepass;
+        aclfile_path = startup_config.aclfile.clone();
+        startup_acl_users = startup_config.acl_users.clone();
+        requirepass = startup_config.requirepass.clone();
+        loaded_startup_config = Some(startup_config);
     }
+    let effective_persistence = resolve_startup_persistence(
+        loaded_startup_config.as_ref(),
+        &cli_passthrough,
+        cli_rdb.then_some(rdb_path.as_deref()).flatten(),
+        cli_aof.then_some(aof_path.as_deref()).flatten(),
+    );
+    rdb_path = effective_persistence.rdb_path;
+    aof_path = effective_persistence.aof_path;
     startup_acl_users.extend(cli_acl_users);
 
     let policy = match mode_str {
@@ -5910,10 +5989,20 @@ fn main() -> ExitCode {
     //   accepts. That trades a silent drop for a dead server, which is worse.
     //   A warning still fixes the original defect: the operator learns the
     //   directive did not take effect, where before there was nothing at all.
-    for (source, name, value) in file_passthrough
+    for (source, name, value) in effective_persistence
+        .config_aof_name_directives
         .iter()
-        .map(|(n, v)| ("config file", n, v))
-        .chain(cli_passthrough.iter().map(|(n, v)| ("command line", n, v)))
+        .map(|(n, v)| ("config file", *n, v.as_str()))
+        .chain(
+            file_passthrough
+                .iter()
+                .map(|(n, v)| ("config file", n.as_str(), v.as_str())),
+        )
+        .chain(
+            cli_passthrough
+                .iter()
+                .map(|(n, v)| ("command line", n.as_str(), v.as_str())),
+        )
     {
         // (frankenredis-fyi51) Startup directives go through the STARTUP entry
         // point, not the plain runtime CONFIG SET. Upstream enforces
@@ -6044,55 +6133,10 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // (BlackThrush 2026-08-26) `appendonly yes` given as a COMMAND-LINE ARGUMENT
-    // enabled AOF WRITING but never set the LOAD path, so a restart came up empty
-    // and then TRUNCATED the AOF it had just failed to read. Measured against live
-    // redis 7.2.4, 200 keys seeded then a clean restart on the same --dir:
-    //
-    //     redis  --appendonly yes        200 -> 200   digest 44dd5517 -> 44dd5517
-    //     fr     --config <file>         200 -> 200   digest 44dd5517 -> 44dd5517
-    //     fr     --appendonly yes (CLI)  200 ->   0   digest 44dd5517 -> 00000000
-    //                                    incr.aof 6,380 B on disk -> 0 B after restart
-    //
-    // `configured_aof_path()` is consulted ONLY inside the config-file branch, which
-    // is exactly why `--config <file>` carrying `appendonly yes` survives and the
-    // bare flag does not. The write side was never the problem: fr writes a
-    // redis-shaped appendonlydir (manifest + base.rdb + incr.aof) and INFO reports
-    // aof_enabled:1, so the failure is silent and looks like success until a
-    // restart. `redis-server --appendonly yes` is a standard invocation.
-    //
-    // `appendonly`, `dir`, `appenddirname` and `appendfilename` are none of them
-    // flags fr-server names, so they land in the passthrough lists verbatim.
-    // Resolve them there, the same way `pidfile` is resolved below: file first then
-    // CLI, searched from the back so last-wins matches the order they were applied
-    // in. This runs AFTER the passthrough CONFIG SET loop and BEFORE the load.
-    if aof_path.is_none() {
-        let passthrough_value = |names: &[&str]| -> Option<String> {
-            file_passthrough
-                .iter()
-                .chain(cli_passthrough.iter())
-                .rev()
-                .find(|(name, _)| names.iter().any(|n| name.eq_ignore_ascii_case(n)))
-                .map(|(_, value)| value.clone())
-        };
-        if passthrough_value(&["appendonly"]).is_some_and(|value| value.eq_ignore_ascii_case("yes"))
-        {
-            let dir = passthrough_value(&["dir"]).unwrap_or_else(|| ".".to_string());
-            let dirname = passthrough_value(&["appenddirname"])
-                .unwrap_or_else(|| "appendonlydir".to_string());
-            let filename = passthrough_value(&["appendfilename"])
-                .unwrap_or_else(|| "appendonly.aof".to_string());
-            aof_path = Some(
-                std::path::PathBuf::from(dir)
-                    .join(dirname)
-                    .join(filename)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-    }
-
     // Configure and load AOF persistence if requested.
+    // `aof_path` was already resolved above with exact precedence:
+    // explicit `--aof` > CLI `--appendonly`/`--dir`/`--appenddirname`/`--appendfilename`
+    // > config-file directives.
     if let Some(path) = &aof_path {
         let aof = std::path::PathBuf::from(path);
         runtime.set_aof_path(aof);
@@ -55541,6 +55585,102 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
 
         let parsed = fr_config::parse_redis_config("user\n").unwrap();
         assert!(startup_config_from_directives(&parsed.directives).is_err());
+    }
+
+    #[test]
+    fn resolve_startup_persistence_applies_cli_overrides_over_config_file() {
+        let base_config = StartupConfig {
+            dir: Some("/tmp/conf-dir".to_string()),
+            dbfilename: Some("conf.rdb".to_string()),
+            appendonly: Some(false),
+            appenddirname: Some("conf-aofdir".to_string()),
+            appendfilename: Some("conf.aof".to_string()),
+            ..StartupConfig::default()
+        };
+
+        // CLI `--appendonly yes` inherits config-file dir/appenddirname/appendfilename.
+        let cli_enable = resolve_startup_persistence(
+            Some(&base_config),
+            &[("appendonly".to_string(), "yes".to_string())],
+            None,
+            None,
+        );
+        assert_eq!(
+            cli_enable.aof_path.as_deref(),
+            Some("/tmp/conf-dir/conf-aofdir/conf.aof")
+        );
+        assert_eq!(
+            cli_enable.rdb_path.as_deref(),
+            Some("/tmp/conf-dir/conf.rdb")
+        );
+        assert_eq!(
+            cli_enable.config_aof_name_directives,
+            vec![
+                ("appenddirname", "conf-aofdir".to_string()),
+                ("appendfilename", "conf.aof".to_string()),
+            ]
+        );
+
+        // CLI `--appendonly no` overrides config-file `appendonly yes`.
+        let mut aof_on_config = base_config.clone();
+        aof_on_config.appendonly = Some(true);
+        let cli_disable = resolve_startup_persistence(
+            Some(&aof_on_config),
+            &[("appendonly".to_string(), "no".to_string())],
+            None,
+            None,
+        );
+        assert_eq!(cli_disable.aof_path, None);
+        assert_eq!(
+            cli_disable.rdb_path.as_deref(),
+            Some("/tmp/conf-dir/conf.rdb")
+        );
+
+        // CLI `--dir` overrides config-file `dir` for both RDB and AOF while
+        // preserving config-file `dbfilename`, `appenddirname`, and `appendfilename`.
+        let cli_dir = resolve_startup_persistence(
+            Some(&aof_on_config),
+            &[("dir".to_string(), "/tmp/cli-dir".to_string())],
+            None,
+            None,
+        );
+        assert_eq!(cli_dir.rdb_path.as_deref(), Some("/tmp/cli-dir/conf.rdb"));
+        assert_eq!(
+            cli_dir.aof_path.as_deref(),
+            Some("/tmp/cli-dir/conf-aofdir/conf.aof")
+        );
+
+        // CLI `--dbfilename` and `--appenddirname` override only their fields.
+        let cli_partial = resolve_startup_persistence(
+            Some(&aof_on_config),
+            &[
+                ("dbfilename".to_string(), "cli.rdb".to_string()),
+                ("appenddirname".to_string(), "cli-aofdir".to_string()),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(
+            cli_partial.rdb_path.as_deref(),
+            Some("/tmp/conf-dir/cli.rdb")
+        );
+        assert_eq!(
+            cli_partial.aof_path.as_deref(),
+            Some("/tmp/conf-dir/cli-aofdir/conf.aof")
+        );
+
+        // Explicit `--rdb` and `--aof` still win over config and passthrough flags.
+        let explicit = resolve_startup_persistence(
+            Some(&aof_on_config),
+            &[
+                ("dir".to_string(), "/tmp/cli-dir".to_string()),
+                ("appendonly".to_string(), "no".to_string()),
+            ],
+            Some("/var/explicit.rdb"),
+            Some("/var/explicit.aof"),
+        );
+        assert_eq!(explicit.rdb_path.as_deref(), Some("/var/explicit.rdb"));
+        assert_eq!(explicit.aof_path.as_deref(), Some("/var/explicit.aof"));
     }
 
     #[test]

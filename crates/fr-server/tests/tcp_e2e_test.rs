@@ -12051,3 +12051,164 @@ fn startup_raptorq_recovery_repairs_corrupted_rdb_and_aof_across_server_restarts
         "expected recovery receipts for both manifest and base, found {receipt_count}"
     );
 }
+
+#[test]
+fn config_file_persistence_directives_honor_cli_overrides_and_legacy_aof() {
+    let ok = RespFrame::SimpleString("OK".to_string());
+    let spawn_with_config_and_args = |port: u16, config_path: &Path, extra_args: &[&str]| {
+        let log_dir = unique_temp_dir("fr-e2e-config-cli-override-log");
+        let log_path = log_dir.join("stderr.log");
+        let log_file = std::fs::File::create(&log_path).expect("create override server log");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+        command
+            .arg("--bind")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--mode")
+            .arg("strict")
+            .arg("--config")
+            .arg(config_path)
+            .args(extra_args)
+            .current_dir(&log_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+        ManagedChild::spawn_ready(command, Some(log_path), port)
+    };
+
+    // Case 1: config sets dir/appenddirname/appendfilename with `appendonly no`,
+    // CLI adds `--appendonly yes` -> discovers legacy `<dir>/my.aof` and migrates
+    // into `<dir>/myaof/my.aof.manifest`.
+    let d1 = unique_temp_dir("fr-e2e-cli-enable-aof");
+    let c1 = d1.join("redis.conf");
+    std::fs::write(
+        &c1,
+        format!(
+            "dir {}\nsave \"\"\nappendonly no\nappenddirname myaof\nappendfilename my.aof\n",
+            d1.display()
+        ),
+    )
+    .expect("write c1");
+    std::fs::write(
+        d1.join("my.aof"),
+        encode_command(&[b"SET", b"legacy_key", b"from_legacy_aof"]),
+    )
+    .expect("write legacy my.aof");
+    let p1 = reserve_port();
+    {
+        let _server = spawn_with_config_and_args(p1, &c1, &["--appendonly", "yes"]);
+        let mut client = connect_client(p1);
+        assert_eq!(
+            send_command(&mut client, &[b"GET", b"legacy_key"]),
+            RespFrame::BulkString(Some(b"from_legacy_aof".to_vec()))
+        );
+        assert_eq!(
+            send_command(&mut client, &[b"SET", b"after_enable", b"persisted"]),
+            ok
+        );
+        let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = client.read(&mut eof);
+    }
+    assert!(
+        d1.join("myaof").join("my.aof.manifest").is_file(),
+        "CLI --appendonly yes must migrate into config-file dir/appenddirname"
+    );
+
+    // Case 2: config sets `appendonly yes` with both dump.rdb and appendonly.aof
+    // present; CLI overrides `--appendonly no` -> skips AOF and loads dump.rdb.
+    let d2 = unique_temp_dir("fr-e2e-cli-disable-aof");
+    let c2_seed = d2.join("seed.conf");
+    std::fs::write(&c2_seed, format!("dir {}\nsave \"\"\n", d2.display())).expect("write c2_seed");
+    let p2_seed = reserve_port();
+    {
+        let _server = spawn_frankenredis_with_config(p2_seed, c2_seed.to_str().unwrap());
+        let mut client = connect_client(p2_seed);
+        assert_eq!(
+            send_command(&mut client, &[b"SET", b"source", b"from_rdb"]),
+            ok
+        );
+        assert_eq!(send_command(&mut client, &[b"SAVE"]), ok);
+        let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = client.read(&mut eof);
+    }
+    std::fs::write(
+        d2.join("appendonly.aof"),
+        encode_command(&[b"SET", b"source", b"from_aof"]),
+    )
+    .expect("write competing legacy aof");
+    let c2 = d2.join("aof-on.conf");
+    std::fs::write(
+        &c2,
+        format!("dir {}\nsave \"\"\nappendonly yes\n", d2.display()),
+    )
+    .expect("write c2");
+    let p2 = reserve_port();
+    {
+        let _server = spawn_with_config_and_args(p2, &c2, &["--appendonly", "no"]);
+        let mut client = connect_client(p2);
+        assert_eq!(
+            send_command(&mut client, &[b"GET", b"source"]),
+            RespFrame::BulkString(Some(b"from_rdb".to_vec()))
+        );
+        assert_eq!(
+            send_command(&mut client, &[b"CONFIG", b"GET", b"appendonly"]),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"appendonly".to_vec())),
+                RespFrame::BulkString(Some(b"no".to_vec())),
+            ]))
+        );
+    }
+
+    // Case 3: config sets `dir d1` + `dbfilename custom.rdb`, CLI overrides
+    // `--dir d3` -> loads `d3/custom.rdb` and reports `CONFIG GET dir == d3`.
+    let d3 = unique_temp_dir("fr-e2e-cli-dir-override");
+    let c3_seed = d3.join("seed.conf");
+    std::fs::write(
+        &c3_seed,
+        format!("dir {}\ndbfilename custom.rdb\nsave \"\"\n", d3.display()),
+    )
+    .expect("write c3_seed");
+    let p3_seed = reserve_port();
+    {
+        let _server = spawn_frankenredis_with_config(p3_seed, c3_seed.to_str().unwrap());
+        let mut client = connect_client(p3_seed);
+        assert_eq!(
+            send_command(&mut client, &[b"SET", b"where", b"from_d3"]),
+            ok
+        );
+        assert_eq!(send_command(&mut client, &[b"SAVE"]), ok);
+        let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = client.read(&mut eof);
+    }
+    let c3 = d1.join("custom-rdb.conf");
+    std::fs::write(
+        &c3,
+        format!("dir {}\ndbfilename custom.rdb\nsave \"\"\n", d1.display()),
+    )
+    .expect("write c3");
+    let p3 = reserve_port();
+    let d3_str = d3.to_string_lossy().into_owned();
+    {
+        let _server = spawn_with_config_and_args(p3, &c3, &["--dir", &d3_str]);
+        let mut client = connect_client(p3);
+        assert_eq!(
+            send_command(&mut client, &[b"GET", b"where"]),
+            RespFrame::BulkString(Some(b"from_d3".to_vec()))
+        );
+        let dir_reply = send_command(&mut client, &[b"CONFIG", b"GET", b"dir"]);
+        let expected_d3 = std::fs::canonicalize(&d3)
+            .unwrap_or_else(|_| d3.clone())
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            dir_reply,
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"dir".to_vec())),
+                RespFrame::BulkString(Some(expected_d3.into_bytes())),
+            ]))
+        );
+    }
+}
