@@ -12055,26 +12055,27 @@ fn startup_raptorq_recovery_repairs_corrupted_rdb_and_aof_across_server_restarts
 #[test]
 fn config_file_persistence_directives_honor_cli_overrides_and_legacy_aof() {
     let ok = RespFrame::SimpleString("OK".to_string());
-    let spawn_with_config_and_args = |port: u16, config_path: &Path, extra_args: &[&str]| {
-        let log_dir = unique_temp_dir("fr-e2e-config-cli-override-log");
-        let log_path = log_dir.join("stderr.log");
-        let log_file = std::fs::File::create(&log_path).expect("create override server log");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
-        command
-            .arg("--bind")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--mode")
-            .arg("strict")
-            .arg("--config")
-            .arg(config_path)
-            .args(extra_args)
-            .current_dir(&log_dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log_file));
-        ManagedChild::spawn_ready(command, Some(log_path), port)
-    };
+    let spawn_with_config_and_args =
+        |port: u16, config_path: &std::path::Path, extra_args: &[&str]| {
+            let log_dir = unique_temp_dir("fr-e2e-config-cli-override-log");
+            let log_path = log_dir.join("stderr.log");
+            let log_file = std::fs::File::create(&log_path).expect("create override server log");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+            command
+                .arg("--bind")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg(port.to_string())
+                .arg("--mode")
+                .arg("strict")
+                .arg("--config")
+                .arg(config_path)
+                .args(extra_args)
+                .current_dir(&log_dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(log_file));
+            ManagedChild::spawn_ready(command, Some(log_path), port)
+        };
 
     // Case 1: config sets dir/appenddirname/appendfilename with `appendonly no`,
     // CLI adds `--appendonly yes` -> discovers legacy `<dir>/my.aof` and migrates

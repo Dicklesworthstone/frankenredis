@@ -55599,7 +55599,7 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         };
 
         // CLI `--appendonly yes` inherits config-file dir/appenddirname/appendfilename.
-        let cli_enable = resolve_startup_persistence(
+        let cli_enable = super::resolve_startup_persistence(
             Some(&base_config),
             &[("appendonly".to_string(), "yes".to_string())],
             None,
@@ -55624,7 +55624,7 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         // CLI `--appendonly no` overrides config-file `appendonly yes`.
         let mut aof_on_config = base_config.clone();
         aof_on_config.appendonly = Some(true);
-        let cli_disable = resolve_startup_persistence(
+        let cli_disable = super::resolve_startup_persistence(
             Some(&aof_on_config),
             &[("appendonly".to_string(), "no".to_string())],
             None,
@@ -55638,7 +55638,7 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
 
         // CLI `--dir` overrides config-file `dir` for both RDB and AOF while
         // preserving config-file `dbfilename`, `appenddirname`, and `appendfilename`.
-        let cli_dir = resolve_startup_persistence(
+        let cli_dir = super::resolve_startup_persistence(
             Some(&aof_on_config),
             &[("dir".to_string(), "/tmp/cli-dir".to_string())],
             None,
@@ -55651,7 +55651,7 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         );
 
         // CLI `--dbfilename` and `--appenddirname` override only their fields.
-        let cli_partial = resolve_startup_persistence(
+        let cli_partial = super::resolve_startup_persistence(
             Some(&aof_on_config),
             &[
                 ("dbfilename".to_string(), "cli.rdb".to_string()),
@@ -55670,7 +55670,7 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         );
 
         // Explicit `--rdb` and `--aof` still win over config and passthrough flags.
-        let explicit = resolve_startup_persistence(
+        let explicit = super::resolve_startup_persistence(
             Some(&aof_on_config),
             &[
                 ("dir".to_string(), "/tmp/cli-dir".to_string()),
