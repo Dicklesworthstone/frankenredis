@@ -169,7 +169,7 @@ pub fn create_hello_message(state: &SentinelState, master: &SentinelRedisInstanc
     let sentinel_port = state
         .announce_port
         .filter(|port| *port != 0)
-        .unwrap_or(26379);
+        .unwrap_or(state.listening_port);
     let master_addr = master.current_master_addr();
 
     HelloMessage {

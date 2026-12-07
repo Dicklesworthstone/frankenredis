@@ -59,28 +59,11 @@ UPSTREAM = os.path.join(ROOT, "legacy_redis_code", "redis", "src", "server.c")
 # design choice fr made deliberately elsewhere. Rendering the field is not the work; changing
 # that design is, and none of it is a small edit.
 STRUCTURAL_REASONS = {
-    "replica, sync in progress":
-        "fr's replica sync is SYNCHRONOUS. `read_replication_snapshot_from_stream` "
-        "(fr-server/src/main.rs) blocks in a read loop until the whole snapshot has arrived, and "
-        "`drive_replica_sync` is called from the event loop, so fr is never simultaneously "
-        "mid-transfer and able to answer INFO. Upstream reads the RDB incrementally across event "
-        "loop turns, which is the only reason its byte counters are observable. Emitting these "
-        "five means restructuring the transfer into an incremental state machine -- a change to "
-        "fr's I/O behaviour, not to its reporting.",
     "loading":
         "fr has no loading state at all: `loading:0` is a hardcoded literal and there is no "
         "equivalent of upstream's `server.loading`. The dataset load is blocking, so a client "
         "cannot poll INFO during it -- which also makes the hardcoded 0 observably correct. "
         "These six become meaningful only if loading becomes concurrent with serving.",
-    "shutdown in progress":
-        "fr accepts `shutdown-timeout` (default 10, matching upstream) and does not implement "
-        "the pause it configures: there is no equivalent of `isShutdownInitiated()`, so SHUTDOWN "
-        "does not wait for replicas and no window exists in which to report a countdown. The "
-        "config is decorative today; the field is a symptom of that, not a separate gap.",
-    "unixsocket configured":
-        "decided ABSENT deliberately -- see the bead. The listener half landed in 8cff0e126 with "
-        "accept deliberately not wired, so reporting the socket would advertise an endpoint that "
-        "does not accept.",
 }
 
 DECLARED_ABSENT = {
@@ -97,12 +80,11 @@ DECLARED_ABSENT = {
     # version of `fr_rendered_names` could not see. See that function for the full
     # account. fr renders all three of upstream's slave_priority / slave_read_only /
     # replica_announced trio.
-    # `# Replication`, replica with a sync in progress.
-    "master_sync_total_bytes": "replica, sync in progress",
-    "master_sync_read_bytes": "replica, sync in progress",
-    "master_sync_left_bytes": "replica, sync in progress",
-    "master_sync_perc": "replica, sync in progress",
-    "master_sync_last_io_seconds_ago": "replica, sync in progress",
+    # IMPLEMENTED (Wave 26): the five `master_sync_*` fields (`master_sync_total_bytes`,
+    # `master_sync_read_bytes`, `master_sync_left_bytes`, `master_sync_perc`,
+    # `master_sync_last_io_seconds_ago`) now render under `master_sync_in_progress:1`,
+    # sourced from fr-server's incremental non-blocking ReplicaHandshake state machine,
+    # and are removed per this gate's deletion condition.
     # IMPLEMENTED 2026-08-17 in f464351ec: min_slaves_good_slaves now renders under
     # upstream's two-knob guard, sourced from the same good_replica_write_count fr already
     # uses for its write-quorum gate. Removed per this gate's deletion condition.

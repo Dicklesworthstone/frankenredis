@@ -91,11 +91,6 @@ ACCEPTED_ABSENT = {
     #    literal remains absent.
     "BGSAVE failed, replication can't continue":
         "needs SLAVE_STATE_WAIT_BGSAVE_START; fr tracks no replica sync wait-bgsave state",
-    # -- NO `REPLCONF rdb-filter-only`. fr does not implement the filtered-RDB replica request at
-    #    all (zero occurrences in the tree), so neither its argument parse nor the EOF-capability
-    #    precondition it guards has a site to live at. Both return together with that feature.
-    "Filtered replica requires EOF capability":
-        "fr implements no REPLCONF rdb-filter-only, so SLAVE_REQ_RDB_MASK is never set",
     "Function code is missing":
         "CORRECTLY absent. Upstream functionLoadCommand has arity -3 (functions-load.json), and "
         "its option-parsing while loop runs while argc_pos < c->argc - 1, so the following guard "
@@ -120,8 +115,6 @@ ACCEPTED_ABSENT = {
     "OOM in dictTryExpand":
         "DEBUG POPULATE's pre-expand. Same class as ALLOC_FAILURE below: Rust aborts on "
         "allocation failure rather than replying, so there is no site to answer from",
-    "Only HELLO messages are accepted by Sentinel instances.":
-        "sentinelPublishCommand in sentinel.c: fr-sentinel does not route PUBLISH commands to the hello channel.",
 }
 
 # Literals whose absence says nothing because they describe a C allocation failure: Rust aborts

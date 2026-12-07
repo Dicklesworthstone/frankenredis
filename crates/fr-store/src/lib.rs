@@ -9908,13 +9908,12 @@ impl Store {
         self.sentinel_state.run_pending_scripts(now_ms);
     }
 
-    /// (frankenredis-pkdgs) Announce this sentinel at `port` in its hello
-    /// messages (upstream defaults announce-port to the listening port). Only
-    /// fills it when no explicit announce-port is configured.
-    pub fn set_sentinel_announce_port(&mut self, port: u16) {
-        if self.sentinel_state.announce_port.is_none() {
-            self.sentinel_state.announce_port = Some(port);
-        }
+    /// (frankenredis-pkdgs) Record this sentinel's actual listening port so
+    /// hello messages advertise it when `sentinel announce-port` is not
+    /// explicitly configured, without polluting `SENTINEL CONFIG GET announce-port`
+    /// or `SENTINEL FLUSHCONFIG`.
+    pub fn set_sentinel_listening_port(&mut self, port: u16) {
+        self.sentinel_state.listening_port = port;
     }
 
     /// (frankenredis-rc-hash-ttl-contract-lhgr6) Boot-only opt-in that registers the
@@ -9970,6 +9969,23 @@ impl Store {
             .iter()
             .map(|(name, m)| (name.clone(), m.addr.ip.clone(), m.addr.port))
             .collect()
+    }
+
+    /// Map a command name through a monitored master's `sentinel rename-command`
+    /// table (mirrors upstream sentinel.c::sentinelInstanceMapCommand).
+    #[must_use]
+    pub fn sentinel_mapped_command(&self, master_name: &str, cmd: &str) -> String {
+        let Some(master) = self.sentinel_state.masters.get(master_name) else {
+            return cmd.to_string();
+        };
+        let lower = cmd.to_ascii_lowercase();
+        master
+            .renamed_commands
+            .get(&lower)
+            .or_else(|| master.renamed_commands.get(cmd))
+            .filter(|mapped| !mapped.is_empty())
+            .cloned()
+            .unwrap_or_else(|| cmd.to_string())
     }
 
     /// (frankenredis-pkdgs) Fold one master's probe outcome into the sentinel

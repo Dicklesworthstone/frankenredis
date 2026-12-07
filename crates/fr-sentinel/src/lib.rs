@@ -426,6 +426,7 @@ pub struct SentinelState {
     pub scripts_queue: Vec<ScriptJob>,
     pub announce_ip: Option<String>,
     pub announce_port: Option<u16>,
+    pub listening_port: u16,
     pub sentinel_auth_pass: Option<String>,
     pub sentinel_auth_user: Option<String>,
     pub resolve_hostnames: bool,
@@ -500,6 +501,7 @@ impl SentinelState {
             scripts_queue: Vec::new(),
             announce_ip: None,
             announce_port: None,
+            listening_port: 26379,
             sentinel_auth_pass: None,
             sentinel_auth_user: None,
             resolve_hostnames: false,
@@ -1349,7 +1351,11 @@ pub fn parse_sentinel_config(state: &mut SentinelState, config_text: &str) -> Re
                         directive.line_number
                     ));
                 }
-                state.announce_ip = Some(args[1].clone());
+                state.announce_ip = if args[1].is_empty() {
+                    None
+                } else {
+                    Some(args[1].clone())
+                };
             }
             "announce-port" => {
                 if args.len() != 2 {
@@ -1364,7 +1370,7 @@ pub fn parse_sentinel_config(state: &mut SentinelState, config_text: &str) -> Re
                         directive.line_number, args[1]
                     )
                 })?;
-                state.announce_port = Some(port);
+                state.announce_port = if port == 0 { None } else { Some(port) };
             }
             "sentinel-user" => {
                 if args.len() != 2 {

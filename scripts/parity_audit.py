@@ -14,7 +14,7 @@ REDIS_724_SUBCOMMANDS = {
     "DEBUG": [],  # DEBUG has many subcommands but they're internal/undocumented
     "FUNCTION": ["DELETE", "DUMP", "FLUSH", "HELP", "KILL", "LIST", "LOAD", "RESTORE", "STATS"],
     "LATENCY": ["DOCTOR", "GRAPH", "HELP", "HISTOGRAM", "HISTORY", "LATEST", "RESET"],
-    "MEMORY": ["DOCTOR", "HELP", "MALLOC-SIZE", "MALLOC-STATS", "PURGE", "STATS", "USAGE"],
+    "MEMORY": ["DOCTOR", "HELP", "MALLOC-STATS", "PURGE", "STATS", "USAGE"],
     "MODULE": ["HELP", "LIST", "LOAD", "LOADEX", "UNLOAD"],
     "OBJECT": ["ENCODING", "FREQ", "HELP", "IDLETIME", "REFCOUNT"],
     "PUBSUB": ["CHANNELS", "HELP", "NUMPAT", "NUMSUB", "SHARDCHANNELS", "SHARDNUMSUB"],

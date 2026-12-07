@@ -660,6 +660,9 @@ fn cmd_reset(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
             count += 1;
         }
     }
+    if count > 0 {
+        state.flush_config_if_configured();
+    }
     RespFrame::Integer(count)
 }
 
@@ -888,10 +891,10 @@ fn apply_sentinel_config_update(state: &mut SentinelState, option: &str, value: 
             state.announce_hostnames = parse_yes_no(&value).unwrap_or(false);
         }
         "announce-ip" => {
-            state.announce_ip = Some(value);
+            state.announce_ip = if value.is_empty() { None } else { Some(value) };
         }
         "announce-port" => {
-            state.announce_port = value.parse::<u16>().ok();
+            state.announce_port = value.parse::<u16>().ok().filter(|&p| p != 0);
         }
         "sentinel-user" => {
             state.sentinel_auth_user = if value.is_empty() { None } else { Some(value) };
@@ -942,10 +945,10 @@ fn cmd_failover(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
         Some(master) => {
             use crate::{FailoverState, InstanceFlags};
             if master.flags.contains(InstanceFlags::FAILOVER_IN_PROGRESS) {
-                return RespFrame::Error("-INPROG Failover already in progress".into());
+                return RespFrame::Error("INPROG Failover already in progress".into());
             }
             if !has_suitable_failover_replica(master, now, &debug_config) {
-                return RespFrame::Error("-NOGOODSLAVE No suitable replica to promote".into());
+                return RespFrame::Error("NOGOODSLAVE No suitable replica to promote".into());
             }
             master.flags.insert(InstanceFlags::FORCE_FAILOVER);
             master.flags.insert(InstanceFlags::FAILOVER_IN_PROGRESS);
@@ -960,6 +963,7 @@ fn cmd_failover(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
     };
     if started {
         state.current_epoch = new_epoch;
+        state.flush_config_if_configured();
     }
     reply
 }

@@ -4205,6 +4205,7 @@ struct ReplicaState {
     // The transport clears this only after the queued RDB bytes are sent.
     snapshot_pending: bool,
     psync2_capable: bool,
+    eof_capable: bool,
     /// `REPLCONF rdb-only 1`: disconnect after RDB transmission without live stream.
     rdb_only: bool,
     /// `REPLCONF rdb-filter-only ...`: exclude dataset keys from RDB snapshot.
@@ -4267,6 +4268,12 @@ struct ReplicationRuntimeState {
     // it after the last downstream has been gone for repl-backlog-ttl seconds.
     backlog_active: bool,
     backlog_idle_since_sec: Option<u64>,
+    /// Live RDB snapshot transfer progress while `role` is `Replica { state: "sync" }`.
+    /// Mirrors upstream `repl_transfer_size` (`-1` before header, `0` for `$EOF:`),
+    /// `repl_transfer_read`, and `repl_transfer_lastio`.
+    sync_total_bytes: i64,
+    sync_read_bytes: u64,
+    sync_last_io_ms: Option<u64>,
 }
 
 impl ReplicationRuntimeState {
@@ -4286,6 +4293,9 @@ impl ReplicationRuntimeState {
             pending_replicas: BTreeMap::new(),
             backlog_active: false,
             backlog_idle_since_sec: None,
+            sync_total_bytes: -1,
+            sync_read_bytes: 0,
+            sync_last_io_ms: None,
         }
     }
 
@@ -5756,7 +5766,7 @@ impl ServerState {
             updated_at_ms: timestamp_ms,
         });
 
-        if self.acl_log.len() > max_len {
+        while self.acl_log.len() > max_len {
             self.acl_log.pop_back();
         }
     }
@@ -8685,9 +8695,9 @@ impl Runtime {
         self.server.store.sentinel_begin_tick(now_ms);
     }
 
-    /// (frankenredis-pkdgs) Announce this sentinel at `port` in hello messages.
-    pub fn set_sentinel_announce_port(&mut self, port: u16) {
-        self.server.store.set_sentinel_announce_port(port);
+    /// (frankenredis-pkdgs) Record this sentinel's listening port for hello fallback.
+    pub fn set_sentinel_listening_port(&mut self, port: u16) {
+        self.server.store.set_sentinel_listening_port(port);
     }
 
     /// (frankenredis-pkdgs) Encoded `__sentinel__:hello` payload to publish for
@@ -8709,6 +8719,35 @@ impl Runtime {
     #[must_use]
     pub fn sentinel_monitor_targets(&self) -> Vec<(String, String, u16)> {
         self.server.store.sentinel_monitor_targets()
+    }
+
+    /// Map a command name through a monitored master's `sentinel rename-command`
+    /// table so Sentinel wire probes/failovers honor renamed commands.
+    #[must_use]
+    pub fn sentinel_mapped_command(&self, master_name: &str, cmd: &str) -> String {
+        self.server
+            .store
+            .sentinel_mapped_command(master_name, cmd)
+    }
+
+    /// Live `replica-announce-ip` override (`None` = never overridden via CONFIG,
+    /// `Some(None)` = explicitly cleared to `""`, `Some(Some(ip))` = non-empty IP).
+    #[must_use]
+    pub fn replica_announce_ip(&self) -> Option<Option<String>> {
+        self.server
+            .config_overrides
+            .get("replica-announce-ip")
+            .map(|ip| (!ip.is_empty()).then(|| ip.clone()))
+    }
+
+    /// Live `replica-announce-port` override (`None` = never overridden via CONFIG,
+    /// `Some(None)` = explicitly cleared to `0`, `Some(Some(port))` = non-zero port).
+    #[must_use]
+    pub fn replica_announce_port(&self) -> Option<Option<u16>> {
+        self.server
+            .config_overrides
+            .get("replica-announce-port")
+            .map(|s| s.parse::<u16>().ok().filter(|&port| port != 0))
     }
 
     #[must_use]
@@ -10423,12 +10462,25 @@ impl Runtime {
             self.discard_incomplete_replication_unit();
             self.server.replication_runtime_state.primary_last_io_ms = None;
         }
+        if state != "sync" {
+            self.server.replication_runtime_state.sync_total_bytes = -1;
+            self.server.replication_runtime_state.sync_read_bytes = 0;
+            self.server.replication_runtime_state.sync_last_io_ms = None;
+        }
         if let ReplicationRoleState::Replica {
             state: role_state, ..
         } = &mut self.server.replication_runtime_state.role
         {
             *role_state = state;
         }
+    }
+
+    /// Record live RDB snapshot transfer progress during `state == "sync"`,
+    /// feeding `INFO replication`'s `master_sync_*` fields (server.c:6035-6052).
+    pub fn update_replica_sync_progress(&mut self, total_bytes: i64, read_bytes: u64, now_ms: u64) {
+        self.server.replication_runtime_state.sync_total_bytes = total_bytes;
+        self.server.replication_runtime_state.sync_read_bytes = read_bytes;
+        self.server.replication_runtime_state.sync_last_io_ms = Some(now_ms);
     }
 
     /// Record actual upstream receive activity, including an incomplete RESP
@@ -52054,7 +52106,7 @@ impl Runtime {
                 RuntimeSpecialCommand::Unsubscribe => Some(self.handle_unsubscribe_command(argv)),
                 RuntimeSpecialCommand::Psubscribe => Some(self.handle_psubscribe_command(argv)),
                 RuntimeSpecialCommand::Punsubscribe => Some(self.handle_punsubscribe_command(argv)),
-                RuntimeSpecialCommand::Publish => Some(self.handle_publish_command(argv)),
+                RuntimeSpecialCommand::Publish => Some(self.handle_publish_command(argv, now_ms)),
                 RuntimeSpecialCommand::Ssubscribe => Some(self.handle_ssubscribe_command(argv)),
                 RuntimeSpecialCommand::Sunsubscribe => Some(self.handle_sunsubscribe_command(argv)),
                 RuntimeSpecialCommand::Spublish => Some(self.handle_spublish_command(argv)),
@@ -55086,29 +55138,19 @@ impl Runtime {
                     // around the user name) and the command name is the
                     // canonical lowercase `cmd->fullname`. On success
                     // upstream replies `+OK\r\n`. (br-frankenredis-faqe)
+                    // Upstream acl.c:3037-3045: ACL DRYRUN is side-effect free
+                    // and must NOT write to ACL LOG.
                     let user_name_str = String::from_utf8_lossy(username);
                     match u.acl_permission_error_for_argv(dryrun_argv, Some(parent_arity_ok)) {
                         None => RespFrame::SimpleString("OK".to_string()),
                         Some(AclCommandPermissionError::Command) => {
-                            self.record_acl_log_event(
-                                "command",
-                                cmd_name.to_ascii_uppercase(),
-                                username.clone(),
-                                now_ms,
-                            );
                             let msg = format!(
                                 "User {user_name_str} has no permissions to run the '{canonical_cmd}' command"
                             );
                             RespFrame::BulkString(Some(msg.into_bytes()))
                         }
                         Some(AclCommandPermissionError::Key(key)) => {
-                            let key_name = String::from_utf8_lossy(&key).into_owned();
-                            self.record_acl_log_event(
-                                "key",
-                                key_name.clone(),
-                                username.clone(),
-                                now_ms,
-                            );
+                            let key_name = String::from_utf8_lossy(&key);
                             let msg = format!(
                                 "User {} has no permissions to access the '{}' key",
                                 user_name_str, key_name
@@ -55116,13 +55158,7 @@ impl Runtime {
                             RespFrame::BulkString(Some(msg.into_bytes()))
                         }
                         Some(AclCommandPermissionError::Channel(channel)) => {
-                            let channel_name = String::from_utf8_lossy(&channel).into_owned();
-                            self.record_acl_log_event(
-                                "channel",
-                                channel_name.clone(),
-                                username.clone(),
-                                now_ms,
-                            );
+                            let channel_name = String::from_utf8_lossy(&channel);
                             let msg = format!(
                                 "User {} has no permissions to access the '{}' channel",
                                 user_name_str, channel_name
@@ -55498,7 +55534,7 @@ impl Runtime {
         // of alternating k/v entries. Same shape pattern as
         // CLIENT TRACKINGINFO (i40x2), ACL GETUSER (e4njz), MEMORY
         // STATS (udl3y), FUNCTION STATS (asvh1). (frankenredis-5d04d)
-        let age_seconds = acl_log_age_seconds(now_ms, entry.updated_at_ms).into_bytes();
+        let age_seconds = acl_log_age_seconds(now_ms, entry.updated_at_ms);
         if self.session.resp_protocol_version == 3 {
             RespFrame::Map(Some(vec![
                 (
@@ -55523,7 +55559,7 @@ impl Runtime {
                 ),
                 (
                     RespFrame::BulkString(Some(b"age-seconds".to_vec())),
-                    RespFrame::BulkString(Some(age_seconds)),
+                    RespFrame::Double(age_seconds),
                 ),
                 (
                     RespFrame::BulkString(Some(b"client-info".to_vec())),
@@ -55555,7 +55591,7 @@ impl Runtime {
                 RespFrame::BulkString(Some(b"username".to_vec())),
                 RespFrame::BulkString(Some(entry.username.clone())),
                 RespFrame::BulkString(Some(b"age-seconds".to_vec())),
-                RespFrame::BulkString(Some(age_seconds)),
+                RespFrame::BulkString(Some(age_seconds.into_bytes())),
                 RespFrame::BulkString(Some(b"client-info".to_vec())),
                 RespFrame::BulkString(Some(entry.client_info.as_bytes().to_vec())),
                 RespFrame::BulkString(Some(b"entry-id".to_vec())),
@@ -55573,7 +55609,7 @@ impl Runtime {
             .server
             .acl_log
             .iter()
-            .take(count.unwrap_or(usize::MAX))
+            .take(count.unwrap_or(10))
             .map(|entry| self.acl_log_entry_frame(entry, now_ms))
             .collect();
         RespFrame::Array(Some(entries))
@@ -55581,11 +55617,13 @@ impl Runtime {
 
     fn handle_acl_log(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
         if argv.len() == 2 {
-            self.acl_log_entries_response(None, now_ms)
+            // Upstream acl.c:2944: `ACL LOG` with no count defaults to 10 entries.
+            self.acl_log_entries_response(Some(10), now_ms)
         } else if argv.len() == 3 {
             if eq_ascii_token(&argv[2], b"RESET") {
+                // Upstream acl.c:2950-2955: RESET clears entries while preserving
+                // monotonically increasing ACLLogEntryCount (`next_acl_log_entry_id`).
                 self.server.acl_log.clear();
-                self.server.next_acl_log_entry_id = 0;
                 RespFrame::SimpleString("OK".to_string())
             } else {
                 // Upstream acl.c::aclCommand 'log' branch parses count
@@ -58882,6 +58920,10 @@ impl Runtime {
             self.apply_masterauth_update(masterauth);
         }
         self.server.acllog_max_len = next_acllog_max_len;
+        let max_len = usize::try_from(self.server.acllog_max_len.max(0)).unwrap_or(usize::MAX);
+        while self.server.acl_log.len() > max_len {
+            self.server.acl_log.pop_back();
+        }
         if let Some(maxmemory) = next_maxmemory {
             self.server.maxmemory_bytes = maxmemory;
             self.server.store.maxmemory_bytes_live = maxmemory;
@@ -61023,7 +61065,12 @@ impl Runtime {
         // base, and terminates with _exit without running parent destructors or
         // flushing inherited stdio. The parent alone publishes the manifest.
         match unsafe { libc::fork() } {
-            -1 => Err(std::io::Error::last_os_error().into()),
+            -1 => {
+                // We already rotated the incremental stream; mark a fresh base
+                // pending so subsequent writes do not append to an orphaned incr.
+                self.server.aof_base_pending = true;
+                Err(std::io::Error::last_os_error().into())
+            }
             0 => {
                 let result = self
                     .render_aof_rewrite_base(now_ms, rewrite.rdb_preamble)
@@ -61287,9 +61334,22 @@ impl Runtime {
         self.current_pubsub_sequence(replies)
     }
 
-    fn handle_publish_command(&mut self, argv: &[Vec<u8>]) -> RespFrame {
+    fn handle_publish_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
         if argv.len() != 3 {
             return CommandError::WrongArity("PUBLISH").to_resp();
+        }
+        // Upstream sentinel.c:4525-4532: Sentinel instances only accept
+        // `__sentinel__:hello` on PUBLISH, ingest the gossip payload, and reply :1.
+        if self.server.store.sentinel_mode {
+            if argv[1].as_slice() != b"__sentinel__:hello" {
+                return RespFrame::Error(
+                    "ERR Only HELLO messages are accepted by Sentinel instances.".to_string(),
+                );
+            }
+            if let Ok(payload) = std::str::from_utf8(&argv[2]) {
+                self.sentinel_process_hello(payload, now_ms);
+            }
+            return RespFrame::Integer(1);
         }
         let receivers = self.pubsub_publish(&argv[1], &argv[2]);
         // Propagate to replicas (repl-only, never AOF) regardless of the local
@@ -62447,12 +62507,13 @@ eventloop_cmd_per_cycle_max:{}\r\n\r\n",
                     -1
                 };
                 let master_sync_in_progress = i64::from(*state == "sync");
-                // Upstream server.c::genRedisInfoString:6060-6066 emits
-                // slave_read_only and replica_announced alongside
-                // slave_priority when server.masterhost is set. slave_read_only
-                // reflects the live replica-read-only config (frankenredis-replro);
-                // replica_announced is not yet tracked, so it keeps upstream's
-                // "1" default. (frankenredis-e6iqd)
+                let replica_announced = i32::from(
+                    !self
+                        .server
+                        .config_overrides
+                        .get("replica-announced")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("no")),
+                );
                 let _ = write!(
                     info,
                     "master_host:{host}\r\n\
@@ -62461,10 +62522,40 @@ master_link_status:{master_link_status}\r\n\
 master_last_io_seconds_ago:{master_last_io_seconds_ago}\r\n\
 master_sync_in_progress:{master_sync_in_progress}\r\n\
 slave_read_repl_offset:{primary_offset}\r\n\
-slave_repl_offset:{primary_offset}\r\n\
-slave_priority:{}\r\n\
+slave_repl_offset:{primary_offset}\r\n"
+                );
+                if *state == "sync" {
+                    // Upstream server.c:6035-6052: emit live transfer counters
+                    // while receiving the initial RDB snapshot.
+                    let repl = &self.server.replication_runtime_state;
+                    let total_bytes = repl.sync_total_bytes;
+                    let read_bytes = repl.sync_read_bytes;
+                    let left_bytes = total_bytes.saturating_sub(
+                        i64::try_from(read_bytes).unwrap_or(i64::MAX),
+                    );
+                    let perc = if total_bytes > 0 {
+                        (read_bytes as f64 / total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    let last_io_seconds_ago = repl.sync_last_io_ms.map_or(0, |last| {
+                        i64::try_from((now_ms / 1_000).saturating_sub(last / 1_000))
+                            .unwrap_or(i64::MAX)
+                    });
+                    let _ = write!(
+                        info,
+                        "master_sync_total_bytes:{total_bytes}\r\n\
+master_sync_read_bytes:{read_bytes}\r\n\
+master_sync_left_bytes:{left_bytes}\r\n\
+master_sync_perc:{perc:.2}\r\n\
+master_sync_last_io_seconds_ago:{last_io_seconds_ago}\r\n"
+                    );
+                }
+                let _ = write!(
+                    info,
+                    "slave_priority:{}\r\n\
 slave_read_only:{}\r\n\
-replica_announced:1\r\n",
+replica_announced:{replica_announced}\r\n",
                     self.server.replica_priority,
                     i32::from(self.server.replica_read_only)
                 );
@@ -63347,6 +63438,11 @@ replica_announced:1\r\n",
                         .replication_runtime_state
                         .configure_replica(self.session.client_id)
                         .psync2_capable = true;
+                } else if argv[idx + 1].eq_ignore_ascii_case(b"eof") {
+                    self.server
+                        .replication_runtime_state
+                        .configure_replica(self.session.client_id)
+                        .eof_capable = true;
                 }
             } else if option == Some(ReplconfOption::RdbOnly) {
                 let value = match parse_i64_arg(&argv[idx + 1]) {
@@ -63485,6 +63581,25 @@ replica_announced:1\r\n",
             return RespFrame::Error(
                 "ERR SYNC and PSYNC are invalid with pending output".to_string(),
             );
+        }
+        // Upstream replication.c:990-993: a replica that negotiated
+        // `REPLCONF rdb-filter-only` must also advertise `REPLCONF capa eof`
+        // before starting SYNC/PSYNC.
+        if let Some(replica) = self
+            .server
+            .replication_runtime_state
+            .replicas
+            .get(&self.session.client_id)
+            .or_else(|| {
+                self.server
+                    .replication_runtime_state
+                    .pending_replicas
+                    .get(&self.session.client_id)
+            })
+            && (replica.rdb_exclude_data || replica.rdb_exclude_functions)
+            && !replica.eof_capable
+        {
+            return RespFrame::Error("ERR Filtered replica requires EOF capability".to_string());
         }
         let (requested_replid, requested_offset) = if is_sync {
             ("?", -1)
@@ -63874,19 +63989,22 @@ replica_announced:1\r\n",
                 // frankenredis-1ktss fixed the DISPATCH-gate wording and named the
                 // dispatch gates as its sites; applying it here as well was an
                 // over-application, because this gate has its own upstream message.
-                let (log_reason, object, acl_reason) = match permission_error {
+                let (log_reason, deny_reason, object, acl_reason) = match permission_error {
                     AclCommandPermissionError::Command => (
                         "command",
+                        DispatchAclPermissionReason::Command,
                         command_name.to_ascii_uppercase(),
                         "no permission to execute the command or subcommand",
                     ),
                     AclCommandPermissionError::Key(key) => (
                         "key",
+                        DispatchAclPermissionReason::Key,
                         String::from_utf8_lossy(&key).into_owned(),
                         "no permission to touch the specified keys",
                     ),
                     AclCommandPermissionError::Channel(channel) => (
                         "channel",
+                        DispatchAclPermissionReason::Channel,
                         String::from_utf8_lossy(&channel).into_owned(),
                         "no permission to access one of the channels used as arguments",
                     ),
@@ -63896,6 +64014,7 @@ replica_announced:1\r\n",
                      accumulated and the EXEC call. This command is no longer allowed for \
                      the following reason: {acl_reason}"
                 ));
+                self.record_acl_access_denied(deny_reason);
                 self.record_acl_log_event(
                     log_reason,
                     object,
@@ -64215,17 +64334,34 @@ replica_announced:1\r\n",
             // the replication offset and the on-disk AOF bytes off upstream.
             // Each effect carries the db it ran in: a queued SELECT moves the
             // rest of the transaction, and the stream must follow it.
-            let wrap = transaction_aof.len() > 1;
-            if wrap {
-                self.capture_aof_transaction_marker(b"MULTI");
+            // Count AOF-targeted and replication-targeted effects independently
+            // so replication-only commands (PUBLISH/SPUBLISH) never emit an
+            // empty or unnecessary MULTI/EXEC wrapper into the AOF file.
+            let aof_count = transaction_aof
+                .iter()
+                .filter(|(_, _, targets)| targets.contains(PropagationTargets::AOF))
+                .count();
+            let repl_count = transaction_aof
+                .iter()
+                .filter(|(_, _, targets)| targets.contains(PropagationTargets::REPLICATION))
+                .count();
+            let mut marker_targets = PropagationTargets::NONE;
+            if aof_count > 1 {
+                marker_targets = marker_targets.union(PropagationTargets::AOF);
+            }
+            if repl_count > 1 {
+                marker_targets = marker_targets.union(PropagationTargets::REPLICATION);
+            }
+            if !marker_targets.is_empty() {
+                self.capture_transaction_marker(b"MULTI", marker_targets);
             }
             for (db, argv, targets) in &transaction_aof {
                 // Recheck eligibility at flush, retaining the original mask:
                 // queued REPLICAOF can change destinations during EXEC.
                 self.capture_record_in_db(*db, argv, *targets);
             }
-            if wrap {
-                self.capture_aof_transaction_marker(b"EXEC");
+            if !marker_targets.is_empty() {
+                self.capture_transaction_marker(b"EXEC", marker_targets);
             }
         }
 
@@ -64315,6 +64451,9 @@ replica_announced:1\r\n",
 
     fn handle_watch_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
         if argv.len() < 2 {
+            if self.session.transaction_state.in_transaction {
+                self.session.transaction_state.exec_abort = true;
+            }
             return RespFrame::Error(
                 "ERR wrong number of arguments for 'watch' command".to_string(),
             );
@@ -64325,6 +64464,17 @@ replica_announced:1\r\n",
         let logical_db = self.session.selected_db;
         let swap_epoch = self.server.store.db_swap_epoch(logical_db);
         for key in &argv[1..] {
+            // Upstream multi.c:307-312 deduplicates repeated WATCH on the same
+            // (db, key) pair instead of stacking duplicate watch entries.
+            if self
+                .session
+                .transaction_state
+                .watched_keys
+                .iter()
+                .any(|w| w.logical_db == logical_db && w.logical_key == *key)
+            {
+                continue;
+            }
             let physical = self.server.store.encode_logical_db_key_cow(logical_db, key);
             let fp = self.server.store.key_fingerprint(physical.as_ref(), now_ms);
             let mod_count = self
@@ -112145,9 +112295,235 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             RespFrame::BulkString(Some(b"username".to_vec()))
         );
         assert_eq!(
+            pairs[5],
+            (
+                RespFrame::BulkString(Some(b"age-seconds".to_vec())),
+                RespFrame::Double("4.5".to_string()),
+            )
+        );
+        assert_eq!(
             pairs[9].0,
             RespFrame::BulkString(Some(b"timestamp-last-updated".to_vec()))
         );
+    }
+
+    #[test]
+    fn acl_dryrun_is_side_effect_free_and_acl_log_defaults_reset_and_trim_match_upstream() {
+        let mut rt = Runtime::default_strict();
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"ACL", b"SETUSER", b"limited", b"on", b"nopass", b"-@all"]),
+                0
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        // 1. ACL DRYRUN denial must NOT append to ACL LOG.
+        let dry = rt.execute_frame(
+            command(&[b"ACL", b"DRYRUN", b"limited", b"GET", b"k"]),
+            1,
+        );
+        assert!(matches!(dry, RespFrame::BulkString(Some(_))));
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"LOG"]), 2),
+            RespFrame::Array(Some(Vec::new()))
+        );
+
+        // 2. ACL LOG without count returns at most 10 entries (acl.c:2944).
+        for i in 0..15u64 {
+            rt.record_acl_log_event("command", format!("CMD{i}"), b"limited".to_vec(), 100 + i);
+        }
+        let RespFrame::Array(Some(default_entries)) =
+            rt.execute_frame(command(&[b"ACL", b"LOG"]), 200)
+        else {
+            panic!("expected ACL LOG array");
+        };
+        assert_eq!(default_entries.len(), 10);
+        let RespFrame::Array(Some(all_entries)) =
+            rt.execute_frame(command(&[b"ACL", b"LOG", b"20"]), 201)
+        else {
+            panic!("expected ACL LOG 20 array");
+        };
+        assert_eq!(all_entries.len(), 15);
+
+        // 3. CONFIG SET acllog-max-len immediately trims existing entries.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"acllog-max-len", b"4"]), 202),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let RespFrame::Array(Some(trimmed)) =
+            rt.execute_frame(command(&[b"ACL", b"LOG", b"20"]), 203)
+        else {
+            panic!("expected trimmed ACL LOG array");
+        };
+        assert_eq!(trimmed.len(), 4);
+
+        // 4. ACL LOG RESET preserves monotonically increasing entry-id (acl.c:2950-2955).
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"LOG", b"RESET"]), 204),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.record_acl_log_event("command", "AFTER".to_string(), b"limited".to_vec(), 205);
+        let RespFrame::Array(Some(after_reset)) =
+            rt.execute_frame(command(&[b"ACL", b"LOG"]), 206)
+        else {
+            panic!("expected post-reset ACL LOG array");
+        };
+        let RespFrame::Array(Some(fields)) = &after_reset[0] else {
+            panic!("expected RESP2 entry array");
+        };
+        assert_eq!(fields[15], RespFrame::Integer(15));
+    }
+
+    #[test]
+    fn psync_rejects_filtered_replica_without_eof_capability() {
+        let mut rt = Runtime::default_strict();
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"REPLCONF", b"rdb-filter-only", b"functions"]),
+                1
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"PSYNC", b"?", b"-1"]), 2),
+            RespFrame::Error("ERR Filtered replica requires EOF capability".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLCONF", b"capa", b"eof"]), 3),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let reply = rt.execute_frame(command(&[b"PSYNC", b"?", b"-1"]), 4);
+        assert!(
+            matches!(reply, RespFrame::SimpleString(ref s) if s.starts_with("FULLRESYNC ")),
+            "expected FULLRESYNC after capa eof, got {reply:?}"
+        );
+    }
+
+    #[test]
+    fn sentinel_publish_enforces_hello_only_and_ingests_peer() {
+        let mut rt = Runtime::default_strict();
+        rt.set_sentinel_mode(true);
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"SENTINEL", b"MONITOR", b"mymaster", b"127.0.0.1", b"6379", b"2"]),
+                1000
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"PUBLISH", b"other", b"msg"]), 1001),
+            RespFrame::Error("ERR Only HELLO messages are accepted by Sentinel instances.".to_string())
+        );
+        let hello = format!(
+            "10.0.0.2,26380,{},0,mymaster,127.0.0.1,6379,0",
+            "a".repeat(40)
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"PUBLISH", b"__sentinel__:hello", hello.as_bytes()]),
+                1002
+            ),
+            RespFrame::Integer(1)
+        );
+        let RespFrame::Array(Some(peers)) =
+            rt.execute_frame(command(&[b"SENTINEL", b"SENTINELS", b"mymaster"]), 1003)
+        else {
+            panic!("expected SENTINEL SENTINELS array");
+        };
+        assert_eq!(peers.len(), 1);
+    }
+
+    #[test]
+    fn info_replication_reports_live_replica_announced_and_master_sync_progress() {
+        let mut rt = Runtime::default_strict();
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLICAOF", b"127.0.0.1", b"6379"]), 1000),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"replica-announced", b"no"]),
+                1001
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.set_replica_connection_state("sync");
+        rt.update_replica_sync_progress(1000, 250, 2_000);
+        let RespFrame::BulkString(Some(bytes)) =
+            rt.execute_frame(command(&[b"INFO", b"replication"]), 5_000)
+        else {
+            panic!("expected INFO replication bulk string");
+        };
+        let info = String::from_utf8_lossy(&bytes);
+        assert!(info.contains("master_sync_in_progress:1\r\n"), "{info}");
+        assert!(info.contains("master_sync_total_bytes:1000\r\n"), "{info}");
+        assert!(info.contains("master_sync_read_bytes:250\r\n"), "{info}");
+        assert!(info.contains("master_sync_left_bytes:750\r\n"), "{info}");
+        assert!(info.contains("master_sync_perc:25.00\r\n"), "{info}");
+        assert!(info.contains("master_sync_last_io_seconds_ago:3\r\n"), "{info}");
+        assert!(info.contains("replica_announced:0\r\n"), "{info}");
+    }
+
+    #[test]
+    fn multi_exec_publish_only_skips_empty_aof_wrapper_and_watch_validates_dedup() {
+        let dir = unique_temp_path("fr_runtime_multi_pub_aof", "dir");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let aof_path = dir.join("appendonlydir").join("appendonly.aof");
+
+        let mut rt = Runtime::default_strict();
+        rt.set_aof_path(aof_path.clone());
+        rt.flush_aof_to_disk(10);
+        // Activate the replication backlog so replication-only PUBLISH commands are retained.
+        let _ = rt.execute_frame(command(&[b"PSYNC", b"?", b"-1"]), 10);
+        let repl_before = rt.replication_primary_offset().0;
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"MULTI"]), 11),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"PUBLISH", b"c1", b"m1"]), 12),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"PUBLISH", b"c2", b"m2"]), 13),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 14),
+            RespFrame::Array(Some(vec![RespFrame::Integer(0), RespFrame::Integer(0)]))
+        );
+        rt.flush_aof_to_disk(15);
+        let incr = std::fs::read_to_string(
+            dir.join("appendonlydir").join("appendonly.aof.1.incr.aof"),
+        )
+        .expect("read incr");
+        assert!(
+            incr.is_empty(),
+            "publish-only MULTI/EXEC must not write empty MULTI/EXEC into AOF; got:\n{incr}"
+        );
+        let repl = String::from_utf8_lossy(&rt.encoded_aof_stream_from_offset(repl_before))
+            .into_owned();
+        assert!(repl.contains("MULTI") && repl.contains("PUBLISH") && repl.contains("EXEC"));
+
+        // WATCH deduplication + wrong-arity WATCH inside MULTI taints EXECABORT.
+        assert_eq!(
+            rt.execute_frame(command(&[b"WATCH", b"k1", b"k1", b"k2"]), 20),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.session.transaction_state.watched_keys.len(), 2);
+        assert_eq!(
+            rt.execute_frame(command(&[b"MULTI"]), 21),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(matches!(
+            rt.execute_frame(command(&[b"WATCH"]), 22),
+            RespFrame::Error(ref e) if e.contains("wrong number of arguments")
+        ));
+        assert!(matches!(
+            rt.execute_frame(command(&[b"EXEC"]), 23),
+            RespFrame::Error(ref e) if e.starts_with("EXECABORT ")
+        ));
     }
 
     #[test]

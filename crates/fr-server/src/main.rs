@@ -5984,6 +5984,17 @@ fn main() -> ExitCode {
         requirepass = startup_config.requirepass.clone();
         loaded_startup_config = Some(startup_config);
     }
+    // Upstream sentinel.c:482-484: Sentinel defaults to port 26379 unless
+    // explicitly overridden by CLI `--port` or `port` in sentinel.conf.
+    if sentinel_mode
+        && !cli_port
+        && loaded_startup_config
+            .as_ref()
+            .and_then(|cfg| cfg.port)
+            .is_none()
+    {
+        port = 26379;
+    }
     if let Some(config_dir) = loaded_startup_config
         .as_ref()
         .and_then(|cfg| cfg.dir.as_deref())
@@ -6084,9 +6095,9 @@ fn main() -> ExitCode {
     runtime.set_bind_addr(bind_addr.clone());
     runtime.set_sentinel_mode(sentinel_mode);
     if sentinel_mode {
-        // (frankenredis-pkdgs) Announce our listening port in hello messages so
-        // peer sentinels discover us at the right address.
-        runtime.set_sentinel_announce_port(port);
+        // (frankenredis-pkdgs) Record listening port for hello fallback without
+        // polluting `sentinel announce-port` config or FLUSHCONFIG output.
+        runtime.set_sentinel_listening_port(port);
     }
     runtime.set_config_file_path(config_path.as_deref().map(std::path::PathBuf::from));
     if sentinel_mode
@@ -6203,23 +6214,26 @@ fn main() -> ExitCode {
     // landed in the cwd and `CONFIG GET dir` still reported the cwd, which is
     // arguably worse than the old hard refusal because nothing announces it.
     // Adopt the effective path when one is already in force.
-    if rdb_path.is_none()
-        && let Some(effective) = runtime.rdb_path()
-    {
-        rdb_path = Some(effective.to_string_lossy().into_owned());
-    }
     // (frankenredis-rc-sentinel-failover) A sentinel has no keyspace to persist
-    // or restore: redis-sentinel never touches dump.rdb, and a sentinel that
-    // happened to start in a directory holding a data snapshot loaded it.
-    if rdb_path.is_none()
-        && !sentinel_mode
-        && sharded_set_get_workers.is_none()
-        && key_sharded_set_get_workers.is_none()
-    {
-        rdb_path = Some("dump.rdb".to_string());
-    }
-    if let Some(path) = &rdb_path {
-        runtime.set_rdb_path(std::path::PathBuf::from(path));
+    // or restore: redis-sentinel never touches dump.rdb, even when sentinel.conf
+    // specifies `dir /tmp` (stock Redis sentinel.conf always sets `dir`).
+    if sentinel_mode && !cli_rdb {
+        rdb_path = None;
+    } else {
+        if rdb_path.is_none()
+            && let Some(effective) = runtime.rdb_path()
+        {
+            rdb_path = Some(effective.to_string_lossy().into_owned());
+        }
+        if rdb_path.is_none()
+            && sharded_set_get_workers.is_none()
+            && key_sharded_set_get_workers.is_none()
+        {
+            rdb_path = Some("dump.rdb".to_string());
+        }
+        if let Some(path) = &rdb_path {
+            runtime.set_rdb_path(std::path::PathBuf::from(path));
+        }
     }
 
     // Configure and load AOF persistence if requested.
@@ -7122,29 +7136,25 @@ fn main() -> ExitCode {
         // binds + registers the NEW set first and only swaps it in on success,
         // leaving the old set reachable on any rare TOCTOU failure. Existing
         // client connections (tokens >= MAX_LISTENERS) are untouched.
-        if let Some(new_port) = runtime.take_pending_port_change()
-            && rebind_listeners(
+        let pending_port = runtime.take_pending_port_change();
+        let pending_binds = runtime.take_pending_bind_change();
+        if pending_port.is_some() || pending_binds.is_some() {
+            let target_port = pending_port.unwrap_or(cur_listen_port);
+            let target_binds = pending_binds.unwrap_or_else(|| cur_binds.clone());
+            if rebind_listeners(
                 &mut poll,
                 &mut listeners,
                 &cur_binds,
                 cur_listen_port,
-                &cur_binds.clone(),
-                new_port,
-            )
-        {
-            cur_listen_port = new_port;
-        }
-        if let Some(new_binds) = runtime.take_pending_bind_change()
-            && rebind_listeners(
-                &mut poll,
-                &mut listeners,
-                &cur_binds,
-                cur_listen_port,
-                &new_binds,
-                cur_listen_port,
-            )
-        {
-            cur_binds = new_binds;
+                &target_binds,
+                target_port,
+            ) {
+                cur_listen_port = target_port;
+                cur_binds = target_binds;
+                if sentinel_mode {
+                    runtime.set_sentinel_listening_port(cur_listen_port);
+                }
+            }
         }
 
         let eventloop_duration_us = eventloop_cycle_duration_us(ts_us, now_unix_time().us);
@@ -7295,6 +7305,11 @@ fn bind_and_register_unix(
 }
 
 fn bind_and_register(poll: &Poll, addrs: &[String], port: u16) -> Result<Vec<TcpListener>, String> {
+    // Redis treats `port 0` as "do not listen on TCP" (e.g. unix-socket-only),
+    // never as an ephemeral OS port allocation.
+    if port == 0 {
+        return Ok(Vec::new());
+    }
     if addrs.len() > MAX_TCP_LISTENERS {
         return Err(format!(
             "too many bind addresses ({} > {MAX_TCP_LISTENERS})",
@@ -40961,13 +40976,26 @@ struct SentinelProbe {
 }
 
 impl SentinelProbe {
-    fn open(target: SentinelTarget, hello: Option<&str>, now_ms: u64) -> io::Result<Self> {
+    fn open(
+        runtime: &Runtime,
+        target: SentinelTarget,
+        hello: Option<&str>,
+        now_ms: u64,
+    ) -> io::Result<Self> {
         let mut link = sentinel_io::Link::connect(&target.endpoint, now_ms)?;
-        link.queue(&[b"PING"]);
+        let master = target.key.master_name.as_str();
+        let ping_cmd = runtime.sentinel_mapped_command(master, "PING");
+        let publish_cmd = runtime.sentinel_mapped_command(master, "PUBLISH");
+        let info_cmd = runtime.sentinel_mapped_command(master, "INFO");
+        link.queue(&[ping_cmd.as_bytes()]);
         if let Some(hello) = hello {
-            link.queue(&[b"PUBLISH", b"__sentinel__:hello", hello.as_bytes()]);
+            link.queue(&[
+                publish_cmd.as_bytes(),
+                b"__sentinel__:hello",
+                hello.as_bytes(),
+            ]);
         }
-        link.queue(&[b"INFO"]);
+        link.queue(&[info_cmd.as_bytes()]);
         Ok(Self {
             target,
             link,
@@ -41025,9 +41053,14 @@ struct SentinelHelloSub {
 
 /// Open + authenticate (if configured) + SUBSCRIBE + switch to non-blocking.
 /// None on any connect/AUTH/IO failure (the caller retries next tick).
-fn open_sentinel_hello_sub(target: SentinelTarget, now_ms: u64) -> io::Result<SentinelHelloSub> {
+fn open_sentinel_hello_sub(
+    runtime: &Runtime,
+    target: SentinelTarget,
+    now_ms: u64,
+) -> io::Result<SentinelHelloSub> {
     let mut link = sentinel_io::Link::connect(&target.endpoint, now_ms)?;
-    link.queue(&[b"SUBSCRIBE", b"__sentinel__:hello"]);
+    let subscribe_cmd = runtime.sentinel_mapped_command(&target.key.master_name, "SUBSCRIBE");
+    link.queue(&[subscribe_cmd.as_bytes(), b"__sentinel__:hello"]);
     Ok(SentinelHelloSub { target, link })
 }
 
@@ -41231,16 +41264,17 @@ impl SentinelFailoverCommand {
         .filter(|target| target.endpoint.ip == *ip && target.endpoint.port == port)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "stale Sentinel failover target"))?;
         let master = &runtime.server_state().store().sentinel_state.masters[master_name];
+        let slaveof_cmd = runtime.sentinel_mapped_command(master_name, "SLAVEOF");
         let mut link = sentinel_io::Link::connect(&target.endpoint, now_ms)?;
         match &io {
             fr_store::SentinelFailoverIo::PromoteReplica { .. } => {
-                link.queue(&[b"SLAVEOF", b"NO", b"ONE"])
+                link.queue(&[slaveof_cmd.as_bytes(), b"NO", b"ONE"])
             }
             fr_store::SentinelFailoverIo::ReconfigureReplica {
                 new_ip, new_port, ..
             } => {
                 link.queue(&[
-                    b"SLAVEOF",
+                    slaveof_cmd.as_bytes(),
                     new_ip.as_bytes(),
                     new_port.to_string().as_bytes(),
                 ]);
@@ -41400,7 +41434,7 @@ fn run_sentinel_monitoring_tick(runtime: &mut Runtime, now_ms: u64, state: &mut 
     for target in &targets {
         if let std::collections::hash_map::Entry::Vacant(entry) =
             state.hello_subs.entry(target.key.clone())
-            && let Ok(sub) = open_sentinel_hello_sub(target.clone(), now_ms)
+            && let Ok(sub) = open_sentinel_hello_sub(runtime, target.clone(), now_ms)
         {
             entry.insert(sub);
         }
@@ -41422,7 +41456,7 @@ fn run_sentinel_monitoring_tick(runtime: &mut Runtime, now_ms: u64, state: &mut 
             let hello = hellos_by_master
                 .get(&target.key.master_name)
                 .map(String::as_str);
-            match SentinelProbe::open(target.clone(), hello, now_ms) {
+            match SentinelProbe::open(runtime, target.clone(), hello, now_ms) {
                 Ok(probe) => {
                     entry.insert(probe);
                 }
@@ -42238,6 +42272,18 @@ impl ReplicaHandshake {
                                     ReplicaSnapshotFraming::Length(length)
                                 });
                             connection.read_buf.drain(..end + 2);
+                            let total_bytes = match self.snapshot_framing.as_ref() {
+                                Some(ReplicaSnapshotFraming::Length(length)) => {
+                                    i64::try_from(*length).unwrap_or(i64::MAX)
+                                }
+                                Some(ReplicaSnapshotFraming::Eof { .. }) => 0,
+                                None => -1,
+                            };
+                            runtime.update_replica_sync_progress(
+                                total_bytes,
+                                connection.read_buf.len() as u64,
+                                now_ms,
+                            );
                         }
                     }
                     let complete = match self.snapshot_framing.as_mut() {
@@ -42293,6 +42339,18 @@ impl ReplicaHandshake {
                     if read_replica_handshake_chunk(connection, runtime.server.query_buffer_limit)?
                     {
                         self.last_io_ms = now_ms;
+                        let total_bytes = match self.snapshot_framing.as_ref() {
+                            Some(ReplicaSnapshotFraming::Length(length)) => {
+                                i64::try_from(*length).unwrap_or(i64::MAX)
+                            }
+                            Some(ReplicaSnapshotFraming::Eof { .. }) => 0,
+                            None => -1,
+                        };
+                        runtime.update_replica_sync_progress(
+                            total_bytes,
+                            connection.read_buf.len() as u64,
+                            now_ms,
+                        );
                     } else {
                         return Ok(None);
                     }
@@ -42655,6 +42713,13 @@ fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState
             return;
         };
         runtime.set_replica_connection_state("sync");
+        runtime.update_replica_sync_progress(-1, 0, now_ms);
+        let live_announce_ip = runtime
+            .replica_announce_ip()
+            .unwrap_or_else(|| replica_sync.announce_ip.clone());
+        let live_announce_port = runtime
+            .replica_announce_port()
+            .unwrap_or(replica_sync.announce_port);
         match ReplicaHandshake::new(
             runtime,
             &host,
@@ -42662,8 +42727,8 @@ fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState
             &requested_replid,
             requested_offset,
             now_ms,
-            replica_sync.announce_ip.as_deref(),
-            replica_sync.announce_port,
+            live_announce_ip.as_deref(),
+            live_announce_port,
         ) {
             Ok(handshake) => replica_sync.handshake = Some(handshake),
             Err(err) => {

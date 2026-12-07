@@ -21024,8 +21024,10 @@ pub fn script_effective_command_flags(
         arg1
     };
 
-    // EVAL_COMPAT_MODE: no shebang, so upstream returns the table's flags untouched.
-    if !body.starts_with(b"#!") {
+    // EVAL_COMPAT_MODE or malformed shebang: upstream evalGetCommandFlags
+    // (eval.c:394-401) returns cmd_flags untouched so evalCommand surfaces the
+    // shebang parse error rather than a premature READONLY/OOM refusal.
+    if !body.starts_with(b"#!") || script_shebang_invalid_error(body).is_err() {
         return None;
     }
 
@@ -30537,17 +30539,19 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
                 .ok()
                 .is_some_and(|s| s.eq_ignore_ascii_case("full"));
         let entries = store.dbsize_in_db(dbid as usize);
-        Ok(RespFrame::BulkString(Some(
-            format!(
-                "[Dictionary HT]\n\
-                 Hash table 0 stats (main hash table):\n\
-                  table size: {entries}\n\
-                  number of elements: {entries}\n\
-                 [Expires HT]\n\
-                 No stats available for empty dictionaries\n"
-            )
-            .into_bytes(),
-        )))
+        let report = format!(
+            "[Dictionary HT]\n\
+             Hash table 0 stats (main hash table):\n\
+              table size: {entries}\n\
+              number of elements: {entries}\n\
+             [Expires HT]\n\
+             No stats available for empty dictionaries\n"
+        );
+        if store.dispatch_client_ctx.resp_protocol_version == 3 {
+            Ok(RespFrame::Verbatim(report))
+        } else {
+            Ok(RespFrame::BulkString(Some(report.into_bytes())))
+        }
     } else if sub.eq_ignore_ascii_case("HTSTATS-KEY") {
         // Upstream debug.c::debugCommand:917-949 looks up the key,
         // accepts only ht / skiplist encodings (i.e. hash + sortedset),
@@ -30579,11 +30583,12 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
             && std::str::from_utf8(&argv[3])
                 .ok()
                 .is_some_and(|s| s.eq_ignore_ascii_case("full"));
-        Ok(RespFrame::BulkString(Some(
-            "Hash table 0 stats (main hash table):\n No stats available\n"
-                .to_string()
-                .into_bytes(),
-        )))
+        let report = "Hash table 0 stats (main hash table):\n No stats available\n".to_string();
+        if store.dispatch_client_ctx.resp_protocol_version == 3 {
+            Ok(RespFrame::Verbatim(report))
+        } else {
+            Ok(RespFrame::BulkString(Some(report.into_bytes())))
+        }
     } else if sub.eq_ignore_ascii_case("REPLICATE") {
         // Upstream debug.c::debugCommand:867-870 calls
         // replicationFeedSlaves(...) to propagate the trailing args to
@@ -31186,9 +31191,12 @@ fn latency_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, Command
                 "ERR No samples available for event '{event}'"
             )));
         }
-        Ok(RespFrame::BulkString(Some(
-            latency_graph(event, &history).into_bytes(),
-        )))
+        let graph = latency_graph(event, &history);
+        if store.dispatch_client_ctx.resp_protocol_version == 3 {
+            Ok(RespFrame::Verbatim(graph))
+        } else {
+            Ok(RespFrame::BulkString(Some(graph.into_bytes())))
+        }
     } else if sub.eq_ignore_ascii_case("DOCTOR") {
         if argv.len() != 2 {
             return Err(CommandError::WrongSubcommandArity {
@@ -33443,7 +33451,7 @@ fn sort_generic<const MOVE: bool>(
             // Reuse one key buffer across elements — the substituted lookup key
             // is rebuilt in place rather than allocating a fresh Vec per element.
             let mut k: Vec<u8> = Vec::with_capacity(pat.len() + 16);
-            let db = store.dispatch_client_ctx.db_index;
+            let db = store.physical_db(store.dispatch_client_ctx.db_index);
             for (idx, el) in elements.iter().enumerate() {
                 k.clear();
                 fr_store::push_db_key_prefix(db, &mut k);
@@ -33805,10 +33813,10 @@ fn resolve_sort_pattern(
     now_ms: u64,
     keybuf: &mut Vec<u8>,
 ) -> Option<Vec<u8>> {
-    // Pattern-derived keys live in the client's selected db, like the sorted key
-    // itself; without the namespace prefix every BY/GET lookup on db >= 1 read
-    // db 0 and SORT fell back to sorting by the elements.
-    let db = store.dispatch_client_ctx.db_index;
+    // Pattern-derived keys live in the client's physical selected db (respecting
+    // SWAPDB), like the sorted key itself; without the namespace prefix every
+    // BY/GET lookup on db >= 1 read db 0 and SORT fell back to sorting by the elements.
+    let db = store.physical_db(store.dispatch_client_ctx.db_index);
     match plan {
         SortPattern::NoStar => None,
         SortPattern::StringKey { prefix, suffix } => {
