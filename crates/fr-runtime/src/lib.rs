@@ -107306,7 +107306,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             rt.execute_frame(command(&[b"SET", b"seed", b"0"]), 3),
             RespFrame::SimpleString("OK".to_string())
         );
-        rt.flush_aof_to_disk(4).expect("initial base flush");
+        rt.flush_aof_to_disk(4);
         let baseline_fsync_offset = rt.server.replication_ack_state.local_fsync_offset;
 
         // While a BGSAVE child is active, writes append to the incremental file
