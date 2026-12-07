@@ -312,12 +312,16 @@ fn cmd_monitor(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
 
     let default_down_after = state.debug_config.default_down_after;
     let default_failover_timeout = state.debug_config.default_failover_timeout;
+    let announced_host = addr.announced_host(state.announce_hostnames).to_string();
+    let master_port = addr.port;
     match state.monitor_addr_after_quorum_validation(name.as_ref(), addr, quorum) {
         Ok(()) => {
             if let Some(master) = state.get_master_mut(&name) {
                 master.down_after_period = default_down_after;
                 master.failover_timeout = default_failover_timeout;
             }
+            let desc = format!("master {name} {announced_host} {master_port} quorum {quorum}");
+            state.record_pubsub_event("+monitor", &desc);
             cmd_flushconfig(state)
         }
         Err(e) => RespFrame::Error(e.into()),
@@ -379,8 +383,21 @@ fn cmd_remove(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
         return wrong_arity("sentinel remove");
     }
     let name = String::from_utf8_lossy(args[0]);
+    let removed_desc = state.get_master(&name).map(|m| {
+        format!(
+            "master {} {} {}",
+            m.name,
+            m.addr.announced_host(state.announce_hostnames),
+            m.addr.port
+        )
+    });
     match state.remove(&name) {
-        Ok(()) => cmd_flushconfig(state),
+        Ok(()) => {
+            if let Some(desc) = removed_desc {
+                state.record_pubsub_event("-monitor", &desc);
+            }
+            cmd_flushconfig(state)
+        }
         Err(e) => RespFrame::Error(e.into()),
     }
 }

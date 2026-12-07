@@ -437,6 +437,10 @@ pub struct SentinelState {
     pub debug_config: SentinelDebugConfig,
     pub config_file_path: Option<std::path::PathBuf>,
     pub(crate) running_script_children: HashMap<i64, std::process::Child>,
+    /// Sentinel Pub/Sub events (`+monitor`, `+sentinel`, `+sdown`, `+odown`,
+    /// `+switch-master`, etc.) queued for delivery to local `SUBSCRIBE` /
+    /// `PSUBSCRIBE` clients (mirrors `sentinel.c::sentinelEvent`).
+    pub pending_pubsub_events: Vec<(String, String)>,
 }
 
 impl Default for SentinelState {
@@ -512,6 +516,7 @@ impl SentinelState {
             debug_config: SentinelDebugConfig::default(),
             config_file_path: None,
             running_script_children: HashMap::new(),
+            pending_pubsub_events: Vec::new(),
         }
     }
 
@@ -627,12 +632,24 @@ impl SentinelState {
         });
     }
 
+    pub fn record_pubsub_event(&mut self, event_type: &str, event_description: &str) {
+        self.pending_pubsub_events
+            .push((event_type.to_string(), event_description.to_string()));
+    }
+
+    pub fn drain_pubsub_events(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_pubsub_events)
+    }
+
     pub fn queue_notification_script(
         &mut self,
         master_name: &str,
         event_type: &str,
         event_description: &str,
     ) {
+        // Upstream sentinel.c::sentinelEvent publishes every Sentinel event on
+        // local Pub/Sub unconditionally before checking notification-script.
+        self.record_pubsub_event(event_type, event_description);
         let Some(path) = self
             .masters
             .get(master_name)

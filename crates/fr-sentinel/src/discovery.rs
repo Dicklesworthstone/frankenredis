@@ -306,6 +306,8 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
                 remove_sentinel_runid_from_all_masters(state, &obsolete_runid);
             }
             advance_current_epoch(state, current_epoch);
+            let announce_hostnames = state.announce_hostnames;
+            let mut sentinel_event_desc = None;
             let switched_addrs = if let Some(master) = state.get_master_mut(&master_name) {
                 remove_matching_sentinel_from_master(master, &runid);
                 let mut sentinel =
@@ -315,11 +317,22 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
                 sentinel.initialize_created_link_state(now);
                 sentinel.runid = Some(runid.clone());
                 sentinel.last_hello_time = now;
+                sentinel_event_desc = Some(format!(
+                    "sentinel {runid} {} {} @ {} {} {}",
+                    addr.announced_host(announce_hostnames),
+                    addr.port,
+                    master.name,
+                    master.addr.announced_host(announce_hostnames),
+                    master.addr.port,
+                ));
                 master.sentinels.insert(sentinel_key.clone(), sentinel);
                 apply_master_config_from_hello(master, master_addr, master_config_epoch, now)
             } else {
                 None
             };
+            if let Some(desc) = sentinel_event_desc {
+                state.record_pubsub_event("+sentinel", &desc);
+            }
             queue_observer_reconfiguration(state, &master_name, switched_addrs);
             if should_update_runid_address {
                 update_sentinel_address_in_all_masters(state, &runid, &sentinel_key, &addr);

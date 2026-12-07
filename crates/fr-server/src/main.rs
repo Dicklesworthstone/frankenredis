@@ -6491,6 +6491,7 @@ fn main() -> ExitCode {
     // once they pass busy-reply-threshold.
     let _ = BUSY_HOOK_SHUTDOWN_FILES.set((pidfile_path.clone(), unix_socket_path.clone()));
     fr_store::register_busy_script_hook(serve_clients_during_busy_script);
+    fr_runtime::install_shutdown_signal_handlers();
 
     eprintln!(
         "FrankenRedis v{} ready (mode={mode_str}, port={port}, command_execution_threads={})",
@@ -6598,11 +6599,13 @@ fn main() -> ExitCode {
             || has_deferred
             || has_ready_blocked
             || has_deferred_replication
+            || (runtime.server.shutdown_requested && runtime.server.shutdown_deadline_ms.is_none())
         {
             Some(std::time::Duration::from_millis(0))
         } else if replica_sync.handshake.is_some()
             || sentinel_io.has_pending_io()
             || (runtime.is_failover_in_progress() && !replica_sync.failover_reply_uncertain)
+            || runtime.server.shutdown_requested
         {
             // The upstream socket advances without blocking the client event loop.
             Some(std::time::Duration::from_millis(10))
@@ -6614,8 +6617,33 @@ fn main() -> ExitCode {
             Some(std::time::Duration::from_millis(tick_plan.poll_timeout_ms))
         };
 
+        if let Some(sig) = fr_runtime::take_shutdown_signal() {
+            let label = match sig {
+                2 => "SIGINT",
+                15 => "SIGTERM",
+                _ => "shutdown signal",
+            };
+            eprintln!("info: Received {label} scheduling shutdown...");
+            runtime.request_signal_shutdown(now_ms());
+        }
+        let poll_timeout =
+            if runtime.server.shutdown_requested && runtime.server.shutdown_deadline_ms.is_none() {
+                Some(std::time::Duration::from_millis(0))
+            } else {
+                poll_timeout
+            };
+
         if let Err(e) = poll.poll(&mut events, poll_timeout) {
             if e.kind() == ErrorKind::Interrupted {
+                if let Some(sig) = fr_runtime::take_shutdown_signal() {
+                    let label = match sig {
+                        2 => "SIGINT",
+                        15 => "SIGTERM",
+                        _ => "shutdown signal",
+                    };
+                    eprintln!("info: Received {label} scheduling shutdown...");
+                    runtime.request_signal_shutdown(now_ms());
+                }
                 continue;
             }
             eprintln!("error: poll failed: {e}");
@@ -41478,6 +41506,7 @@ fn run_sentinel_monitoring_tick(runtime: &mut Runtime, now_ms: u64, state: &mut 
         send_sentinel_peer_ask(&mut state.peer_links, &ask, runtime, now_ms);
     }
     state.advance(runtime, now_ms);
+    runtime.deliver_sentinel_pubsub_events();
 }
 
 /// `[is_down, leader_runid | "*", leader_epoch]`, as both redis-sentinel and

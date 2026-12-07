@@ -9916,6 +9916,12 @@ impl Store {
         self.sentinel_state.listening_port = port;
     }
 
+    /// Drain queued Sentinel Pub/Sub events (`+monitor`, `+sentinel`, `+sdown`,
+    /// `+odown`, `+switch-master`, etc.) for local Pub/Sub fan-out.
+    pub fn drain_sentinel_pubsub_events(&mut self) -> Vec<(String, String)> {
+        self.sentinel_state.drain_pubsub_events()
+    }
+
     /// (frankenredis-rc-hash-ttl-contract-lhgr6) Boot-only opt-in that registers the
     /// Redis 7.4 hash-field TTL family (HEXPIRE/HTTL/HPERSIST) on the wire. Default
     /// off preserves 7.2.4 parity (the three answer unknown-command and are absent

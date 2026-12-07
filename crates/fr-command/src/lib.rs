@@ -2928,7 +2928,7 @@ pub fn dispatch_argv_with_meta(
                 };
                 (
                     DispatchAclPermissionReason::Command,
-                    command_name.to_ascii_uppercase(),
+                    acl_command_fullname,
                     error,
                 )
             }

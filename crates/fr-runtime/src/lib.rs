@@ -7,7 +7,7 @@ use std::{
     fmt::Write as _,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -62,6 +62,52 @@ fn encode_nonnegative_integer_reply(value: u64, out: &mut Vec<u8>) {
     let start = fr_protocol::write_u64_digits(&mut buf, 20, value);
     out.extend_from_slice(&buf[start..]);
     out.extend_from_slice(b"\r\n");
+}
+
+static PENDING_SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static SHUTDOWN_SIGNAL_SEEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+extern "C" fn shutdown_signal_handler(sig: libc::c_int) {
+    // Upstream server.c::sigShutdownHandler (6483-6512): a second SIGINT while
+    // shutdown is already scheduled force-exits immediately.
+    if sig == libc::SIGINT && SHUTDOWN_SIGNAL_SEEN.load(Ordering::Relaxed) {
+        let msg = b"warn: You insist... exiting now.\n";
+        let _ = unsafe { libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len()) };
+        unsafe { libc::_exit(1) };
+    }
+    SHUTDOWN_SIGNAL_SEEN.store(true, Ordering::Relaxed);
+    PENDING_SHUTDOWN_SIGNAL.store(sig, Ordering::Release);
+}
+
+/// Install async-signal-safe `SIGINT` and `SIGTERM` handlers so `frankenredis`
+/// runs graceful shutdown (`finish_shutdown`, RDB/AOF durability, pidfile and
+/// unix-socket cleanup) on termination signals, matching Redis `setupSignalHandlers`.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn install_shutdown_signal_handlers() {
+    SHUTDOWN_SIGNAL_SEEN.store(false, Ordering::Relaxed);
+    PENDING_SHUTDOWN_SIGNAL.store(0, Ordering::Release);
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = shutdown_signal_handler as *const () as usize;
+        libc::sigemptyset(&raw mut act.sa_mask);
+        // Leave SA_RESTART clear so mio::Poll::poll wakes immediately with EINTR.
+        act.sa_flags = 0;
+        let _ = libc::sigaction(libc::SIGTERM, &raw const act, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &raw const act, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install_shutdown_signal_handlers() {}
+
+/// Consume a pending `SIGINT`/`SIGTERM` received since the last poll.
+#[must_use]
+pub fn take_shutdown_signal() -> Option<i32> {
+    let sig = PENDING_SHUTDOWN_SIGNAL.swap(0, Ordering::AcqRel);
+    (sig != 0).then_some(sig)
 }
 
 static PACKET_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -4364,6 +4410,14 @@ impl ReplicationRuntimeState {
         );
         self.secondary_replid = None;
     }
+
+    /// Upstream replication.c::changeReplicationId + clearReplicationId2
+    /// (`DEBUG CHANGE-REPL-ID`): replace primary replid with a fresh 40-hex ID
+    /// and invalidate secondary replid without altering the current offset.
+    fn change_repl_id_and_clear_secondary(&mut self) {
+        self.backlog.replid = fr_store::generate_run_id_hex();
+        self.secondary_replid = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5720,35 +5774,36 @@ impl ServerState {
         client_info: String,
         timestamp_ms: u64,
     ) {
+        const ACL_LOG_GROUPING_MAX_TIME_DELTA_MS: u64 = 60_000;
+        const ACL_LOG_GROUPING_SCAN_LIMIT: usize = 10;
+
         let max_len = if self.acllog_max_len < 0 {
             0
         } else {
             self.acllog_max_len as usize
         };
-        if max_len == 0 {
-            return;
-        }
 
-        // Search for an identical event and fold it into the newest entry.
-        if let Some(existing) = self.acl_log.iter_mut().find(|e| {
-            e.reason == reason
-                && e.context == context
-                && e.object == object
-                && e.username == username
-                && e.client_info == client_info
-        }) {
-            existing.count += 1;
-            existing.updated_at_ms = timestamp_ms;
-            // Move to front (latest)
-            let entry = existing.clone();
-            self.acl_log.retain(|e| {
-                !(e.reason == reason
+        // Upstream acl.c::addACLLogEntry (2609-2637) & ACLLogMatchEntry
+        // (2526-2535): scan at most the 10 newest entries matching on
+        // (reason, context, object, username) within 60s (never client_info),
+        // move the match to front, bump count, and refresh cinfo + ctime.
+        if let Some(pos) = self
+            .acl_log
+            .iter()
+            .take(ACL_LOG_GROUPING_SCAN_LIMIT)
+            .position(|e| {
+                e.reason == reason
                     && e.context == context
                     && e.object == object
                     && e.username == username
-                    && e.client_info == client_info)
-            });
-            self.acl_log.push_front(entry);
+                    && e.updated_at_ms.abs_diff(timestamp_ms) <= ACL_LOG_GROUPING_MAX_TIME_DELTA_MS
+            })
+            && let Some(mut existing) = self.acl_log.remove(pos)
+        {
+            existing.count = existing.count.saturating_add(1);
+            existing.updated_at_ms = timestamp_ms;
+            existing.client_info = client_info;
+            self.acl_log.push_front(existing);
             return;
         }
 
@@ -8712,6 +8767,20 @@ impl Runtime {
     /// monitored master's pub/sub channel so this sentinel discovers its peers.
     pub fn sentinel_process_hello(&mut self, payload: &str, now_ms: u64) {
         self.server.store.sentinel_process_hello(payload, now_ms);
+        self.deliver_sentinel_pubsub_events();
+    }
+
+    /// Publish all queued Sentinel events (`+monitor`, `-monitor`, `+sentinel`,
+    /// `+sdown`, `-sdown`, `+odown`, `-odown`, `+switch-master`, etc.) to local
+    /// `SUBSCRIBE` / `PSUBSCRIBE` clients (mirrors `sentinel.c::sentinelEvent`).
+    pub fn deliver_sentinel_pubsub_events(&mut self) {
+        if !self.server.store.sentinel_mode {
+            return;
+        }
+        let events = self.server.store.drain_sentinel_pubsub_events();
+        for (channel, payload) in events {
+            let _ = self.pubsub_publish(channel.as_bytes(), payload.as_bytes());
+        }
     }
 
     /// (frankenredis-pkdgs) Monitored masters' (name, ip, port) for the
@@ -51702,7 +51771,7 @@ impl Runtime {
                     AclCommandPermissionError::Command => (
                         DispatchAclPermissionReason::Command,
                         "command",
-                        command_name().to_ascii_uppercase(),
+                        acl_command_fullname.clone(),
                         "auth.noperm_gate_violation",
                         format!(
                             "rejected '{}' prior to dispatch due to insufficient ACL permissions",
@@ -54488,7 +54557,7 @@ impl Runtime {
 
     fn current_acl_log_client_info(&self, now_ms: u64) -> String {
         self.client_info_line_for_session(&self.session, now_ms)
-            .trim_end_matches("\r\n")
+            .trim_end_matches(['\r', '\n'])
             .to_string()
     }
 
@@ -54682,11 +54751,30 @@ impl Runtime {
                     return Ok(self.handle_hello_command(argv, now_ms));
                 }
                 if pack_cmd_u64(command) == pack_cmd_u64(b"DEBUG")
-                    && argv
-                        .get(1)
-                        .is_some_and(|sub| eq_ascii_token(sub, b"LOADAOF"))
+                    && let Some(sub) = argv.get(1)
                 {
-                    return Ok(self.handle_debug_loadaof_command(now_ms));
+                    if eq_ascii_token(sub, b"LOADAOF") {
+                        return Ok(self.handle_debug_loadaof_command(now_ms));
+                    }
+                    if eq_ascii_token(sub, b"CHANGE-REPL-ID") && argv.len() == 2 {
+                        self.server
+                            .replication_runtime_state
+                            .change_repl_id_and_clear_secondary();
+                        return Ok(RespFrame::SimpleString("OK".to_string()));
+                    }
+                    if eq_ascii_token(sub, b"REPLICATE") && argv.len() >= 3 {
+                        if self
+                            .server
+                            .should_propagate_to(PropagationTargets::REPLICATION)
+                        {
+                            self.server
+                                .append_propagation_record(&argv[2..], PropagationTargets::REPLICATION);
+                        }
+                        return Ok(RespFrame::SimpleString("OK".to_string()));
+                    }
+                    if eq_ascii_token(sub, b"CONFIG-REWRITE-FORCE-ALL") && argv.len() == 2 {
+                        return Ok(self.handle_debug_config_rewrite_force_all());
+                    }
                 }
             }
             6 => match pack_cmd_u64(command) {
@@ -54792,7 +54880,11 @@ impl Runtime {
             _ => {}
         }
         let namespaced = self.namespace_argv_for_selected_db(argv);
-        self.dispatch_with_client_context(&namespaced, resolved_meta, now_ms)
+        let result = self.dispatch_with_client_context(&namespaced, resolved_meta, now_ms);
+        if self.server.store.sentinel_mode {
+            self.deliver_sentinel_pubsub_events();
+        }
+        result
     }
 
     fn handle_migrate_command(
@@ -55819,81 +55911,14 @@ impl Runtime {
             if argv.len() != 2 {
                 return config_wrong_subcommand_arity("REWRITE");
             }
-            let Some(path) = &self.server.config_file_path else {
+            let Some(path) = self.server.config_file_path.clone() else {
                 return RespFrame::Error(
                     "ERR The server is running without a config file".to_string(),
                 );
             };
-
-            let mut lines = Vec::new();
-            // First, get all current values via CONFIG GET *
-            let current_config =
-                self.handle_config_get(&[b"CONFIG".to_vec(), b"GET".to_vec(), b"*".to_vec()]);
-            // (frankenredis-5h86s) handle_config_get returns RespFrame::Map
-            // under RESP3 (i40x2-family) and Array under RESP2. The
-            // rewriter must accept both shapes — the prior version
-            // matched only Array, so a CONFIG REWRITE issued from a
-            // RESP3 session silently truncated the config file to a
-            // single blank line because the if-let didn't match.
-            let mut record = |k: &RespFrame, v: &RespFrame| {
-                if let (RespFrame::BulkString(Some(key)), RespFrame::BulkString(Some(val))) = (k, v)
-                {
-                    let key = String::from_utf8_lossy(key);
-                    append_config_rewrite_lines(&mut lines, &key, val);
-                }
-            };
-            match &current_config {
-                RespFrame::Array(Some(pairs)) => {
-                    for chunk in pairs.chunks(2) {
-                        if chunk.len() == 2 {
-                            record(&chunk[0], &chunk[1]);
-                        }
-                    }
-                }
-                RespFrame::Map(Some(pairs)) => {
-                    for (k, v) in pairs {
-                        record(k, v);
-                    }
-                }
-                _ => {}
-            }
-            if self.server.acl_file_path.is_none()
-                && self.server.auth_state.has_non_default_acl_users()
-            {
-                for user_line in self.server.auth_state.serialize_acl_rules().lines() {
-                    if !user_line.is_empty() {
-                        lines.push(user_line.to_string());
-                    }
-                }
-            }
-
-            let content = lines.join("\n") + "\n";
-            let tmp_path = {
-                let mut name = path
-                    .file_name()
-                    .map(std::ffi::OsString::from)
-                    .unwrap_or_else(|| std::ffi::OsString::from("redis.conf"));
-                name.push(".fr-rewrite.tmp");
-                path.with_file_name(name)
-            };
-            let mut created_tmp = false;
-            match (|| -> std::io::Result<()> {
-                use std::io::Write;
-                let mut file = std::fs::File::create(&tmp_path)?;
-                created_tmp = true;
-                file.write_all(content.as_bytes())?;
-                file.sync_all()?;
-                drop(file);
-                std::fs::rename(&tmp_path, path)?;
-                Ok(())
-            })() {
+            match self.rewrite_config_file(&path) {
                 Ok(()) => RespFrame::SimpleString("OK".to_string()),
-                Err(err) => {
-                    if created_tmp {
-                        let _ = std::fs::remove_file(&tmp_path);
-                    }
-                    RespFrame::Error(format!("ERR Rewriting config file: {err}"))
-                }
+                Err(err) => RespFrame::Error(format!("ERR Rewriting config file: {err}")),
             }
         } else {
             CommandError::UnknownSubcommand {
@@ -55901,6 +55926,88 @@ impl Runtime {
                 subcommand: sub.to_string(),
             }
             .to_resp()
+        }
+    }
+
+    fn rewrite_config_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut lines = Vec::new();
+        // First, get all current values via CONFIG GET *
+        let current_config =
+            self.handle_config_get(&[b"CONFIG".to_vec(), b"GET".to_vec(), b"*".to_vec()]);
+        // (frankenredis-5h86s) handle_config_get returns RespFrame::Map
+        // under RESP3 (i40x2-family) and Array under RESP2. The
+        // rewriter must accept both shapes — the prior version
+        // matched only Array, so a CONFIG REWRITE issued from a
+        // RESP3 session silently truncated the config file to a
+        // single blank line because the if-let didn't match.
+        let mut record = |k: &RespFrame, v: &RespFrame| {
+            if let (RespFrame::BulkString(Some(key)), RespFrame::BulkString(Some(val))) = (k, v) {
+                let key = String::from_utf8_lossy(key);
+                append_config_rewrite_lines(&mut lines, &key, val);
+            }
+        };
+        match &current_config {
+            RespFrame::Array(Some(pairs)) => {
+                for chunk in pairs.chunks(2) {
+                    if chunk.len() == 2 {
+                        record(&chunk[0], &chunk[1]);
+                    }
+                }
+            }
+            RespFrame::Map(Some(pairs)) => {
+                for (k, v) in pairs {
+                    record(k, v);
+                }
+            }
+            _ => {}
+        }
+        if self.server.acl_file_path.is_none() && self.server.auth_state.has_non_default_acl_users()
+        {
+            for user_line in self.server.auth_state.serialize_acl_rules().lines() {
+                if !user_line.is_empty() {
+                    lines.push(user_line.to_string());
+                }
+            }
+        }
+
+        let content = lines.join("\n") + "\n";
+        let tmp_path = {
+            let mut name = path
+                .file_name()
+                .map(std::ffi::OsString::from)
+                .unwrap_or_else(|| std::ffi::OsString::from("redis.conf"));
+            name.push(".fr-rewrite.tmp");
+            path.with_file_name(name)
+        };
+        let mut created_tmp = false;
+        let res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp_path)?;
+            created_tmp = true;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if res.is_err() && created_tmp {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        res
+    }
+
+    fn handle_debug_config_rewrite_force_all(&self) -> RespFrame {
+        // Upstream debug.c:962-967 calls rewriteConfig(server.configfile, 1)
+        // directly. When server.configfile is NULL, rewriteConfig fails with
+        // EFAULT ("Bad address"); otherwise it rewrites all directives to disk.
+        let Some(path) = self.server.config_file_path.as_deref() else {
+            return RespFrame::Error(
+                "ERR CONFIG-REWRITE-FORCE-ALL failed: Bad address".to_string(),
+            );
+        };
+        match self.rewrite_config_file(path) {
+            Ok(()) => RespFrame::SimpleString("OK".to_string()),
+            Err(err) => RespFrame::Error(format!("ERR CONFIG-REWRITE-FORCE-ALL failed: {err}")),
         }
     }
 
@@ -56758,6 +56865,7 @@ impl Runtime {
         let mut next_acllog_max_len = self.server.acllog_max_len;
         let mut next_database_count: Option<usize> = None;
         let mut next_server_port: Option<u16> = None;
+        let mut next_enable_debug_command: Option<String> = None;
         let mut next_bind_addrs: Option<Vec<String>> = None;
         let mut next_rdb_compression: Option<bool> = None;
         let mut next_maxmemory: Option<usize> = None;
@@ -58136,7 +58244,8 @@ impl Runtime {
             // these same directives from a CONFIG FILE with a warning, so the abort was an
             // asymmetry between two spellings of one directive, not a considered policy.
             if !self.server.startup_config_application
-                && (parameter.eq_ignore_ascii_case("appendfilename")
+                && (parameter.eq_ignore_ascii_case("aclfile")
+                    || parameter.eq_ignore_ascii_case("appendfilename")
                     || parameter.eq_ignore_ascii_case("appenddirname")
                     || parameter.eq_ignore_ascii_case("always-show-logo")
                     || parameter.eq_ignore_ascii_case("aof_rewrite_cpulist")
@@ -58172,6 +58281,28 @@ impl Runtime {
                 return RespFrame::Error(format!(
                     "ERR CONFIG SET failed (possibly related to argument '{parameter}') - can't set immutable config"
                 ));
+            }
+            if parameter.eq_ignore_ascii_case("enable-debug-command") {
+                let value_str = match std::str::from_utf8(&pair[1]) {
+                    Ok(value) => value,
+                    Err(_) => return CommandError::InvalidUtf8Argument.to_resp(),
+                };
+                let normalized = if value_str.eq_ignore_ascii_case("yes") {
+                    "yes"
+                } else if value_str.eq_ignore_ascii_case("local") {
+                    "local"
+                } else if value_str.eq_ignore_ascii_case("no") {
+                    "no"
+                } else {
+                    return config_set_failed(
+                        "enable-debug-command",
+                        "argument(s) must be one of the following: no, yes, local",
+                    );
+                };
+                next_enable_debug_command = Some(normalized.to_string());
+                static_override_updates
+                    .push(("enable-debug-command".to_string(), normalized.to_string()));
+                continue;
             }
             if parameter.eq_ignore_ascii_case("appendfilename") {
                 let value_str = match std::str::from_utf8(&pair[1]) {
@@ -58919,11 +59050,12 @@ impl Runtime {
         if let Some(masterauth) = next_masterauth {
             self.apply_masterauth_update(masterauth);
         }
-        self.server.acllog_max_len = next_acllog_max_len;
-        let max_len = usize::try_from(self.server.acllog_max_len.max(0)).unwrap_or(usize::MAX);
-        while self.server.acl_log.len() > max_len {
-            self.server.acl_log.pop_back();
+        if let Some(enable_debug) = next_enable_debug_command {
+            self.server.enable_debug_command = enable_debug;
         }
+        // Upstream config.c:3198 declares acllog-max-len with update = NULL:
+        // existing entries are trimmed lazily in addACLLogEntry, not on CONFIG SET.
+        self.server.acllog_max_len = next_acllog_max_len;
         if let Some(maxmemory) = next_maxmemory {
             self.server.maxmemory_bytes = maxmemory;
             self.server.store.maxmemory_bytes_live = maxmemory;
@@ -61106,6 +61238,28 @@ impl Runtime {
         self.server.shutdown_force = false;
         self.server.shutdown_now = false;
         self.server.shutdown_deadline_ms = None;
+        SHUTDOWN_SIGNAL_SEEN.store(false, Ordering::Relaxed);
+    }
+
+    /// Schedule a graceful shutdown in response to `SIGINT`/`SIGTERM` (mirrors
+    /// upstream `server.shutdown_asap = 1` -> `prepareForShutdown(SHUTDOWN_NOFLAGS)`).
+    pub fn request_signal_shutdown(&mut self, now_ms: u64) {
+        if self.server.shutdown_requested {
+            return;
+        }
+        self.server.shutdown_requested = true;
+        self.server.shutdown_generation = self.server.shutdown_generation.wrapping_add(1);
+        self.server.shutdown_nosave = self.sentinel_mode();
+        self.server.shutdown_save = false;
+        self.server.shutdown_force = false;
+        self.server.shutdown_now = false;
+        let timeout_secs = self.server.configured_shutdown_timeout_secs();
+        if timeout_secs != 0 && !self.server.is_ready_to_shutdown() {
+            self.server.shutdown_deadline_ms =
+                Some(now_ms.saturating_add(timeout_secs.saturating_mul(1000)));
+        } else {
+            self.server.shutdown_deadline_ms = None;
+        }
     }
 
     /// Complete a requested shutdown after its replica grace period. A failed
@@ -63989,11 +64143,15 @@ replica_announced:{replica_announced}\r\n",
                 // frankenredis-1ktss fixed the DISPATCH-gate wording and named the
                 // dispatch gates as its sites; applying it here as well was an
                 // over-application, because this gate has its own upstream message.
+                let acl_command_fullname = fr_command::acl_command_selectors_for_argv(argv)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| command_name.to_ascii_lowercase());
                 let (log_reason, deny_reason, object, acl_reason) = match permission_error {
                     AclCommandPermissionError::Command => (
                         "command",
                         DispatchAclPermissionReason::Command,
-                        command_name.to_ascii_uppercase(),
+                        acl_command_fullname,
                         "no permission to execute the command or subcommand",
                     ),
                     AclCommandPermissionError::Key(key) => (
@@ -98752,18 +98910,14 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         let mut rt = Runtime::default_strict();
         let aclfile_path = unique_temp_path("fr_runtime_aclfile_config", "acl");
 
-        assert_eq!(
-            rt.execute_frame(
-                command(&[
-                    b"CONFIG",
-                    b"SET",
-                    b"aclfile",
-                    aclfile_path.to_string_lossy().as_bytes(),
-                ]),
-                0,
-            ),
-            RespFrame::SimpleString("OK".to_string())
+        // Upstream config.c:3100 declares `aclfile` IMMUTABLE_CONFIG:
+        // accepted at startup, refused at runtime via CONFIG SET.
+        let startup_reply = rt.execute_startup_config_directive(
+            b"aclfile",
+            aclfile_path.to_string_lossy().as_bytes(),
+            0,
         );
+        assert_eq!(startup_reply, RespFrame::SimpleString("OK".to_string()));
         assert_eq!(
             rt.execute_frame(command(&[b"CONFIG", b"GET", b"aclfile"]), 1),
             RespFrame::Array(Some(vec![
@@ -98774,13 +98928,16 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
 
         assert_eq!(
             rt.execute_frame(command(&[b"CONFIG", b"SET", b"aclfile", b""]), 2),
-            RespFrame::SimpleString("OK".to_string())
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'aclfile') - can't set immutable config"
+                    .to_string()
+            )
         );
         assert_eq!(
             rt.execute_frame(command(&[b"CONFIG", b"GET", b"aclfile"]), 3),
             RespFrame::Array(Some(vec![
                 RespFrame::BulkString(Some(b"aclfile".to_vec())),
-                RespFrame::BulkString(Some(Vec::new())),
+                RespFrame::BulkString(Some(aclfile_path.to_string_lossy().as_bytes().to_vec())),
             ]))
         );
     }
@@ -112345,33 +112502,197 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         };
         assert_eq!(all_entries.len(), 15);
 
-        // 3. CONFIG SET acllog-max-len immediately trims existing entries.
+        // 3. CONFIG SET acllog-max-len trims lazily on the next addACLLogEntry
+        //    (upstream config.c:3198 has update=NULL; acl.c:2642 trims on insert).
         assert_eq!(
             rt.execute_frame(command(&[b"CONFIG", b"SET", b"acllog-max-len", b"4"]), 202),
             RespFrame::SimpleString("OK".to_string())
         );
-        let RespFrame::Array(Some(trimmed)) =
+        let RespFrame::Array(Some(before_next_insert)) =
             rt.execute_frame(command(&[b"ACL", b"LOG", b"20"]), 203)
+        else {
+            panic!("expected pre-insert ACL LOG array");
+        };
+        assert_eq!(before_next_insert.len(), 15);
+        rt.record_acl_log_event("command", "CMD15".to_string(), b"limited".to_vec(), 204);
+        let RespFrame::Array(Some(trimmed)) =
+            rt.execute_frame(command(&[b"ACL", b"LOG", b"20"]), 205)
         else {
             panic!("expected trimmed ACL LOG array");
         };
         assert_eq!(trimmed.len(), 4);
 
-        // 4. ACL LOG RESET preserves monotonically increasing entry-id (acl.c:2950-2955).
+        // 4. Grouping matches (reason, context, object, username) within 60s
+        //    ignoring changing client-info, and client-info has no trailing newline.
+        rt.server.record_acl_log_event(
+            "command",
+            "toplevel",
+            "CMD15".to_string(),
+            b"limited".to_vec(),
+            "id=99 qbuf=999 cmd=get".to_string(),
+            206,
+        );
+        let RespFrame::Array(Some(grouped)) =
+            rt.execute_frame(command(&[b"ACL", b"LOG", b"1"]), 207)
+        else {
+            panic!("expected grouped ACL LOG array");
+        };
+        let RespFrame::Array(Some(grouped_fields)) = &grouped[0] else {
+            panic!("expected RESP2 grouped entry");
+        };
+        assert_eq!(grouped_fields[1], RespFrame::Integer(2));
         assert_eq!(
-            rt.execute_frame(command(&[b"ACL", b"LOG", b"RESET"]), 204),
+            grouped_fields[13],
+            RespFrame::BulkString(Some(b"id=99 qbuf=999 cmd=get".to_vec()))
+        );
+
+        // 5. ACL LOG RESET preserves monotonically increasing entry-id (acl.c:2950-2955)
+        //    and client-info never ends with a trailing newline.
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"LOG", b"RESET"]), 208),
             RespFrame::SimpleString("OK".to_string())
         );
-        rt.record_acl_log_event("command", "AFTER".to_string(), b"limited".to_vec(), 205);
+        rt.record_acl_log_event("command", "after".to_string(), b"limited".to_vec(), 209);
         let RespFrame::Array(Some(after_reset)) =
-            rt.execute_frame(command(&[b"ACL", b"LOG"]), 206)
+            rt.execute_frame(command(&[b"ACL", b"LOG"]), 210)
         else {
             panic!("expected post-reset ACL LOG array");
         };
         let RespFrame::Array(Some(fields)) = &after_reset[0] else {
             panic!("expected RESP2 entry array");
         };
-        assert_eq!(fields[15], RespFrame::Integer(15));
+        assert_eq!(fields[15], RespFrame::Integer(16));
+        let RespFrame::BulkString(Some(cinfo)) = &fields[13] else {
+            panic!("expected client-info bulk string");
+        };
+        assert!(!cinfo.ends_with(b"\n"), "client-info must not end with newline");
+    }
+
+    #[test]
+    fn debug_change_repl_id_replicate_config_rewrite_and_config_alias_dups() {
+        let dir = unique_temp_path("fr_runtime_debug_cfg_w27", "dir");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let conf_path = dir.join("redis.conf");
+
+        let mut rt = Runtime::default_strict();
+        assert_eq!(
+            rt.execute_startup_config_directive(b"enable-debug-command", b"yes", 0),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        // 1. DEBUG CHANGE-REPL-ID rotates primary replid and clears secondary replid.
+        let replid_before = rt.server.replication_runtime_state.backlog.replid.clone();
+        rt.server
+            .replication_runtime_state
+            .shift_replication_identity(fr_store::generate_run_id_hex(), ReplOffset(10));
+        assert!(rt.server.replication_runtime_state.secondary_replid.is_some());
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"CHANGE-REPL-ID"]), 1),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let replid_after = rt.server.replication_runtime_state.backlog.replid.clone();
+        assert_ne!(replid_after, replid_before);
+        assert_eq!(rt.server.replication_runtime_state.secondary_replid, None);
+
+        // 2. DEBUG REPLICATE feeds trailing argv straight to replication stream (no SELECT, no AOF).
+        let _ = rt.execute_frame(command(&[b"PSYNC", b"?", b"-1"]), 2);
+        let repl_before = rt.replication_primary_offset().0;
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"DEBUG", b"REPLICATE", b"SET", b"replicated_k", b"v"]),
+                3
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let repl_stream =
+            String::from_utf8_lossy(&rt.encoded_aof_stream_from_offset(repl_before)).into_owned();
+        assert!(repl_stream.contains("replicated_k"), "{repl_stream}");
+        assert!(!repl_stream.contains("SELECT"), "{repl_stream}");
+
+        // 3. DEBUG CONFIG-REWRITE-FORCE-ALL fails with Bad address when no config file,
+        //    and writes the full config file when config_file_path is set.
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"CONFIG-REWRITE-FORCE-ALL"]), 4),
+            RespFrame::Error("ERR CONFIG-REWRITE-FORCE-ALL failed: Bad address".to_string())
+        );
+        rt.set_config_file_path(Some(conf_path.clone()));
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"CONFIG-REWRITE-FORCE-ALL"]), 5),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let written = std::fs::read_to_string(&conf_path).expect("read rewritten config");
+        assert!(written.contains("maxmemory"), "{written}");
+
+        // 4. Upstream config.c:873 compares standardConfig pointers (aliases are
+        //    distinct entries), so `replica-read-only` + `slave-read-only` succeeds
+        //    with last-wins, while repeating the same name fails as duplicate.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"CONFIG",
+                    b"SET",
+                    b"replica-read-only",
+                    b"yes",
+                    b"slave-read-only",
+                    b"no",
+                ]),
+                6
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"maxmemory", b"100", b"MAXMEMORY", b"200"]),
+                7
+            ),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'MAXMEMORY') - duplicate parameter"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn sentinel_events_publish_to_local_pubsub_subscribers() {
+        let mut rt = Runtime::default_strict();
+        rt.set_sentinel_mode(true);
+        // Subscribe client 10 to all Sentinel events via PSUBSCRIBE *.
+        rt.session.client_id = 10;
+        let _ = rt.execute_frame(command(&[b"PSUBSCRIBE", b"*"]), 100);
+        // Client 11 monitors a master and injects a peer hello message.
+        rt.session.client_id = 11;
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"SENTINEL", b"MONITOR", b"mymaster", b"127.0.0.1", b"6379", b"2"]),
+                101
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let hello = format!(
+            "10.0.0.2,26380,{},0,mymaster,127.0.0.1,6379,0",
+            "c".repeat(40)
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"PUBLISH", b"__sentinel__:hello", hello.as_bytes()]),
+                102
+            ),
+            RespFrame::Integer(1)
+        );
+        rt.session.client_id = 10;
+        let msgs = rt.drain_pending_pubsub();
+        let channels: Vec<String> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                fr_store::PubSubMessage::Message { channel, .. }
+                | fr_store::PubSubMessage::PMessage { channel, .. }
+                | fr_store::PubSubMessage::SMessage { channel, .. } => {
+                    Some(String::from_utf8_lossy(channel).into_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(channels.contains(&"+monitor".to_string()), "{channels:?}");
+        assert!(channels.contains(&"+sentinel".to_string()), "{channels:?}");
     }
 
     #[test]
@@ -112753,7 +113074,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert_eq!(entry[4], RespFrame::BulkString(Some(b"context".to_vec())));
         assert_eq!(entry[5], RespFrame::BulkString(Some(b"multi".to_vec())));
         assert_eq!(entry[6], RespFrame::BulkString(Some(b"object".to_vec())));
-        assert_eq!(entry[7], RespFrame::BulkString(Some(b"INCR".to_vec())));
+        assert_eq!(entry[7], RespFrame::BulkString(Some(b"incr".to_vec())));
     }
 
     #[test]
@@ -112825,7 +113146,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert_eq!(entry[4], RespFrame::BulkString(Some(b"context".to_vec())));
         assert_eq!(entry[5], RespFrame::BulkString(Some(b"multi".to_vec())));
         assert_eq!(entry[6], RespFrame::BulkString(Some(b"object".to_vec())));
-        assert_eq!(entry[7], RespFrame::BulkString(Some(b"INCR".to_vec())));
+        assert_eq!(entry[7], RespFrame::BulkString(Some(b"incr".to_vec())));
         let RespFrame::BulkString(Some(client_info)) = &entry[13] else {
             unreachable!("expected ACL LOG client-info bulk string");
         };
@@ -112882,7 +113203,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert_eq!(entry[4], RespFrame::BulkString(Some(b"context".to_vec())));
         assert_eq!(entry[5], RespFrame::BulkString(Some(b"lua".to_vec())));
         assert_eq!(entry[6], RespFrame::BulkString(Some(b"object".to_vec())));
-        assert_eq!(entry[7], RespFrame::BulkString(Some(b"INCR".to_vec())));
+        assert_eq!(entry[7], RespFrame::BulkString(Some(b"incr".to_vec())));
         assert_eq!(entry[8], RespFrame::BulkString(Some(b"username".to_vec())));
         assert_eq!(entry[9], RespFrame::BulkString(Some(b"antirez".to_vec())));
         let RespFrame::BulkString(Some(client_info)) = &entry[13] else {
