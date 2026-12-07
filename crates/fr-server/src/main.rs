@@ -5321,14 +5321,12 @@ fn resolve_startup_persistence(
     let rdb_path = if let Some(explicit) = cli_rdb {
         Some(explicit.to_string())
     } else if effective_dir.is_some() || effective_dbfilename.is_some() {
-        let dir = effective_dir.unwrap_or(".");
         let filename = effective_dbfilename.unwrap_or("dump.rdb");
-        Some(
-            std::path::PathBuf::from(dir)
-                .join(filename)
-                .to_string_lossy()
-                .into_owned(),
-        )
+        let joined = match effective_dir {
+            Some(dir) if dir != "." => std::path::PathBuf::from(dir).join(filename),
+            _ => std::path::PathBuf::from(filename),
+        };
+        Some(joined.to_string_lossy().into_owned())
     } else {
         None
     };
@@ -5336,16 +5334,13 @@ fn resolve_startup_persistence(
     let aof_path = if let Some(explicit) = cli_aof {
         Some(explicit.to_string())
     } else if effective_appendonly == Some(true) {
-        let dir = effective_dir.unwrap_or(".");
         let dirname = effective_appenddirname.unwrap_or("appendonlydir");
         let filename = effective_appendfilename.unwrap_or("appendonly.aof");
-        Some(
-            std::path::PathBuf::from(dir)
-                .join(dirname)
-                .join(filename)
-                .to_string_lossy()
-                .into_owned(),
-        )
+        let joined = match effective_dir {
+            Some(dir) if dir != "." => std::path::PathBuf::from(dir).join(dirname).join(filename),
+            _ => std::path::PathBuf::from(dirname).join(filename),
+        };
+        Some(joined.to_string_lossy().into_owned())
     } else {
         None
     };
@@ -5431,7 +5426,14 @@ fn startup_config_from_directives(
             }
             b"dbfilename" => {
                 expect_config_arg_count(directive, 1)?;
-                config.dbfilename = Some(config_arg_string(directive, 0)?);
+                let value = config_arg_string(directive, 0)?;
+                if value.contains('/') || value.contains('\\') {
+                    return Err(config_directive_error(
+                        directive,
+                        "dbfilename can't be a path, just a filename",
+                    ));
+                }
+                config.dbfilename = Some(value);
             }
             b"appendonly" => {
                 expect_config_arg_count(directive, 1)?;
@@ -5443,11 +5445,37 @@ fn startup_config_from_directives(
             }
             b"appenddirname" => {
                 expect_config_arg_count(directive, 1)?;
-                config.appenddirname = Some(config_arg_string(directive, 0)?);
+                let value = config_arg_string(directive, 0)?;
+                if value.is_empty() {
+                    return Err(config_directive_error(
+                        directive,
+                        "appenddirname can't be empty",
+                    ));
+                }
+                if value.contains('/') || value.contains('\\') {
+                    return Err(config_directive_error(
+                        directive,
+                        "appenddirname can't be a path, just a dirname",
+                    ));
+                }
+                config.appenddirname = Some(value);
             }
             b"appendfilename" => {
                 expect_config_arg_count(directive, 1)?;
-                config.appendfilename = Some(config_arg_string(directive, 0)?);
+                let value = config_arg_string(directive, 0)?;
+                if value.is_empty() {
+                    return Err(config_directive_error(
+                        directive,
+                        "appendfilename can't be empty",
+                    ));
+                }
+                if value.contains('/') || value.contains('\\') {
+                    return Err(config_directive_error(
+                        directive,
+                        "appendfilename can't be a path, just a filename",
+                    ));
+                }
+                config.appendfilename = Some(value);
             }
             b"aclfile" => {
                 expect_config_arg_count(directive, 1)?;
@@ -5948,6 +5976,26 @@ fn main() -> ExitCode {
         requirepass = startup_config.requirepass.clone();
         loaded_startup_config = Some(startup_config);
     }
+    if let Some(config_dir) = loaded_startup_config
+        .as_ref()
+        .and_then(|cfg| cfg.dir.as_deref())
+    {
+        match std::fs::metadata(config_dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                eprintln!("error: config file: 'dir {config_dir}': Not a directory");
+                return ExitCode::from(1);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("error: config file: 'dir {config_dir}': No such file or directory");
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("error: config file: 'dir {config_dir}': {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     let effective_persistence = resolve_startup_persistence(
         loaded_startup_config.as_ref(),
         &cli_passthrough,
@@ -6133,6 +6181,39 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // (CrimsonHawk) redis ALWAYS has an RDB path: `dir` defaults to the cwd and
+    // `dbfilename` to "dump.rdb", so `SAVE`/`BGSAVE` always persist a snapshot and
+    // an existing dump.rdb loads at startup — even when launched with no config
+    // file and no --rdb, and even under `save ""`. Without this default, fr left
+    // `rdb_path` None on a bare launch, which made SAVE/BGSAVE a SILENT NO-OP
+    // (reply OK, rdb_last_bgsave_status:ok, but nothing written to disk) — a
+    // data-loss surprise and a divergence from redis 7.2.4. A config file's
+    // dir/dbfilename (via configured_rdb_path) or --rdb still wins when present.
+    // (frankenredis-fyi51) A startup `dir`/`dbfilename` directive already set the
+    // runtime's RDB target above, and this default used to overwrite it — so
+    // `--dir /path` was accepted and then silently ignored: the snapshot still
+    // landed in the cwd and `CONFIG GET dir` still reported the cwd, which is
+    // arguably worse than the old hard refusal because nothing announces it.
+    // Adopt the effective path when one is already in force.
+    if rdb_path.is_none()
+        && let Some(effective) = runtime.rdb_path()
+    {
+        rdb_path = Some(effective.to_string_lossy().into_owned());
+    }
+    // (frankenredis-rc-sentinel-failover) A sentinel has no keyspace to persist
+    // or restore: redis-sentinel never touches dump.rdb, and a sentinel that
+    // happened to start in a directory holding a data snapshot loaded it.
+    if rdb_path.is_none()
+        && !sentinel_mode
+        && sharded_set_get_workers.is_none()
+        && key_sharded_set_get_workers.is_none()
+    {
+        rdb_path = Some("dump.rdb".to_string());
+    }
+    if let Some(path) = &rdb_path {
+        runtime.set_rdb_path(std::path::PathBuf::from(path));
+    }
+
     // Configure and load AOF persistence if requested.
     // `aof_path` was already resolved above with exact precedence:
     // explicit `--aof` > CLI `--appendonly`/`--dir`/`--appenddirname`/`--appendfilename`
@@ -6167,41 +6248,11 @@ fn main() -> ExitCode {
         }
     }
 
-    // (CrimsonHawk) redis ALWAYS has an RDB path: `dir` defaults to the cwd and
-    // `dbfilename` to "dump.rdb", so `SAVE`/`BGSAVE` always persist a snapshot and
-    // an existing dump.rdb loads at startup — even when launched with no config
-    // file and no --rdb, and even under `save ""`. Without this default, fr left
-    // `rdb_path` None on a bare launch, which made SAVE/BGSAVE a SILENT NO-OP
-    // (reply OK, rdb_last_bgsave_status:ok, but nothing written to disk) — a
-    // data-loss surprise and a divergence from redis 7.2.4. A config file's
-    // dir/dbfilename (via configured_rdb_path) or --rdb still wins when present.
-    // (frankenredis-fyi51) A startup `dir`/`dbfilename` directive already set the
-    // runtime's RDB target above, and this default used to overwrite it — so
-    // `--dir /path` was accepted and then silently ignored: the snapshot still
-    // landed in the cwd and `CONFIG GET dir` still reported the cwd, which is
-    // arguably worse than the old hard refusal because nothing announces it.
-    // Adopt the effective path when one is already in force.
-    if rdb_path.is_none()
-        && let Some(effective) = runtime.rdb_path()
-    {
-        rdb_path = Some(effective.to_string_lossy().into_owned());
-    }
-    // (frankenredis-rc-sentinel-failover) A sentinel has no keyspace to persist
-    // or restore: redis-sentinel never touches dump.rdb, and a sentinel that
-    // happened to start in a directory holding a data snapshot loaded it.
-    if rdb_path.is_none()
-        && !sentinel_mode
-        && sharded_set_get_workers.is_none()
-        && key_sharded_set_get_workers.is_none()
-    {
-        rdb_path = Some("dump.rdb".to_string());
-    }
-
-    // Configure and load RDB snapshot persistence if requested.
+    // Load RDB snapshot persistence when AOF is disabled.
     // When both AOF and RDB are configured, AOF takes precedence for data loading
-    // (matches Redis behavior). RDB path is still set so SAVE/BGSAVE can write snapshots.
+    // (matches Redis behavior). RDB path is already configured above so SAVE/BGSAVE
+    // can write snapshots.
     if let Some(path) = &rdb_path {
-        runtime.set_rdb_path(std::path::PathBuf::from(path));
         if aof_path.is_none() {
             match runtime.preflight_startup_rdb_recovery(now_ms()) {
                 Ok(proofs) => {
@@ -55681,6 +55732,44 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         );
         assert_eq!(explicit.rdb_path.as_deref(), Some("/var/explicit.rdb"));
         assert_eq!(explicit.aof_path.as_deref(), Some("/var/explicit.aof"));
+
+        // Without an explicit `dir`, resolved paths stay bare relative names (no `./` prefix).
+        let bare_aof = super::resolve_startup_persistence(
+            None,
+            &[("appendonly".to_string(), "yes".to_string())],
+            None,
+            None,
+        );
+        assert_eq!(
+            bare_aof.aof_path.as_deref(),
+            Some("appendonlydir/appendonly.aof")
+        );
+        assert_eq!(bare_aof.rdb_path, None);
+
+        // Config-file parser rejects path separators and empty names for persistence filenames.
+        for (line, expected_fragment) in [
+            (
+                "dbfilename sub/dump.rdb\n",
+                "dbfilename can't be a path, just a filename",
+            ),
+            (
+                "appenddirname sub/dir\n",
+                "appenddirname can't be a path, just a dirname",
+            ),
+            ("appenddirname \"\"\n", "appenddirname can't be empty"),
+            (
+                "appendfilename sub/a.aof\n",
+                "appendfilename can't be a path, just a filename",
+            ),
+            ("appendfilename \"\"\n", "appendfilename can't be empty"),
+        ] {
+            let parsed = fr_config::parse_redis_config(line).expect("parse fixture");
+            let err = startup_config_from_directives(&parsed.directives).unwrap_err();
+            assert!(
+                err.contains(expected_fragment),
+                "expected '{expected_fragment}' in '{err}'"
+            );
+        }
     }
 
     #[test]

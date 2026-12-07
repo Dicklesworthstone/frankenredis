@@ -1626,6 +1626,114 @@ fn config_set_failed(field: &str, detail: &str) -> RespFrame {
     ))
 }
 
+/// Quote a single Redis config token using `sdscatrepr`-compatible escapes so
+/// empty values, whitespace, quotes, backslashes, `#`, control bytes, and raw
+/// non-UTF8 bytes round-trip losslessly through `fr_config::parse_redis_config_bytes`
+/// and upstream Redis's `sdssplitargs`.
+fn format_redis_config_token_bytes(bytes: &[u8]) -> String {
+    let needs_quotes = bytes.is_empty()
+        || bytes
+            .iter()
+            .any(|&b| b <= 0x20 || b >= 0x7f || matches!(b, b'"' | b'\'' | b'\\' | b'#'));
+    if !needs_quotes {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x07 => out.push_str("\\a"),
+            0x08 => out.push_str("\\b"),
+            0x20..=0x7e => out.push(b as char),
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "\\x{other:02x}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Serialize one `(key, value)` entry from `CONFIG GET *` into zero, one, or
+/// multiple valid `redis.conf` lines for `CONFIG REWRITE`.
+fn append_config_rewrite_lines(lines: &mut Vec<String>, key: &str, val_bytes: &[u8]) {
+    // Skip legacy aliases whose canonical names are already emitted.
+    if matches!(
+        key,
+        "slaveof"
+            | "slave-announce-ip"
+            | "slave-announce-port"
+            | "slave-priority"
+            | "slave-read-only"
+            | "slave-serve-stale-data"
+            | "min-slaves-to-write"
+            | "min-slaves-max-lag"
+            | "hash-max-ziplist-entries"
+            | "hash-max-ziplist-value"
+            | "zset-max-ziplist-entries"
+            | "zset-max-ziplist-value"
+    ) {
+        return;
+    }
+
+    // Omit unset optional directives (Redis `EMPTY_STRING_IS_NULL` / non-replica)
+    // instead of writing broken zero-argument lines like `requirepass ` or `replicaof `.
+    // Keep Redis `ALLOW_EMPTY_STRING` options explicitly quoted as `""`.
+    if val_bytes.is_empty()
+        && !matches!(
+            key,
+            "save" | "bind" | "logfile" | "notify-keyspace-events" | "ignore-warnings"
+        )
+    {
+        return;
+    }
+
+    let val = String::from_utf8_lossy(val_bytes);
+    match key {
+        "client-output-buffer-limit" => {
+            let tokens: Vec<&str> = val.split_whitespace().collect();
+            for chunk in tokens.chunks_exact(4) {
+                let class = if chunk[0] == "slave" {
+                    "replica"
+                } else {
+                    chunk[0]
+                };
+                lines.push(format!(
+                    "client-output-buffer-limit {class} {} {} {}",
+                    chunk[1], chunk[2], chunk[3]
+                ));
+            }
+        }
+        "bind"
+        | "save"
+        | "replicaof"
+        | "oom-score-adj-values"
+        | "latency-tracking-info-percentiles" => {
+            let tokens: Vec<String> = val
+                .split_whitespace()
+                .map(|tok| format_redis_config_token_bytes(tok.as_bytes()))
+                .collect();
+            if tokens.is_empty() {
+                lines.push(format!("{key} \"\""));
+            } else {
+                lines.push(format!("{key} {}", tokens.join(" ")));
+            }
+        }
+        _ => {
+            lines.push(format!(
+                "{key} {}",
+                format_redis_config_token_bytes(val_bytes)
+            ));
+        }
+    }
+}
+
 /// One client class's output-buffer limit triple: `hard`/`soft` are byte sizes
 /// (0 == unlimited, matching redis), `soft_seconds` is in seconds. Mirrors a
 /// `clientBufferLimitsConfig` entry in config.c. (frankenredis-8sb0l)
@@ -2919,6 +3027,11 @@ impl AuthState {
             .iter()
             .map(|(name, user)| user.acl_list_line(name))
             .collect()
+    }
+
+    fn has_non_default_acl_users(&self) -> bool {
+        self.acl_users.len() > 1
+            || self.acl_users.get(DEFAULT_AUTH_USER.as_slice()) != Some(&AclUser::new_default())
     }
 
     fn serialize_acl_rules(&self) -> String {
@@ -5363,6 +5476,48 @@ impl ServerState {
         }
     }
 
+    /// Report `CONFIG GET appenddirname` matching upstream Redis 7.2.4:
+    /// when AOF is anchored inside the configured `dir` (the normal `--dir`,
+    /// `redis.conf`, or runtime `CONFIG SET appendonly yes` case), strip the
+    /// `dir` prefix so `CONFIG GET appenddirname` and `CONFIG REWRITE` emit the
+    /// directory name (`appendonlydir`, `myaof`, ...) instead of `<dir>/myaof`.
+    /// When an explicit `--aof /other/dir/file.aof` sits outside `dir` (or when
+    /// no `rdb_path` is set), keep reporting that parent directory.
+    fn configured_appenddirname(&self) -> String {
+        if let Some(aof_path) = self.aof_config_path.as_ref() {
+            let Some(parent) = aof_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                return ".".to_string();
+            };
+            let configured_dir = self
+                .rdb_path
+                .as_ref()
+                .and_then(|path| path.parent())
+                .filter(|dir| !dir.as_os_str().is_empty());
+            let stripped = match configured_dir {
+                Some(dir) => parent.strip_prefix(dir).ok().or_else(|| {
+                    if dir == std::path::Path::new(".") {
+                        parent.strip_prefix(".").ok()
+                    } else {
+                        None
+                    }
+                }),
+                None => parent.strip_prefix(".").ok(),
+            };
+            if let Some(rel) = stripped {
+                let text = rel.to_string_lossy();
+                if text.is_empty() {
+                    return ".".to_string();
+                }
+                return text.into_owned();
+            }
+            return parent.to_string_lossy().into_owned();
+        }
+        self.config_overrides
+            .get("appenddirname")
+            .cloned()
+            .unwrap_or_else(|| "appendonlydir".to_string())
+    }
+
     /// Where the AOF lives when nothing configured a path: upstream always
     /// keeps it in `<appenddirname>/<appendfilename>` under `dir`
     /// (`appendonlydir/appendonly.aof` by default), whether AOF is on or not.
@@ -5953,6 +6108,15 @@ impl ServerState {
         self.config_overrides
             .get("aof-load-truncated")
             .is_none_or(|value| value.eq_ignore_ascii_case("yes"))
+    }
+
+    /// Upstream `server.aof_no_fsync_on_rewrite` (`no-appendfsync-on-rewrite`,
+    /// default `no`): defer AOF fsync while a BGSAVE or BGREWRITEAOF child is
+    /// active so background disk I/O does not stall main-thread fsyncs.
+    fn no_appendfsync_on_rewrite_enabled(&self) -> bool {
+        self.config_overrides
+            .get("no-appendfsync-on-rewrite")
+            .is_some_and(|value| value.eq_ignore_ascii_case("yes"))
     }
 
     /// (frankenredis-w1djx) `replica-ignore-maxmemory` / `slave-ignore-maxmemory`; default `yes`.
@@ -55500,9 +55664,6 @@ impl Runtime {
             };
 
             let mut lines = Vec::new();
-            // We'll just write all parameters that are in SUPPORTED_CONFIG_PARAMETERS
-            // but use the live values from ServerState/Store when possible.
-
             // First, get all current values via CONFIG GET *
             let current_config =
                 self.handle_config_get(&[b"CONFIG".to_vec(), b"GET".to_vec(), b"*".to_vec()]);
@@ -55516,17 +55677,7 @@ impl Runtime {
                 if let (RespFrame::BulkString(Some(key)), RespFrame::BulkString(Some(val))) = (k, v)
                 {
                     let key = String::from_utf8_lossy(key);
-                    let val = String::from_utf8_lossy(val);
-                    // Some parameters shouldn't be in the config file or need special handling
-                    if key == "appendonly"
-                        || key == "dir"
-                        || key == "dbfilename"
-                        || key == "aclfile"
-                        || key == "save"
-                    {
-                        // these are usually fine
-                    }
-                    lines.push(format!("{key} {val}"));
+                    append_config_rewrite_lines(&mut lines, &key, val);
                 }
             };
             match &current_config {
@@ -55544,9 +55695,25 @@ impl Runtime {
                 }
                 _ => {}
             }
+            if self.server.acl_file_path.is_none()
+                && self.server.auth_state.has_non_default_acl_users()
+            {
+                for user_line in self.server.auth_state.serialize_acl_rules().lines() {
+                    if !user_line.is_empty() {
+                        lines.push(user_line.to_string());
+                    }
+                }
+            }
 
             let content = lines.join("\n") + "\n";
-            let tmp_path = path.with_extension("tmp");
+            let tmp_path = {
+                let mut name = path
+                    .file_name()
+                    .map(std::ffi::OsString::from)
+                    .unwrap_or_else(|| std::ffi::OsString::from("redis.conf"));
+                name.push(".fr-rewrite.tmp");
+                path.with_file_name(name)
+            };
             match (|| -> std::io::Result<()> {
                 use std::io::Write;
                 let mut file = std::fs::File::create(&tmp_path)?;
@@ -56218,21 +56385,7 @@ impl Runtime {
         }
         if Self::config_pattern_matches_known(pattern, is_literal, "appenddirname") {
             entries.push(RespFrame::BulkString(Some(b"appenddirname".to_vec())));
-            let dirname = self
-                .server
-                .aof_config_path
-                .as_ref()
-                .and_then(|path| path.parent())
-                .map(|path| path.to_string_lossy().into_owned())
-                .filter(|path| !path.is_empty())
-                .or_else(|| {
-                    self.server
-                        .aof_config_path
-                        .as_ref()
-                        .map(|_| ".".to_string())
-                })
-                .or_else(|| self.server.config_overrides.get("appenddirname").cloned())
-                .unwrap_or_else(|| "appendonlydir".to_string());
+            let dirname = self.server.configured_appenddirname();
             entries.push(RespFrame::BulkString(Some(dirname.into_bytes())));
         }
         if Self::config_pattern_matches_known(pattern, is_literal, "dbfilename") {
@@ -57834,6 +57987,40 @@ impl Runtime {
                     "ERR CONFIG SET failed (possibly related to argument '{parameter}') - can't set immutable config"
                 ));
             }
+            if parameter.eq_ignore_ascii_case("appendfilename") {
+                let value_str = match std::str::from_utf8(&pair[1]) {
+                    Ok(value) => value,
+                    Err(_) => return CommandError::InvalidUtf8Argument.to_resp(),
+                };
+                if value_str.is_empty() {
+                    return config_set_failed("appendfilename", "appendfilename can't be empty");
+                }
+                if value_str.contains('/') || value_str.contains('\\') {
+                    return config_set_failed(
+                        "appendfilename",
+                        "appendfilename can't be a path, just a filename",
+                    );
+                }
+                static_override_updates.push(("appendfilename".to_string(), value_str.to_string()));
+                continue;
+            }
+            if parameter.eq_ignore_ascii_case("appenddirname") {
+                let value_str = match std::str::from_utf8(&pair[1]) {
+                    Ok(value) => value,
+                    Err(_) => return CommandError::InvalidUtf8Argument.to_resp(),
+                };
+                if value_str.is_empty() {
+                    return config_set_failed("appenddirname", "appenddirname can't be empty");
+                }
+                if value_str.contains('/') || value_str.contains('\\') {
+                    return config_set_failed(
+                        "appenddirname",
+                        "appenddirname can't be a path, just a dirname",
+                    );
+                }
+                static_override_updates.push(("appenddirname".to_string(), value_str.to_string()));
+                continue;
+            }
             if parameter.eq_ignore_ascii_case("databases") {
                 let count = match parse_i64_arg(&pair[1]) {
                     Ok(value) if (1..=i64::from(i32::MAX)).contains(&value) => value as usize,
@@ -58065,7 +58252,10 @@ impl Runtime {
                     Err(_) => return CommandError::InvalidUtf8Argument.to_resp(),
                 };
                 let value_path = std::path::Path::new(value_str);
-                if value_path.components().count() != 1 || value_path.file_name().is_none() {
+                if value_path.components().count() != 1
+                    || value_path.file_name().is_none()
+                    || value_str.contains('\\')
+                {
                     return RespFrame::Error(
                         "ERR CONFIG SET failed (possibly related to argument 'dbfilename') - dbfilename can't be a path, just a filename"
                             .to_string(),
@@ -60444,17 +60634,28 @@ impl Runtime {
             .aof_disk_flushed_records
             .min(self.server.aof_records.len());
         let has_pending = flushed < self.server.aof_records.len();
-        let want_fsync = match self.server.appendfsync_mode {
-            AppendFsyncMode::Always => {
-                self.server.aof_fsync_pending
-                    || self.server.aof_record_targets[flushed..]
-                        .iter()
-                        .any(|targets| targets.contains(PropagationTargets::AOF))
+        // Upstream aof.c::flushAppendOnlyFile: when `no-appendfsync-on-rewrite`
+        // is enabled and a BGSAVE or BGREWRITEAOF child is active, still write
+        // pending bytes to the OS buffer, but defer fsync until the child exits.
+        // Leaving `aof_fsync_pending` true keeps WAITAOF's `local_fsync_offset`
+        // honest until the deferred fsync completes.
+        let suppress_fsync_for_rewrite = self.server.no_appendfsync_on_rewrite_enabled()
+            && (self.server.rdb_bgsave_pid.is_some() || self.server.aof_rewrite_pid.is_some());
+        let want_fsync = if suppress_fsync_for_rewrite {
+            false
+        } else {
+            match self.server.appendfsync_mode {
+                AppendFsyncMode::Always => {
+                    self.server.aof_fsync_pending
+                        || self.server.aof_record_targets[flushed..]
+                            .iter()
+                            .any(|targets| targets.contains(PropagationTargets::AOF))
+                }
+                AppendFsyncMode::Everysec => {
+                    now_ms.saturating_sub(self.server.aof_last_fsync_ms) >= 1000
+                }
+                AppendFsyncMode::No => false,
             }
-            AppendFsyncMode::Everysec => {
-                now_ms.saturating_sub(self.server.aof_last_fsync_ms) >= 1000
-            }
-            AppendFsyncMode::No => false,
         };
         if !has_pending && !want_fsync {
             if !self.server.aof_fsync_pending {
@@ -99034,6 +99235,111 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
+    fn config_rewrite_quotes_special_values_omits_empty_optionals_and_persists_acl_users() {
+        let dir = unique_temp_path("fr_runtime_config_rewrite_valid", "dir");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        // Use a `.tmp` config filename to verify the atomic temp file never collides with `path`.
+        let path = dir.join("redis.tmp");
+        let mut rt = Runtime::default_strict();
+        rt.set_config_file_path(Some(path.clone()));
+        assert_eq!(
+            rt.execute_startup_config_directive(b"dir", dir.to_string_lossy().as_bytes(), 0),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"appenddirname", b"myaof", 0),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"appendfilename", b"my.aof", 0),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"appendonly", b"yes"]), 1),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"requirepass", b"top secret"]),
+                2
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"AUTH", b"top secret"]), 3),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"save", b""]), 4),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"ACL",
+                    b"SETUSER",
+                    b"alice",
+                    b"on",
+                    b">alice pass",
+                    b"+get",
+                    b"~k:*"
+                ]),
+                5
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"REWRITE"]), 6),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        let written = std::fs::read(&path).expect("read rewritten config");
+        let parsed = fr_config::parse_redis_config_bytes(&written)
+            .expect("rewritten config must parse without quote errors");
+        // Every emitted directive must have at least one argument (no broken `key ` lines).
+        for directive in &parsed.directives {
+            assert!(
+                !directive.args.is_empty(),
+                "directive '{}' on line {} has 0 args",
+                String::from_utf8_lossy(&directive.name),
+                directive.line_number
+            );
+        }
+        let find_all = |name: &[u8]| -> Vec<&[Vec<u8>]> {
+            parsed
+                .directives
+                .iter()
+                .filter(|d| d.name == name)
+                .map(|d| d.args.as_slice())
+                .collect()
+        };
+        assert_eq!(
+            find_all(b"requirepass"),
+            vec![&[b"top secret".to_vec()][..]]
+        );
+        assert_eq!(find_all(b"save"), vec![&[b"".to_vec()][..]]);
+        assert_eq!(find_all(b"appenddirname"), vec![&[b"myaof".to_vec()][..]]);
+        assert_eq!(find_all(b"appendfilename"), vec![&[b"my.aof".to_vec()][..]]);
+        assert!(find_all(b"replicaof").is_empty());
+        assert!(find_all(b"slaveof").is_empty());
+        assert!(find_all(b"aclfile").is_empty());
+        assert_eq!(find_all(b"client-output-buffer-limit").len(), 3);
+        let users = find_all(b"user");
+        assert!(
+            users
+                .iter()
+                .any(|args| args.first().map(Vec::as_slice) == Some(b"alice")),
+            "expected persisted inline user alice, got {users:?}"
+        );
+        assert!(
+            users
+                .iter()
+                .any(|args| args.first().map(Vec::as_slice) == Some(b"default")),
+            "expected persisted inline user default, got {users:?}"
+        );
+    }
+
+    #[test]
     fn config_set_hz_matches_redis_validation_and_clamping() {
         let mut rt = Runtime::default_strict();
 
@@ -106844,7 +107150,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
-    fn default_aof_config_path_anchors_under_dir_and_honors_startup_overrides_and_dot_slash() {
+    fn default_aof_config_path_anchors_under_dir_and_honors_startup_overrides_and_validation() {
         let dir = unique_temp_path("fr_runtime_dir_anchored_aof", "dir");
         std::fs::create_dir_all(&dir).expect("create data dir");
         let committed = fr_persist::encode_aof_stream(&[AofRecord {
@@ -106857,8 +107163,39 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             rt.execute_startup_config_directive(b"dir", dir.to_string_lossy().as_bytes(), 10),
             RespFrame::SimpleString("OK".to_string())
         );
+        // Startup appenddirname/appendfilename reject empty values and path separators,
+        // matching upstream config.c::isValidAOFdirname / isValidAOFfilename.
         assert_eq!(
-            rt.execute_startup_config_directive(b"appenddirname", b"./customdir", 11),
+            rt.execute_startup_config_directive(b"appenddirname", b"./customdir", 10),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'appenddirname') - appenddirname can't be a path, just a dirname"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"appenddirname", b"", 10),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'appenddirname') - appenddirname can't be empty"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"appendfilename", b"sub/custom.aof", 10),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'appendfilename') - appendfilename can't be a path, just a filename"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"appendfilename", b"", 10),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'appendfilename') - appendfilename can't be empty"
+                    .to_string()
+            )
+        );
+
+        assert_eq!(
+            rt.execute_startup_config_directive(b"appenddirname", b"customdir", 11),
             RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(
@@ -106876,20 +107213,33 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
                 RespFrame::BulkString(Some(b"appendfilename".to_vec())),
                 RespFrame::BulkString(Some(b"custom.aof".to_vec())),
                 RespFrame::BulkString(Some(b"appenddirname".to_vec())),
-                RespFrame::BulkString(Some(b"./customdir".to_vec())),
+                RespFrame::BulkString(Some(b"customdir".to_vec())),
             ]))
         );
 
-        // Enabling AOF at runtime anchors inside `<dir>` instead of process CWD.
+        // Enabling AOF at runtime anchors inside `<dir>` instead of process CWD,
+        // while CONFIG GET appenddirname still reports the relative dirname.
         assert_eq!(
             rt.execute_frame(command(&[b"CONFIG", b"SET", b"appendonly", b"yes"]), 14),
             RespFrame::SimpleString("OK".to_string())
         );
-        let expected_aof = dir.join("./customdir").join("custom.aof");
+        let expected_aof = dir.join("customdir").join("custom.aof");
         assert_eq!(rt.server.aof_path.as_ref(), Some(&expected_aof));
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"GET", b"appendfilename", b"appenddirname"]),
+                14
+            ),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"appendfilename".to_vec())),
+                RespFrame::BulkString(Some(b"custom.aof".to_vec())),
+                RespFrame::BulkString(Some(b"appenddirname".to_vec())),
+                RespFrame::BulkString(Some(b"customdir".to_vec())),
+            ]))
+        );
 
-        // Leading `./` in `appenddirname` still discovers `<dir>/custom.aof`.
-        assert_eq!(rt.load_aof(15).expect("load legacy via ./customdir"), 1);
+        // Legacy single-file AOF at `<dir>/custom.aof` is discovered cleanly.
+        assert_eq!(rt.load_aof(15).expect("load legacy via customdir"), 1);
         assert_eq!(
             rt.execute_frame(command(&[b"GET", b"k"]), 16),
             RespFrame::BulkString(Some(b"v".to_vec()))
@@ -106921,8 +107271,96 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             rt.execute_frame(command(&[b"CONFIG", b"SET", b"appendonly", b"yes"]), 19),
             RespFrame::SimpleString("OK".to_string())
         );
-        let expected_aof2 = dir2.join("./customdir").join("custom.aof");
+        let expected_aof2 = dir2.join("customdir").join("custom.aof");
         assert_eq!(rt.server.aof_path.as_ref(), Some(&expected_aof2));
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"appenddirname"]), 20),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"appenddirname".to_vec())),
+                RespFrame::BulkString(Some(b"customdir".to_vec())),
+            ]))
+        );
+    }
+
+    #[test]
+    fn no_appendfsync_on_rewrite_defers_fsync_while_background_child_runs() {
+        let dir = unique_temp_path("fr_runtime_no_fsync_on_rewrite", "dir");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let aof_path = dir.join("appendonlydir").join("appendonly.aof");
+
+        let mut rt = Runtime::default_strict();
+        rt.set_aof_path(aof_path);
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"appendfsync", b"always"]), 1),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"no-appendfsync-on-rewrite", b"yes"]),
+                2
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        // Seed initial base + incremental generation (seq 1).
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"seed", b"0"]), 3),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.flush_aof_to_disk(4).expect("initial base flush");
+        let baseline_fsync_offset = rt.server.replication_ack_state.local_fsync_offset;
+
+        // While a BGSAVE child is active, writes append to the incremental file
+        // but fsync is skipped and local_fsync_offset does not falsely advance.
+        rt.server.rdb_bgsave_pid = Some(99_001);
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"k1", b"v1"]), 5),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let mut sync_calls = 0usize;
+        rt.try_flush_aof_to_disk_with_io(6, std::io::Write::write_all, |_| {
+            sync_calls += 1;
+            Ok(())
+        })
+        .expect("flush during bgsave");
+        assert_eq!(sync_calls, 0, "fsync must be deferred during active BGSAVE");
+        assert!(rt.server.aof_fsync_pending);
+        assert_eq!(
+            rt.server.replication_ack_state.local_fsync_offset,
+            baseline_fsync_offset
+        );
+
+        // Same suppression while a BGREWRITEAOF child is active.
+        rt.server.rdb_bgsave_pid = None;
+        rt.server.aof_rewrite_pid = Some(99_002);
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"k2", b"v2"]), 7),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.try_flush_aof_to_disk_with_io(8, std::io::Write::write_all, |_| {
+            sync_calls += 1;
+            Ok(())
+        })
+        .expect("flush during bgrewriteaof");
+        assert_eq!(
+            sync_calls, 0,
+            "fsync must be deferred during active BGREWRITEAOF"
+        );
+        assert!(rt.server.aof_fsync_pending);
+
+        // Once no background child is active, the very next flush executes the
+        // deferred fsync (even with no new writes) and advances local_fsync_offset.
+        rt.server.aof_rewrite_pid = None;
+        rt.try_flush_aof_to_disk_with_io(9, std::io::Write::write_all, |file| {
+            sync_calls += 1;
+            file.sync_data()
+        })
+        .expect("deferred flush after child exits");
+        assert_eq!(sync_calls, 1, "deferred fsync must run once child clears");
+        assert!(!rt.server.aof_fsync_pending);
+        assert_eq!(
+            rt.server.replication_ack_state.local_fsync_offset,
+            rt.server.replication_ack_state.primary_offset
+        );
     }
 
     #[test]

@@ -10914,7 +10914,6 @@ fn tcp_config_file_applies_persistence_startup_paths() {
     let config_path_str = config_path.to_str().unwrap();
     let dir_text = temp_dir.to_string_lossy();
     let append_dir = temp_dir.join("aof-from-config");
-    let append_dir_text = append_dir.to_string_lossy();
 
     std::fs::write(
         &config_path,
@@ -10958,7 +10957,7 @@ fn tcp_config_file_applies_persistence_startup_paths() {
         send_command(&mut client, &[b"CONFIG", b"GET", b"appenddirname"]),
         RespFrame::Array(Some(vec![
             RespFrame::BulkString(Some(b"appenddirname".to_vec())),
-            RespFrame::BulkString(Some(append_dir_text.as_bytes().to_vec())),
+            RespFrame::BulkString(Some(b"aof-from-config".to_vec())),
         ]))
     );
     assert_eq!(
@@ -10967,6 +10966,21 @@ fn tcp_config_file_applies_persistence_startup_paths() {
             RespFrame::BulkString(Some(b"appendfilename".to_vec())),
             RespFrame::BulkString(Some(b"startup.aof".to_vec())),
         ]))
+    );
+    // Verify writes actually land inside `<dir>/<appenddirname>/startup.aof.manifest`.
+    assert_eq!(
+        send_command(&mut client, &[b"SET", b"cfg-check", b"1"]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    let manifest_path = append_dir.join("startup.aof.manifest");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !manifest_path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        manifest_path.exists(),
+        "AOF manifest must be written inside `<dir>/<appenddirname>` ({})",
+        append_dir.display()
     );
 
     send_shutdown_nosave(port);
@@ -12211,5 +12225,127 @@ fn config_file_persistence_directives_honor_cli_overrides_and_legacy_aof() {
                 RespFrame::BulkString(Some(expected_d3.into_bytes())),
             ]))
         );
+    }
+}
+
+#[test]
+fn config_rewrite_output_restarts_cleanly_with_mutated_config_acl_and_aof() {
+    let ok = RespFrame::SimpleString("OK".to_string());
+    let dir = unique_temp_dir("fr-e2e-config-rewrite-restart");
+    let conf = dir.join("redis.conf");
+    let port1 = reserve_port();
+    std::fs::write(
+        &conf,
+        format!(
+            "bind 127.0.0.1\nport {port1}\ndir {}\nappendonly yes\nappenddirname myaof\nappendfilename my.aof\n",
+            dir.display()
+        ),
+    )
+    .expect("write initial redis.conf");
+
+    {
+        let _server = spawn_frankenredis_config_only(port1, conf.to_str().unwrap());
+        let mut client = connect_client(port1);
+        assert_eq!(
+            send_command(&mut client, &[b"CONFIG", b"SET", b"maxmemory", b"2097152"]),
+            ok
+        );
+        assert_eq!(
+            send_command(&mut client, &[b"CONFIG", b"SET", b"save", b""]),
+            ok
+        );
+        assert_eq!(
+            send_command(
+                &mut client,
+                &[b"CONFIG", b"SET", b"requirepass", b"top secret"]
+            ),
+            ok
+        );
+        assert_eq!(send_command(&mut client, &[b"AUTH", b"top secret"]), ok);
+        assert_eq!(
+            send_command(
+                &mut client,
+                &[
+                    b"ACL",
+                    b"SETUSER",
+                    b"alice",
+                    b"on",
+                    b">alice-secret",
+                    b"+get",
+                    b"~k:*",
+                ]
+            ),
+            ok
+        );
+        assert_eq!(
+            send_command(&mut client, &[b"SET", b"k:one", b"survived"]),
+            ok
+        );
+        assert_eq!(send_command(&mut client, &[b"CONFIG", b"REWRITE"]), ok);
+        let manifest = dir.join("myaof").join("my.aof.manifest");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !manifest.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(manifest.exists(), "AOF manifest must exist before restart");
+        let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = client.read(&mut eof);
+    }
+
+    // Restart FrankenRedis directly from its own rewritten config (override port to avoid races).
+    let port2 = reserve_port();
+    {
+        let _server = spawn_frankenredis_with_config(port2, conf.to_str().unwrap());
+        let mut client = connect_client(port2);
+        // Unauthenticated client must be rejected after requirepass survived CONFIG REWRITE.
+        assert!(matches!(
+            send_command(&mut client, &[b"PING"]),
+            RespFrame::Error(ref e) if e.starts_with("NOAUTH")
+        ));
+        assert_eq!(send_command(&mut client, &[b"AUTH", b"top secret"]), ok);
+        assert_eq!(
+            send_command(&mut client, &[b"CONFIG", b"GET", b"maxmemory"]),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"maxmemory".to_vec())),
+                RespFrame::BulkString(Some(b"2097152".to_vec())),
+            ]))
+        );
+        assert_eq!(
+            send_command(&mut client, &[b"CONFIG", b"GET", b"save"]),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"save".to_vec())),
+                RespFrame::BulkString(Some(b"".to_vec())),
+            ]))
+        );
+        assert_eq!(
+            send_command(&mut client, &[b"CONFIG", b"GET", b"appenddirname"]),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"appenddirname".to_vec())),
+                RespFrame::BulkString(Some(b"myaof".to_vec())),
+            ]))
+        );
+        assert_eq!(
+            send_command(&mut client, &[b"GET", b"k:one"]),
+            RespFrame::BulkString(Some(b"survived".to_vec()))
+        );
+
+        // Persisted ACL user `alice` can authenticate and read `k:one`, but cannot SET.
+        let mut alice = connect_client(port2);
+        assert_eq!(
+            send_command(&mut alice, &[b"AUTH", b"alice", b"alice-secret"]),
+            ok
+        );
+        assert_eq!(
+            send_command(&mut alice, &[b"GET", b"k:one"]),
+            RespFrame::BulkString(Some(b"survived".to_vec()))
+        );
+        assert!(matches!(
+            send_command(&mut alice, &[b"SET", b"k:one", b"denied"]),
+            RespFrame::Error(ref e) if e.starts_with("NOPERM")
+        ));
+        let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = client.read(&mut eof);
     }
 }
