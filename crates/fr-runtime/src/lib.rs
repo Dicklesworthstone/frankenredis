@@ -3031,7 +3031,7 @@ impl AuthState {
 
     fn has_non_default_acl_users(&self) -> bool {
         self.acl_users.len() > 1
-            || self.acl_users.get(DEFAULT_AUTH_USER.as_slice()) != Some(&AclUser::new_default())
+            || self.acl_users.get(DEFAULT_AUTH_USER) != Some(&AclUser::new_default())
     }
 
     fn serialize_acl_rules(&self) -> String {
