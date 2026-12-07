@@ -2,9 +2,11 @@
 //!
 //! The fixed offsets below are the wire-layout assertions in upstream
 //! `src/cluster.h` (`clusterMsg` and `clusterMsgDataGossip`). This is a binary
-//! protocol, independent of RESP. Only PING/PONG/MEET and their four Redis 7.2
-//! extension types are accepted; this codec does not imply election, failure
-//! detection, or cluster pub/sub support.
+//! protocol, independent of RESP. PING/PONG/MEET carry gossip and Redis 7.2
+//! extensions; UPDATE carries a primary's configuration epoch and slots.
+//! Unknown optional extensions are skipped within their validated bounds, as
+//! Redis does. This codec does not imply election, failure detection, or cluster
+//! pub/sub support.
 //!
 //! Decode one bounded frame at a time. A partial frame consumes nothing; a
 //! complete frame reports its exact length, allowing a caller to retain a
@@ -19,7 +21,9 @@ pub const CLUSTER_BUS_HEADER_LEN: usize = 2256;
 pub const CLUSTER_BUS_GOSSIP_LEN: usize = 104;
 pub const CLUSTER_SLOT_COUNT: usize = 16384;
 pub const CLUSTER_SLOT_BITMAP_LEN: usize = CLUSTER_SLOT_COUNT / 8;
+/// Hard cap checked before allocating or waiting for an advertised body.
 pub const MAX_CLUSTER_BUS_FRAME_LEN: usize = 8 * 1024 * 1024;
+const CLUSTER_BUS_UPDATE_LEN: usize = 8 + 40 + CLUSTER_SLOT_BITMAP_LEN;
 
 pub const NODE_PRIMARY: u16 = 1;
 pub const NODE_REPLICA: u16 = 2;
@@ -44,6 +48,7 @@ pub enum ClusterBusMessageKind {
     Ping,
     Pong,
     Meet,
+    Update,
 }
 
 impl ClusterBusMessageKind {
@@ -52,6 +57,7 @@ impl ClusterBusMessageKind {
             Self::Ping => 0,
             Self::Pong => 1,
             Self::Meet => 2,
+            Self::Update => 7,
         }
     }
 
@@ -60,6 +66,7 @@ impl ClusterBusMessageKind {
             0 => Ok(Self::Ping),
             1 => Ok(Self::Pong),
             2 => Ok(Self::Meet),
+            7 => Ok(Self::Update),
             _ => Err(ClusterBusError::UnsupportedMessageType(value)),
         }
     }
@@ -94,6 +101,13 @@ pub struct ClusterBusExtensions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterBusUpdate {
+    pub config_epoch: u64,
+    pub node_id: String,
+    pub slots: [u8; CLUSTER_SLOT_BITMAP_LEN],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterBusMessage {
     pub kind: ClusterBusMessageKind,
     pub sender: String,
@@ -114,6 +128,8 @@ pub struct ClusterBusMessage {
     pub message_flags: [u8; 3],
     pub gossip: Vec<ClusterBusGossip>,
     pub extensions: ClusterBusExtensions,
+    /// Present only for UPDATE; gossip and extensions must then be empty.
+    pub update: Option<ClusterBusUpdate>,
 }
 
 impl Default for ClusterBusMessage {
@@ -135,11 +151,21 @@ impl Default for ClusterBusMessage {
             message_flags: [0; 3],
             gossip: Vec::new(),
             extensions: ClusterBusExtensions::default(),
+            update: None,
         }
     }
 }
 
 impl ClusterBusMessage {
+    #[must_use]
+    pub fn new(kind: ClusterBusMessageKind, sender: String) -> Self {
+        Self {
+            kind,
+            sender,
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn owns_slot(&self, slot: u16) -> bool {
         let slot = usize::from(slot);
@@ -175,6 +201,7 @@ pub enum ClusterBusError {
     InvalidExtension,
     UnsupportedExtension(u16),
     InvalidSlot,
+    InvalidPayload,
 }
 
 impl fmt::Display for ClusterBusError {
@@ -199,6 +226,7 @@ impl fmt::Display for ClusterBusError {
                 write!(f, "unsupported cluster-bus extension type {kind}")
             }
             Self::InvalidSlot => f.write_str("cluster slot must be in 0..16383"),
+            Self::InvalidPayload => f.write_str("inconsistent cluster-bus message payload"),
         }
     }
 }
@@ -232,13 +260,12 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 }
 
 fn validate_id(bytes: &[u8]) -> Result<(), ClusterBusError> {
-    // Match the durable nodes.conf contract. Normal Redis-generated IDs are
-    // lowercase hexadecimal; arbitrary identifiers outside that subset are
-    // rejected rather than admitted into a topology that cannot be reloaded.
+    // Redis's verifyClusterNodeId accepts lowercase ASCII a-z and 0-9, not
+    // merely hexadecimal, even though generated identifiers are hexadecimal.
     if bytes.len() != 40
         || !bytes
             .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase())
     {
         return Err(ClusterBusError::InvalidNodeId);
     }
@@ -302,7 +329,7 @@ fn read_extension_text(bytes: &[u8]) -> Result<String, ClusterBusError> {
     Ok(text.to_owned())
 }
 
-/// Parse one PING/PONG/MEET frame without consuming an incomplete frame or any
+/// Parse one PING/PONG/MEET/UPDATE frame without consuming an incomplete frame or any
 /// bytes belonging to the next frame. Errors require the transport to discard
 /// the connection; attempting to resynchronize on an interior signature would
 /// permit malformed-frame smuggling.
@@ -323,30 +350,53 @@ pub fn parse_cluster_bus_frame(
     if frame_len > MAX_CLUSTER_BUS_FRAME_LEN {
         return Err(ClusterBusError::FrameTooLarge);
     }
-    if bytes.len() < frame_len {
+    if bytes.len() < 10 {
         return Ok(None);
     }
-    let frame = &bytes[..frame_len];
-    let version = u16_at(frame, 8);
+    let version = u16_at(bytes, 8);
     if version != 1 {
         return Err(ClusterBusError::UnsupportedVersion(version));
     }
-    let kind = ClusterBusMessageKind::from_wire(u16_at(frame, 12))?;
-    let count = usize::from(u16_at(frame, 14));
+    if bytes.len() < 16 {
+        return Ok(None);
+    }
+    let kind = ClusterBusMessageKind::from_wire(u16_at(bytes, 12))?;
+    let count = usize::from(u16_at(bytes, 14));
     let gossip_end = CLUSTER_BUS_HEADER_LEN + count * CLUSTER_BUS_GOSSIP_LEN;
-    if gossip_end > frame_len {
+    if kind == ClusterBusMessageKind::Update {
+        if count != 0 || frame_len != CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_UPDATE_LEN {
+            return Err(ClusterBusError::InvalidLength);
+        }
+    } else if gossip_end > frame_len {
         return Err(ClusterBusError::InvalidLength);
     }
-    let extension_count = usize::from(u16_at(frame, 2214));
-    let flags = u16_at(frame, 2250);
-    let message_flags = [frame[2253], frame[2254], frame[2255]];
+    if bytes.len() < CLUSTER_BUS_HEADER_LEN {
+        return Ok(None);
+    }
+    let extension_count = usize::from(u16_at(bytes, 2214));
+    let flags = u16_at(bytes, 2250);
+    let message_flags = [bytes[2253], bytes[2254], bytes[2255]];
     validate_flags(flags, message_flags)?;
     if (message_flags[0] & MESSAGE_EXT_DATA != 0) != (extension_count > 0) {
         return Err(ClusterBusError::InvalidExtension);
     }
-    if frame[2252] > 1 {
+    if kind == ClusterBusMessageKind::Update {
+        if extension_count != 0 || message_flags[0] & MESSAGE_EXT_DATA != 0 {
+            return Err(ClusterBusError::InvalidExtension);
+        }
+    } else if gossip_end + extension_count * 8 > frame_len
+        || (extension_count == 0 && gossip_end != frame_len)
+    {
+        return Err(ClusterBusError::InvalidLength);
+    }
+    if bytes[2252] > 1 {
         return Err(ClusterBusError::InvalidState);
     }
+    if bytes.len() < frame_len {
+        return Ok(None);
+    }
+    // Variable fields may use only this declared frame, never a pipelined suffix.
+    let frame = &bytes[..frame_len];
     let sender = read_id(&frame[40..80])?;
     let replica_of = if frame[2128..2168].iter().all(|byte| *byte == 0) {
         None
@@ -371,6 +421,16 @@ pub fn parse_cluster_bus_frame(
     };
     validate_role(&message)?;
     message.slots.copy_from_slice(&frame[80..2128]);
+    if kind == ClusterBusMessageKind::Update {
+        let mut slots = [0; CLUSTER_SLOT_BITMAP_LEN];
+        slots.copy_from_slice(&frame[CLUSTER_BUS_HEADER_LEN + 48..]);
+        message.update = Some(ClusterBusUpdate {
+            config_epoch: u64_at(frame, CLUSTER_BUS_HEADER_LEN),
+            node_id: read_id(&frame[CLUSTER_BUS_HEADER_LEN + 8..CLUSTER_BUS_HEADER_LEN + 48])?,
+            slots,
+        });
+        return Ok(Some((message, frame_len)));
+    }
     for record in frame[CLUSTER_BUS_HEADER_LEN..gossip_end].chunks_exact(CLUSTER_BUS_GOSSIP_LEN) {
         let flags = u16_at(record, 98);
         validate_flags(flags, [0; 3])?;
@@ -405,7 +465,12 @@ pub fn parse_cluster_bus_frame(
             }
             1 => {
                 let nodename = read_extension_text(data)?;
-                if message.extensions.human_nodename.replace(nodename).is_some() {
+                if message
+                    .extensions
+                    .human_nodename
+                    .replace(nodename)
+                    .is_some()
+                {
                     return Err(ClusterBusError::InvalidExtension);
                 }
             }
@@ -430,7 +495,7 @@ pub fn parse_cluster_bus_frame(
                     return Err(ClusterBusError::InvalidExtension);
                 }
             }
-            _ => return Err(ClusterBusError::UnsupportedExtension(kind)),
+            _ => {}
         }
         cursor += length;
     }
@@ -463,7 +528,7 @@ fn append_extension(out: &mut Vec<u8>, kind: u16, data: &[u8], length: usize) {
     out[start + 8..start + 8 + data.len()].copy_from_slice(data);
 }
 
-/// Encode a validated discovery message in Redis's fixed, network-order wire
+/// Encode a validated discovery or UPDATE message in Redis's fixed, network-order wire
 /// layout. The extension-data flag and both record counts come from the actual
 /// payload, preventing a caller from emitting inconsistent framing.
 pub fn encode_cluster_bus_frame(message: &ClusterBusMessage) -> Result<Vec<u8>, ClusterBusError> {
@@ -473,6 +538,20 @@ pub fn encode_cluster_bus_frame(message: &ClusterBusMessage) -> Result<Vec<u8>, 
     }
     validate_flags(message.flags, message.message_flags)?;
     validate_role(message)?;
+    if message.kind == ClusterBusMessageKind::Update {
+        let update = message
+            .update
+            .as_ref()
+            .ok_or(ClusterBusError::InvalidPayload)?;
+        if !message.gossip.is_empty()
+            || message.extensions != ClusterBusExtensions::default()
+        {
+            return Err(ClusterBusError::InvalidPayload);
+        }
+        validate_id(update.node_id.as_bytes())?;
+    } else if message.update.is_some() {
+        return Err(ClusterBusError::InvalidPayload);
+    }
     let gossip_count =
         u16::try_from(message.gossip.len()).map_err(|_| ClusterBusError::InvalidLength)?;
     for entry in &message.gossip {
@@ -514,9 +593,14 @@ pub fn encode_cluster_bus_frame(message: &ClusterBusMessage) -> Result<Vec<u8>, 
     }
     let extension_count =
         u16::try_from(extension_count).map_err(|_| ClusterBusError::InvalidLength)?;
-    let frame_len = (CLUSTER_BUS_HEADER_LEN + message.gossip.len() * CLUSTER_BUS_GOSSIP_LEN)
+    let discovery_len = (CLUSTER_BUS_HEADER_LEN + message.gossip.len() * CLUSTER_BUS_GOSSIP_LEN)
         .checked_add(extension_bytes)
         .ok_or(ClusterBusError::FrameTooLarge)?;
+    let frame_len = if message.kind == ClusterBusMessageKind::Update {
+        CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_UPDATE_LEN
+    } else {
+        discovery_len
+    };
     if frame_len > MAX_CLUSTER_BUS_FRAME_LEN {
         return Err(ClusterBusError::FrameTooLarge);
     }
@@ -546,6 +630,12 @@ pub fn encode_cluster_bus_frame(message: &ClusterBusMessage) -> Result<Vec<u8>, 
     out[2253] &= !MESSAGE_EXT_DATA;
     if extension_count != 0 {
         out[2253] |= MESSAGE_EXT_DATA;
+    }
+    if let Some(update) = &message.update {
+        out.extend_from_slice(&update.config_epoch.to_be_bytes());
+        out.extend_from_slice(update.node_id.as_bytes());
+        out.extend_from_slice(&update.slots);
+        return Ok(out);
     }
     for entry in &message.gossip {
         let start = out.len();
@@ -821,10 +911,9 @@ mod tests {
         );
         let mut bad = good.clone();
         bad[2260..2262].copy_from_slice(&99_u16.to_be_bytes());
-        assert_eq!(
-            parse_cluster_bus_frame(&bad),
-            Err(ClusterBusError::UnsupportedExtension(99))
-        );
+        let (decoded, consumed) = parse_cluster_bus_frame(&bad).unwrap().unwrap();
+        assert_eq!(consumed, bad.len());
+        assert!(decoded.extensions.shard_id.is_none());
         let mut bad = good.clone();
         bad[2260..2262].copy_from_slice(&0_u16.to_be_bytes());
         assert_eq!(
@@ -866,6 +955,259 @@ mod tests {
             encode_cluster_bus_frame(&message),
             Err(ClusterBusError::InvalidRole)
         );
+    }
+
+    fn redis_ping_with_hostname_fixture() -> Vec<u8> {
+        // Independent Redis 7.2.4 C layout: one gossip entry, a 24-byte
+        // hostname extension, and a 48-byte shard-ID extension.
+        let mut bytes = vec![0; 2432];
+        bytes[..4].copy_from_slice(b"RCmb");
+        bytes[4..8].copy_from_slice(&2432_u32.to_be_bytes());
+        bytes[8..10].copy_from_slice(&1_u16.to_be_bytes());
+        bytes[10..12].copy_from_slice(&6379_u16.to_be_bytes());
+        bytes[14..16].copy_from_slice(&1_u16.to_be_bytes());
+        bytes[16..24].copy_from_slice(&0x0102_0304_0506_0708_u64.to_be_bytes());
+        bytes[24..32].copy_from_slice(&9_u64.to_be_bytes());
+        bytes[32..40].copy_from_slice(&123456789_u64.to_be_bytes());
+        bytes[40..80].copy_from_slice(SENDER.as_bytes());
+        bytes[80] = 3;
+        bytes[2127] = 128;
+        bytes[2168..2176].copy_from_slice(b"10.0.0.1");
+        bytes[2214..2216].copy_from_slice(&2_u16.to_be_bytes());
+        bytes[2246..2248].copy_from_slice(&6380_u16.to_be_bytes());
+        bytes[2248..2250].copy_from_slice(&16379_u16.to_be_bytes());
+        bytes[2250..2252].copy_from_slice(&1_u16.to_be_bytes());
+        bytes[2253] = 4;
+        bytes[2256..2296].copy_from_slice(PEER.as_bytes());
+        bytes[2296..2300].copy_from_slice(&1700000001_u32.to_be_bytes());
+        bytes[2300..2304].copy_from_slice(&1700000002_u32.to_be_bytes());
+        bytes[2304..2312].copy_from_slice(b"10.0.0.2");
+        bytes[2350..2352].copy_from_slice(&7001_u16.to_be_bytes());
+        bytes[2352..2354].copy_from_slice(&17001_u16.to_be_bytes());
+        bytes[2354..2356].copy_from_slice(&2_u16.to_be_bytes());
+        bytes[2356..2358].copy_from_slice(&7002_u16.to_be_bytes());
+        bytes[2360..2364].copy_from_slice(&24_u32.to_be_bytes());
+        bytes[2368..2380].copy_from_slice(b"node.example");
+        bytes[2384..2388].copy_from_slice(&48_u32.to_be_bytes());
+        bytes[2388..2390].copy_from_slice(&3_u16.to_be_bytes());
+        bytes[2392..2432].copy_from_slice(SHARD.as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn redis_hostname_gossip_fixture_preserves_alignment_at_every_fragment() {
+        let bytes = redis_ping_with_hostname_fixture();
+        let (message, consumed) = parse_cluster_bus_frame(&bytes).unwrap().unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(message.kind, ClusterBusMessageKind::Ping);
+        assert_eq!(message.current_epoch, 0x0102_0304_0506_0708);
+        assert_eq!(message.extensions.hostname.as_deref(), Some("node.example"));
+        assert_eq!(message.extensions.shard_id.as_deref(), Some(SHARD));
+        assert_eq!(message.gossip[0].ping_sent, 1700000001);
+        assert_eq!(message.gossip[0].pong_received, 1700000002);
+        assert_eq!(message.gossip[0].secondary_port, 7002);
+        assert_eq!(encode_cluster_bus_frame(&message).unwrap(), bytes);
+        for end in 0..bytes.len() {
+            assert_eq!(
+                parse_cluster_bus_frame(&bytes[..end]),
+                Ok(None),
+                "prefix {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_payload_matches_the_redis_epoch_identity_bitmap_layout() {
+        let mut bytes = vec![0; 4352];
+        bytes[..4].copy_from_slice(b"RCmb");
+        bytes[4..8].copy_from_slice(&4352_u32.to_be_bytes());
+        bytes[8..10].copy_from_slice(&1_u16.to_be_bytes());
+        bytes[12..14].copy_from_slice(&7_u16.to_be_bytes());
+        bytes[40..80].copy_from_slice(SENDER.as_bytes());
+        bytes[2250..2252].copy_from_slice(&1_u16.to_be_bytes());
+        bytes[2256..2264].copy_from_slice(&0x0102_0304_0506_0708_u64.to_be_bytes());
+        bytes[2264..2304].copy_from_slice(PEER.as_bytes());
+        bytes[2304 + 128] = 0x21;
+        bytes[4351] = 0x80;
+        let (message, consumed) = parse_cluster_bus_frame(&bytes).unwrap().unwrap();
+        assert_eq!(consumed, 4352);
+        assert_eq!(message.kind, ClusterBusMessageKind::Update);
+        let update = message.update.as_ref().unwrap();
+        assert_eq!(update.config_epoch, 0x0102_0304_0506_0708);
+        assert_eq!(update.node_id, PEER);
+        assert_eq!(update.slots[128], 0x21);
+        assert_eq!(update.slots[2047], 0x80);
+        assert_eq!(encode_cluster_bus_frame(&message).unwrap(), bytes);
+        for end in [0, 4, 8, 10, 16, 2255, 2256, 2304, 4351] {
+            assert_eq!(parse_cluster_bus_frame(&bytes[..end]), Ok(None));
+        }
+        bytes.extend_from_slice(&redis_ping_with_hostname_fixture());
+        let (_, consumed) = parse_cluster_bus_frame(&bytes).unwrap().unwrap();
+        assert_eq!(consumed, 4352);
+    }
+
+    #[test]
+    fn update_rejects_mixed_payloads_and_inconsistent_frame_lengths() {
+        let mut message = ClusterBusMessage::new(ClusterBusMessageKind::Update, SENDER.to_owned());
+        assert_eq!(
+            encode_cluster_bus_frame(&message),
+            Err(ClusterBusError::InvalidPayload)
+        );
+        message.update = Some(ClusterBusUpdate {
+            config_epoch: 7,
+            node_id: PEER.to_owned(),
+            slots: [0; CLUSTER_SLOT_BITMAP_LEN],
+        });
+        let good = encode_cluster_bus_frame(&message).unwrap();
+        for length in [2256_u32, 4351, 4353] {
+            let mut prefix = good[..16].to_vec();
+            prefix[4..8].copy_from_slice(&length.to_be_bytes());
+            assert_eq!(
+                parse_cluster_bus_frame(&prefix),
+                Err(ClusterBusError::InvalidLength)
+            );
+        }
+        let mut bad = good.clone();
+        bad[14..16].copy_from_slice(&1_u16.to_be_bytes());
+        assert_eq!(
+            parse_cluster_bus_frame(&bad),
+            Err(ClusterBusError::InvalidLength)
+        );
+        let mut bad = good;
+        bad[2214..2216].copy_from_slice(&1_u16.to_be_bytes());
+        bad[2253] |= MESSAGE_EXT_DATA;
+        assert_eq!(
+            parse_cluster_bus_frame(&bad),
+            Err(ClusterBusError::InvalidExtension)
+        );
+        message.extensions.hostname = Some("unexpected.example".to_owned());
+        assert_eq!(
+            encode_cluster_bus_frame(&message),
+            Err(ClusterBusError::InvalidPayload)
+        );
+        message.extensions = ClusterBusExtensions::default();
+        message.gossip.push(ClusterBusGossip {
+            node_id: PEER.to_owned(),
+            ..ClusterBusGossip::default()
+        });
+        assert_eq!(
+            encode_cluster_bus_frame(&message),
+            Err(ClusterBusError::InvalidPayload)
+        );
+        message.gossip.clear();
+        message.kind = ClusterBusMessageKind::Ping;
+        assert_eq!(
+            encode_cluster_bus_frame(&message),
+            Err(ClusterBusError::InvalidPayload)
+        );
+    }
+
+    #[test]
+    fn invalid_version_type_and_counts_are_rejected_before_waiting_for_body() {
+        let bytes = redis_ping_with_hostname_fixture();
+        let mut prefix = bytes[..10].to_vec();
+        prefix[8..10].copy_from_slice(&2_u16.to_be_bytes());
+        assert_eq!(
+            parse_cluster_bus_frame(&prefix),
+            Err(ClusterBusError::UnsupportedVersion(2))
+        );
+        let mut prefix = bytes[..16].to_vec();
+        prefix[12..14].copy_from_slice(&5_u16.to_be_bytes());
+        assert_eq!(
+            parse_cluster_bus_frame(&prefix),
+            Err(ClusterBusError::UnsupportedMessageType(5))
+        );
+        let mut prefix = bytes[..16].to_vec();
+        prefix[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert_eq!(
+            parse_cluster_bus_frame(&prefix),
+            Err(ClusterBusError::InvalidLength)
+        );
+        let mut prefix = bytes[..2256].to_vec();
+        prefix[2214..2216].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert_eq!(
+            parse_cluster_bus_frame(&prefix),
+            Err(ClusterBusError::InvalidLength)
+        );
+    }
+
+    #[test]
+    fn unknown_extensions_skip_only_their_validated_frame_region() {
+        let mut bytes = redis_ping_with_hostname_fixture();
+        bytes[2364..2366].copy_from_slice(&65535_u16.to_be_bytes());
+        let (message, consumed) = parse_cluster_bus_frame(&bytes).unwrap().unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert!(message.extensions.hostname.is_none());
+        assert_eq!(message.extensions.shard_id.as_deref(), Some(SHARD));
+        for invalid in [0_u32, 7, 9, 80, u32::MAX] {
+            let mut bad = bytes.clone();
+            bad[2360..2364].copy_from_slice(&invalid.to_be_bytes());
+            // The following valid frame cannot supply bytes to the broken one.
+            bad.extend_from_slice(&redis_ping_with_hostname_fixture());
+            assert_eq!(
+                parse_cluster_bus_frame(&bad),
+                Err(ClusterBusError::InvalidExtension)
+            );
+        }
+    }
+
+    #[test]
+    fn extension_text_requires_terminated_utf8_inside_its_own_record() {
+        let mut bytes = redis_ping_with_hostname_fixture();
+        bytes[2368..2384].fill(b'x');
+        assert_eq!(
+            parse_cluster_bus_frame(&bytes),
+            Err(ClusterBusError::InvalidExtension)
+        );
+        let mut bytes = redis_ping_with_hostname_fixture();
+        bytes[2368] = 0xff;
+        assert_eq!(
+            parse_cluster_bus_frame(&bytes),
+            Err(ClusterBusError::InvalidExtension)
+        );
+        let mut message = message();
+        message.extensions.hostname = Some("x".repeat(MAX_CLUSTER_BUS_FRAME_LEN));
+        assert_eq!(
+            encode_cluster_bus_frame(&message),
+            Err(ClusterBusError::FrameTooLarge)
+        );
+        message.extensions.hostname = Some("bad\0host".to_owned());
+        assert_eq!(
+            encode_cluster_bus_frame(&message),
+            Err(ClusterBusError::InvalidExtension)
+        );
+    }
+
+    #[test]
+    fn node_and_shard_identifiers_accept_redis_lowercase_alphanumeric_range() {
+        let mut message = ClusterBusMessage::new(ClusterBusMessageKind::Meet, "z".repeat(40));
+        message.extensions.shard_id = Some("y".repeat(40));
+        message
+            .extensions
+            .forgotten_nodes
+            .push(ClusterBusForgottenNode {
+                node_id: "x".repeat(40),
+                ttl: 60,
+            });
+        message.gossip.push(ClusterBusGossip {
+            node_id: "w".repeat(40),
+            flags: NODE_PRIMARY,
+            ..ClusterBusGossip::default()
+        });
+        message.message_flags[0] |= MESSAGE_EXT_DATA;
+        let bytes = encode_cluster_bus_frame(&message).unwrap();
+        assert_eq!(parse_cluster_bus_frame(&bytes).unwrap().unwrap().0, message);
+        message.extensions = ClusterBusExtensions::default();
+        message.gossip.clear();
+        message.message_flags = [0; 3];
+        message.kind = ClusterBusMessageKind::Update;
+        message.update = Some(ClusterBusUpdate {
+            config_epoch: 1,
+            node_id: "v".repeat(40),
+            slots: [0; CLUSTER_SLOT_BITMAP_LEN],
+        });
+        let bytes = encode_cluster_bus_frame(&message).unwrap();
+        assert_eq!(parse_cluster_bus_frame(&bytes).unwrap().unwrap().0, message);
     }
 
     proptest::proptest! {
