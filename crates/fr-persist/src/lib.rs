@@ -7873,6 +7873,27 @@ pub fn canonicalise_rdb_entries(mut entries: Vec<RdbEntry>) -> Vec<RdbEntry> {
     entries
 }
 
+// Redis's ordinary set/zset encodings require unique members. Hash fields
+// likewise cannot be replayed as HSET updates: reject duplicate fields here,
+// including the small-hash case that upstream checks under deep sanitization.
+// Validate decoded bytes so integer and compressed spellings of the same
+// member collide, before expiry filtering or a caller can publish any state.
+fn rdb_validate_unique_members<'a>(
+    members: impl ExactSizeIterator<Item = &'a [u8]>,
+) -> Result<(), PersistError> {
+    if members.len() < 2 {
+        return Ok(());
+    }
+    let mut seen =
+        std::collections::HashSet::with_capacity(members.len().min(RDB_COLLECTION_PRESIZE_CAP));
+    for member in members {
+        if !seen.insert(member) {
+            return Err(PersistError::InvalidFrame);
+        }
+    }
+    Ok(())
+}
+
 /// Decode an RDB preamble and report the first byte after its checksum.
 ///
 /// Redis AOF replay can begin with an RDB preamble followed by RESP AOF records.
@@ -8118,6 +8139,7 @@ fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
                             cursor += c;
                             members.push(m);
                         }
+                        rdb_validate_unique_members(members.iter().map(Vec::as_slice))?;
                         // (frankenredis-39is8) Plain RDB_TYPE_SET is the hashtable
                         // encoding; preserve it so the load doesn't re-derive a
                         // smaller encoding from content. INTSET/LISTPACK arms keep
@@ -8138,6 +8160,9 @@ fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
                             cursor += c2;
                             fields.push((f, v));
                         }
+                        rdb_validate_unique_members(
+                            fields.iter().map(|(field, _)| field.as_slice()),
+                        )?;
                         RdbValue::Hash(fields)
                     }
                     RDB_TYPE_HASH_WITH_TTLS => {
@@ -8187,6 +8212,9 @@ fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
                             cursor += 8;
                             members.push((m, score));
                         }
+                        rdb_validate_unique_members(
+                            members.iter().map(|(member, _)| member.as_slice()),
+                        )?;
                         RdbValue::SortedSet(members)
                     }
                     RDB_TYPE_ZSET => {
@@ -8208,6 +8236,9 @@ fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
                             cursor += c;
                             members.push((m, score));
                         }
+                        rdb_validate_unique_members(
+                            members.iter().map(|(member, _)| member.as_slice()),
+                        )?;
                         RdbValue::SortedSet(members)
                     }
                     RDB_TYPE_STREAM_LISTPACKS_V1_OR_LEGACY_PRIVATE
@@ -15362,6 +15393,123 @@ mod tests {
             decode_rdb(&encoded),
             Err(PersistError::InvalidFrame)
         ));
+    }
+
+    fn plain_collection_rdb_with_members(
+        type_byte: u8,
+        members: &[&[u8]],
+        expire_ms: Option<u64>,
+    ) -> Vec<u8> {
+        let mut blob = b"REDIS0011".to_vec();
+        if let Some(deadline) = expire_ms {
+            blob.push(RDB_OPCODE_EXPIRETIME_MS);
+            blob.extend_from_slice(&deadline.to_le_bytes());
+        }
+        blob.push(type_byte);
+        rdb_encode_string(&mut blob, b"collection");
+        rdb_encode_length(&mut blob, members.len());
+        for member in members {
+            rdb_encode_string(&mut blob, member);
+            match type_byte {
+                RDB_TYPE_SET => {}
+                RDB_TYPE_HASH => rdb_encode_string(&mut blob, b"same-value"),
+                RDB_TYPE_ZSET => blob.extend_from_slice(b"\x011"),
+                RDB_TYPE_ZSET_2 => blob.extend_from_slice(&1.0_f64.to_le_bytes()),
+                _ => panic!("expected a plain collection type"),
+            }
+        }
+        finalize_rdb_blob(&mut blob)
+    }
+
+    #[test]
+    fn rdb_plain_collections_reject_duplicate_members_before_expiry_filtering() {
+        let long_member = vec![b'x'; 65];
+        let repeated_members: &[&[u8]] = &[b"", b"\0\xff", &long_member];
+        for type_byte in [RDB_TYPE_SET, RDB_TYPE_HASH, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2] {
+            for &member in repeated_members {
+                for expire_ms in [None, Some(1)] {
+                    let members = [member, b"other", member];
+                    let bytes = plain_collection_rdb_with_members(type_byte, &members, expire_ms);
+                    assert!(
+                        matches!(decode_rdb_prefix(&bytes), Err(PersistError::InvalidFrame)),
+                        "accepted duplicate member in type {type_byte}, expiry {expire_ms:?}"
+                    );
+                    assert!(
+                        matches!(decode_rdb(&bytes), Err(PersistError::InvalidFrame)),
+                        "standalone RDB reader accepted duplicate member"
+                    );
+
+                    let mut aof = bytes;
+                    aof.extend_from_slice(b"*2\r\n$4\r\nINCR\r\n$");
+                    for allow_truncated in [false, true] {
+                        assert!(
+                            decode_aof_replay_stream_with_truncation(&aof, allow_truncated)
+                                .is_err(),
+                            "torn AOF tail masked corrupt type {type_byte} preamble"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rdb_plain_collections_reject_integer_and_string_alias_duplicates() {
+        for type_byte in [RDB_TYPE_SET, RDB_TYPE_HASH, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2] {
+            let mut blob = b"REDIS0011".to_vec();
+            blob.push(type_byte);
+            rdb_encode_string(&mut blob, b"collection");
+            rdb_encode_length(&mut blob, 2);
+            // One integer-encoded member and one raw string both decode to "42".
+            for (index, encoded) in [b"\xc0\x2a".as_slice(), b"\x0242"].iter().enumerate() {
+                blob.extend_from_slice(encoded);
+                match type_byte {
+                    RDB_TYPE_SET => {}
+                    RDB_TYPE_HASH => rdb_encode_string(
+                        &mut blob,
+                        if index == 0 { b"first" } else { b"second" },
+                    ),
+                    RDB_TYPE_ZSET => {
+                        blob.extend_from_slice(if index == 0 { b"\x011" } else { b"\x012" });
+                    }
+                    RDB_TYPE_ZSET_2 => {
+                        let score = if index == 0 { 1.0_f64 } else { 2.0_f64 };
+                        blob.extend_from_slice(&score.to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let bytes = finalize_rdb_blob(&mut blob);
+            assert!(
+                matches!(decode_rdb(&bytes), Err(PersistError::InvalidFrame)),
+                "encoded aliases must not create duplicate type {type_byte} members"
+            );
+        }
+    }
+
+    #[test]
+    fn rdb_plain_collection_uniqueness_is_binary_and_ignores_values_and_scores() {
+        let members: &[&[u8]] = &[b"", b"0", b"00", b"A", b"a", b"\0", b"\xff"];
+        for type_byte in [RDB_TYPE_SET, RDB_TYPE_HASH, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2] {
+            for members in [&members[..1], members] {
+                let bytes = plain_collection_rdb_with_members(type_byte, members, None);
+                let (entries, _) = decode_rdb(&bytes).expect("distinct binary members");
+                assert_eq!(entries.len(), 1);
+                let actual: Vec<&[u8]> = match &entries[0].value {
+                    RdbValue::SetHashtable(values) => values.iter().map(Vec::as_slice).collect(),
+                    RdbValue::Hash(fields) => {
+                        assert!(fields.iter().all(|(_, value)| value == b"same-value"));
+                        fields.iter().map(|(field, _)| field.as_slice()).collect()
+                    }
+                    RdbValue::SortedSet(values) => {
+                        assert!(values.iter().all(|(_, score)| *score == 1.0));
+                        values.iter().map(|(member, _)| member.as_slice()).collect()
+                    }
+                    other => panic!("unexpected plain collection {other:?}"),
+                };
+                assert_eq!(actual, members, "type {type_byte} lost or reordered members");
+            }
+        }
     }
 
     fn plain_zset_rdb_with_score(type_byte: u8, score: &[u8]) -> Vec<u8> {
