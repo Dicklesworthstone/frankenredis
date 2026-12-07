@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod cluster_bus;
+
 use std::error::Error;
 use std::fmt::{self, Display};
 
