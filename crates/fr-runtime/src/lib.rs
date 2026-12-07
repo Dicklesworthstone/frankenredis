@@ -182,8 +182,9 @@ fn normalize_acl_hash(hash: &str) -> Option<Vec<u8>> {
 
 /// Mirrors upstream acl.c::ACLStringHasSpaces — returns true if the byte
 /// sequence contains any C-isspace character (space, tab, newline, VT,
-/// FF, CR) or a NUL byte. Used to reject malformed `ACL SETUSER` names
-/// that would otherwise break ACL-file serialization. (frankenredis-mdg4o)
+/// FF, CR) or a NUL byte. Used to reject malformed `ACL SETUSER` usernames,
+/// key patterns (`~`, `%R~`, `%W~`, `%RW~`), and channel patterns (`&`) that
+/// would otherwise break ACL-file / CONFIG REWRITE serialization. (frankenredis-mdg4o)
 fn acl_username_has_invalid_byte(name: &[u8]) -> bool {
     name.iter()
         .any(|&b| matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x00))
@@ -3345,17 +3346,36 @@ impl AuthState {
                 let pattern = rule_str
                     .strip_prefix('~')
                     .expect("tilde-prefixed rule should strip")
-                    .as_bytes()
-                    .to_vec();
+                    .as_bytes();
+                // Upstream acl.c:1066 calls ACLStringHasSpaces on key patterns so
+                // whitespace/NUL cannot corrupt ACL SAVE or CONFIG REWRITE lines.
+                if acl_username_has_invalid_byte(pattern) {
+                    return Err(format!(
+                        "ERR Error in ACL SETUSER modifier '{}': Syntax error",
+                        rule_str
+                    ));
+                }
                 // A bare `~pat` modifier grants both read and write
                 // (upstream `ACL_ALL_PERMISSION`).
-                user.add_key_pattern(pattern, true, true);
-            } else if let Some((pattern, read, write)) = parse_acl_key_selector(rule_str) {
+                user.add_key_pattern(pattern.to_vec(), true, true);
+            } else if rule_str.starts_with('%') {
                 // Redis 7.0 ACL key selector: `%R~pat` / `%W~pat` /
                 // `%RW~pat` restrict a pattern to read-only, write-only, or
                 // read+write access. (acl.c::ACLSetSelector `%` branch)
                 if user.all_keys {
                     return Err(acl_setuser_allkeys_pattern_error(rule_str));
+                }
+                let Some((pattern, read, write)) = parse_acl_key_selector(rule_str) else {
+                    return Err(format!(
+                        "ERR Error in ACL SETUSER modifier '{}': Syntax error",
+                        rule_str
+                    ));
+                };
+                if acl_username_has_invalid_byte(&pattern) {
+                    return Err(format!(
+                        "ERR Error in ACL SETUSER modifier '{}': Syntax error",
+                        rule_str
+                    ));
                 }
                 user.add_key_pattern(pattern, read, write);
             } else if rule_str.starts_with('&') {
@@ -3364,8 +3384,16 @@ impl AuthState {
                 }
                 let pattern = rule_str
                     .strip_prefix('&')
-                    .expect("ampersand-prefixed rule should strip");
-                let pattern = pattern.as_bytes().to_vec();
+                    .expect("ampersand-prefixed rule should strip")
+                    .as_bytes();
+                // Upstream acl.c:1085 calls ACLStringHasSpaces on channel patterns.
+                if acl_username_has_invalid_byte(pattern) {
+                    return Err(format!(
+                        "ERR Error in ACL SETUSER modifier '{}': Syntax error",
+                        rule_str
+                    ));
+                }
+                let pattern = pattern.to_vec();
                 user.channel_patterns
                     .retain(|existing| existing != &pattern);
                 user.channel_patterns.push(pattern);
@@ -6711,7 +6739,16 @@ impl ServerState {
                 .map_or_else(|| record.encoded_resp_len(), Vec::len),
         )
         .unwrap_or(u64::MAX);
+        // Only advance `aof_cur_timestamp_sec` when the record is actually bound
+        // for an active incremental AOF file; pre-base or AOF-off writes are
+        // either discarded or absorbed into the next base rewrite and must not
+        // consume the timestamp for the first write into a new incremental file.
+        let aof_incr_active = self.aof_path.is_some()
+            && self.store.aof_enabled
+            && self.aof_current_seq != 0
+            && !self.aof_base_pending;
         let aof_timestamp = if targets.contains(PropagationTargets::AOF)
+            && aof_incr_active
             && self.aof_timestamp_enabled()
             && self.aof_current_clock_sec > self.aof_cur_timestamp_sec
         {
@@ -9228,6 +9265,7 @@ impl Runtime {
         self.server.aof_fsync_pending = true;
         self.server.aof_base_pending = needs_new_base;
         self.server.aof_incr_file = None;
+        self.server.aof_cur_timestamp_sec = 0;
         Ok(count)
     }
 
@@ -9998,7 +10036,7 @@ impl Runtime {
             // a FULLRESYNC already advertised at an older offset sends the
             // deletions after its snapshot. The renderer's prepass is now idle.
             self.server.store.expire_snapshot_volatile_keys(now_ms);
-            self.propagate_snapshot_expiry_deletions();
+            self.propagate_snapshot_expiry_deletions(now_ms);
         }
         // A cascading replica cannot inject a SELECT into its upstream's
         // shared byte history. Its snapshot must carry that history's DB,
@@ -55587,7 +55625,13 @@ impl Runtime {
             return RespFrame::Error(ACL_FILE_NOT_CONFIGURED_ERR.to_string());
         };
         let content = self.server.auth_state.serialize_acl_rules();
-        let tmp_path = path.with_extension("tmp");
+        // Append a distinct suffix rather than `with_extension("tmp")`: if `aclfile`
+        // itself ends in `.tmp`, `with_extension("tmp")` would resolve to `path` and
+        // truncate the live ACL file in place (mirrors acl.c::ACLSaveToFile).
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".fr-acl-save.tmp");
+        let tmp_path = std::path::PathBuf::from(tmp_os);
+        let mut created_tmp = false;
         match (|| -> std::io::Result<()> {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
@@ -55595,6 +55639,7 @@ impl Runtime {
                 std::fs::create_dir_all(parent)?;
             }
             let mut file = std::fs::File::create(&tmp_path)?;
+            created_tmp = true;
             std::io::Write::write_all(&mut file, content.as_bytes())?;
             std::io::Write::write_all(&mut file, b"\n")?;
             std::io::Write::flush(&mut file)?;
@@ -55604,7 +55649,17 @@ impl Runtime {
             Ok(())
         })() {
             Ok(()) => RespFrame::SimpleString("OK".to_string()),
-            Err(err) => RespFrame::Error(format!("ERR {err}")),
+            Err(err) => {
+                if created_tmp {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+                eprintln!("warn: failed to save ACL file '{}': {err}", path.display());
+                // Mirrors upstream acl.c:2904 verbatim.
+                RespFrame::Error(
+                    "ERR There was an error trying to save the ACLs. Please check the server logs for more information"
+                        .to_string(),
+                )
+            }
         }
     }
 
@@ -55783,9 +55838,11 @@ impl Runtime {
                 name.push(".fr-rewrite.tmp");
                 path.with_file_name(name)
             };
+            let mut created_tmp = false;
             match (|| -> std::io::Result<()> {
                 use std::io::Write;
                 let mut file = std::fs::File::create(&tmp_path)?;
+                created_tmp = true;
                 file.write_all(content.as_bytes())?;
                 file.sync_all()?;
                 drop(file);
@@ -55793,7 +55850,12 @@ impl Runtime {
                 Ok(())
             })() {
                 Ok(()) => RespFrame::SimpleString("OK".to_string()),
-                Err(err) => RespFrame::Error(format!("ERR Rewriting config file: {err}")),
+                Err(err) => {
+                    if created_tmp {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                    RespFrame::Error(format!("ERR Rewriting config file: {err}"))
+                }
             }
         } else {
             CommandError::UnknownSubcommand {
@@ -60336,9 +60398,10 @@ impl Runtime {
         // must resume appending only records captured after this rewrite, so
         // anchor the cursor at the current buffer length.
         self.server.aof_disk_flushed_records = self.server.aof_records.len();
-        // The new incremental file has no database context yet. Its next
-        // effect needs a SELECT independently of the replication stream.
+        // The new incremental file has no database context or timestamp yet.
+        // Its next effect needs both a fresh SELECT and `#TS:` (if enabled).
         self.server.aof_selected_db = usize::MAX;
+        self.server.aof_cur_timestamp_sec = 0;
         // The base, incremental file and manifest were synced before their
         // publication completed. This also covers appendfsync=no rewrites.
         self.server.record_aof_fsync(now_ms);
@@ -60395,7 +60458,7 @@ impl Runtime {
         ];
         let base_bytes = if use_rdb_preamble {
             let bytes = render_rdb_snapshot_bytes(&mut self.server.store, now_ms, &aux);
-            self.propagate_snapshot_expiry_deletions();
+            self.propagate_snapshot_expiry_deletions(now_ms);
             bytes
         } else {
             // Redis aof.c::rewriteAppendOnlyFileRio writes the complete state
@@ -60403,7 +60466,7 @@ impl Runtime {
             // store serializer preserves database selection, absolute TTLs,
             // function libraries and stream/group metadata.
             let commands = self.server.store.to_aof_commands(now_ms);
-            self.propagate_snapshot_expiry_deletions();
+            self.propagate_snapshot_expiry_deletions(now_ms);
             // Experimental hash-field expirations are newer than the 7.2 wire
             // surface. The serializer emits HPEXPIREAT, which AOF replay cannot
             // execute yet. Refuse before touching the published generation or
@@ -60421,7 +60484,6 @@ impl Runtime {
             let mut encoded = Vec::new();
             if self.server.aof_timestamp_enabled() {
                 let now_sec = now_ms / 1_000;
-                self.server.aof_cur_timestamp_sec = now_sec;
                 let header = format!("#TS:{now_sec}\r\n");
                 encoded.extend_from_slice(header.as_bytes());
             }
@@ -60435,13 +60497,14 @@ impl Runtime {
     /// outside command dispatch, such as the first incremental AOF flush. Finish
     /// those effects before publishing the snapshot or returning an I/O error:
     /// the in-memory deletions have already happened in either case.
-    fn propagate_snapshot_expiry_deletions(&mut self) {
+    fn propagate_snapshot_expiry_deletions(&mut self, now_ms: u64) {
         if self.session.transaction_state.executing_exec {
             // EXEC drains each queued command's expirations into its atomic
             // effect list. Publishing here would move snapshot deletions ahead
             // of earlier queued writes and outside their MULTI/EXEC markers.
             return;
         }
+        self.server.aof_current_clock_sec = now_ms / 1_000;
         let expired = self.server.store.take_lazy_expired_propagation();
         self.server.propagate_expired_key_deletions(&expired);
         if !expired.is_empty() && self.server.store.notify_keyspace_events != 0 {
@@ -60498,7 +60561,7 @@ impl Runtime {
             // falls back to the full encoder. Mirrors the AOF-base + in-memory
             // snapshot sites that already use this path.
             let encoded = render_rdb_snapshot_bytes(&mut self.server.store, now_ms, &aux);
-            self.propagate_snapshot_expiry_deletions();
+            self.propagate_snapshot_expiry_deletions(now_ms);
             let write_res = if self.server.rdb_fec_enabled {
                 fr_persist::write_rdb_bytes_with_sidecar(&path, &encoded, now_ms)
             } else {
@@ -60947,6 +61010,7 @@ impl Runtime {
         self.server.aof_last_incr_size = 0;
         self.server.aof_incr_file = None;
         self.server.aof_selected_db = usize::MAX;
+        self.server.aof_cur_timestamp_sec = 0;
         self.server.aof_base_pending = false;
         let rewrite = BackgroundAofRewrite {
             generation,
@@ -107654,6 +107718,82 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
+    fn aof_timestamp_enabled_preserves_ts_across_aof_off_prebase_and_rewrite() {
+        let dir = unique_temp_path("fr_runtime_aof_timestamp_edges", "dir");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let aof_dir = dir.join("appendonlydir");
+        let aof_path = aof_dir.join("appendonly.aof");
+
+        let mut rt = Runtime::default_strict();
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"aof-timestamp-enabled", b"yes"]),
+                1_700_000_500_000
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        // 1. Write while AOF is OFF in second 1700000500 must NOT consume the timestamp.
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"off_k", b"v0"]), 1_700_000_500_100),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // 2. Enable AOF and write before the initial base rewrite in the SAME second:
+        //    pre-base write must NOT consume the timestamp for the first incr write.
+        rt.set_aof_path(aof_path.clone());
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"prebase_k", b"v1"]), 1_700_000_500_200),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.flush_aof_to_disk(1_700_000_500_300);
+
+        // First write into incr 1 in the SAME second 1700000500 must still emit #TS:1700000500.
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"incr1_k", b"v2"]), 1_700_000_500_400),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.flush_aof_to_disk(1_700_000_500_500);
+        let incr1 = std::fs::read_to_string(aof_dir.join("appendonly.aof.1.incr.aof"))
+            .expect("read incr 1");
+        assert!(
+            incr1.starts_with("#TS:1700000500\r\n"),
+            "incr 1 must start with #TS:1700000500 even after same-second pre-base write; got:\n{incr1}"
+        );
+
+        // 3. After a rewrite in second 1700000500, a same-second write into the fresh
+        //    incr 2 must also emit #TS:1700000500 (not skipped due to seq 1 state).
+        rt.rewrite_aof_manifest(1_700_000_500_600)
+            .expect("rewrite seq 2");
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"incr2_k", b"v3"]), 1_700_000_500_700),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.flush_aof_to_disk(1_700_000_500_800);
+        let incr2 = std::fs::read_to_string(aof_dir.join("appendonly.aof.2.incr.aof"))
+            .expect("read incr 2");
+        assert!(
+            incr2.starts_with("#TS:1700000500\r\n"),
+            "incr 2 must start with #TS:1700000500 after same-second rewrite; got:\n{incr2}"
+        );
+
+        // 4. Reloading AOF resets aof_cur_timestamp_sec so a same-second write after
+        //    reload emits #TS:1700000500 cleanly.
+        assert!(rt.load_aof(1_700_000_500_850).expect("reload") >= 4);
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"postload_k", b"v4"]), 1_700_000_500_900),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.flush_aof_to_disk(1_700_000_500_950);
+        let incr2_after = std::fs::read_to_string(aof_dir.join("appendonly.aof.2.incr.aof"))
+            .expect("read incr 2 after reload");
+        assert_eq!(
+            incr2_after.matches("#TS:1700000500\r\n").count(),
+            2,
+            "post-reload write in same second must emit a fresh #TS; got:\n{incr2_after}"
+        );
+    }
+
+    #[test]
     fn load_aof_missing_file_returns_empty() {
         let mut rt = Runtime::default_strict();
         rt.set_aof_path(std::path::PathBuf::from(
@@ -113348,6 +113488,85 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
+    fn acl_setuser_rejects_whitespace_and_nul_in_key_and_channel_patterns() {
+        let mut rt = Runtime::default_strict();
+
+        for bad in [
+            &b"~a b*"[..],
+            &b"~a\tb*"[..],
+            &b"~a\nb*"[..],
+            &b"~a\x0bb*"[..],
+            &b"~a\x0cb*"[..],
+            &b"~a\rb*"[..],
+            &b"~a\0b*"[..],
+            &b"%R~a b*"[..],
+            &b"%W~a\tb*"[..],
+            &b"%RW~a\0b*"[..],
+            &b"&ch name*"[..],
+            &b"&ch\t*"[..],
+            &b"&ch\0*"[..],
+        ] {
+            let reply = rt.execute_frame(
+                command(&[b"ACL", b"SETUSER", b"spacey", b"on", b"nopass", bad]),
+                0,
+            );
+            let expected = format!(
+                "ERR Error in ACL SETUSER modifier '{}': Syntax error",
+                String::from_utf8_lossy(bad)
+            );
+            assert_eq!(reply, RespFrame::Error(expected), "modifier={bad:?}");
+            // Rollback atomicity: failed SETUSER must not create the user.
+            assert_eq!(
+                rt.execute_frame(command(&[b"ACL", b"GETUSER", b"spacey"]), 1),
+                RespFrame::BulkString(None)
+            );
+        }
+
+        // Selector group containing a NUL in a key pattern is also rejected with
+        // the full selector modifier reported.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"ACL", b"SETUSER", b"spacey", b"on", b"(~a\0b +get)"]),
+                2,
+            ),
+            RespFrame::Error(
+                "ERR Error in ACL SETUSER modifier '(~a\0b +get)': Syntax error".to_string()
+            )
+        );
+
+        // Precedence matches upstream acl.c:1042,1081: allkeys / allchannels error
+        // fires before the whitespace syntax check.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"ACL",
+                    b"SETUSER",
+                    b"alluser",
+                    b"on",
+                    b"allkeys",
+                    b"allchannels"
+                ]),
+                3,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"SETUSER", b"alluser", b"~a b*"]), 4),
+            RespFrame::Error(
+                "ERR Error in ACL SETUSER modifier '~a b*': Adding a pattern after the * pattern (or the 'allkeys' flag) is not valid and does not have any effect. Try 'resetkeys' to start with an empty list of patterns"
+                    .to_string(),
+            )
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"SETUSER", b"alluser", b"&ch name*"]), 5),
+            RespFrame::Error(
+                "ERR Error in ACL SETUSER modifier '&ch name*': Adding a pattern after the * pattern (or the 'allchannels' flag) is not valid and does not have any effect. Try 'resetchannels' to start with an empty list of channels"
+                    .to_string(),
+            )
+        );
+    }
+
+    #[test]
     fn acl_setuser_rejects_key_pattern_after_allkeys_without_resetkeys() {
         let mut rt = Runtime::default_strict();
 
@@ -114511,6 +114730,47 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert_eq!(
             rt.execute_frame(command(&[b"ACL", b"LOAD"]), 1),
             RespFrame::Error(ACL_FILE_NOT_CONFIGURED_ERR.to_string())
+        );
+    }
+
+    #[test]
+    fn acl_save_handles_tmp_suffix_and_reports_upstream_io_error_wording() {
+        let dir = unique_temp_path("fr_runtime_acl_save_tmp_io", "dir");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 1. A `.tmp`-suffixed aclfile must be written through a distinct sibling
+        //    temp file and survive cleanly.
+        let tmp_named_acl = dir.join("users.tmp");
+        let mut rt = Runtime::default_strict();
+        rt.set_acl_file_path(tmp_named_acl.clone());
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"ACL", b"SETUSER", b"alice", b"on", b">pw", b"+get", b"~k:*"
+                ]),
+                0
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"SAVE"]), 1),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let saved = std::fs::read_to_string(&tmp_named_acl).expect("read saved .tmp aclfile");
+        assert!(saved.contains("user alice on"));
+        assert!(!dir.join("users.tmp.fr-acl-save.tmp").exists());
+
+        // 2. When rename/write fails (e.g. aclfile points to an existing directory),
+        //    ACL SAVE emits upstream acl.c:2904 wording verbatim.
+        let dir_target = dir.join("acl_is_a_dir");
+        std::fs::create_dir_all(&dir_target).expect("create target dir");
+        rt.set_acl_file_path(dir_target);
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"SAVE"]), 2),
+            RespFrame::Error(
+                "ERR There was an error trying to save the ACLs. Please check the server logs for more information"
+                    .to_string()
+            )
         );
     }
 
