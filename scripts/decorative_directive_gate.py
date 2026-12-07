@@ -85,19 +85,6 @@ OPEN = {
         "half is done",
         1,
     ),
-    "aof-load-truncated": (
-        "fr does not have upstream's boolean; it has a BOUNDED tail-repair policy "
-        "(AofReplayTailRepairPolicy::BoundedFinalSegment). Mapping the directive onto it is a "
-        "data-integrity design decision -- `yes` would mean unbounded truncation, weakening an "
-        "existing safety bound -- not a wiring job",
-        2,
-    ),
-    "no-appendfsync-on-rewrite": (
-        "fr's appendfsync_mode exists for WAITAOF visibility, not a real fsync path, so there "
-        "is no fsync to skip. Implementing it means deciding what it does to WAITAOF "
-        "accounting, which is inventing durability semantics rather than porting them",
-        2,
-    ),
 }
 
 

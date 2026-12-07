@@ -44,7 +44,10 @@ class Cli:
 
     def _line(self):
         while b"\r\n" not in self.buf:
-            self.buf += self.s.recv(65536)
+            chunk = self.s.recv(65536)
+            if not chunk:
+                raise EOFError("connection closed")
+            self.buf += chunk
         l, self.buf = self.buf.split(b"\r\n", 1)
         return l
 
