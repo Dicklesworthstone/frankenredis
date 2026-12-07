@@ -1492,15 +1492,6 @@ fn duplicate_plain_collection_snapshot(rdb_type: u8, expire_ms: Option<u64>) -> 
     match rdb_type {
         2 => bytes.extend_from_slice(b"\x01m\x01m"),
         3 => bytes.extend_from_slice(b"\x01m\x011\x01m\x012"),
-        4 => {
-            // A 65-byte field also exercises Redis's unconditional duplicate
-            // check after the hash exceeds its compact-encoding threshold.
-            for value in [b'a', b'b'] {
-                bytes.extend_from_slice(&[0x40, 65]);
-                bytes.extend_from_slice(&[b'f'; 65]);
-                bytes.extend_from_slice(&[1, value]);
-            }
-        }
         5 => {
             for score in [1.0_f64, 2.0_f64] {
                 bytes.extend_from_slice(b"\x01m");
@@ -1532,7 +1523,7 @@ fn assert_rejected_snapshot_preserved_dataset(runtime: &mut Runtime) {
 
 #[test]
 fn rdb_load_rejects_duplicate_collections_before_publishing_or_expiring_them() {
-    for rdb_type in [2, 3, 4, 5] {
+    for rdb_type in [2, 3, 5] {
         for expire_ms in [None, Some(1500)] {
             let path = expiry_aof_path(&format!("duplicate_rdb_{rdb_type}_{expire_ms:?}"))
                 .with_extension("rdb");
@@ -1563,7 +1554,7 @@ fn rdb_load_rejects_duplicate_collections_before_publishing_or_expiring_them() {
 
 #[test]
 fn corrupt_aof_preamble_is_not_published_or_repaired_as_a_torn_tail() {
-    for rdb_type in [2, 3, 4, 5] {
+    for rdb_type in [2, 3, 5] {
         let path = expiry_aof_path(&format!("duplicate_aof_preamble_{rdb_type}"));
         let mut bytes = duplicate_plain_collection_snapshot(rdb_type, None);
         bytes.extend_from_slice(&fr_persist::encode_aof_stream(&[aof_record(&[
@@ -1612,7 +1603,7 @@ fn fullresync_rejects_duplicate_collections_without_replacing_replica_history() 
         }],
         &[],
     );
-    for rdb_type in [2, 3, 4, 5] {
+    for rdb_type in [2, 3, 5] {
         let path = expiry_aof_path(&format!("duplicate_fullresync_{rdb_type}"))
             .with_extension("rdb");
         let mut runtime = Runtime::default_strict();

@@ -7873,11 +7873,11 @@ pub fn canonicalise_rdb_entries(mut entries: Vec<RdbEntry>) -> Vec<RdbEntry> {
     entries
 }
 
-// Redis's ordinary set/zset encodings require unique members. Hash fields
-// likewise cannot be replayed as HSET updates: reject duplicate fields here,
-// including the small-hash case that upstream checks under deep sanitization.
-// Validate decoded bytes so integer and compressed spellings of the same
-// member collide, before expiry filtering or a caller can publish any state.
+// Redis's ordinary set/zset encodings require unique members. Validate
+// decoded bytes so integer and compressed spellings of the same member
+// collide before expiry filtering or a caller can publish any state.
+// Hash duplicate policy also depends on runtime encoding thresholds and
+// sanitization, so this format-only reader leaves those fields intact.
 fn rdb_validate_unique_members<'a>(
     members: impl ExactSizeIterator<Item = &'a [u8]>,
 ) -> Result<(), PersistError> {
@@ -8160,9 +8160,6 @@ fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
                             cursor += c2;
                             fields.push((f, v));
                         }
-                        rdb_validate_unique_members(
-                            fields.iter().map(|(field, _)| field.as_slice()),
-                        )?;
                         RdbValue::Hash(fields)
                     }
                     RDB_TYPE_HASH_WITH_TTLS => {
@@ -15425,7 +15422,7 @@ mod tests {
     fn rdb_plain_collections_reject_duplicate_members_before_expiry_filtering() {
         let long_member = vec![b'x'; 65];
         let repeated_members: &[&[u8]] = &[b"", b"\0\xff", &long_member];
-        for type_byte in [RDB_TYPE_SET, RDB_TYPE_HASH, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2] {
+        for type_byte in [RDB_TYPE_SET, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2] {
             for &member in repeated_members {
                 for expire_ms in [None, Some(1)] {
                     let members = [member, b"other", member];
@@ -15455,7 +15452,7 @@ mod tests {
 
     #[test]
     fn rdb_plain_collections_reject_integer_and_string_alias_duplicates() {
-        for type_byte in [RDB_TYPE_SET, RDB_TYPE_HASH, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2] {
+        for type_byte in [RDB_TYPE_SET, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2] {
             let mut blob = b"REDIS0011".to_vec();
             blob.push(type_byte);
             rdb_encode_string(&mut blob, b"collection");
@@ -15490,7 +15487,7 @@ mod tests {
     #[test]
     fn rdb_plain_collection_uniqueness_is_binary_and_ignores_values_and_scores() {
         let members: &[&[u8]] = &[b"", b"0", b"00", b"A", b"a", b"\0", b"\xff"];
-        for type_byte in [RDB_TYPE_SET, RDB_TYPE_HASH, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2] {
+        for type_byte in [RDB_TYPE_SET, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2] {
             for members in [&members[..1], members] {
                 let bytes = plain_collection_rdb_with_members(type_byte, members, None);
                 let (entries, _) = decode_rdb(&bytes).expect("distinct binary members");
@@ -15510,6 +15507,20 @@ mod tests {
                 assert_eq!(actual, members, "type {type_byte} lost or reordered members");
             }
         }
+    }
+
+    #[test]
+    fn rdb_plain_hash_reader_leaves_duplicate_policy_to_runtime() {
+        let bytes =
+            plain_collection_rdb_with_members(RDB_TYPE_HASH, &[b"field", b"field"], None);
+        let (entries, _) = decode_rdb(&bytes).expect("plain hash is structurally valid");
+        assert_eq!(
+            entries[0].value,
+            RdbValue::Hash(vec![
+                (b"field".to_vec(), b"same-value".to_vec()),
+                (b"field".to_vec(), b"same-value".to_vec()),
+            ])
+        );
     }
 
     fn plain_zset_rdb_with_score(type_byte: u8, score: &[u8]) -> Vec<u8> {
