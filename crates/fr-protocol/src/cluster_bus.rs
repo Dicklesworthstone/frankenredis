@@ -431,7 +431,10 @@ pub fn parse_cluster_bus_frame(
         });
         return Ok(Some((message, frame_len)));
     }
-    for record in frame[CLUSTER_BUS_HEADER_LEN..gossip_end].chunks_exact(CLUSTER_BUS_GOSSIP_LEN) {
+    for record in frame[CLUSTER_BUS_HEADER_LEN..gossip_end]
+        .as_chunks::<CLUSTER_BUS_GOSSIP_LEN>()
+        .0
+    {
         let flags = u16_at(record, 98);
         validate_flags(flags, [0; 3])?;
         message.gossip.push(ClusterBusGossip {
@@ -543,9 +546,7 @@ pub fn encode_cluster_bus_frame(message: &ClusterBusMessage) -> Result<Vec<u8>, 
             .update
             .as_ref()
             .ok_or(ClusterBusError::InvalidPayload)?;
-        if !message.gossip.is_empty()
-            || message.extensions != ClusterBusExtensions::default()
-        {
+        if !message.gossip.is_empty() || message.extensions != ClusterBusExtensions::default() {
             return Err(ClusterBusError::InvalidPayload);
         }
         validate_id(update.node_id.as_bytes())?;

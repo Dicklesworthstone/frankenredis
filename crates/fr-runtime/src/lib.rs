@@ -114757,11 +114757,14 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             RespFrame::SimpleString("OK".to_string())
         );
         let saved = std::fs::read_to_string(&tmp_named_acl).expect("read saved .tmp aclfile");
-        assert!(saved.contains("user alice on"));
+        assert!(
+            saved.contains("user alice reset on") && saved.contains("~k:*"),
+            "unexpected saved ACL content:\n{saved}"
+        );
         assert!(!dir.join("users.tmp.fr-acl-save.tmp").exists());
 
         // 2. When rename/write fails (e.g. aclfile points to an existing directory),
-        //    ACL SAVE emits upstream acl.c:2904 wording verbatim.
+        //    ACL SAVE emits upstream acl.c:2904 wording verbatim and cleans up its temp file.
         let dir_target = dir.join("acl_is_a_dir");
         std::fs::create_dir_all(&dir_target).expect("create target dir");
         rt.set_acl_file_path(dir_target);
@@ -114772,6 +114775,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
                     .to_string()
             )
         );
+        assert!(!dir.join("acl_is_a_dir.fr-acl-save.tmp").exists());
     }
 
     #[test]

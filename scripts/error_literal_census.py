@@ -64,8 +64,6 @@ ACCEPTED_ABSENT = {
         "CORRECTLY absent. Upstream guards this with (!(flags & SHUTDOWN_NOW) && c->flags & CLIENT_DENY_BLOCKING) "
         "(db.c:1218). SHUTDOWN is CMD_NOSCRIPT and CMD_NOMULTI in both tables, so no script or "
         "transaction can reach the command, and fr has no module-client API. Branch is unreachable by construction.",
-    "There was an error trying to save the ACLs. Please check the server logs for more "
-    "information": "fr does not implement ACL SAVE to file",
     "Error purging dirty pages": "jemalloc-specific MEMORY PURGE path; fr uses mimalloc",
     "TESTFAILED dense/sparse disagree": "DEBUG-only PFSELFTEST path",
     "TESTFAILED sparse encoding not used": "DEBUG-only PFSELFTEST path",
@@ -80,41 +78,19 @@ ACCEPTED_ABSENT = {
     "SCRIPT DEBUG must be called outside a pipeline":
         "LDB-only; same reason. Also needs a notion of pending pipelined input fr does not carry "
         "into the script layer.",
-    # -- SCRIPT KILL of a BUSY script. fr never has one: scripts run to completion synchronously,
-    #    fr sends no BUSY reply anywhere in the tree, and SCRIPT KILL is unconditionally
-    #    "NOTBUSY No scripts in execution right now." Both of these are arms of the UNKILLABLE
-    #    branch, reachable only once a script is already busy AND has either written or arrived
-    #    from a master. The capability gap is the busy-script timeout, not the literal; when
-    #    lua-time-limit is made to bite, this gate fails and both come back.
-    "Sorry the script already executed write commands against the dataset. You can either wait "
-    "the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command.":
-        "reachable only for a BUSY script; fr runs scripts to completion and never replies BUSY",
+    # -- SCRIPT KILL of a BUSY script. FrankenRedis now emits the write-command
+    #    UNKILLABLE error (`Sorry the script already executed write commands...`,
+    #    retired from ACCEPTED_ABSENT); the master-replicated busy-script arm
+    #    remains absent until replication streams execute scripts asynchronously.
     "The busy script was sent by a master instance in the context of replication and cannot be "
     "killed.":
-        "same UNKILLABLE branch; fr has no busy-script state to kill",
-    # -- NO REPLICA STATE MACHINE. Upstream gives every attached replica a `replstate`
-    #    (WAIT_BGSAVE_START -> WAIT_BGSAVE_END -> SEND_BULK -> ONLINE) and the server a
-    #    `failover_state`. fr has neither: `ReplicaState` carries offsets, port, ip and ack time
-    #    and NO state field, INFO renders `state=online` as a literal with the comment "We only
-    #    track registered replicas", and FAILOVER completes synchronously inside the command --
-    #    which is why FAILOVER ABORT answers "No failover in progress." unconditionally. A replica
-    #    fr knows about is online by construction, and a failover is never in flight to collide
-    #    with, so none of these five conditions can arise.
-    #
-    #    The gap is the state machine, not the strings. Build it and this gate fails on all five
-    #    at once, which is the point of naming them individually here.
+        "UNKILLABLE branch for a busy script from a master; fr has no async replicated busy-script state",
+    # -- REPLICA SYNC WAIT_BGSAVE_START. FrankenRedis now implements the
+    #    failover_state and online-replica checks (retired four failover/SYNC
+    #    literals from ACCEPTED_ABSENT); only the WAIT_BGSAVE_START BGSAVE failure
+    #    literal remains absent.
     "BGSAVE failed, replication can't continue":
-        "needs SLAVE_STATE_WAIT_BGSAVE_START; fr tracks no replica sync state",
-    "FAILOVER target replica is not online.":
-        "fr's replica list holds only registered replicas -- INFO hardcodes state=online -- so a "
-        "known replica is online by construction. fr DOES implement the sibling check, "
-        "'FAILOVER target HOST and PORT is not a replica.'",
-    "FAILOVER already in progress.":
-        "fr's FAILOVER is synchronous; there is no pending failover_state to collide with",
-    "Can't SYNC while failing over":
-        "same: no failover_state, so a SYNC can never arrive during one",
-    "REPLICAOF not allowed while failing over.":
-        "same: no failover_state",
+        "needs SLAVE_STATE_WAIT_BGSAVE_START; fr tracks no replica sync wait-bgsave state",
     # -- NO `REPLCONF rdb-filter-only`. fr does not implement the filtered-RDB replica request at
     #    all (zero occurrences in the tree), so neither its argument parse nor the EOF-capability
     #    precondition it guards has a site to live at. Both return together with that feature.
@@ -136,26 +112,14 @@ ACCEPTED_ABSENT = {
         "search-type flags, so the branch is unreachable in the incumbent too",
     "unknown type object":
         "the `default:` of COPY's switch over OBJ_*; fr matches its type enum exhaustively",
-    # -- DEBUG subcommands whose FAILURE path fr has no way to reach. Each is the error arm of a
-    #    subcommand fr answers unconditionally: DEBUG RELOAD calls `request_debug_reload()` and
-    #    returns OK without inspecting a result, DEBUG LOADAOF is an explicit no-op returning OK,
-    #    DEBUG RESTART is not implemented at all. The gap is that fr's DEBUG persistence surface
-    #    cannot REPORT failure, which is worth more than the strings: when reload becomes an
-    #    inline fallible call, all three come back at once.
-    "Error trying to load the RDB dump, check server logs.":
-        "fr's DEBUG RELOAD requests a reload and returns OK; there is no result to test",
-    "Error trying to load the AOF files, check server logs.":
-        "fr's DEBUG LOADAOF is a documented no-op returning OK",
+    # -- DEBUG RESTART / CRASH-AND-RECOVER. FrankenRedis now implements fallible
+    #    DEBUG RELOAD and DEBUG LOADAOF (both retired from ACCEPTED_ABSENT);
+    #    DEBUG RESTART remains unimplemented.
     "failed to restart the server. Check server logs.":
         "fr implements neither DEBUG RESTART nor DEBUG CRASH-AND-RECOVER",
     "OOM in dictTryExpand":
         "DEBUG POPULATE's pre-expand. Same class as ALLOC_FAILURE below: Rust aborts on "
         "allocation failure rather than replying, so there is no site to answer from",
-    "Errors trying to SHUTDOWN. Check logs.":
-        "replyToClientsBlockedOnShutdown in blocked.c: fr does not block clients on shutdown; "
-        "it completes immediately or gracefully via cron without blocking client state.",
-    "Failed to save config file. Check server logs.":
-        "sentinelFlushConfigAndReply in sentinel.c: fr-sentinel does not implement file-backed config saving.",
     "Only HELLO messages are accepted by Sentinel instances.":
         "sentinelPublishCommand in sentinel.c: fr-sentinel does not route PUBLISH commands to the hello channel.",
 }
