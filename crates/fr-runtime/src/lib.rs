@@ -1698,7 +1698,7 @@ fn append_config_rewrite_lines(lines: &mut Vec<String>, key: &str, val_bytes: &[
     match key {
         "client-output-buffer-limit" => {
             let tokens: Vec<&str> = val.split_whitespace().collect();
-            for chunk in tokens.chunks_exact(4) {
+            for chunk in tokens.as_chunks::<4>().0 {
                 let class = if chunk[0] == "slave" {
                     "replica"
                 } else {
