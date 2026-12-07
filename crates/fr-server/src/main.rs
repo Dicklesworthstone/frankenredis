@@ -5427,7 +5427,7 @@ fn startup_config_from_directives(
             b"dbfilename" => {
                 expect_config_arg_count(directive, 1)?;
                 let value = config_arg_string(directive, 0)?;
-                if value.contains('/') || value.contains('\\') {
+                if !is_single_normal_basename(&value) {
                     return Err(config_directive_error(
                         directive,
                         "dbfilename can't be a path, just a filename",
@@ -5452,7 +5452,7 @@ fn startup_config_from_directives(
                         "appenddirname can't be empty",
                     ));
                 }
-                if value.contains('/') || value.contains('\\') {
+                if !is_single_normal_basename(&value) {
                     return Err(config_directive_error(
                         directive,
                         "appenddirname can't be a path, just a dirname",
@@ -5469,7 +5469,7 @@ fn startup_config_from_directives(
                         "appendfilename can't be empty",
                     ));
                 }
-                if value.contains('/') || value.contains('\\') {
+                if !is_single_normal_basename(&value) {
                     return Err(config_directive_error(
                         directive,
                         "appendfilename can't be a path, just a filename",
@@ -5521,6 +5521,14 @@ fn startup_config_from_directives(
     }
 
     Ok(config)
+}
+
+fn is_single_normal_basename(value: &str) -> bool {
+    let path = std::path::Path::new(value);
+    !value.contains('/')
+        && !value.contains('\\')
+        && path.components().count() == 1
+        && path.file_name().is_some()
 }
 
 fn expect_config_arg_count(
@@ -55746,19 +55754,39 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         );
         assert_eq!(bare_aof.rdb_path, None);
 
-        // Config-file parser rejects path separators and empty names for persistence filenames.
+        // Config-file parser rejects path separators, empty names, and `.`/`..` for persistence filenames.
         for (line, expected_fragment) in [
             (
                 "dbfilename sub/dump.rdb\n",
                 "dbfilename can't be a path, just a filename",
             ),
             (
+                "dbfilename \"\"\n",
+                "dbfilename can't be a path, just a filename",
+            ),
+            (
+                "dbfilename ..\n",
+                "dbfilename can't be a path, just a filename",
+            ),
+            (
+                "dbfilename dump.rdb/\n",
+                "dbfilename can't be a path, just a filename",
+            ),
+            (
                 "appenddirname sub/dir\n",
+                "appenddirname can't be a path, just a dirname",
+            ),
+            (
+                "appenddirname ..\n",
                 "appenddirname can't be a path, just a dirname",
             ),
             ("appenddirname \"\"\n", "appenddirname can't be empty"),
             (
                 "appendfilename sub/a.aof\n",
+                "appendfilename can't be a path, just a filename",
+            ),
+            (
+                "appendfilename .\n",
                 "appendfilename can't be a path, just a filename",
             ),
             ("appendfilename \"\"\n", "appendfilename can't be empty"),

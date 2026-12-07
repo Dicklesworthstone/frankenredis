@@ -77,14 +77,6 @@ OPEN = {
         "security hazard to write with no compiler",
         1,
     ),
-    "aof-timestamp-enabled": (
-        "upstream emits `#TS:<unix>` annotations as it appends (aof.c:1326). fr's AofRecord "
-        "carries only argv, so a faithful stamp needs a per-record timestamp threaded through "
-        "every capture site -- stamping at flush time would misdate exactly the point-in-time "
-        "recovery the feature exists for. fr's LOADER already skips `#` lines, so the reader "
-        "half is done",
-        1,
-    ),
 }
 
 

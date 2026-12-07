@@ -1626,6 +1626,16 @@ fn config_set_failed(field: &str, detail: &str) -> RespFrame {
     ))
 }
 
+/// True iff `value` is a single normal path component with no separators
+/// (rejects `""`, `"."`, `".."`, `"foo/"`, `"a/b"`, `"a\\b"`, `"/abs"`).
+fn is_single_normal_basename(value: &str) -> bool {
+    let path = std::path::Path::new(value);
+    !value.contains('/')
+        && !value.contains('\\')
+        && path.components().count() == 1
+        && path.file_name().is_some()
+}
+
 /// Quote a single Redis config token using `sdscatrepr`-compatible escapes so
 /// empty values, whitespace, quotes, backslashes, `#`, control bytes, and raw
 /// non-UTF8 bytes round-trip losslessly through `fr_config::parse_redis_config_bytes`
@@ -1679,6 +1689,12 @@ fn append_config_rewrite_lines(lines: &mut Vec<String>, key: &str, val_bytes: &[
             | "zset-max-ziplist-entries"
             | "zset-max-ziplist-value"
     ) {
+        return;
+    }
+
+    // Omit FrankenRedis-specific `rdb-fec` when at its default `no` so standard
+    // `CONFIG REWRITE` files remain directly bootable by upstream Redis 7.2.4.
+    if key == "rdb-fec" && val_bytes.eq_ignore_ascii_case(b"no") {
         return;
     }
 
@@ -2310,6 +2326,8 @@ fn config_static_param_is_dynamic(name: &str) -> bool {
             "replica-serve-stale-data",
             "replica-priority",
             "slave-priority",
+            "replicaof",
+            "slaveof",
             "repl-diskless-sync",
             "repl-diskless-sync-delay",
             "client-query-buffer-limit",
@@ -4864,6 +4882,16 @@ pub struct ServerState {
     /// Ordinary ALL effects retain AOF membership for exported histories even
     /// when disk persistence is disabled. Replica-local writes are AOF-only.
     aof_record_targets: Vec<PropagationTargets>,
+    /// Optional `#TS:<unix_sec>` annotation attached at capture time for each
+    /// journal entry (aligned with `aof_records`) when `aof-timestamp-enabled`
+    /// is active and the unix second advanced since the previous AOF stamp.
+    aof_record_timestamps_sec: Vec<Option<u64>>,
+    /// Latest unix-second clock observed at command/expire/replication dispatch
+    /// so `aof-timestamp-enabled` stamps records at capture time rather than flush time.
+    aof_current_clock_sec: u64,
+    /// Last unix second emitted as a `#TS:<sec>` AOF annotation (mirrors upstream
+    /// `server.aof_cur_timestamp`).
+    aof_cur_timestamp_sec: u64,
     /// Exact upstream encodings that differ from the canonical AOF encoding,
     /// keyed by the last byte's absolute replication offset. Redis normally
     /// sends canonical frames, so ordinary journals keep this map empty.
@@ -5273,6 +5301,9 @@ impl Default for ServerState {
             store,
             aof_records: Vec::new(),
             aof_record_targets: Vec::new(),
+            aof_record_timestamps_sec: Vec::new(),
+            aof_current_clock_sec: 0,
+            aof_cur_timestamp_sec: 0,
             replication_wire_overrides: BTreeMap::new(),
             replication_aof_capture: None,
             aof_only_record_count: 0,
@@ -5736,6 +5767,7 @@ impl ServerState {
         now_ms: u64,
         cycle_kind: ActiveExpireCycleKind,
     ) -> ActiveExpireCycleStats {
+        self.aof_current_clock_sec = now_ms / 1_000;
         self.refresh_expiry_deletion_pause(now_ms);
         if !self.store.active_expire_enabled || self.store.expiry_deletion_paused() {
             // (frankenredis-getexgate) CONST-FOLDED, and it really is a constant. On BOTH
@@ -6116,6 +6148,15 @@ impl ServerState {
     fn no_appendfsync_on_rewrite_enabled(&self) -> bool {
         self.config_overrides
             .get("no-appendfsync-on-rewrite")
+            .is_some_and(|value| value.eq_ignore_ascii_case("yes"))
+    }
+
+    /// Upstream `server.aof_timestamp_enabled` (`aof-timestamp-enabled`,
+    /// default `no`): emit `#TS:<unix_sec>\r\n` annotations in AOF streams when
+    /// the second advances and at the start of pure-RESP AOF rewrites.
+    fn aof_timestamp_enabled(&self) -> bool {
+        self.config_overrides
+            .get("aof-timestamp-enabled")
             .is_some_and(|value| value.eq_ignore_ascii_case("yes"))
     }
 
@@ -6670,8 +6711,18 @@ impl ServerState {
                 .map_or_else(|| record.encoded_resp_len(), Vec::len),
         )
         .unwrap_or(u64::MAX);
+        let aof_timestamp = if targets.contains(PropagationTargets::AOF)
+            && self.aof_timestamp_enabled()
+            && self.aof_current_clock_sec > self.aof_cur_timestamp_sec
+        {
+            self.aof_cur_timestamp_sec = self.aof_current_clock_sec;
+            Some(self.aof_cur_timestamp_sec)
+        } else {
+            None
+        };
         self.aof_records.push(record);
         self.aof_record_targets.push(targets);
+        self.aof_record_timestamps_sec.push(aof_timestamp);
         if targets.contains(PropagationTargets::REPLICATION) {
             self.replication_ack_state.primary_offset.0 = self
                 .replication_ack_state
@@ -6754,6 +6805,7 @@ impl ServerState {
         }
         self.aof_records.drain(0..drop_count);
         self.aof_record_targets.drain(0..drop_count);
+        self.aof_record_timestamps_sec.drain(0..drop_count);
         self.aof_disk_flushed_records = self.aof_disk_flushed_records.saturating_sub(drop_count);
         self.aof_only_record_count -= dropped_aof_only;
         self.aof_base_offset = cursor;
@@ -6777,6 +6829,13 @@ impl ServerState {
                 index >= flushed || record_targets[index].contains(PropagationTargets::REPLICATION);
             index += 1;
             dropped += usize::from(!keep);
+            keep
+        });
+        let mut index = 0usize;
+        self.aof_record_timestamps_sec.retain(|_| {
+            let keep =
+                index >= flushed || record_targets[index].contains(PropagationTargets::REPLICATION);
+            index += 1;
             keep
         });
         let mut index = 0usize;
@@ -8978,6 +9037,7 @@ impl Runtime {
         let mut original_store = std::mem::replace(&mut self.server.store, replacement);
         let original_records = std::mem::take(&mut self.server.aof_records);
         let original_record_targets = std::mem::take(&mut self.server.aof_record_targets);
+        let original_record_timestamps = std::mem::take(&mut self.server.aof_record_timestamps_sec);
         let original_aof_only_count = std::mem::take(&mut self.server.aof_only_record_count);
         let original_aof_db = self.server.aof_selected_db;
         let original_replication_db = self.server.replication_selected_db;
@@ -9004,6 +9064,7 @@ impl Runtime {
                 self.server.store = original_store;
                 self.server.aof_records = original_records;
                 self.server.aof_record_targets = original_record_targets;
+                self.server.aof_record_timestamps_sec = original_record_timestamps;
                 self.server.aof_only_record_count = original_aof_only_count;
                 self.server.aof_selected_db = original_aof_db;
                 self.server.replication_selected_db = original_replication_db;
@@ -9058,6 +9119,7 @@ impl Runtime {
                 self.server.store = original_store;
                 self.server.aof_records = original_records;
                 self.server.aof_record_targets = original_record_targets;
+                self.server.aof_record_timestamps_sec = original_record_timestamps;
                 self.server.aof_only_record_count = original_aof_only_count;
                 self.server.aof_selected_db = original_aof_db;
                 self.server.replication_selected_db = original_replication_db;
@@ -9074,6 +9136,7 @@ impl Runtime {
                 self.server.store = original_store;
                 self.server.aof_records = original_records;
                 self.server.aof_record_targets = original_record_targets;
+                self.server.aof_record_timestamps_sec = original_record_timestamps;
                 self.server.aof_only_record_count = original_aof_only_count;
                 self.server.aof_selected_db = original_aof_db;
                 self.server.replication_selected_db = original_replication_db;
@@ -9103,6 +9166,7 @@ impl Runtime {
         self.server.aof_records = records;
         self.server.aof_record_targets =
             vec![PropagationTargets::AOF; self.server.aof_records.len()];
+        self.server.aof_record_timestamps_sec = vec![None; self.server.aof_records.len()];
         self.server.aof_only_record_count = self.server.aof_records.len();
         if self.server.replication_runtime_state.backlog_active {
             for (record, targets) in original_records.into_iter().zip(original_record_targets) {
@@ -9111,6 +9175,7 @@ impl Runtime {
                     self.server
                         .aof_record_targets
                         .push(PropagationTargets::REPLICATION);
+                    self.server.aof_record_timestamps_sec.push(None);
                 }
             }
             // aof_base_offset still describes those original replication
@@ -10168,6 +10233,7 @@ impl Runtime {
                 }
                 self.server.aof_records.clear();
                 self.server.aof_record_targets.clear();
+                self.server.aof_record_timestamps_sec.clear();
                 self.server.replication_wire_overrides.clear();
                 self.server.aof_only_record_count = 0;
                 // (frankenredis-ol9tz) Buffer reset to empty; AOF flush cursor
@@ -10509,6 +10575,7 @@ impl Runtime {
         self.server.trim_replication_backlog();
         self.server.aof_records.shrink_to_fit();
         self.server.aof_record_targets.shrink_to_fit();
+        self.server.aof_record_timestamps_sec.shrink_to_fit();
     }
 
     /// (frankenredis-97shd) Solicit an immediate ack from every connected replica by
@@ -13143,6 +13210,7 @@ impl Runtime {
         wire: &[u8],
         now_ms: u64,
     ) -> RespFrame {
+        self.server.aof_current_clock_sec = now_ms / 1_000;
         let argv = match frame_to_argv(frame) {
             Ok(argv) => argv,
             Err(_) => {
@@ -50517,6 +50585,7 @@ impl Runtime {
         unix_time_us: Option<u64>,
         blocked_outcome: Option<&mut BlockedCommandOutcome>,
     ) -> RespFrame {
+        self.server.aof_current_clock_sec = now_ms / 1_000;
         if !self.server.serving_blocked_client {
             self.server.store.stat_total_commands_processed += 1;
         }
@@ -56124,6 +56193,23 @@ impl Runtime {
             entries.push(RespFrame::BulkString(Some(b"replica-priority".to_vec())));
             entries.push(RespFrame::BulkString(Some(priority_value)));
         }
+        // Upstream config.c::getConfigReplicaOfOption reports `"<host> <port>"`
+        // when configured as a replica and `""` when primary, for both canonical
+        // `replicaof` and its `slaveof` alias.
+        let replicaof_value = match &self.server.replication_runtime_state.role {
+            ReplicationRoleState::Replica { host, port, .. } => {
+                format!("{host} {port}").into_bytes()
+            }
+            ReplicationRoleState::Master => Vec::new(),
+        };
+        if Self::config_pattern_matches_known(pattern, is_literal, "replicaof") {
+            entries.push(RespFrame::BulkString(Some(b"replicaof".to_vec())));
+            entries.push(RespFrame::BulkString(Some(replicaof_value.clone())));
+        }
+        if Self::config_pattern_matches_known(pattern, is_literal, "slaveof") {
+            entries.push(RespFrame::BulkString(Some(b"slaveof".to_vec())));
+            entries.push(RespFrame::BulkString(Some(replicaof_value)));
+        }
         if Self::config_pattern_matches_known(pattern, is_literal, "repl-diskless-sync") {
             entries.push(RespFrame::BulkString(Some(b"repl-diskless-sync".to_vec())));
             entries.push(RespFrame::BulkString(Some(
@@ -57995,7 +58081,7 @@ impl Runtime {
                 if value_str.is_empty() {
                     return config_set_failed("appendfilename", "appendfilename can't be empty");
                 }
-                if value_str.contains('/') || value_str.contains('\\') {
+                if !is_single_normal_basename(value_str) {
                     return config_set_failed(
                         "appendfilename",
                         "appendfilename can't be a path, just a filename",
@@ -58012,7 +58098,7 @@ impl Runtime {
                 if value_str.is_empty() {
                     return config_set_failed("appenddirname", "appenddirname can't be empty");
                 }
-                if value_str.contains('/') || value_str.contains('\\') {
+                if !is_single_normal_basename(value_str) {
                     return config_set_failed(
                         "appenddirname",
                         "appenddirname can't be a path, just a dirname",
@@ -58251,11 +58337,7 @@ impl Runtime {
                     Ok(value) => value,
                     Err(_) => return CommandError::InvalidUtf8Argument.to_resp(),
                 };
-                let value_path = std::path::Path::new(value_str);
-                if value_path.components().count() != 1
-                    || value_path.file_name().is_none()
-                    || value_str.contains('\\')
-                {
+                if !is_single_normal_basename(value_str) {
                     return RespFrame::Error(
                         "ERR CONFIG SET failed (possibly related to argument 'dbfilename') - dbfilename can't be a path, just a filename"
                             .to_string(),
@@ -60336,7 +60418,15 @@ impl Runtime {
                 )));
             }
             let records = fr_persist::argv_to_aof_records(commands);
-            encode_aof_stream(&records)
+            let mut encoded = Vec::new();
+            if self.server.aof_timestamp_enabled() {
+                let now_sec = now_ms / 1_000;
+                self.server.aof_cur_timestamp_sec = now_sec;
+                let header = format!("#TS:{now_sec}\r\n");
+                encoded.extend_from_slice(header.as_bytes());
+            }
+            encoded.extend_from_slice(&encode_aof_stream(&records));
+            encoded
         };
         Ok(base_bytes)
     }
@@ -60672,16 +60762,19 @@ impl Runtime {
         let mut file = self.take_aof_append_session(&incr_path)?;
         let pending = &self.server.aof_records[flushed..];
         let pending_targets = &self.server.aof_record_targets[flushed..];
+        let pending_timestamps = &self.server.aof_record_timestamps_sec[flushed..];
         if !pending.is_empty() {
             // Destination membership belongs to each effect, not its command
             // name: a script can request REPL-only SET or AOF-only DEL, and
             // SELECT records can belong to just one stream.
-            let bytes = if pending_targets
-                .iter()
-                .all(|targets| targets.contains(PropagationTargets::AOF))
+            let has_timestamps = pending_timestamps.iter().any(Option::is_some);
+            let bytes = if !has_timestamps
+                && pending_targets
+                    .iter()
+                    .all(|targets| targets.contains(PropagationTargets::AOF))
             {
                 encode_aof_stream(pending)
-            } else {
+            } else if !has_timestamps {
                 let persistable: Vec<AofRecord> = pending
                     .iter()
                     .zip(pending_targets)
@@ -60689,6 +60782,20 @@ impl Runtime {
                     .map(|(record, _)| record.clone())
                     .collect();
                 encode_aof_stream(&persistable)
+            } else {
+                let mut out = Vec::new();
+                for ((record, targets), ts) in
+                    pending.iter().zip(pending_targets).zip(pending_timestamps)
+                {
+                    if !targets.contains(PropagationTargets::AOF) {
+                        continue;
+                    }
+                    if let Some(sec) = ts {
+                        out.extend_from_slice(format!("#TS:{sec}\r\n").as_bytes());
+                    }
+                    out.extend_from_slice(&encode_aof_stream(std::slice::from_ref(record)));
+                }
+                out
             };
             if !bytes.is_empty() {
                 let original_len = file.file().metadata()?.len();
@@ -99323,6 +99430,10 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert!(find_all(b"replicaof").is_empty());
         assert!(find_all(b"slaveof").is_empty());
         assert!(find_all(b"aclfile").is_empty());
+        assert!(
+            find_all(b"rdb-fec").is_empty(),
+            "default rdb-fec=no must be omitted for Redis 7.2.4 cross-compatibility"
+        );
         assert_eq!(find_all(b"client-output-buffer-limit").len(), 3);
         let users = find_all(b"user");
         assert!(
@@ -99337,6 +99448,85 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
                 .any(|args| args.first().map(Vec::as_slice) == Some(b"default")),
             "expected persisted inline user default, got {users:?}"
         );
+    }
+
+    #[test]
+    fn config_get_and_rewrite_reflect_live_replicaof_and_explicit_rdb_fec() {
+        let dir = unique_temp_path("fr_runtime_config_rewrite_replicaof", "dir");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("redis.conf");
+        let mut rt = Runtime::default_strict();
+        rt.set_config_file_path(Some(path.clone()));
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"replicaof", b"slaveof"]), 0),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"replicaof".to_vec())),
+                RespFrame::BulkString(Some(b"".to_vec())),
+                RespFrame::BulkString(Some(b"slaveof".to_vec())),
+                RespFrame::BulkString(Some(b"".to_vec())),
+            ]))
+        );
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLICAOF", b"127.0.0.1", b"6380"]), 1),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"replicaof", b"slaveof"]), 2),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"replicaof".to_vec())),
+                RespFrame::BulkString(Some(b"127.0.0.1 6380".to_vec())),
+                RespFrame::BulkString(Some(b"slaveof".to_vec())),
+                RespFrame::BulkString(Some(b"127.0.0.1 6380".to_vec())),
+            ]))
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"rdb-fec", b"yes"]), 3),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"REWRITE"]), 4),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let parsed = fr_config::parse_redis_config_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let replicaof_args: Vec<&[Vec<u8>]> = parsed
+            .directives
+            .iter()
+            .filter(|d| d.name == b"replicaof")
+            .map(|d| d.args.as_slice())
+            .collect();
+        assert_eq!(
+            replicaof_args,
+            vec![&[b"127.0.0.1".to_vec(), b"6380".to_vec()][..]]
+        );
+        assert!(!parsed.directives.iter().any(|d| d.name == b"slaveof"));
+        assert!(
+            parsed
+                .directives
+                .iter()
+                .any(|d| d.name == b"rdb-fec" && d.args == vec![b"yes".to_vec()]),
+            "explicit rdb-fec=yes must still be persisted"
+        );
+
+        // Promoting back to primary clears CONFIG GET replicaof and omits it on rewrite.
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLICAOF", b"NO", b"ONE"]), 5),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"replicaof"]), 6),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"replicaof".to_vec())),
+                RespFrame::BulkString(Some(b"".to_vec())),
+            ]))
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"REWRITE"]), 7),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let parsed2 = fr_config::parse_redis_config_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!parsed2.directives.iter().any(|d| d.name == b"replicaof"));
     }
 
     #[test]
@@ -107360,6 +107550,106 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert_eq!(
             rt.server.replication_ack_state.local_fsync_offset,
             rt.server.replication_ack_state.primary_offset
+        );
+    }
+
+    #[test]
+    fn aof_timestamp_enabled_emits_ts_annotations_at_capture_time_and_on_resp_rewrite() {
+        let dir = unique_temp_path("fr_runtime_aof_timestamp", "dir");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let aof_dir = dir.join("appendonlydir");
+        let aof_path = aof_dir.join("appendonly.aof");
+
+        let mut rt = Runtime::default_strict();
+        rt.set_aof_path(aof_path.clone());
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"appendfsync", b"always"]), 1),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"aof-use-rdb-preamble", b"no"]),
+                2
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        // Seed seq 1 base while aof-timestamp-enabled is off (default).
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"before", b"0"]), 1_700_000_000_000),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.flush_aof_to_disk(1_700_000_000_000);
+        let base1 = std::fs::read(aof_dir.join("appendonly.aof.1.base.aof")).expect("read base 1");
+        assert!(
+            !String::from_utf8_lossy(&base1).contains("#TS:"),
+            "aof-timestamp-enabled=no must not emit #TS annotations"
+        );
+
+        // Enable aof-timestamp-enabled and execute two writes in second 1700000010,
+        // then one write in second 1700000025, flushing only later at 1700000099.
+        // Timestamps must reflect capture time, NOT flush time, and deduplicate within a second.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"aof-timestamp-enabled", b"yes"]),
+                1_700_000_005_000
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let repl_before = rt.replication_primary_offset();
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"a", b"1"]), 1_700_000_010_100),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"b", b"2"]), 1_700_000_010_900),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"c", b"3"]), 1_700_000_025_250),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        // Replication stream must never contain `#TS:` annotations.
+        let repl_stream = rt.encoded_aof_stream_from_offset(repl_before.0);
+        assert!(
+            !String::from_utf8_lossy(&repl_stream).contains("#TS:"),
+            "replication stream must not include #TS annotations"
+        );
+        rt.flush_aof_to_disk(1_700_000_099_000);
+
+        let incr = std::fs::read_to_string(aof_dir.join("appendonly.aof.1.incr.aof"))
+            .expect("read incr 1");
+        assert_eq!(
+            incr.matches("#TS:1700000010\r\n").count(),
+            1,
+            "expected exactly one #TS:1700000010 annotation; got:\n{incr}"
+        );
+        assert_eq!(
+            incr.matches("#TS:1700000025\r\n").count(),
+            1,
+            "expected exactly one #TS:1700000025 annotation; got:\n{incr}"
+        );
+        assert!(
+            !incr.contains("#TS:1700000099"),
+            "flush-time clock must not overwrite capture-time timestamps"
+        );
+
+        // Reloading the timestamped multipart AOF restores all keys cleanly.
+        let mut reloaded = Runtime::default_strict();
+        reloaded.set_aof_path(aof_path);
+        assert!(reloaded.load_aof(1_700_000_100_000).expect("reload") >= 4);
+        assert_eq!(
+            reloaded.execute_frame(command(&[b"GET", b"c"]), 1_700_000_100_001),
+            RespFrame::BulkString(Some(b"3".to_vec()))
+        );
+
+        // A pure-RESP AOF rewrite prepends `#TS:<now_sec>\r\n` (matching aof.c:2243).
+        rt.rewrite_aof_manifest(1_700_000_200_500)
+            .expect("rewrite RESP base with timestamp");
+        let base2 = std::fs::read_to_string(aof_dir.join("appendonly.aof.2.base.aof"))
+            .expect("read base 2");
+        assert!(
+            base2.starts_with("#TS:1700000200\r\n"),
+            "expected RESP base to start with #TS:1700000200; got:\n{base2}"
         );
     }
 
