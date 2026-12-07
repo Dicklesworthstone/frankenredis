@@ -589,10 +589,12 @@ impl SentinelState {
         if moved_backward || moved_too_far_forward {
             self.tilt = true;
             self.tilt_start_time = now;
+            self.record_pubsub_event("+tilt", "#tilt mode entered");
         } else if self.tilt
             && now.saturating_sub(self.tilt_start_time) > self.debug_config.tilt_period
         {
             self.tilt = false;
+            self.record_pubsub_event("-tilt", "#tilt mode exited");
         }
         self.previous_time = now;
     }
@@ -2388,6 +2390,14 @@ mod tests {
         state.previous_time = 35_999;
         state.check_tilt(36000);
         assert!(!state.tilt);
+        let events = state.drain_pubsub_events();
+        assert_eq!(
+            events,
+            vec![
+                ("+tilt".to_string(), "#tilt mode entered".to_string()),
+                ("-tilt".to_string(), "#tilt mode exited".to_string()),
+            ]
+        );
     }
 
     #[test]

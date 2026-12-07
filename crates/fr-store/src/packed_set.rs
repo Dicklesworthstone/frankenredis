@@ -12766,11 +12766,12 @@ mod tests {
             "test must span both completed BTreeMap nodes and active tail"
         );
 
-        let expected: Vec<((u64, u64), Vec<(Vec<u8>, Vec<u8>)>)> = log
+        type StreamEntryFields = ((u64, u64), Vec<(Vec<u8>, Vec<u8>)>);
+        let expected: Vec<StreamEntryFields> = log
             .iter()
             .map(|(&id, fields)| (id, fields.to_pairs()))
             .collect();
-        let mut visited: Vec<((u64, u64), Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+        let mut visited: Vec<StreamEntryFields> = Vec::new();
         let res = log.try_for_each_entry_fields(|id, fields| {
             visited.push((
                 id,

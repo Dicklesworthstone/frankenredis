@@ -14,7 +14,7 @@ use std::{
 
 use fr_command::{
     CLIENT_PAUSE_MODE_INVALID, CLIENT_PAUSE_TIMEOUT_INVALID, CommandError, MigrateKeySpec,
-    apply_client_caching_mode, apply_client_reply_state, apply_client_tracking_update,
+    apply_client_caching_mode, apply_client_reply_state, apply_client_tracking_update_for_argv,
     build_unknown_args_preview, client_tracking_getredir_value, client_trackinginfo_frame,
     command_table_row_is_visible, commands_in_acl_category, dispatch_argv, execute_migrate,
     frame_to_argv, parse_client_tracking_state, parse_f64_arg, parse_migrate_request,
@@ -1794,6 +1794,8 @@ fn append_config_rewrite_lines(lines: &mut Vec<String>, key: &str, val_bytes: &[
             | "min-slaves-max-lag"
             | "hash-max-ziplist-entries"
             | "hash-max-ziplist-value"
+            | "list-max-ziplist-size"
+            | "lua-time-limit"
             | "zset-max-ziplist-entries"
             | "zset-max-ziplist-value"
     ) {
@@ -5909,12 +5911,14 @@ impl ServerState {
             self.client_pause_all = false;
         }
         // CLIENT UNPAUSE and the client-pause deadline cannot release a
-        // coordinated failover's independent write/expiry/eviction pause.
+        // coordinated failover's or graceful shutdown's independent
+        // write/expiry/eviction pause.
         let paused = self.client_pause_deadline_ms != 0
             || !matches!(
                 self.replication_runtime_state.failover,
                 CoordinatedFailoverState::Idle
-            );
+            )
+            || (self.shutdown_requested && self.shutdown_deadline_ms.is_some());
         self.store.set_expiry_deletion_paused(paused);
         paused
     }
@@ -5924,6 +5928,16 @@ impl ServerState {
         &mut self,
         now_ms: u64,
         cycle_kind: ActiveExpireCycleKind,
+    ) -> ActiveExpireCycleStats {
+        self.run_active_expire_cycle_with_active(now_ms, cycle_kind, None)
+    }
+
+    #[must_use]
+    fn run_active_expire_cycle_with_active(
+        &mut self,
+        now_ms: u64,
+        cycle_kind: ActiveExpireCycleKind,
+        active_session: Option<&ClientSession>,
     ) -> ActiveExpireCycleStats {
         self.aof_current_clock_sec = now_ms / 1_000;
         self.refresh_expiry_deletion_pause(now_ms);
@@ -6054,7 +6068,10 @@ impl ServerState {
         // (frankenredis-wqrb6) Propagate the active-expire deletions to replicas
         // and the AOF, matching upstream's activeExpireCycle which DEL/UNLINK-
         // propagates every key it reaps.
-        self.propagate_expired_key_deletions(&cycle_result.evicted_db_keys);
+        self.propagate_expired_key_deletions_with_active(
+            &cycle_result.evicted_db_keys,
+            active_session,
+        );
         let elapsed_ms = start.elapsed().as_millis() as u64;
         self.store.stat_expire_cycle_cpu_milliseconds = self
             .store
@@ -6097,10 +6114,19 @@ impl ServerState {
     /// emptiness test is inlined and the real work stays behind an `#[inline(never)]` boundary.
     #[inline]
     fn propagate_expired_key_deletions(&mut self, evicted_db_keys: &[Vec<u8>]) {
+        self.propagate_expired_key_deletions_with_active(evicted_db_keys, None);
+    }
+
+    #[inline]
+    fn propagate_expired_key_deletions_with_active(
+        &mut self,
+        evicted_db_keys: &[Vec<u8>],
+        active_session: Option<&ClientSession>,
+    ) {
         if evicted_db_keys.is_empty() {
             return;
         }
-        self.propagate_expired_key_deletions_nonempty(evicted_db_keys);
+        self.propagate_expired_key_deletions_nonempty_with_active(evicted_db_keys, active_session);
     }
 
     /// Local expiry on a writable replica belongs only to its AOF. Share this
@@ -6119,16 +6145,27 @@ impl ServerState {
     /// (frankenredis-getexgate) The propagation itself. `#[inline(never)]` is LOAD-BEARING: it
     /// keeps this body out of all 217 call sites, which is the entire point of the split.
     #[inline(never)]
-    fn propagate_expired_key_deletions_nonempty(&mut self, evicted_db_keys: &[Vec<u8>]) {
+    fn propagate_expired_key_deletions_nonempty_with_active(
+        &mut self,
+        evicted_db_keys: &[Vec<u8>],
+        active_session: Option<&ClientSession>,
+    ) {
         let op: &[u8] = if self.lazyfree_lazy_expire_enabled() {
             b"UNLINK"
         } else {
             b"DEL"
         };
-        self.propagate_key_removals(evicted_db_keys.iter().map(|key| (key.as_slice(), op)));
+        self.propagate_key_removals_with_active(
+            evicted_db_keys.iter().map(|key| (key.as_slice(), op)),
+            active_session,
+        );
     }
 
-    fn propagate_maxmemory_deletions(&mut self, deletions: &[fr_store::MaxmemoryDeletion]) {
+    fn propagate_maxmemory_deletions_with_active(
+        &mut self,
+        deletions: &[fr_store::MaxmemoryDeletion],
+        active_session: Option<&ClientSession>,
+    ) {
         use fr_store::MaxmemoryDeletion;
         if deletions.is_empty() {
             return;
@@ -6147,15 +6184,19 @@ impl ServerState {
         } else {
             b"DEL"
         };
-        self.propagate_key_removals(deletions.iter().map(|removal| match removal {
-            MaxmemoryDeletion::Expired(key) => (key.as_slice(), expire_op),
-            MaxmemoryDeletion::Evicted(key) => (key.as_slice(), evict_op),
-        }));
+        self.propagate_key_removals_with_active(
+            deletions.iter().map(|removal| match removal {
+                MaxmemoryDeletion::Expired(key) => (key.as_slice(), expire_op),
+                MaxmemoryDeletion::Evicted(key) => (key.as_slice(), evict_op),
+            }),
+            active_session,
+        );
     }
 
-    fn propagate_key_removals<'a>(
+    fn propagate_key_removals_with_active<'a>(
         &mut self,
         removals: impl ExactSizeIterator<Item = (&'a [u8], &'a [u8])>,
+        active_session: Option<&ClientSession>,
     ) {
         let targets = self.expiry_propagation_targets();
         let mut expired_logical: Vec<Vec<u8>> = Vec::with_capacity(removals.len());
@@ -6169,19 +6210,49 @@ impl ServerState {
         // expires pushes an `invalidate` to its tracking clients exactly like an
         // explicit delete. Every expiry path (the lazy take_lazy_expired_propagation
         // sites and the active cycle) funnels through here. (frankenredis)
-        self.invalidate_tracking_for_expired_keys(&expired_logical);
+        self.invalidate_tracking_for_expired_keys_with_active(&expired_logical, active_session);
     }
 
-    /// Fire client-tracking invalidations for keys just removed by expiry,
-    /// mirroring the non-bcast (one push per key per owner) and bcast
-    /// (prefix-matched, batched per target) targeting of
-    /// `Runtime::queue_client_tracking_invalidations`. Runs at ServerState level
-    /// because all expiry paths reach `propagate_expired_key_deletions`. The
-    /// client that triggered the expiry is not a target — a client reading or
-    /// writing an already-expired key never recorded it in the tracking table on
-    /// that command, matching upstream trackingRememberKeys ordering. NOLOOP is
-    /// therefore moot on this path. (frankenredis)
-    fn invalidate_tracking_for_expired_keys(&mut self, keys: &[Vec<u8>]) {
+    fn is_client_in_pubsub_mode(&self, client_id: u64) -> bool {
+        self.pubsub_client_channels
+            .get(&client_id)
+            .is_some_and(|s| !s.is_empty())
+            || self
+                .pubsub_client_patterns
+                .get(&client_id)
+                .is_some_and(|s| !s.is_empty())
+            || self
+                .pubsub_client_shard_channels
+                .get(&client_id)
+                .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Upstream `tracking.c:299-313` (`sendTrackingMessage`): only deliver
+    /// tracking invalidations to RESP3 clients, or to redirected RESP2 clients
+    /// that are in Pub/Sub mode. Never inject unsolicited frames onto a normal
+    /// RESP2 connection.
+    fn can_deliver_tracking_invalidation_to(
+        &self,
+        target_id: u64,
+        using_redirection: bool,
+        active_session: Option<&ClientSession>,
+    ) -> bool {
+        let target = if let Some(s) = active_session.filter(|s| s.client_id == target_id) {
+            s
+        } else if let Some(s) = self.client_sessions.get(&target_id) {
+            s
+        } else {
+            return false;
+        };
+        target.resp_protocol_version == 3
+            || (using_redirection && self.is_client_in_pubsub_mode(target_id))
+    }
+
+    fn invalidate_tracking_for_expired_keys_with_active(
+        &mut self,
+        keys: &[Vec<u8>],
+        active_session: Option<&ClientSession>,
+    ) {
         if keys.is_empty() {
             return;
         }
@@ -6205,7 +6276,10 @@ impl ServerState {
         if !self.client_tracking_bcast_clients.is_empty() {
             let bcast_ids: Vec<u64> = self.client_tracking_bcast_clients.iter().copied().collect();
             for owner_id in bcast_ids {
-                let Some(session) = self.client_sessions.get(&owner_id) else {
+                let Some(session) = active_session
+                    .filter(|s| s.client_id == owner_id)
+                    .or_else(|| self.client_sessions.get(&owner_id))
+                else {
                     continue;
                 };
                 let tracking = &session.client_tracking;
@@ -6213,7 +6287,11 @@ impl ServerState {
                     continue;
                 }
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if !self.client_sessions.contains_key(&target_id) {
+                if !self.can_deliver_tracking_invalidation_to(
+                    target_id,
+                    tracking.redirect.is_some(),
+                    active_session,
+                ) {
                     continue;
                 }
                 // (frankenredis-b8z6y) Push unconditionally; dedup once (O(K)) at the
@@ -6232,7 +6310,10 @@ impl ServerState {
         for (key, owner_ids) in observed {
             let mut targets: Vec<u64> = Vec::new();
             for owner_id in owner_ids {
-                let Some(session) = self.client_sessions.get(&owner_id) else {
+                let Some(session) = active_session
+                    .filter(|s| s.client_id == owner_id)
+                    .or_else(|| self.client_sessions.get(&owner_id))
+                else {
                     continue;
                 };
                 let tracking = &session.client_tracking;
@@ -6240,7 +6321,11 @@ impl ServerState {
                     continue;
                 }
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if self.client_sessions.contains_key(&target_id) {
+                if self.can_deliver_tracking_invalidation_to(
+                    target_id,
+                    tracking.redirect.is_some(),
+                    active_session,
+                ) {
                     targets.push(target_id);
                 }
             }
@@ -9885,7 +9970,11 @@ impl Runtime {
         now_ms: u64,
         cycle_kind: ActiveExpireCycleKind,
     ) -> ActiveExpireCycleStats {
-        let stats = self.server.run_active_expire_cycle(now_ms, cycle_kind);
+        let stats = self.server.run_active_expire_cycle_with_active(
+            now_ms,
+            cycle_kind,
+            Some(&self.session),
+        );
         // (gauntlet B8) The active-expire cycle queues `expired` keyspace events;
         // on an idle server (no command follows) nothing else would flush them.
         // Deliver here so background expirations notify subscribers like upstream.
@@ -12487,7 +12576,11 @@ impl Runtime {
                 }
 
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if !self.client_session_exists_including_current(target_id) {
+                if !self.server.can_deliver_tracking_invalidation_to(
+                    target_id,
+                    tracking.redirect.is_some(),
+                    Some(&self.session),
+                ) {
                     continue;
                 }
 
@@ -12531,7 +12624,11 @@ impl Runtime {
                     continue;
                 }
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if self.client_session_exists_including_current(target_id) {
+                if self.server.can_deliver_tracking_invalidation_to(
+                    target_id,
+                    tracking.redirect.is_some(),
+                    Some(&self.session),
+                ) {
                     targets.push(target_id);
                 }
             }
@@ -12575,13 +12672,14 @@ impl Runtime {
             if !tracking.enabled {
                 continue;
             }
-            // A NOLOOP client that issued the flush does not get its own
-            // invalidation (mirrors trackingInvalidateKey's current_client skip).
-            if tracking.noloop && *owner_id == self.session.client_id {
-                continue;
-            }
+            // Upstream tracking.c:468-484 (trackingInvalidateKeysOnFlush):
+            // FLUSHDB/FLUSHALL invalidates every tracking client (including NOLOOP).
             let target_id = tracking.redirect.unwrap_or(*owner_id);
-            if self.client_session_exists_including_current(target_id) {
+            if self.server.can_deliver_tracking_invalidation_to(
+                target_id,
+                tracking.redirect.is_some(),
+                Some(&self.session),
+            ) {
                 targets.insert(target_id);
             }
         }
@@ -12595,10 +12693,6 @@ impl Runtime {
         // Every key is gone; drop the observed-keys table so no stale per-key
         // invalidation can later fire for a key that no longer exists.
         self.server.client_tracking_observed_keys.clear();
-    }
-
-    fn client_session_exists_including_current(&self, client_id: u64) -> bool {
-        client_id == self.session.client_id || self.server.client_sessions.contains_key(&client_id)
     }
 
     fn client_session_including_current(&self, client_id: u64) -> Option<&ClientSession> {
@@ -12674,7 +12768,11 @@ impl Runtime {
                 // Upstream tracking.c:532 passes client=NULL so table eviction
                 // invalidates every observer regardless of NOLOOP.
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if self.client_session_exists_including_current(target_id) {
+                if self.server.can_deliver_tracking_invalidation_to(
+                    target_id,
+                    tracking.redirect.is_some(),
+                    Some(&self.session),
+                ) {
                     targets.push(target_id);
                 }
             }
@@ -13353,6 +13451,22 @@ impl Runtime {
         if let Err(error) = self.try_wait_for_child_processes_with_clock(|| now_ms) {
             eprintln!("warn: failed to wait for background persistence: {error}");
         }
+    }
+
+    #[allow(unsafe_code)]
+    fn terminate_and_wait_for_child_processes(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            if let Some(pid) = self.server.rdb_bgsave_pid {
+                // SAFETY: pid was spawned by this process via fork() for RDB BGSAVE.
+                let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            if let Some(pid) = self.server.aof_rewrite_pid {
+                // SAFETY: pid was spawned by this process via fork() for AOF rewrite.
+                let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+        self.try_wait_for_child_processes()
     }
 
     #[allow(unsafe_code)]
@@ -16506,6 +16620,7 @@ impl Runtime {
             || !self.server.client_tracking_observed_keys.is_empty()
             || !self.server.client_tracking_bcast_clients.is_empty()
             || self.should_record_client_tracking_keys()
+            || self.session.client_tracking.caching.is_some()
             || !self.server.monitor_clients.is_empty()
             || self.server.store.script_nesting_level != 0
         {
@@ -22686,6 +22801,7 @@ impl Runtime {
             || !self.server.client_tracking_observed_keys.is_empty()
             || !self.server.client_tracking_bcast_clients.is_empty()
             || self.should_record_client_tracking_keys()
+            || self.session.client_tracking.caching.is_some()
             || !self.server.monitor_clients.is_empty()
             || self.server.store.script_nesting_level != 0
         {
@@ -51039,6 +51155,10 @@ impl Runtime {
         });
         self.complete_cluster_command(
             resolved_meta.is_some_and(|meta| meta.canonical == Some("asking")),
+            resolved_meta.is_some_and(|meta| {
+                meta.canonical
+                    .is_some_and(|c| c == "client" || c.starts_with("client|"))
+            }),
         );
         if !self.server.serving_blocked_client
             && let RespFrame::Error(msg) = &reply
@@ -51065,19 +51185,22 @@ impl Runtime {
         reply
     }
 
-    fn complete_cluster_command(&mut self, asking_command: bool) {
+    fn complete_cluster_command(&mut self, asking_command: bool, client_command: bool) {
         self.server.store.cluster_command_slot = None;
         self.server.store.cluster_command_asking = false;
         self.server.store.cluster_command_readonly = false;
-        // Redis resetClient retains ASKING for ASKING itself (even an arity
-        // error), and throughout MULTI. Socket parking is decided after the
-        // initial dispatch; the server restores the saved flag if it blocks.
-        // Ready-key retries keep it until the server completes that invocation.
-        if !asking_command
-            && !self.session.transaction_state.in_transaction
-            && !self.server.serving_blocked_client
-        {
-            self.session.cluster_state.asking = false;
+        // Redis resetClient (networking.c:2077-2084) retains ASKING for ASKING
+        // itself and CLIENT_TRACKING_CACHING for CLIENT itself, and both
+        // throughout MULTI. Socket parking is decided after the initial dispatch;
+        // the server restores saved flags if it blocks. Ready-key retries keep
+        // them until the server completes that invocation.
+        if !self.session.transaction_state.in_transaction && !self.server.serving_blocked_client {
+            if !asking_command {
+                self.session.cluster_state.asking = false;
+            }
+            if !client_command {
+                self.session.client_tracking.caching = None;
+            }
         }
     }
 
@@ -52300,6 +52423,14 @@ impl Runtime {
         if let Some(special_cmd) = special_command {
             let special_start = self.chained_command_start_pre();
             let previous_repl_offset = self.server.replication_ack_state.primary_offset;
+            let pre_exec_reply_suppressed = if matches!(special_cmd, RuntimeSpecialCommand::Exec) {
+                let suppressed =
+                    self.session.client_reply.off || self.session.client_reply.skip_next;
+                self.session.client_reply.skip_next = false;
+                Some(suppressed)
+            } else {
+                None
+            };
             let special_reply = match special_cmd {
                 RuntimeSpecialCommand::Auth => Some(self.handle_auth_command(argv, now_ms)),
                 RuntimeSpecialCommand::Hello => Some(self.handle_hello_command(argv, now_ms)),
@@ -52321,7 +52452,9 @@ impl Runtime {
                 RuntimeSpecialCommand::Wait => Some(self.handle_wait_command(argv)),
                 RuntimeSpecialCommand::Waitaof => Some(self.handle_waitaof_command(argv)),
                 RuntimeSpecialCommand::Multi => Some(self.handle_multi_command(argv)),
-                RuntimeSpecialCommand::Exec => Some(self.handle_exec_command(argv, now_ms)),
+                RuntimeSpecialCommand::Exec => {
+                    Some(self.handle_exec_command(argv, now_ms, unix_time_us))
+                }
                 RuntimeSpecialCommand::Discard => Some(self.handle_discard_command(argv)),
                 RuntimeSpecialCommand::Watch => Some(self.handle_watch_command(argv, now_ms)),
                 RuntimeSpecialCommand::Unwatch => Some(self.handle_unwatch_command(argv)),
@@ -52354,9 +52487,18 @@ impl Runtime {
                     outcome.execution_start_offset = Some(previous_repl_offset);
                 }
                 self.record_client_write_offset(previous_repl_offset);
-                let reply = match apply_client_reply_state(argv, &mut self.session.client_reply) {
-                    Ok(()) => reply,
-                    Err(err) => err.to_resp(),
+                let reply = if let Some(pre_exec_suppressed) = pre_exec_reply_suppressed {
+                    // CLIENT REPLY SKIP/OFF/ON executed inside EXEC updated
+                    // session.client_reply for subsequent commands; apply the
+                    // pre-EXEC suppression state to EXEC's own reply without
+                    // consuming a SKIP armed inside the transaction.
+                    self.session.client_reply.suppress_current_response = pre_exec_suppressed;
+                    reply
+                } else {
+                    match apply_client_reply_state(argv, &mut self.session.client_reply) {
+                        Ok(()) => reply,
+                        Err(err) => err.to_resp(),
+                    }
                 };
                 let seq = self.server.store.stat_total_commands_processed;
                 let elapsed_us = match self.last_command_end {
@@ -52573,31 +52715,39 @@ impl Runtime {
         // successful command's own propagation record.
         let lazy_evicted = self.server.store.take_lazy_expired_propagation();
         let lazy_count = lazy_evicted.len() as u64;
-        self.server.propagate_expired_key_deletions(&lazy_evicted);
+        self.server
+            .propagate_expired_key_deletions_with_active(&lazy_evicted, Some(&self.session));
+
+        // Drain script / stream-consumer propagation records before branching on
+        // Ok vs Err: Lua does not roll back writes executed before an error, so
+        // committed inner writes must still propagate and fire side effects.
+        let is_lua_script = Self::command_is_script_entrypoint(argv);
+        let raw_script_records = self.take_raw_script_propagation_records(argv);
+        let handled_script = raw_script_records.is_some();
+        if let Some(raw_records) = raw_script_records {
+            if is_lua_script {
+                self.apply_script_write_side_effects(&raw_records);
+            }
+            let captured = self.filter_script_propagation_records_for_capture(raw_records);
+            if !captured.is_empty() {
+                self.capture_script_propagation_records(&captured);
+            }
+        }
 
         let reply = match result {
             Ok(reply) => {
                 // (frankenredis-ev067) cmd_keys feeds ONLY four consumers: the
                 // blocked-client ready-set, client-tracking invalidation (write
                 // path), keyspace notifications, and client-tracking record (read
-                // path). When none of those are active — the overwhelmingly common
-                // case, and EVERY redis-benchmark collection-write run (SADD/HSET/
-                // LPUSH/ZADD) — deriving it via command_keys (a command-name
-                // re-scan through ~20 eq_ignore_ascii_case branches + two heap Vecs
-                // + per-key clones) on every command is pure waste, and is exactly
-                // what SET's fast path already skips (the SET-vs-SADD perf gap).
-                // Gate the derivation on its consumers; an empty Vec is a correct
-                // no-op for all of them — each early-outs on empty input or is
-                // itself gated (ready loop gated on blocked_client_ids; the
-                // tracking record/invalidate helpers return on empty; the notify
-                // block is gated on notify_keyspace_events). Profile-backed: the
-                // generic path spent ~4.5% self-time in command_key_indexes under
-                // SADD load that SET never paid.
-                let cmd_keys = if !self.server.blocked_client_ids.is_empty()
-                    || self.server.store.notify_keyspace_events != 0
-                    || !self.server.client_tracking_observed_keys.is_empty()
-                    || !self.server.client_tracking_bcast_clients.is_empty()
-                    || self.should_record_client_tracking_keys()
+                // path). Gate derivation on its consumers; skip for Lua scripts
+                // whose inner writes were already processed by
+                // `apply_script_write_side_effects` above.
+                let cmd_keys = if !is_lua_script
+                    && (!self.server.blocked_client_ids.is_empty()
+                        || self.server.store.notify_keyspace_events != 0
+                        || !self.server.client_tracking_observed_keys.is_empty()
+                        || !self.server.client_tracking_bcast_clients.is_empty()
+                        || self.should_record_client_tracking_keys())
                 {
                     set_command_keys(argv).unwrap_or_else(|| fr_command::command_keys(argv))
                 } else {
@@ -52610,14 +52760,6 @@ impl Runtime {
                     let mut del_argv = vec![b"DEL".to_vec()];
                     del_argv.extend(migrate_deleted_keys);
                     self.capture_aof_record(&del_argv);
-                }
-                // A script may propagate PUBLISH without changing the dataset.
-                // Drain its effects independently of dirty, and never fall back
-                // to propagating the original EVAL/FCALL command.
-                let script_records = self.take_script_propagation_commands_for_capture(argv);
-                let handled_script = script_records.is_some();
-                if let Some(records) = script_records {
-                    self.capture_script_propagation_records(&records);
                 }
                 if dirty_after.saturating_sub(dirty_before) > lazy_count {
                     // (frankenredis-cvaj3) An ABSTTL-in-the-past RESTORE ... REPLACE
@@ -52669,12 +52811,9 @@ impl Runtime {
 
                     // Optimized blocking: track keys modified by write commands
                     // so the event loop only checks clients waiting on these keys.
-                    // Only record ready keys when a client is actually blocked —
-                    // a write only needs to signal a key someone is already
-                    // waiting on (mirrors signalKeyAsReady's blocking_keys gate).
-                    // Skips the per-write ready_keys hash insert + key clones in
-                    // the common no-blocked-clients case. (frankenredis-readykeysgate)
-                    if !handled_migrate {
+                    // Lua script inner writes were already dispatched in
+                    // `apply_script_write_side_effects` above.
+                    if !handled_migrate && !is_lua_script {
                         if !self.server.blocked_client_ids.is_empty() {
                             for key in &cmd_keys {
                                 self.server.ready_keys.insert(key.clone());
@@ -52684,9 +52823,7 @@ impl Runtime {
                         // upstream signalModifiedKey fires per modified key, so a
                         // command's read-only source keys (COPY source, *STORE
                         // source sets, etc.) must not invalidate even though they
-                        // are in cmd_keys. Gated on tracking being active so the
-                        // keyspec walk stays off the no-tracking write hot path.
-                        // (frankenredis)
+                        // are in cmd_keys.
                         if !self.server.client_tracking_observed_keys.is_empty()
                             || !self.server.client_tracking_bcast_clients.is_empty()
                         {
@@ -52695,282 +52832,14 @@ impl Runtime {
                         }
                         // Keyspace notifications: publish events for modified keys.
                         if self.server.store.notify_keyspace_events != 0 {
-                            let event = Self::command_to_keyspace_event(argv);
-                            let event_type = Self::command_to_notify_type(argv);
                             let db = self.session.selected_db;
-                            let is_rename = argv
-                                .first()
-                                .map(|c| {
-                                    c.eq_ignore_ascii_case(b"RENAME")
-                                        || c.eq_ignore_ascii_case(b"RENAMENX")
-                                })
-                                .unwrap_or(false);
-                            let is_copy = argv
-                                .first()
-                                .is_some_and(|c| c.eq_ignore_ascii_case(b"COPY"));
-                            // (frankenredis-uw80w) RPOPLPUSH / LMOVE (and the
-                            // blocking BRPOPLPUSH / BLMOVE) move an element
-                            // between two lists. Upstream lmoveGenericCommand
-                            // fires the DESTINATION push first, then the SOURCE
-                            // pop, then a "del" if the source emptied.
-                            let is_list_move = argv.first().is_some_and(|c| {
-                                c.eq_ignore_ascii_case(b"LMOVE")
-                                    || c.eq_ignore_ascii_case(b"BLMOVE")
-                                    || c.eq_ignore_ascii_case(b"RPOPLPUSH")
-                                    || c.eq_ignore_ascii_case(b"BRPOPLPUSH")
-                            });
-                            // (frankenredis-4ayjf) SMOVE emits its own
-                            // srem/del/sadd from Store::smove (it has the
-                            // add-signal the post-hoc dispatcher lacks), so the
-                            // generic path must not fire a "smove" for it.
-                            let is_smove = argv
-                                .first()
-                                .is_some_and(|c| c.eq_ignore_ascii_case(b"SMOVE"));
-                            // (frankenredis-5wz6g) EXPIRE/PEXPIRE/EXPIREAT/
-                            // PEXPIREAT already emit a precise "expire" event
-                            // from Store::expire_*_milliseconds (which fires
-                            // only when the TTL is actually applied, with the
-                            // correct db). The generic path must NOT fire a
-                            // second "expire".
-                            let is_expire_family = argv.first().is_some_and(|c| {
-                                c.eq_ignore_ascii_case(b"EXPIRE")
-                                    || c.eq_ignore_ascii_case(b"PEXPIRE")
-                                    || c.eq_ignore_ascii_case(b"EXPIREAT")
-                                    || c.eq_ignore_ascii_case(b"PEXPIREAT")
-                            });
-                            // (frankenredis-cx98g) GETEX emits its own keyspace
-                            // event from Store::getex — "del" when an EXAT/PXAT
-                            // deadline is already in the past, "expire" for a
-                            // future deadline, "persist" only when a TTL was
-                            // actually removed. The generic path must not fire a
-                            // second (and, for the past case, wrong) "expire".
-                            let is_getex = argv
-                                .first()
-                                .is_some_and(|c| c.eq_ignore_ascii_case(b"GETEX"));
-                            // (frankenredis-cvaj3) A RESTORE that discarded an
-                            // already-expired value fired "del" per removed key (see
-                            // the branch below); the generic "restore" event must
-                            // not also fire for the key nothing restored.
-                            let is_restore_discard_notify = !restore_discard_deletions.is_empty()
-                                && argv.first().is_some_and(|c| {
-                                    c.eq_ignore_ascii_case(b"RESTORE")
-                                        || c.eq_ignore_ascii_case(b"RESTORE-ASKING")
-                                });
-                            // (frankenredis-hqj0t) XREADGROUP / XCLAIM /
-                            // XAUTOCLAIM fire NO per-command keyspace event
-                            // upstream; their only notification is the
-                            // xgroup-createconsumer the Store now queues when a
-                            // consumer is implicitly created. The generic
-                            // fallback ("generic") this dispatcher would emit is
-                            // spurious, so suppress it for them.
-                            let is_stream_consumer_cmd = argv.first().is_some_and(|c| {
-                                c.eq_ignore_ascii_case(b"XREADGROUP")
-                                    || c.eq_ignore_ascii_case(b"XCLAIM")
-                                    || c.eq_ignore_ascii_case(b"XAUTOCLAIM")
-                            });
-                            if is_smove || is_expire_family || is_getex || is_stream_consumer_cmd {
-                                // Events already queued by the Store method.
-                            } else if is_list_move && cmd_keys.len() >= 2 {
-                                let (pop_ev, push_ev) = Self::list_move_events(argv);
-                                self.server.store.notify_keyspace_event(
-                                    fr_store::NOTIFY_LIST,
-                                    push_ev,
-                                    &cmd_keys[1],
-                                    db,
-                                );
-                                self.server.store.notify_keyspace_event(
-                                    fr_store::NOTIFY_LIST,
-                                    pop_ev,
-                                    &cmd_keys[0],
-                                    db,
-                                );
-                                let src_phys = self
-                                    .server
-                                    .store
-                                    .encode_logical_db_key_cow(db, &cmd_keys[0]);
-                                if !self.server.store.key_is_present(src_phys.as_ref()) {
-                                    self.server.store.notify_keyspace_event(
-                                        fr_store::NOTIFY_GENERIC,
-                                        "del",
-                                        &cmd_keys[0],
-                                        db,
-                                    );
-                                }
-                            } else if is_rename && cmd_keys.len() >= 2 {
-                                // RENAME emits rename_from on source, rename_to on dest
-                                self.server.store.notify_keyspace_event(
-                                    event_type,
-                                    "rename_from",
-                                    &cmd_keys[0],
-                                    db,
-                                );
-                                self.server.store.notify_keyspace_event(
-                                    event_type,
-                                    "rename_to",
-                                    &cmd_keys[1],
-                                    db,
-                                );
-                            } else if is_copy && cmd_keys.len() >= 2 {
-                                // (gauntlet B7) Upstream COPY fires `copy_to` on the
-                                // DESTINATION key only; cmd_keys is [src, dst], and the
-                                // generic per-key loop would (wrongly) fire it twice.
-                                self.server.store.notify_keyspace_event(
-                                    event_type,
-                                    event,
-                                    &cmd_keys[1],
-                                    db,
-                                );
-                            } else if argv.first().is_some_and(|c| Self::is_store_command(c))
-                                && !cmd_keys.is_empty()
-                            {
-                                // (frankenredis-5wz6g) *STORE commands fire ONE
-                                // per-command event on the DESTINATION only (or
-                                // "del" on it when the result was empty and the
-                                // dest was deleted — reaching this dirty-gated
-                                // block means it existed). The generic loop would
-                                // wrongly fire on every source key too.
-                                let dest = if Self::store_command_dest_is_last(&argv[0]) {
-                                    &cmd_keys[cmd_keys.len() - 1]
-                                } else {
-                                    &cmd_keys[0]
-                                };
-                                let dest_phys =
-                                    self.server.store.encode_logical_db_key_cow(db, dest);
-                                if self.server.store.key_is_present(dest_phys.as_ref()) {
-                                    self.server
-                                        .store
-                                        .notify_keyspace_event(event_type, event, dest, db);
-                                } else {
-                                    self.server.store.notify_keyspace_event(
-                                        fr_store::NOTIFY_GENERIC,
-                                        "del",
-                                        dest,
-                                        db,
-                                    );
-                                }
-                            } else if argv
-                                .first()
-                                .is_some_and(|c| c.eq_ignore_ascii_case(b"MOVE"))
-                                && !cmd_keys.is_empty()
-                            {
-                                // (frankenredis-5wz6g) MOVE fires "move_from" on
-                                // the key in the SOURCE db and "move_to" on the
-                                // key in the DESTINATION db (argv[2]). Only a
-                                // successful move reaches this dirty-gated path.
-                                self.server.store.notify_keyspace_event(
-                                    fr_store::NOTIFY_GENERIC,
-                                    "move_from",
-                                    &cmd_keys[0],
-                                    db,
-                                );
-                                if let Some(target_db) = argv
-                                    .get(2)
-                                    .and_then(|a| std::str::from_utf8(a).ok())
-                                    .and_then(|s| s.parse::<usize>().ok())
-                                {
-                                    self.server.store.notify_keyspace_event(
-                                        fr_store::NOTIFY_GENERIC,
-                                        "move_to",
-                                        &cmd_keys[0],
-                                        target_db,
-                                    );
-                                }
-                            } else if is_restore_discard_notify {
-                                // (frankenredis-cvaj3) The already-expired RESTORE
-                                // ... REPLACE fires "del" (NOT "restore") per key it
-                                // actually removed, matching upstream's explicit
-                                // notifyKeyspaceEvent(NOTIFY_GENERIC, "del", ...)
-                                // in the discard branch of restoreCommand.
-                                for key in &restore_discard_deletions {
-                                    let (_, logical) = self.server.store.decode_logical_db_key(key);
-                                    self.server.store.notify_keyspace_event(
-                                        fr_store::NOTIFY_GENERIC,
-                                        "del",
-                                        logical,
-                                        db,
-                                    );
-                                }
-                            } else if argv.first().is_some_and(|c| {
-                                c.eq_ignore_ascii_case(b"DEL") || c.eq_ignore_ascii_case(b"UNLINK")
-                            }) {
-                                // DEL/UNLINK fire "del"/"unlink" ONLY for keys
-                                // actually removed (captured above), not for
-                                // missing or duplicate key arguments — the
-                                // generic per-key loop would over-fire.
-                                // last_del_removed holds STORE keys, which are
-                                // db-prefixed on a non-zero physical slot; strip
-                                // the prefix so the event carries the LOGICAL key
-                                // (notify_keyspace_event re-applies the db).
-                                for key in &del_removed_keys {
-                                    let (_, logical) = self.server.store.decode_logical_db_key(key);
-                                    self.server
-                                        .store
-                                        .notify_keyspace_event(event_type, event, logical, db);
-                                }
-                            } else {
-                                for key in &cmd_keys {
-                                    self.server
-                                        .store
-                                        .notify_keyspace_event(event_type, event, key, db);
-                                }
-                            }
-                            // (frankenredis-hm2as) SET ... EX|PX|EXAT|PXAT and
-                            // SETEX/PSETEX set a TTL as a side effect, so upstream
-                            // t_string.c::setGenericCommand fires a second
-                            // NOTIFY_GENERIC "expire" event after "set".
-                            if Self::command_sets_expire_as_side_effect(argv) {
-                                for key in &cmd_keys {
-                                    self.server.store.notify_keyspace_event(
-                                        fr_store::NOTIFY_GENERIC,
-                                        "expire",
-                                        key,
-                                        db,
-                                    );
-                                }
-                            }
-                            // (frankenredis-f7xy7) XADD with an inline MAXLEN/MINID
-                            // trim that actually removed entries fires a secondary
-                            // NOTIFY_STREAM "xtrim" event AFTER "xadd", matching
-                            // upstream xaddCommand. The command handler set
-                            // last_xadd_trimmed during dispatch; consume it here so
-                            // the ordering (xadd then xtrim) is preserved.
-                            if argv
-                                .first()
-                                .is_some_and(|c| c.eq_ignore_ascii_case(b"XADD"))
-                                && self.server.store.last_xadd_trimmed
-                            {
-                                for key in &cmd_keys {
-                                    self.server.store.notify_keyspace_event(
-                                        fr_store::NOTIFY_STREAM,
-                                        "xtrim",
-                                        key,
-                                        db,
-                                    );
-                                }
-                            }
-                            // (frankenredis-g0crt) An element-removal command that
-                            // empties an aggregate causes upstream to dbDelete the
-                            // key and fire a secondary NOTIFY_GENERIC "del" after
-                            // its own event. Detect it by checking key presence
-                            // after the command (the key was just mutated, so it
-                            // cannot be a stale-expired entry).
-                            if argv
-                                .first()
-                                .is_some_and(|c| Self::command_can_empty_collection(c))
-                            {
-                                for key in &cmd_keys {
-                                    let phys = self.server.store.encode_logical_db_key_cow(db, key);
-                                    if !self.server.store.key_is_present(phys.as_ref()) {
-                                        self.server.store.notify_keyspace_event(
-                                            fr_store::NOTIFY_GENERIC,
-                                            "del",
-                                            key,
-                                            db,
-                                        );
-                                    }
-                                }
-                            }
-                            // Deliver queued keyspace notifications via pub/sub
+                            self.emit_write_keyspace_notifications(
+                                argv,
+                                &cmd_keys,
+                                db,
+                                &del_removed_keys,
+                                &restore_discard_deletions,
+                            );
                             self.deliver_keyspace_notifications();
                         }
                     }
@@ -52980,16 +52849,9 @@ impl Runtime {
                     && !argv
                         .first()
                         .is_some_and(|command| fr_command::is_write_command(command))
-                    && !Self::command_is_script_entrypoint(argv)
+                    && !is_lua_script
                 {
                     self.record_client_tracking_keys(&cmd_keys);
-                }
-                // A script is tracked by what it READ, not by its declared KEYS: upstream
-                // remembers the keys of each read-only command the script ran (and skips
-                // the EVAL_RO/FCALL_RO entrypoint itself).
-                if !self.server.store.script_tracking_read_keys.is_empty() {
-                    let keys = std::mem::take(&mut self.server.store.script_tracking_read_keys);
-                    self.record_client_tracking_keys(&keys);
                 }
                 reply
             }
@@ -53008,6 +52870,7 @@ impl Runtime {
                     && !argv
                         .first()
                         .is_some_and(|command| fr_command::is_write_command(command))
+                    && !is_lua_script
                 {
                     let keys =
                         set_command_keys(argv).unwrap_or_else(|| fr_command::command_keys(argv));
@@ -53016,6 +52879,14 @@ impl Runtime {
                 (err).to_resp()
             }
         };
+        // A script is tracked by what it READ, not by its declared KEYS: upstream
+        // remembers the keys of each read-only command the script ran (and skips
+        // the EVAL_RO/FCALL_RO entrypoint itself). Drain on both Ok and Err so a
+        // mid-script error never leaks read keys into the next command.
+        if !self.server.store.script_tracking_read_keys.is_empty() {
+            let keys = std::mem::take(&mut self.server.store.script_tracking_read_keys);
+            self.record_client_tracking_keys(&keys);
+        }
         // Expiry can be the only effect of a read or of a failed command.
         // Deliver its notifications before returning either reply; successful
         // writes may already have drained this queue above.
@@ -53848,10 +53719,16 @@ impl Runtime {
                     None,
                     None,
                 );
-                self.complete_cluster_command(argv_result.as_ref().is_ok_and(|argv| {
-                    argv.first()
-                        .is_some_and(|name| eq_ascii_token(name, b"ASKING"))
-                }));
+                self.complete_cluster_command(
+                    argv_result.as_ref().is_ok_and(|argv| {
+                        argv.first()
+                            .is_some_and(|name| eq_ascii_token(name, b"ASKING"))
+                    }),
+                    argv_result.as_ref().is_ok_and(|argv| {
+                        argv.first()
+                            .is_some_and(|name| eq_ascii_token(name, b"CLIENT"))
+                    }),
+                );
                 let mut out = Vec::new();
                 if argv_result.as_ref().is_ok_and(|argv| {
                     argv.first()
@@ -53909,7 +53786,8 @@ impl Runtime {
             self.server.maxmemory_eviction_max_cycles,
             self.server.eviction_safety_gate,
         );
-        self.server.propagate_maxmemory_deletions(&deletions);
+        self.server
+            .propagate_maxmemory_deletions_with_active(&deletions, Some(&self.session));
         self.server.last_eviction_loop = Some(loop_result);
         self.server.store.over_maxmemory_live = loop_result.status != EvictionLoopStatus::Ok;
         loop_result
@@ -54103,7 +53981,7 @@ impl Runtime {
         self.capture_aof_record_in_db(self.session.selected_db, argv);
     }
 
-    fn take_script_propagation_commands_for_capture(
+    fn take_raw_script_propagation_records(
         &mut self,
         argv: &[Vec<u8>],
     ) -> Option<Vec<fr_store::ScriptPropagationRecord>> {
@@ -54115,23 +53993,315 @@ impl Runtime {
         // A script's routing mode must not leak into the next FCALL or
         // stream operation. Each drained record already owns its target mask.
         self.server.store.script_propagation_mode = fr_store::SCRIPT_PROPAGATE_ALL;
-        Some(
-            records
-                .into_iter()
-                .filter_map(|mut record| {
-                    // PUBLISH forces replica propagation, but never AOF
-                    // propagation. Script flags can further restrict it.
-                    if record.argv.first().is_some_and(|command| {
-                        eq_ascii_token(command, b"PUBLISH") || eq_ascii_token(command, b"SPUBLISH")
-                    }) {
-                        record.targets &= fr_store::SCRIPT_PROPAGATE_REPLICA;
+        Some(records)
+    }
+
+    fn filter_script_propagation_records_for_capture(
+        &self,
+        records: Vec<fr_store::ScriptPropagationRecord>,
+    ) -> Vec<fr_store::ScriptPropagationRecord> {
+        records
+            .into_iter()
+            .filter_map(|mut record| {
+                // PUBLISH forces replica propagation, but never AOF
+                // propagation. Script flags can further restrict it.
+                if record.argv.first().is_some_and(|command| {
+                    eq_ascii_token(command, b"PUBLISH") || eq_ascii_token(command, b"SPUBLISH")
+                }) {
+                    record.targets &= fr_store::SCRIPT_PROPAGATE_REPLICA;
+                }
+                let targets = PropagationTargets::from_script_flags(record.targets);
+                (!self.suppress_propagation_capture && self.server.should_propagate_to(targets))
+                    .then_some(record)
+            })
+            .collect()
+    }
+
+    fn emit_write_keyspace_notifications(
+        &mut self,
+        argv: &[Vec<u8>],
+        cmd_keys: &[Vec<u8>],
+        db: usize,
+        del_removed_keys: &[Vec<u8>],
+        restore_discard_deletions: &[Vec<u8>],
+    ) {
+        let event = Self::command_to_keyspace_event(argv);
+        let event_type = Self::command_to_notify_type(argv);
+        let is_rename = argv
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(b"RENAME") || c.eq_ignore_ascii_case(b"RENAMENX"));
+        let is_copy = argv
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(b"COPY"));
+        let is_list_move = argv.first().is_some_and(|c| {
+            c.eq_ignore_ascii_case(b"LMOVE")
+                || c.eq_ignore_ascii_case(b"BLMOVE")
+                || c.eq_ignore_ascii_case(b"RPOPLPUSH")
+                || c.eq_ignore_ascii_case(b"BRPOPLPUSH")
+        });
+        let is_smove = argv
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(b"SMOVE"));
+        let is_expire_family = argv.first().is_some_and(|c| {
+            c.eq_ignore_ascii_case(b"EXPIRE")
+                || c.eq_ignore_ascii_case(b"PEXPIRE")
+                || c.eq_ignore_ascii_case(b"EXPIREAT")
+                || c.eq_ignore_ascii_case(b"PEXPIREAT")
+        });
+        let is_getex = argv
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(b"GETEX"));
+        let is_restore_discard_notify = !restore_discard_deletions.is_empty()
+            && argv.first().is_some_and(|c| {
+                c.eq_ignore_ascii_case(b"RESTORE") || c.eq_ignore_ascii_case(b"RESTORE-ASKING")
+            });
+        let is_stream_consumer_cmd = argv.first().is_some_and(|c| {
+            c.eq_ignore_ascii_case(b"XREADGROUP")
+                || c.eq_ignore_ascii_case(b"XCLAIM")
+                || c.eq_ignore_ascii_case(b"XAUTOCLAIM")
+        });
+        if is_smove || is_expire_family || is_getex || is_stream_consumer_cmd {
+            // Events already queued by the Store method.
+        } else if is_list_move && cmd_keys.len() >= 2 {
+            let (pop_ev, push_ev) = Self::list_move_events(argv);
+            self.server.store.notify_keyspace_event(
+                fr_store::NOTIFY_LIST,
+                push_ev,
+                &cmd_keys[1],
+                db,
+            );
+            self.server.store.notify_keyspace_event(
+                fr_store::NOTIFY_LIST,
+                pop_ev,
+                &cmd_keys[0],
+                db,
+            );
+            let src_phys = self
+                .server
+                .store
+                .encode_logical_db_key_cow(db, &cmd_keys[0]);
+            if !self.server.store.key_is_present(src_phys.as_ref()) {
+                self.server.store.notify_keyspace_event(
+                    fr_store::NOTIFY_GENERIC,
+                    "del",
+                    &cmd_keys[0],
+                    db,
+                );
+            }
+        } else if is_rename && cmd_keys.len() >= 2 {
+            self.server.store.notify_keyspace_event(
+                event_type,
+                "rename_from",
+                &cmd_keys[0],
+                db,
+            );
+            self.server.store.notify_keyspace_event(
+                event_type,
+                "rename_to",
+                &cmd_keys[1],
+                db,
+            );
+        } else if is_copy && cmd_keys.len() >= 2 {
+            self.server
+                .store
+                .notify_keyspace_event(event_type, event, &cmd_keys[1], db);
+        } else if argv.first().is_some_and(|c| Self::is_store_command(c)) && !cmd_keys.is_empty() {
+            let dest = if Self::store_command_dest_is_last(&argv[0]) {
+                &cmd_keys[cmd_keys.len() - 1]
+            } else {
+                &cmd_keys[0]
+            };
+            let dest_phys = self.server.store.encode_logical_db_key_cow(db, dest);
+            if self.server.store.key_is_present(dest_phys.as_ref()) {
+                self.server
+                    .store
+                    .notify_keyspace_event(event_type, event, dest, db);
+            } else {
+                self.server.store.notify_keyspace_event(
+                    fr_store::NOTIFY_GENERIC,
+                    "del",
+                    dest,
+                    db,
+                );
+            }
+        } else if argv
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(b"MOVE"))
+            && !cmd_keys.is_empty()
+        {
+            self.server.store.notify_keyspace_event(
+                fr_store::NOTIFY_GENERIC,
+                "move_from",
+                &cmd_keys[0],
+                db,
+            );
+            if let Some(target_db) = argv
+                .get(2)
+                .and_then(|a| std::str::from_utf8(a).ok())
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                self.server.store.notify_keyspace_event(
+                    fr_store::NOTIFY_GENERIC,
+                    "move_to",
+                    &cmd_keys[0],
+                    target_db,
+                );
+            }
+        } else if is_restore_discard_notify {
+            for key in restore_discard_deletions {
+                let (_, logical) = self.server.store.decode_logical_db_key(key);
+                self.server.store.notify_keyspace_event(
+                    fr_store::NOTIFY_GENERIC,
+                    "del",
+                    logical,
+                    db,
+                );
+            }
+        } else if argv
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(b"DEL") || c.eq_ignore_ascii_case(b"UNLINK"))
+        {
+            for key in del_removed_keys {
+                let (_, logical) = self.server.store.decode_logical_db_key(key);
+                self.server
+                    .store
+                    .notify_keyspace_event(event_type, event, logical, db);
+            }
+        } else {
+            for key in cmd_keys {
+                self.server
+                    .store
+                    .notify_keyspace_event(event_type, event, key, db);
+            }
+        }
+        if Self::command_sets_expire_as_side_effect(argv) {
+            for key in cmd_keys {
+                self.server.store.notify_keyspace_event(
+                    fr_store::NOTIFY_GENERIC,
+                    "expire",
+                    key,
+                    db,
+                );
+            }
+        }
+        if argv
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(b"XADD"))
+            && self.server.store.last_xadd_trimmed
+        {
+            self.server.store.last_xadd_trimmed = false;
+            for key in cmd_keys {
+                self.server.store.notify_keyspace_event(
+                    fr_store::NOTIFY_STREAM,
+                    "xtrim",
+                    key,
+                    db,
+                );
+            }
+        }
+        if argv
+            .first()
+            .is_some_and(|c| Self::command_can_empty_collection(c))
+        {
+            for key in cmd_keys {
+                let phys = self.server.store.encode_logical_db_key_cow(db, key);
+                if !self.server.store.key_is_present(phys.as_ref()) {
+                    self.server.store.notify_keyspace_event(
+                        fr_store::NOTIFY_GENERIC,
+                        "del",
+                        key,
+                        db,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Apply blocking-wakeup, client-tracking invalidation, and keyspace
+    /// notifications for every inner write executed by a Lua script / FCALL.
+    /// Runs BEFORE propagation target filtering so `redis.set_repl(REPL_NONE)`
+    /// or standalone no-AOF servers still fire local side effects accurately.
+    fn apply_script_write_side_effects(&mut self, raw_records: &[fr_store::ScriptPropagationRecord]) {
+        let del_removed_keys = if self.server.store.has_last_del_removed() {
+            self.server.store.take_last_del_removed()
+        } else {
+            Vec::new()
+        };
+        let need_ready = !self.server.blocked_client_ids.is_empty();
+        let need_tracking = !self.server.client_tracking_observed_keys.is_empty()
+            || !self.server.client_tracking_bcast_clients.is_empty();
+        let need_notify = self.server.store.notify_keyspace_events != 0;
+        let mut del_cursor = 0usize;
+
+        for record in raw_records {
+            let Some(cmd) = record.argv.first() else {
+                continue;
+            };
+            if eq_ascii_token(cmd, b"PUBLISH") || eq_ascii_token(cmd, b"SPUBLISH") {
+                continue;
+            }
+            if eq_ascii_token(cmd, b"FLUSHDB") || eq_ascii_token(cmd, b"FLUSHALL") {
+                self.queue_client_tracking_flush_invalidation();
+                continue;
+            }
+            let cmd_keys = if need_ready || need_notify {
+                fr_command::command_keys(&record.argv)
+            } else {
+                Vec::new()
+            };
+            if need_ready {
+                for key in &cmd_keys {
+                    self.server.ready_keys.insert(key.clone());
+                }
+            }
+            if need_tracking {
+                let write_keys = fr_command::command_write_keys(&record.argv);
+                self.queue_client_tracking_invalidations(&write_keys);
+            }
+            if need_notify {
+                if eq_ascii_token(cmd, b"DEL") || eq_ascii_token(cmd, b"UNLINK") {
+                    let event = Self::command_to_keyspace_event(&record.argv);
+                    let event_type = Self::command_to_notify_type(&record.argv);
+                    for arg_key in &record.argv[1..] {
+                        if let Some(removed) = del_removed_keys.get(del_cursor) {
+                            let (rem_db, logical) = self.server.store.decode_logical_db_key(removed);
+                            if rem_db == record.db && logical == arg_key.as_slice() {
+                                self.server.store.notify_keyspace_event(
+                                    event_type,
+                                    event,
+                                    logical,
+                                    record.db,
+                                );
+                                del_cursor += 1;
+                            }
+                        }
                     }
-                    let targets = PropagationTargets::from_script_flags(record.targets);
-                    (!self.suppress_propagation_capture && self.server.should_propagate_to(targets))
-                        .then_some(record)
-                })
-                .collect(),
-        )
+                } else {
+                    self.emit_write_keyspace_notifications(
+                        &record.argv,
+                        &cmd_keys,
+                        record.db,
+                        &[],
+                        &[],
+                    );
+                }
+            }
+        }
+        if need_notify {
+            while let Some(removed) = del_removed_keys.get(del_cursor) {
+                let (rem_db, logical) = self.server.store.decode_logical_db_key(removed);
+                self.server.store.notify_keyspace_event(
+                    fr_store::NOTIFY_GENERIC,
+                    "del",
+                    logical,
+                    rem_db,
+                );
+                del_cursor += 1;
+            }
+            if !self.server.store.keyspace_notifications.is_empty() {
+                self.deliver_keyspace_notifications();
+            }
+        }
     }
 
     fn capture_script_propagation_records(
@@ -54795,7 +54965,9 @@ impl Runtime {
                 .client_tracking
                 .clone_from(&ctx.client_tracking);
         }
-        self.session.client_reply.clone_from(&ctx.client_reply);
+        if !self.session.transaction_state.executing_exec {
+            self.session.client_reply.clone_from(&ctx.client_reply);
+        }
         self.session.client_no_evict = ctx.client_no_evict;
         self.session.client_no_touch = ctx.client_no_touch;
     }
@@ -55047,6 +55219,9 @@ impl Runtime {
                 x if x == pack_cmd_u64(b"BGSAVE") => {
                     return Ok(self.handle_bgsave_command(argv, now_ms));
                 }
+                x if x == pack_cmd_u64(b"SWAPDB") => {
+                    return Ok(self.handle_swapdb_command(argv, now_ms));
+                }
                 // (frankenredis-zfu61 perf) MEMORY (STATS/USAGE/DOCTOR) is the only
                 // consumer of the clients.normal / clients.slaves aggregates besides INFO
                 // memory; refresh them here, lazily.
@@ -55068,6 +55243,9 @@ impl Runtime {
                 x if x == pack_cmd_u64(b"SLAVEOF") => {
                     return Ok(self.handle_replicaof_command(argv));
                 }
+                x if x == pack_cmd_u64(b"SLOWLOG") => {
+                    return Ok(self.handle_slowlog_command(argv));
+                }
                 x if x == pack_cmd_u64(b"WAITAOF") => {
                     return Ok(self.handle_waitaof_command(argv));
                 }
@@ -55087,6 +55265,9 @@ impl Runtime {
                 }
                 x if x == pack_cmd_u64(b"FAILOVER") => {
                     return Ok(self.handle_failover_command(argv, now_ms));
+                }
+                x if x == pack_cmd_u64(b"LASTSAVE") => {
+                    return Ok(self.handle_lastsave_command(argv));
                 }
                 x if x == pack_cmd_u64(b"READONLY") => {
                     return Ok(self.handle_readonly_command(argv));
@@ -57125,6 +57306,7 @@ impl Runtime {
         let mut next_acllog_max_len = self.server.acllog_max_len;
         let mut next_database_count: Option<usize> = None;
         let mut next_server_port: Option<u16> = None;
+        let mut next_active_expire_effort: Option<usize> = None;
         let mut next_enable_debug_command: Option<String> = None;
         let mut next_bind_addrs: Option<Vec<String>> = None;
         let mut next_rdb_compression: Option<bool> = None;
@@ -58281,6 +58463,7 @@ impl Runtime {
                         );
                     }
                 };
+                next_active_expire_effort = Some(parsed as usize);
                 static_override_updates
                     .push(("active-expire-effort".to_string(), parsed.to_string()));
                 continue;
@@ -58415,15 +58598,21 @@ impl Runtime {
                     Ok(value) => value as u16,
                     Err(resp) => return resp,
                 };
-                if !self.server.bind_addr.is_empty() && parsed != self.server_port() {
+                if !self.server.bind_addr.is_empty() && parsed != 0 && parsed != self.server_port()
+                {
                     // Test-bind EVERY current bind address at the NEW port
                     // (frankenredis-jd75g: the list may hold >1 after CONFIG SET
                     // bind), reproducing changeListener's all-or-nothing bind.
-                    // Skipped when the port is unchanged (a no-op rebind would
-                    // self-conflict with the server's own held sockets).
+                    // Skipped when port == 0 (TCP disabled) or unchanged, and
+                    // optional `-`-prefixed addresses ignore bind failure per
+                    // upstream `config.c` / `connSocketListen`.
                     let bind_addrs = next_bind_addrs.as_ref().unwrap_or(&self.server.bind_addrs);
                     for addr in bind_addrs {
-                        if std::net::TcpListener::bind((addr.as_str(), parsed)).is_err() {
+                        let (optional, raw_addr) = match addr.strip_prefix('-') {
+                            Some(stripped) => (true, stripped),
+                            None => (false, addr.as_str()),
+                        };
+                        if std::net::TcpListener::bind((raw_addr, parsed)).is_err() && !optional {
                             return config_set_failed(
                                 "port",
                                 "Unable to listen on this port. Check server logs.",
@@ -58454,22 +58643,29 @@ impl Runtime {
                     return config_set_failed("bind", "Too many bind addresses specified.");
                 }
                 if !self.server.bind_addr.is_empty() {
-                    // Standalone server: test-bind each ADDED address at the
-                    // current port to reproduce applyBind's all-or-nothing error
-                    // path before signalling the event-loop rebind. Addresses
-                    // already in the live set are skipped — the server itself
-                    // currently holds them, so a test-bind would spuriously fail
-                    // with EADDRINUSE (the real rebind closes them first).
+                    // Standalone server: test-bind each ADDED non-optional
+                    // address at the effective port (when non-zero) to reproduce
+                    // applyBind's all-or-nothing error path before signalling
+                    // the event-loop rebind. Addresses already in the live set
+                    // are skipped — the server itself currently holds them.
                     let port = next_server_port.unwrap_or_else(|| self.server_port());
-                    for addr in &addrs {
-                        if self.server.bind_addrs.iter().any(|cur| cur == addr) {
-                            continue;
-                        }
-                        if std::net::TcpListener::bind((addr.as_str(), port)).is_err() {
-                            return config_set_failed(
-                                "bind",
-                                "Failed to bind to specified addresses.",
-                            );
+                    if port != 0 {
+                        for addr in &addrs {
+                            let (optional, raw_addr) = match addr.strip_prefix('-') {
+                                Some(stripped) => (true, stripped),
+                                None => (false, addr.as_str()),
+                            };
+                            if self.server.bind_addrs.iter().any(|cur| {
+                                cur == addr || cur.strip_prefix('-').unwrap_or(cur) == raw_addr
+                            }) {
+                                continue;
+                            }
+                            if std::net::TcpListener::bind((raw_addr, port)).is_err() && !optional {
+                                return config_set_failed(
+                                    "bind",
+                                    "Failed to bind to specified addresses.",
+                                );
+                            }
                         }
                     }
                 }
@@ -58708,9 +58904,13 @@ impl Runtime {
                 // The upstream enum values include flag-style combinations,
                 // but the base set is {default, save, nosave, now, force}.
                 let lower = value_str.to_ascii_lowercase();
-                if !lower
-                    .split_whitespace()
-                    .all(|tok| matches!(tok, "default" | "save" | "nosave" | "now" | "force"))
+                let tokens: Vec<&str> = lower.split_whitespace().collect();
+                // Upstream config.c:300-313 (`configEnumGetValue`): argc == 0
+                // returns INT_MIN, rejecting empty/whitespace strings.
+                if tokens.is_empty()
+                    || !tokens
+                        .iter()
+                        .all(|tok| matches!(*tok, "default" | "save" | "nosave" | "now" | "force"))
                 {
                     return config_set_failed(
                         canonical,
@@ -58718,21 +58918,35 @@ impl Runtime {
                     );
                 }
                 // (frankenredis-9a33k) Upstream config.c:2378-2385
-                // (validateShutdownOnSigFlags) explicitly rejects the
-                // SAVE + NOSAVE combination with this exact wording —
-                // the two flags are mutually exclusive (one preserves
-                // RDB on shutdown, the other discards). All other
-                // combinations of {default, save, nosave, now, force}
-                // are valid.
-                let has_save = lower.split_whitespace().any(|tok| tok == "save");
-                let has_nosave = lower.split_whitespace().any(|tok| tok == "nosave");
+                // (isValidShutdownOnSigFlags) explicitly rejects SAVE + NOSAVE.
+                let has_save = tokens.contains(&"save");
+                let has_nosave = tokens.contains(&"nosave");
                 if has_save && has_nosave {
                     return config_set_failed(
                         canonical,
                         "shutdown options SAVE and NOSAVE can't be used simultaneously",
                     );
                 }
-                static_override_updates.push((canonical.to_string(), lower));
+                let has_now = tokens.contains(&"now");
+                let has_force = tokens.contains(&"force");
+                let mut parts = Vec::with_capacity(3);
+                if has_save {
+                    parts.push("save");
+                } else if has_nosave {
+                    parts.push("nosave");
+                }
+                if has_now {
+                    parts.push("now");
+                }
+                if has_force {
+                    parts.push("force");
+                }
+                let normalized = if parts.is_empty() {
+                    "default".to_string()
+                } else {
+                    parts.join(" ")
+                };
+                static_override_updates.push((canonical.to_string(), normalized));
                 continue;
             }
             if parameter.eq_ignore_ascii_case("repl-diskless-load") {
@@ -59285,6 +59499,13 @@ impl Runtime {
         // Listener changes and the process-global encoder setting must obey
         // the same all-or-nothing validation as the other CONFIG SET pairs.
         // A rejected batch must not queue a rebind for the next event-loop tick.
+        if let Some(effort) = next_active_expire_effort {
+            let defaults = ActiveExpireCycleBudget::default();
+            self.server.active_expire_budget = ActiveExpireCycleBudget {
+                slow_cycle_sample_limit: defaults.slow_cycle_sample_limit.saturating_mul(effort),
+                fast_cycle_sample_limit: defaults.fast_cycle_sample_limit.saturating_mul(effort),
+            };
+        }
         if let Some(port) = next_server_port {
             if !self.server.bind_addr.is_empty() && port != self.server_port() {
                 self.server.pending_port_change = Some(port);
@@ -59857,10 +60078,21 @@ impl Runtime {
                 Ok(mode) => mode,
                 Err(_) => return CommandError::InvalidUtf8Argument.to_resp(),
             };
-            if !mode.eq_ignore_ascii_case("ON")
-                && !mode.eq_ignore_ascii_case("OFF")
-                && !mode.eq_ignore_ascii_case("SKIP")
-            {
+            if mode.eq_ignore_ascii_case("ON") {
+                if self.session.transaction_state.executing_exec {
+                    self.session.client_reply.off = false;
+                    self.session.client_reply.skip_next = false;
+                }
+            } else if mode.eq_ignore_ascii_case("OFF") {
+                if self.session.transaction_state.executing_exec {
+                    self.session.client_reply.off = true;
+                    self.session.client_reply.skip_next = false;
+                }
+            } else if mode.eq_ignore_ascii_case("SKIP") {
+                if self.session.transaction_state.executing_exec && !self.session.client_reply.off {
+                    self.session.client_reply.skip_next = true;
+                }
+            } else {
                 return RespFrame::Error("ERR syntax error".to_string());
             }
             RespFrame::SimpleString("OK".to_string())
@@ -60115,11 +60347,14 @@ impl Runtime {
                     "ERR The client ID you want redirect to does not exist".to_string(),
                 );
             }
-            let tracking =
-                match apply_client_tracking_update(&self.session.client_tracking, requested) {
-                    Ok(tracking) => tracking,
-                    Err(err) => return err.to_resp(),
-                };
+            let tracking = match apply_client_tracking_update_for_argv(
+                &self.session.client_tracking,
+                requested,
+                argv,
+            ) {
+                Ok(tracking) => tracking,
+                Err(err) => return err.to_resp(),
+            };
             if !tracking.enabled || tracking.bcast {
                 self.remove_client_tracking_observer(self.session.client_id);
             }
@@ -60956,7 +61191,8 @@ impl Runtime {
         }
         self.server.aof_current_clock_sec = now_ms / 1_000;
         let expired = self.server.store.take_lazy_expired_propagation();
-        self.server.propagate_expired_key_deletions(&expired);
+        self.server
+            .propagate_expired_key_deletions_with_active(&expired, Some(&self.session));
         if !expired.is_empty() && self.server.store.notify_keyspace_events != 0 {
             self.deliver_keyspace_notifications();
         }
@@ -61508,6 +61744,16 @@ impl Runtime {
         }
     }
 
+    pub fn refresh_shutdown_write_pause(&mut self) {
+        let paused = self.server.client_pause_deadline_ms != 0
+            || !matches!(
+                self.server.replication_runtime_state.failover,
+                CoordinatedFailoverState::Idle
+            )
+            || (self.server.shutdown_requested && self.server.shutdown_deadline_ms.is_some());
+        self.server.store.set_expiry_deletion_paused(paused);
+    }
+
     fn cancel_shutdown(&mut self) {
         self.server.shutdown_requested = false;
         self.server.shutdown_nosave = false;
@@ -61516,6 +61762,8 @@ impl Runtime {
         self.server.shutdown_now = false;
         self.server.shutdown_deadline_ms = None;
         SHUTDOWN_SIGNAL_SEEN.store(false, Ordering::Relaxed);
+        PENDING_SHUTDOWN_SIGNAL.store(0, Ordering::Release);
+        self.refresh_shutdown_write_pause();
     }
 
     /// Schedule a graceful shutdown in response to `SIGINT`/`SIGTERM` (mirrors
@@ -61557,25 +61805,27 @@ impl Runtime {
         }
         self.server.shutdown_requested = true;
         self.server.shutdown_generation = self.server.shutdown_generation.wrapping_add(1);
-        self.server.shutdown_nosave = nosave || (self.sentinel_mode() && !save);
-        self.server.shutdown_save = save;
+        // Upstream server.c:4236-4237: in Sentinel mode clear SAVE and force NOSAVE.
+        self.server.shutdown_nosave = nosave || self.sentinel_mode();
+        self.server.shutdown_save = save && !self.sentinel_mode();
         self.server.shutdown_force = force;
         self.server.shutdown_now = now;
         let timeout_secs = self.server.configured_shutdown_timeout_secs();
         if !now && timeout_secs != 0 && !self.server.is_ready_to_shutdown() {
+            self.solicit_replica_ack();
             self.server.shutdown_deadline_ms =
                 Some(now_ms.saturating_add(timeout_secs.saturating_mul(1000)));
-            self.solicit_replica_ack();
         } else {
             self.server.shutdown_deadline_ms = None;
         }
+        self.refresh_shutdown_write_pause();
     }
 
     /// Complete a requested shutdown after its replica grace period. A failed
     /// required RDB save cancels the attempt unless FORCE was requested; the
     /// server must keep serving and return an error to clients waiting for it.
     pub fn finish_shutdown(&mut self, now_ms: u64) -> Result<(), RespFrame> {
-        self.finish_shutdown_with_child_wait(now_ms, Self::try_wait_for_child_processes)
+        self.finish_shutdown_with_child_wait(now_ms, Self::terminate_and_wait_for_child_processes)
     }
 
     fn finish_shutdown_with_child_wait(
@@ -61585,6 +61835,18 @@ impl Runtime {
     ) -> Result<(), RespFrame> {
         if !self.server.shutdown_requested {
             return Err(RespFrame::Error("ERR No shutdown in progress.".to_string()));
+        }
+
+        // Upstream server.c:4373-4382: refuse to exit while writing the initial
+        // AOF base unless SHUTDOWN FORCE was requested.
+        if self.server.aof_rewrite_pid.is_some()
+            && self.server.aof_base_pending
+            && !self.server.shutdown_force
+        {
+            self.cancel_shutdown();
+            return Err(RespFrame::Error(
+                "ERR Writing initial AOF, can't exit.".to_string(),
+            ));
         }
 
         // An older background snapshot must not replace the final, newer one
@@ -61671,10 +61933,10 @@ impl Runtime {
             return CommandError::SyntaxError.to_resp();
         }
         if abort {
-            if self.server.shutdown_requested {
-                // (frankenredis-w1djx) Upstream's cancelShutdown clears the pause too. Without
-                // the deadline reset the grace period would keep running and the server would
-                // still exit at its expiry, having answered OK to the abort.
+            if self.server.shutdown_requested || has_pending_shutdown_signal() {
+                // (frankenredis-w1djx) Upstream's abortShutdown clears both
+                // initiated shutdowns and not-yet-processed pending signals
+                // (`server.c:4293-4305`), and lifts the shutdown write pause.
                 self.cancel_shutdown();
                 return RespFrame::SimpleString("OK".to_string());
             }
@@ -61696,11 +61958,13 @@ impl Runtime {
         self.server.shutdown_now = flags & 0b0100 != 0;
         let timeout_secs = self.server.configured_shutdown_timeout_secs();
         if !self.server.shutdown_now && timeout_secs != 0 && !self.server.is_ready_to_shutdown() {
+            self.solicit_replica_ack();
             self.server.shutdown_deadline_ms =
                 Some(now_ms.saturating_add(timeout_secs.saturating_mul(1000)));
         } else {
             self.server.shutdown_deadline_ms = None;
         }
+        self.refresh_shutdown_write_pause();
         RespFrame::SimpleString("OK".to_string())
     }
 
@@ -62133,7 +62397,27 @@ impl Runtime {
             Err(e) => return e,
         };
         self.server.store.swap_databases(db1, db2, now_ms);
-        self.capture_aof_record(argv);
+        if db1 != db2 {
+            // Upstream db.c::dbSwapDatabases invalidates client tracking caches
+            // and wakes clients blocked on keys now present in the swapped DBs.
+            self.queue_client_tracking_flush_invalidation();
+            if !self.server.blocked_client_ids.is_empty() {
+                for db in [db1, db2] {
+                    let keys: Vec<Vec<u8>> = self
+                        .server
+                        .store
+                        .keys_matching_in_db_with_slices(db, b"*", now_ms, |matched| {
+                            matched.iter().map(|key| key.to_vec()).collect()
+                        });
+                    for key in keys {
+                        self.server.ready_keys.insert(key);
+                    }
+                }
+            }
+        }
+        if !self.session.transaction_state.executing_exec {
+            self.capture_aof_record(argv);
+        }
         RespFrame::SimpleString("OK".to_string())
     }
 
@@ -63367,17 +63651,9 @@ replica_announced:{replica_announced}\r\n",
         if argv.len() != 4 {
             return CommandError::WrongArity("WAITAOF").to_resp();
         }
-        // Upstream replication.c::waitaofCommand rejects WAITAOF on replica
-        // instances *before* parsing numlocal/numreplicas/timeout, so a
-        // malformed WAITAOF on a replica still surfaces the replica error.
-        if matches!(
-            self.server.replication_runtime_state.role,
-            ReplicationRoleState::Replica { .. }
-        ) {
-            return RespFrame::Error(
-                "ERR WAITAOF cannot be used with replica instances. Please also note that writes to replicas are just local and are not propagated.".to_string(),
-            );
-        }
+        // Upstream replication.c::waitaofCommand:3567-3578 parses numlocal,
+        // numreplicas, and timeout BEFORE checking `server.masterhost` (unlike
+        // waitCommand which checks the replica role first).
         let required_local = match parse_i64_arg(&argv[1]) {
             Ok(value @ 0..=1) => usize::try_from(value).unwrap_or(usize::MAX),
             Ok(_) => {
@@ -63403,6 +63679,14 @@ replica_announced:{replica_announced}\r\n",
                 );
             }
             _ => {}
+        }
+        if matches!(
+            self.server.replication_runtime_state.role,
+            ReplicationRoleState::Replica { .. }
+        ) {
+            return RespFrame::Error(
+                "ERR WAITAOF cannot be used with replica instances. Please also note that writes to replicas are just local and are not propagated.".to_string(),
+            );
         }
         if required_local > 0 && !self.server.store.aof_enabled {
             return RespFrame::Error(
@@ -64339,7 +64623,12 @@ replica_announced:{replica_announced}\r\n",
         )
     }
 
-    fn handle_exec_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
+    fn handle_exec_command(
+        &mut self,
+        argv: &[Vec<u8>],
+        now_ms: u64,
+        unix_time_us: Option<u64>,
+    ) -> RespFrame {
         self.exec_reply_protocols = None;
         if argv.len() != 1 {
             // Upstream multi.c::execCommand: EXEC with wrong arity
@@ -64561,7 +64850,16 @@ replica_announced:{replica_announced}\r\n",
                 handled_migrate = argv
                     .first()
                     .is_some_and(|name| name.eq_ignore_ascii_case(b"MIGRATE"));
-                if handled_migrate {
+                if let Some(unix_time_us) = unix_time_us
+                    && argv
+                        .first()
+                        .is_some_and(|name| eq_ascii_token(name, b"TIME"))
+                {
+                    Ok(Self::handle_time_command_with_unix_time_us(
+                        argv,
+                        unix_time_us,
+                    ))
+                } else if handled_migrate {
                     self.handle_migrate_command(argv, now_ms).map(|outcome| {
                         migrate_deleted_keys = outcome.deleted_keys;
                         outcome.reply
@@ -64583,6 +64881,14 @@ replica_announced:{replica_announced}\r\n",
             };
             let elapsed_us = self.finish_chained_command(start);
             let dirty_after = self.server.store.dirty;
+            let del_removed_keys = if self.server.store.has_last_del_removed()
+                && argv.first().is_some_and(|c| {
+                    c.eq_ignore_ascii_case(b"DEL") || c.eq_ignore_ascii_case(b"UNLINK")
+                }) {
+                self.server.store.take_last_del_removed()
+            } else {
+                Vec::new()
+            };
             // RESTORE with an elapsed ABSTTL and REPLACE deletes the old key
             // without installing the payload. Drain its effect at this command
             // boundary: replay runs with expiry disabled, so propagating the
@@ -64622,8 +64928,12 @@ replica_announced:{replica_announced}\r\n",
             //
             // (frankenredis-e6c9t) Emptiness test first, same reasoning as the
             // post-dispatch feed: this runs once per QUEUED command inside EXEC.
+            let is_lua_script = !fast_store_cmd && Self::command_is_script_entrypoint(argv);
             if !self.server.monitor_clients.is_empty() && queued_meta.should_feed_monitors() {
                 self.feed_monitors(argv, now_ms, self.session.selected_db);
+                if is_lua_script && !self.server.store.script_monitor_records.is_empty() {
+                    self.feed_script_monitor_commands(now_ms, self.session.selected_db);
+                }
             }
 
             // (frankenredis-wzs7l) Emit any lazy-expiry deletions this queued
@@ -64657,7 +64967,10 @@ replica_announced:{replica_announced}\r\n",
                 // Invalidation is required even when neither persistence nor
                 // replication is enabled, including expiry-only commands.
                 self.server
-                    .invalidate_tracking_for_expired_keys(&expired_logical);
+                    .invalidate_tracking_for_expired_keys_with_active(
+                        &expired_logical,
+                        Some(&self.session),
+                    );
                 // EXEC returns through the special-command path. An
                 // expiry-only or failing command has no ordinary write event
                 // to flush these notifications later.
@@ -64681,36 +64994,42 @@ replica_announced:{replica_announced}\r\n",
                 transaction_aof.push((self.session.selected_db, del_argv, PropagationTargets::ALL));
             }
 
+            let raw_script_records = if fast_store_cmd {
+                None
+            } else {
+                self.take_raw_script_propagation_records(argv)
+            };
+            let handled_script = raw_script_records.is_some();
+            if let Some(raw_records) = raw_script_records {
+                if is_lua_script {
+                    self.apply_script_write_side_effects(&raw_records);
+                }
+                let records = self.filter_script_propagation_records_for_capture(raw_records);
+                if !records.is_empty() {
+                    transaction_dirty = true;
+                    transaction_aof.extend(records.into_iter().map(|record| {
+                        (
+                            record.db,
+                            record.argv,
+                            PropagationTargets::from_script_flags(record.targets),
+                        )
+                    }));
+                }
+            }
+
             match result {
                 Ok(reply) => {
-                    let script_records = if fast_store_cmd {
-                        None
-                    } else {
-                        self.take_script_propagation_commands_for_capture(argv)
-                    };
-                    let handled_script = script_records.is_some();
-                    if let Some(records) = script_records
-                        && !records.is_empty()
-                    {
-                        transaction_dirty = true;
-                        transaction_aof.extend(records.into_iter().map(|record| {
-                            (
-                                record.db,
-                                record.argv,
-                                PropagationTargets::from_script_flags(record.targets),
-                            )
-                        }));
-                    }
                     if !handled_migrate && dirty_after.saturating_sub(dirty_before) > lazy_count {
-                        // Upstream signalModifiedKey fires for every key a queued
-                        // command writes, so client tracking invalidates inside
-                        // MULTI/EXEC too (it never did: a tracked key written in a
-                        // transaction left every client cache stale).
-                        if !self.server.client_tracking_observed_keys.is_empty()
-                            || !self.server.client_tracking_bcast_clients.is_empty()
-                        {
-                            let write_keys = fr_command::command_write_keys(argv);
-                            self.queue_client_tracking_invalidations(&write_keys);
+                        if !is_lua_script {
+                            // Upstream signalModifiedKey fires for every key a queued
+                            // command writes, so client tracking invalidates inside
+                            // MULTI/EXEC too.
+                            if !self.server.client_tracking_observed_keys.is_empty()
+                                || !self.server.client_tracking_bcast_clients.is_empty()
+                            {
+                                let write_keys = fr_command::command_write_keys(argv);
+                                self.queue_client_tracking_invalidations(&write_keys);
+                            }
                         }
                         if !handled_script
                             && !self.suppress_propagation_capture
@@ -64754,36 +65073,27 @@ replica_announced:{replica_announced}\r\n",
                             }
                         }
 
-                        // Both blocking-wakeup tracking and keyspace
-                        // notifications need the modified-key set, but only when
-                        // a client is actually blocked or notifications are
-                        // enabled. Extract the keys (and run either consumer)
-                        // only then — pure waste otherwise. (frankenredis-readykeysgate)
-                        let need_ready = !self.server.blocked_client_ids.is_empty();
-                        let need_notify = self.server.store.notify_keyspace_events != 0;
-                        if need_ready || need_notify {
-                            let cmd_keys = fr_command::command_keys(argv);
-                            if need_ready {
-                                for key in &cmd_keys {
-                                    self.server.ready_keys.insert(key.clone());
+                        if !is_lua_script {
+                            let need_ready = !self.server.blocked_client_ids.is_empty();
+                            let need_notify = self.server.store.notify_keyspace_events != 0;
+                            if need_ready || need_notify {
+                                let cmd_keys = fr_command::command_keys(argv);
+                                if need_ready {
+                                    for key in &cmd_keys {
+                                        self.server.ready_keys.insert(key.clone());
+                                    }
                                 }
-                            }
-                            if need_notify {
-                                let (event, event_type) = if restore_discard_deletions.is_empty() {
-                                    (
-                                        Self::command_to_keyspace_event(argv),
-                                        Self::command_to_notify_type(argv),
-                                    )
-                                } else {
-                                    ("del", fr_store::NOTIFY_GENERIC)
-                                };
-                                let db = self.session.selected_db;
-                                for key in &cmd_keys {
-                                    self.server
-                                        .store
-                                        .notify_keyspace_event(event_type, event, key, db);
+                                if need_notify {
+                                    let db = self.session.selected_db;
+                                    self.emit_write_keyspace_notifications(
+                                        argv,
+                                        &cmd_keys,
+                                        db,
+                                        &del_removed_keys,
+                                        &restore_discard_deletions,
+                                    );
+                                    self.deliver_keyspace_notifications();
                                 }
-                                self.deliver_keyspace_notifications();
                             }
                         }
                     } else if !fast_store_cmd
@@ -64806,10 +65116,37 @@ replica_announced:{replica_announced}\r\n",
                             argv.clone(),
                             PropagationTargets::REPLICATION,
                         ));
+                    } else if !is_lua_script
+                        && !matches!(reply, RespFrame::Error(_))
+                        && self.should_record_client_tracking_keys()
+                        && !argv
+                            .first()
+                            .is_some_and(|command| fr_command::is_write_command(command))
+                    {
+                        let keys = set_command_keys(argv)
+                            .unwrap_or_else(|| fr_command::command_keys(argv));
+                        self.record_client_tracking_keys(&keys);
                     }
                     results.push(reply);
                 }
-                Err(err) => results.push(err.to_resp()),
+                Err(err) => {
+                    if !is_lua_script
+                        && matches!(err, CommandError::Store(fr_store::StoreError::WrongType))
+                        && self.should_record_client_tracking_keys()
+                        && !argv
+                            .first()
+                            .is_some_and(|command| fr_command::is_write_command(command))
+                    {
+                        let keys = set_command_keys(argv)
+                            .unwrap_or_else(|| fr_command::command_keys(argv));
+                        self.record_client_tracking_keys(&keys);
+                    }
+                    results.push(err.to_resp());
+                }
+            }
+            if !self.server.store.script_tracking_read_keys.is_empty() {
+                let keys = std::mem::take(&mut self.server.store.script_tracking_read_keys);
+                self.record_client_tracking_keys(&keys);
             }
             if let Some(protocols) = &mut reply_protocols {
                 *protocols.last_mut().expect("queued command protocol") =
@@ -85517,10 +85854,9 @@ mod tests {
 
     #[test]
     fn wait_replica_check_precedes_argument_parsing() {
-        // Upstream replication.c::waitCommand / waitaofCommand reject WAIT /
-        // WAITAOF on a replica *before* parsing any arguments, so a malformed
-        // WAIT on a replica surfaces the replica error rather than an
-        // argument error. (frankenredis-kwvqi)
+        // Upstream replication.c::waitCommand:3534-3543 checks server.masterhost
+        // BEFORE parsing arguments, whereas waitaofCommand:3568-3578 parses
+        // numlocal/numreplicas/timeout BEFORE checking server.masterhost.
         let wait_err = RespFrame::Error(
             "ERR WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated."
                 .to_string(),
@@ -85534,28 +85870,31 @@ mod tests {
             rt.execute_frame(command(&[b"REPLICAOF", b"127.0.0.1", b"6379"]), 0),
             RespFrame::SimpleString("OK".to_string())
         );
-        // Non-integer numreplicas / numlocal on a replica.
+        // WAIT rejects replica role before parsing arguments.
         assert_eq!(
             rt.execute_frame(command(&[b"WAIT", b"nope", b"0"]), 1),
             wait_err
         );
-        // Negative timeout on a replica.
         assert_eq!(
             rt.execute_frame(command(&[b"WAIT", b"1", b"-5"]), 2),
             wait_err
         );
+        // WAITAOF validates arguments before rejecting replica role.
         assert_eq!(
             rt.execute_frame(command(&[b"WAITAOF", b"nope", b"0", b"0"]), 3),
-            waitaof_err
+            RespFrame::Error("ERR value is not an integer or out of range".to_string())
         );
-        // numlocal out of range on a replica.
         assert_eq!(
             rt.execute_frame(command(&[b"WAITAOF", b"2", b"0", b"0"]), 4),
+            RespFrame::Error("ERR value is out of range, value must between 0 and 1".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"WAITAOF", b"0", b"0", b"0"]), 5),
             waitaof_err
         );
         // Arity is still checked first (framework-level), before the role gate.
         assert_eq!(
-            rt.execute_frame(command(&[b"WAIT", b"1"]), 5),
+            rt.execute_frame(command(&[b"WAIT", b"1"]), 6),
             RespFrame::Error("ERR wrong number of arguments for 'wait' command".to_string())
         );
     }
@@ -121579,5 +121918,345 @@ mod rdb_key_integrity_tests {
             info3.contains("master_link_down_since_seconds:5\r\n"),
             "{info3}"
         );
+    }
+
+    #[test]
+    fn wave29_tracking_reply_lua_exec_signal_and_sort_acl_parity() {
+        // 1. CLIENT CACHING YES/NO resets after one non-CLIENT command and survives MULTI until EXEC.
+        let mut rt = Runtime::default_strict();
+        assert!(matches!(
+            rt.execute_frame(command(&[b"HELLO", b"3"]), 1),
+            RespFrame::Map(_)
+        ));
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"k1", b"v1"]), 2),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"k2", b"v2"]), 3),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"TRACKING", b"ON", b"OPTIN"]), 4),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"CACHING", b"YES"]), 5),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"GET", b"k1"]), 6),
+            RespFrame::BulkString(Some(b"v1".to_vec()))
+        );
+        // Caching flag cleared after GET k1, so GET k2 is NOT tracked.
+        assert_eq!(rt.session.client_tracking.caching, None);
+        assert_eq!(
+            rt.execute_frame(command(&[b"GET", b"k2"]), 7),
+            RespFrame::BulkString(Some(b"v2".to_vec()))
+        );
+        assert!(rt.server.client_tracking_observed_keys.contains_key(b"k1".as_slice()));
+        assert!(!rt.server.client_tracking_observed_keys.contains_key(b"k2".as_slice()));
+
+        // MULTI/EXEC preserves CLIENT CACHING YES across queued commands and records reads.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"CACHING", b"YES"]), 8),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"MULTI"]), 9),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"GET", b"k2"]), 10),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 11),
+            RespFrame::Array(Some(vec![RespFrame::BulkString(Some(b"v2".to_vec()))]))
+        );
+        assert_eq!(rt.session.client_tracking.caching, None);
+        assert!(rt.server.client_tracking_observed_keys.contains_key(b"k2".as_slice()));
+
+        // 2. RESP2 non-pubsub client must NOT receive unsolicited invalidation pushes.
+        assert!(matches!(
+            rt.execute_frame(command(&[b"HELLO", b"2"]), 12),
+            RespFrame::Array(Some(_))
+        ));
+        let _ = rt.drain_pubsub_outboxes();
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"k1", b"v1_new"]), 13),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(rt.drain_pubsub_outboxes().is_empty());
+
+        // 3. BCAST prefix overlap rejection, merge, and numprefix == 0 re-enable.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"TRACKING", b"OFF"]), 14),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[
+                    b"CLIENT", b"TRACKING", b"ON", b"BCAST", b"PREFIX", b"a", b"PREFIX", b"ab"
+                ]),
+                15
+            ),
+            RespFrame::Error(msg) if msg.contains("overlaps with another provided prefix")
+        ));
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CLIENT", b"TRACKING", b"ON", b"BCAST", b"PREFIX", b"a"]),
+                16
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[b"CLIENT", b"TRACKING", b"ON", b"BCAST", b"PREFIX", b"ab"]),
+                17
+            ),
+            RespFrame::Error(msg) if msg.contains("overlaps with an existing prefix")
+        ));
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CLIENT", b"TRACKING", b"ON", b"BCAST", b"PREFIX", b"b"]),
+                18
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(rt.session.client_tracking.prefixes.contains(b"a".as_slice()));
+        assert!(rt.session.client_tracking.prefixes.contains(b"b".as_slice()));
+        // Re-enabling BCAST with no PREFIX skips collision loop and adds "".
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"TRACKING", b"ON", b"BCAST"]), 19),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(rt.session.client_tracking.prefixes.contains(b"".as_slice()));
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"TRACKING", b"OFF"]), 20),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // 4. CLIENT REPLY SKIP before EVAL & CLIENT REPLY SKIP/OFF inside MULTI/EXEC.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"REPLY", b"SKIP"]), 21),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(rt.suppress_current_network_reply());
+        assert_eq!(
+            rt.execute_frame(command(&[b"EVAL", b"return redis.call('PING')", b"0"]), 22),
+            RespFrame::SimpleString("PONG".to_string())
+        );
+        assert!(rt.suppress_current_network_reply());
+        assert_eq!(
+            rt.execute_frame(command(&[b"PING"]), 23),
+            RespFrame::SimpleString("PONG".to_string())
+        );
+        assert!(!rt.suppress_current_network_reply());
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"MULTI"]), 24),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"REPLY", b"SKIP"]), 25),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"PING", b"in_tx"]), 26),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 27),
+            RespFrame::Array(Some(vec![
+                RespFrame::SimpleString("OK".to_string()),
+                RespFrame::BulkString(Some(b"in_tx".to_vec())),
+            ]))
+        );
+        assert!(!rt.suppress_current_network_reply());
+        assert_eq!(
+            rt.execute_frame(command(&[b"PING", b"skipped"]), 28),
+            RespFrame::BulkString(Some(b"skipped".to_vec()))
+        );
+        assert!(rt.suppress_current_network_reply());
+        assert_eq!(
+            rt.execute_frame(command(&[b"PING", b"visible"]), 29),
+            RespFrame::BulkString(Some(b"visible".to_vec()))
+        );
+        assert!(!rt.suppress_current_network_reply());
+
+        // 5. Lua inner writes: ready_keys with numkeys=0, real keyspace event, no false KEYS[] invalidation.
+        assert!(matches!(
+            rt.execute_frame(command(&[b"HELLO", b"3"]), 30),
+            RespFrame::Map(_)
+        ));
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"notify-keyspace-events", b"KEA"]), 31),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"TRACKING", b"ON"]), 32),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let _ = rt.execute_frame(command(&[b"GET", b"k1"]), 33);
+        let _ = rt.drain_pubsub_outboxes();
+        rt.server.blocked_client_ids.insert(999);
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"EVAL",
+                    b"redis.call('GET', KEYS[1]); redis.call('LPUSH', 'dynq', 'item'); redis.call('SET', 'dynk', '1'); return 1",
+                    b"1",
+                    b"k1"
+                ]),
+                34
+            ),
+            RespFrame::Integer(1)
+        );
+        rt.server.blocked_client_ids.remove(&999);
+        assert!(rt.server.ready_keys.contains(b"dynq".as_slice()));
+        // k1 was only read inside the script, so it must NOT be falsely invalidated.
+        assert!(rt.server.client_tracking_observed_keys.contains_key(b"k1".as_slice()));
+
+        // 6. MULTI/EXEC supports SWAPDB, SLOWLOG, LASTSAVE, TIME.
+        assert_eq!(
+            rt.execute_frame(command(&[b"MULTI"]), 35),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        for cmd in [
+            vec![b"SWAPDB".as_slice(), b"0", b"1"],
+            vec![b"SWAPDB".as_slice(), b"0", b"1"],
+            vec![b"SLOWLOG".as_slice(), b"LEN"],
+            vec![b"LASTSAVE".as_slice()],
+            vec![b"TIME".as_slice()],
+        ] {
+            assert_eq!(
+                rt.execute_frame(command(&cmd), 36),
+                RespFrame::SimpleString("QUEUED".to_string())
+            );
+        }
+        let exec_res = rt.execute_frame_with_unix_time_us(
+            &command(&[b"EXEC"]),
+            37,
+            1_700_000_000_123_456,
+        );
+        let RespFrame::Array(Some(items)) = exec_res else {
+            panic!("expected EXEC array, got {exec_res:?}");
+        };
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0], RespFrame::SimpleString("OK".to_string()));
+        assert_eq!(items[1], RespFrame::SimpleString("OK".to_string()));
+        assert!(matches!(items[2], RespFrame::Integer(_)));
+        assert!(matches!(items[3], RespFrame::Integer(_)));
+        assert_eq!(
+            items[4],
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"1700000000".to_vec())),
+                RespFrame::BulkString(Some(b"123456".to_vec())),
+            ]))
+        );
+
+        // 7. SORT BY/GET with %R~* ACL selector.
+        assert_eq!(
+            rt.execute_frame(command(&[b"RPUSH", b"slist", b"2", b"1"]), 38),
+            RespFrame::Integer(2)
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"w_1", b"10"]), 39),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"w_2", b"5"]), 40),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"ACL", b"SETUSER", b"reader", b"on", b">pw", b"+sort", b"+sort_ro", b"%R~*"
+                ]),
+                41
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"AUTH", b"reader", b"pw"]), 42),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SORT", b"slist", b"BY", b"w_*"]), 43),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"2".to_vec())),
+                RespFrame::BulkString(Some(b"1".to_vec())),
+            ]))
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"AUTH", b"default", b""]), 44),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // 8. Lua PUBLISH on read-only replica is allowed (CMD_MAY_REPLICATE without CMD_WRITE).
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLICAOF", b"127.0.0.1", b"6399"]), 45),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"EVAL", b"return redis.call('PUBLISH', 'ch', 'hi')", b"0"]),
+                46
+            ),
+            RespFrame::Integer(0)
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLICAOF", b"NO", b"ONE"]), 47),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // 9. shutdown-on-sigterm empty rejection, canonicalization, active-expire-effort scaling,
+        // Sentinel forced nosave on signal, and initial AOF rewrite guard.
+        assert!(matches!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"shutdown-on-sigterm", b""]), 48),
+            RespFrame::Error(msg) if msg.contains("argument(s) must be one of the following")
+        ));
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"shutdown-on-sigterm", b"force now save"]),
+                49
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"shutdown-on-sigterm"]), 50),
+            RespFrame::Map(Some(vec![(
+                RespFrame::BulkString(Some(b"shutdown-on-sigterm".to_vec())),
+                RespFrame::BulkString(Some(b"save now force".to_vec())),
+            )]))
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"active-expire-effort", b"5"]), 51),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.server.active_expire_budget.slow_cycle_sample_limit, 320);
+        assert_eq!(rt.server.active_expire_budget.fast_cycle_sample_limit, 80);
+
+        rt.set_sentinel_mode(true);
+        rt.request_signal_shutdown(15, 52);
+        assert!(rt.server.shutdown_nosave);
+        assert!(!rt.server.shutdown_save);
+        rt.cancel_shutdown();
+        rt.set_sentinel_mode(false);
+
+        rt.server.aof_rewrite_pid = Some(999_999);
+        rt.server.aof_base_pending = true;
+        rt.server.shutdown_requested = true;
+        rt.server.shutdown_force = false;
+        let err = rt
+            .finish_shutdown_with_child_wait(53, |_| Ok(()))
+            .expect_err("initial AOF rewrite must block non-force shutdown");
+        assert_eq!(
+            err,
+            RespFrame::Error("ERR Writing initial AOF, can't exit.".to_string())
+        );
+        rt.server.aof_rewrite_pid = None;
+        rt.server.aof_base_pending = false;
     }
 }

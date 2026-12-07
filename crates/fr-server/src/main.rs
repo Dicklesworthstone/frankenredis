@@ -3384,9 +3384,21 @@ fn run_shared_nothing_worker(
         );
 
         // Both multishot receive and batched write rings are registered on `poll`
-        // via SourceFd, so epoll wakes immediately when any CQE arrives without
-        // burning CPU in a zero-timeout spin loop.
-        match poll.poll(&mut events, None) {
+        // via SourceFd, so epoll wakes immediately when any CQE arrives. However,
+        // if post-submit draining left ready-to-submit writes (e.g. a short write,
+        // pipelined reply completed mid-tick, or >ring-capacity batch) with
+        // WRITABLE disarmed, poll with zero timeout so we submit them immediately
+        // instead of sleeping forever in epoll_wait.
+        #[cfg(feature = "io-uring-writes")]
+        let poll_timeout = uring
+            .writer
+            .as_ref()
+            .is_some_and(|writer| has_submittable_uring_writes(&clients, &write_tokens, writer))
+            .then_some(Duration::ZERO);
+        #[cfg(not(feature = "io-uring-writes"))]
+        let poll_timeout = None;
+
+        match poll.poll(&mut events, poll_timeout) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
@@ -5383,17 +5395,86 @@ fn resolve_startup_persistence(
 }
 
 fn load_startup_config_file(path: &str) -> Result<StartupConfig, String> {
-    let input =
-        std::fs::read(path).map_err(|err| format!("failed to read config file '{path}': {err}"))?;
+    let mut directives = Vec::new();
+    load_startup_config_directives_recursive(std::path::Path::new(path), 0, &mut directives)?;
+    startup_config_from_directives(&directives)
+}
+
+const MAX_CONFIG_INCLUDE_DEPTH: usize = 16;
+
+fn load_startup_config_directives_recursive(
+    path: &std::path::Path,
+    depth: usize,
+    out: &mut Vec<fr_config::ParsedConfigDirective>,
+) -> Result<(), String> {
+    if depth > MAX_CONFIG_INCLUDE_DEPTH {
+        return Err(format!(
+            "config include recursion limit ({MAX_CONFIG_INCLUDE_DEPTH}) exceeded at '{}'",
+            path.display()
+        ));
+    }
+    let input = std::fs::read(path)
+        .map_err(|err| format!("failed to read config file '{}': {err}", path.display()))?;
     let parsed = parse_redis_config_bytes(&input)
-        .map_err(|err| format!("failed to parse config file '{path}': {err}"))?;
-    startup_config_from_directives(&parsed.directives)
+        .map_err(|err| format!("failed to parse config file '{}': {err}", path.display()))?;
+    let base_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    for directive in parsed.directives {
+        if directive.name.eq_ignore_ascii_case(b"include") {
+            expect_config_arg_count(&directive, 1)?;
+            let pattern = config_arg_string(&directive, 0)?;
+            let resolved = resolve_config_include_paths(base_dir, &pattern)?;
+            for included in resolved {
+                load_startup_config_directives_recursive(&included, depth + 1, out)?;
+            }
+            continue;
+        }
+        out.push(directive);
+    }
+    Ok(())
+}
+
+fn resolve_config_include_paths(
+    base_dir: &std::path::Path,
+    pattern: &str,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let raw = std::path::Path::new(pattern);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base_dir.join(raw)
+    };
+    let has_glob = pattern.contains('*') || pattern.contains('?') || pattern.contains('[');
+    if !has_glob {
+        return Ok(vec![candidate]);
+    }
+    let Some(file_pat) = candidate.file_name().and_then(|n| n.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let parent = candidate
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        // Upstream config.c ignores glob include patterns that match zero files.
+        return Ok(Vec::new());
+    };
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str()
+            && fr_store::glob_match(file_pat.as_bytes(), name_str.as_bytes())
+        {
+            matches.push(entry.path());
+        }
+    }
+    matches.sort();
+    Ok(matches)
 }
 
 fn startup_config_from_directives(
     directives: &[fr_config::ParsedConfigDirective],
 ) -> Result<StartupConfig, String> {
     let mut config = StartupConfig::default();
+    let mut accumulated_save_pairs: Option<Vec<String>> = None;
 
     for directive in directives {
         match directive.name.as_slice() {
@@ -5531,6 +5612,30 @@ fn startup_config_from_directives(
             b"sentinel" => {
                 // Parsed by `runtime.load_sentinel_config_file` when running in sentinel mode.
             }
+            b"save" => {
+                // Upstream redis.conf specifies multiple `save <sec> <changes>`
+                // lines that accumulate (`save ""` clears). Forwarding each line
+                // separately to CONFIG SET would overwrite all earlier rules.
+                if directive.args.len() == 1 && directive.args[0].is_empty() {
+                    accumulated_save_pairs = Some(Vec::new());
+                } else if directive.args.len() == 2 {
+                    let sec = String::from_utf8_lossy(&directive.args[0]).into_owned();
+                    let changes = String::from_utf8_lossy(&directive.args[1]).into_owned();
+                    let pairs = accumulated_save_pairs.get_or_insert_with(Vec::new);
+                    pairs.push(sec);
+                    pairs.push(changes);
+                } else {
+                    config.passthrough.push((
+                        "save".to_string(),
+                        directive
+                            .args
+                            .iter()
+                            .map(|a| String::from_utf8_lossy(a).into_owned())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ));
+                }
+            }
             // (frankenredis-4ib91) Anything this parser does not name is handed
             // to CONFIG SET at boot rather than silently discarded. Directives
             // CONFIG SET also refuses are reported there, so an unknown or
@@ -5548,6 +5653,12 @@ fn startup_config_from_directives(
                 ));
             }
         }
+    }
+
+    if let Some(save_tokens) = accumulated_save_pairs {
+        config
+            .passthrough
+            .push(("save".to_string(), save_tokens.join(" ")));
     }
 
     Ok(config)
@@ -5711,7 +5822,12 @@ fn main() -> ExitCode {
                     eprintln!("error: --bind requires an address");
                     return ExitCode::from(1);
                 }
-                bind_addr = args[i].clone();
+                let mut addrs = vec![args[i].clone()];
+                while i + 1 < args.len() && !args[i + 1].starts_with("--") && args[i + 1] != "-h" {
+                    i += 1;
+                    addrs.push(args[i].clone());
+                }
+                bind_addr = addrs.join(" ");
             }
             "--mode" => {
                 i += 1;
@@ -5774,7 +5890,7 @@ fn main() -> ExitCode {
                         .collect(),
                 });
             }
-            "--replicaof" => {
+            "--replicaof" | "--slaveof" => {
                 cli_replicaof = true;
                 i += 1;
                 if i >= args.len() {
@@ -5787,14 +5903,18 @@ fn main() -> ExitCode {
                     eprintln!("error: --replicaof requires a host and port");
                     return ExitCode::from(1);
                 }
-                let replica_port = match args[i].parse() {
-                    Ok(port) => port,
-                    Err(_) => {
-                        eprintln!("error: invalid replicaof port number: {}", args[i]);
-                        return ExitCode::from(1);
-                    }
-                };
-                replicaof = Some((host, replica_port));
+                if host.eq_ignore_ascii_case("no") && args[i].eq_ignore_ascii_case("one") {
+                    replicaof = None;
+                } else {
+                    let replica_port = match args[i].parse() {
+                        Ok(port) => port,
+                        Err(_) => {
+                            eprintln!("error: invalid replicaof port number: {}", args[i]);
+                            return ExitCode::from(1);
+                        }
+                    };
+                    replicaof = Some((host, replica_port));
+                }
             }
             "--masteruser" => {
                 cli_masteruser = true;
@@ -5898,13 +6018,35 @@ fn main() -> ExitCode {
             // A `--flag` with no following value is still an immediate error,
             // since every config directive takes one.
             other if other.starts_with("--") && other.len() > 2 => {
-                let Some(value) = args.get(i + 1) else {
+                let Some(first_value) = args.get(i + 1) else {
                     eprintln!("error: {other} requires a value");
                     eprintln!("Try 'frankenredis --help' for usage.");
                     return ExitCode::from(1);
                 };
-                cli_passthrough.push((other[2..].to_string(), value.clone()));
                 i += 1;
+                let mut tokens = vec![first_value.clone()];
+                while i + 1 < args.len() && !args[i + 1].starts_with("--") && args[i + 1] != "-h" {
+                    i += 1;
+                    tokens.push(args[i].clone());
+                }
+                let name = other[2..].to_string();
+                let joined = tokens.join(" ");
+                if name.eq_ignore_ascii_case("save")
+                    && let Some((_, prev)) = cli_passthrough
+                        .iter_mut()
+                        .rfind(|(k, _)| k.eq_ignore_ascii_case("save"))
+                {
+                    if joined.is_empty() {
+                        prev.clear();
+                    } else if prev.is_empty() {
+                        *prev = joined;
+                    } else {
+                        prev.push(' ');
+                        prev.push_str(&joined);
+                    }
+                } else {
+                    cli_passthrough.push((name, joined));
+                }
             }
             other
                 if !other.starts_with('-')
@@ -6394,9 +6536,7 @@ fn main() -> ExitCode {
                     URING_WRITER_WAKE_TOKEN,
                     Interest::READABLE,
                 ) {
-                    eprintln!(
-                        "error: --io-uring-output failed to register ring fd on poll: {e}"
-                    );
+                    eprintln!("error: --io-uring-output failed to register ring fd on poll: {e}");
                     return ExitCode::from(1);
                 }
                 URING_WRITES_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6573,6 +6713,7 @@ fn main() -> ExitCode {
     let mut next_handle: usize = MAX_LISTENERS;
     let tick_budget = TickBudget::default();
     let mut last_ops_sample_ms: u64 = now_ms();
+    let mut last_slow_expire_ms: u64 = now_ms();
     // (frankenredis) Last wall-clock ms the idle-timeout sweep scanned the client
     // table. The sweep is O(connected clients); running it every event-loop wakeup
     // (as it did) burns O(N) per iteration under a configured `timeout` — thousands
@@ -6637,10 +6778,17 @@ fn main() -> ExitCode {
             .connection
             .as_ref()
             .is_some_and(|connection| connection.read_deferred);
+        #[cfg(feature = "io-uring-writes")]
+        let has_uring_ready_writes = uring_writer
+            .as_ref()
+            .is_some_and(|writer| has_submittable_uring_writes(&clients, &write_tokens, writer));
+        #[cfg(not(feature = "io-uring-writes"))]
+        let has_uring_ready_writes = false;
         let poll_timeout = if tick_plan.poll_timeout_ms == 0
             || has_deferred
             || has_ready_blocked
             || has_deferred_replication
+            || has_uring_ready_writes
             || (runtime.server.shutdown_requested && runtime.server.shutdown_deadline_ms.is_none())
         {
             Some(std::time::Duration::from_millis(0))
@@ -6652,9 +6800,33 @@ fn main() -> ExitCode {
             // The upstream socket advances without blocking the client event loop.
             Some(std::time::Duration::from_millis(10))
         } else if has_blocked || has_paused {
-            // When clients are blocked, use a short poll timeout so we
-            // can check for available data and timeout expiry frequently.
-            Some(std::time::Duration::from_millis(100))
+            // Bound sleep to the nearest blocked/pause deadline without ever
+            // exceeding the base tick cadence (`tick_plan.poll_timeout_ms`), so
+            // short CLIENT PAUSE / BLPOP / WAIT timeouts do not overshoot.
+            let mut nearest_deadline_ms: Option<u64> = None;
+            if has_paused && runtime.server.client_pause_deadline_ms > 0 {
+                nearest_deadline_ms = Some(runtime.server.client_pause_deadline_ms);
+            }
+            for token in &blocked_tokens {
+                if let Some(deadline) = clients
+                    .get(token)
+                    .and_then(|c| c.blocked.as_ref())
+                    .map(|b| b.deadline_ms)
+                    .filter(|&d| d < u64::MAX)
+                {
+                    nearest_deadline_ms = Some(match nearest_deadline_ms {
+                        Some(cur) => cur.min(deadline),
+                        None => deadline,
+                    });
+                }
+            }
+            let bounded_ms = match nearest_deadline_ms {
+                Some(deadline) => deadline
+                    .saturating_sub(now_ms())
+                    .min(tick_plan.poll_timeout_ms),
+                None => tick_plan.poll_timeout_ms,
+            };
+            Some(std::time::Duration::from_millis(bounded_ms))
         } else {
             Some(std::time::Duration::from_millis(tick_plan.poll_timeout_ms))
         };
@@ -6912,8 +7084,13 @@ fn main() -> ExitCode {
         // documented on the field rather than hidden here.
         let cron_started_us = now_unix_time().us;
 
-        // Run active expiry cycle once per tick (fast cycle).
-        let _ = runtime.run_active_expire_cycle(ts, fr_eventloop::ActiveExpireCycleKind::Fast);
+        // Run active expiry: Slow cycle at hz cron cadence (~100 ms), Fast on intermediate ticks.
+        if ts.saturating_sub(last_slow_expire_ms) >= 100 {
+            let _ = runtime.run_server_cron_active_expire_cycle(ts);
+            last_slow_expire_ms = ts;
+        } else {
+            let _ = runtime.run_active_expire_cycle(ts, fr_eventloop::ActiveExpireCycleKind::Fast);
+        }
         // Evict after a maxmemory change without waiting for a write.
         runtime.run_background_eviction(ts);
 
@@ -7273,7 +7450,9 @@ fn main() -> ExitCode {
                 match runtime.server.shutdown_deadline_ms {
                     None if timeout_secs != 0 && !runtime.server.is_ready_to_shutdown() => {
                         let deadline = now.saturating_add(timeout_secs.saturating_mul(1000));
+                        runtime.solicit_replica_ack();
                         runtime.server.shutdown_deadline_ms = Some(deadline);
+                        runtime.refresh_shutdown_write_pause();
                         eprintln!(
                             "info: waiting up to {timeout_secs}s for replicas to catch up before shutting down"
                         );
@@ -7451,11 +7630,23 @@ fn rebind_listeners(
     new_binds: &[String],
     new_port: u16,
 ) -> bool {
+    let (all_new, required_new) = split_bind_spec(&new_binds.join(" "));
+    let (all_old, required_old) = split_bind_spec(&old_binds.join(" "));
     for old in listeners.iter_mut() {
         let _ = poll.registry().deregister(old);
     }
     listeners.clear(); // drop closes the old sockets, freeing their addresses
-    match bind_and_register(poll, new_binds, new_port) {
+    let bind_result = match bind_and_register(poll, &all_new, new_port) {
+        Ok(new_listeners) => Ok(new_listeners),
+        Err(first_err) if all_new.len() != required_new.len() => {
+            eprintln!(
+                "warning: CONFIG SET port/bind: {first_err}; retrying without optional (-prefixed) addresses"
+            );
+            bind_and_register(poll, &required_new, new_port)
+        }
+        Err(e) => Err(e),
+    };
+    match bind_result {
         Ok(new_listeners) => {
             *listeners = new_listeners;
             true
@@ -7464,7 +7655,14 @@ fn rebind_listeners(
             eprintln!(
                 "warn: CONFIG SET port/bind: rebind failed ({e}); restoring previous listeners"
             );
-            match bind_and_register(poll, old_binds, old_port) {
+            let restore = bind_and_register(poll, &all_old, old_port).or_else(|_| {
+                if all_old.len() != required_old.len() {
+                    bind_and_register(poll, &required_old, old_port)
+                } else {
+                    Err(String::new())
+                }
+            });
+            match restore {
                 Ok(restored) => *listeners = restored,
                 Err(e2) => eprintln!("error: failed to restore previous listeners: {e2}"),
             }
@@ -41333,10 +41531,17 @@ struct SentinelFailoverCommand {
     failover_epoch: u64,
     state_change_ms: u64,
     started_ms: u64,
+    replies_received: usize,
     link: sentinel_io::Link,
 }
 
 impl SentinelFailoverCommand {
+    /// Upstream `sentinel.c:4905-4942` (`sentinelSendSlaveOf`): wraps `SLAVEOF`
+    /// in a 6-command `MULTI` / `SLAVEOF` / `CONFIG REWRITE` /
+    /// `CLIENT KILL TYPE normal` / `CLIENT KILL TYPE pubsub` / `EXEC`
+    /// transaction so the replica persists its new role and drops stale clients.
+    const EXPECTED_TX_REPLIES: usize = 6;
+
     fn open(runtime: &Runtime, io: fr_store::SentinelFailoverIo, now_ms: u64) -> io::Result<Self> {
         let (master_name, replica_key, ip, port) = match &io {
             fr_store::SentinelFailoverIo::PromoteReplica {
@@ -41364,9 +41569,14 @@ impl SentinelFailoverCommand {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "stale Sentinel failover target"))?;
         let master = &runtime.server_state().store().sentinel_state.masters[master_name];
         let auth_cmd = runtime.sentinel_mapped_command(master_name, "AUTH");
+        let multi_cmd = runtime.sentinel_mapped_command(master_name, "MULTI");
         let slaveof_cmd = runtime.sentinel_mapped_command(master_name, "SLAVEOF");
+        let config_cmd = runtime.sentinel_mapped_command(master_name, "CONFIG");
+        let client_cmd = runtime.sentinel_mapped_command(master_name, "CLIENT");
+        let exec_cmd = runtime.sentinel_mapped_command(master_name, "EXEC");
         let mut link =
             sentinel_io::Link::connect_with_auth_cmd(&target.endpoint, &auth_cmd, now_ms)?;
+        link.queue(&[multi_cmd.as_bytes()]);
         match &io {
             fr_store::SentinelFailoverIo::PromoteReplica { .. } => {
                 link.queue(&[slaveof_cmd.as_bytes(), b"NO", b"ONE"])
@@ -41381,12 +41591,17 @@ impl SentinelFailoverCommand {
                 ]);
             }
         }
+        link.queue(&[config_cmd.as_bytes(), b"REWRITE"]);
+        link.queue(&[client_cmd.as_bytes(), b"KILL", b"TYPE", b"normal"]);
+        link.queue(&[client_cmd.as_bytes(), b"KILL", b"TYPE", b"pubsub"]);
+        link.queue(&[exec_cmd.as_bytes()]);
         Ok(Self {
             io,
             target,
             failover_epoch: master.failover_epoch,
             state_change_ms: master.failover_state_change_time,
             started_ms: now_ms,
+            replies_received: 0,
             link,
         })
     }
@@ -41479,11 +41694,43 @@ impl SentinelIoState {
             }
             match command.link.advance(&parser, limit, now_ms) {
                 Ok(frames) if !frames.is_empty() => {
-                    let ok = matches!(&frames[0], RespFrame::SimpleString(reply) if reply.eq_ignore_ascii_case("OK"));
-                    runtime.sentinel_apply_failover_io_result(&command.io, ok, now_ms);
-                    false
+                    let mut outcome: Option<bool> = None;
+                    for frame in frames {
+                        command.replies_received += 1;
+                        if command.replies_received < SentinelFailoverCommand::EXPECTED_TX_REPLIES {
+                            if matches!(frame, RespFrame::Error(_)) {
+                                outcome = Some(false);
+                                break;
+                            }
+                        } else {
+                            // 6th reply is EXEC: verify the queued SLAVEOF
+                            // (index 0) succeeded; CONFIG REWRITE or CLIENT KILL
+                            // errors do not invalidate a successful SLAVEOF.
+                            let ok = match frame {
+                                RespFrame::Array(Some(items)) => matches!(
+                                    items.first(),
+                                    Some(RespFrame::SimpleString(reply))
+                                        if reply.eq_ignore_ascii_case("OK")
+                                ),
+                                _ => false,
+                            };
+                            outcome = Some(ok);
+                            break;
+                        }
+                    }
+                    if let Some(ok) = outcome {
+                        runtime.sentinel_apply_failover_io_result(&command.io, ok, now_ms);
+                        false
+                    } else {
+                        now_ms.saturating_sub(command.started_ms) < sentinel_io::RESPONSE_TIMEOUT_MS
+                    }
                 }
-                Ok(_) if now_ms.saturating_sub(command.started_ms) < sentinel_io::RESPONSE_TIMEOUT_MS => true,
+                Ok(_)
+                    if now_ms.saturating_sub(command.started_ms)
+                        < sentinel_io::RESPONSE_TIMEOUT_MS =>
+                {
+                    true
+                }
                 _ => {
                     runtime.sentinel_apply_failover_io_result(&command.io, false, now_ms);
                     false
@@ -42749,10 +42996,9 @@ fn drive_connected_replica_link(
         return;
     };
     queue_replica_periodic_ack(runtime, connection, now_ms);
-    if let Err(err) = validate_replica_write_buffer_limit(
-        connection,
-        runtime.replica_link_output_hard_limit(),
-    ) {
+    if let Err(err) =
+        validate_replica_write_buffer_limit(connection, runtime.replica_link_output_hard_limit())
+    {
         replica_sync.schedule_retry(now_ms);
         runtime.set_replica_connection_state_at("reconnect", now_ms);
         eprintln!("warn: replica stream write failed: {err}");
@@ -44357,6 +44603,28 @@ fn uring_writes_active() -> bool {
 /// completions. Each connection's buffer moves into `BatchWriter` before its SQE
 /// becomes visible, so the kernel never borrows event-loop-owned memory across
 /// iterations.
+/// Whether at least one connection has queued bytes that `submit_uring_batch`
+/// can publish immediately (not in-flight, not waiting on epoll WRITABLE after
+/// EAGAIN, and the ring has a free slot).
+#[cfg(feature = "io-uring-writes")]
+fn has_submittable_uring_writes(
+    clients: &ClientMap,
+    write_tokens: &TokenSet,
+    writer: &fr_uring::BatchWriter,
+) -> bool {
+    if writer.available_owned_slots() == 0 || write_tokens.is_empty() {
+        return false;
+    }
+    write_tokens.iter().any(|token| {
+        clients.get(token).is_some_and(|conn| {
+            !conn.output_in_flight()
+                && !conn.write_failed
+                && !conn.main_writable_armed
+                && conn.write_pos < conn.write_buf.len()
+        })
+    })
+}
+
 #[cfg(feature = "io-uring-writes")]
 fn submit_uring_batch(
     writer: &mut fr_uring::BatchWriter,

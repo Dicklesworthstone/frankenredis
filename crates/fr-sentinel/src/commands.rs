@@ -955,9 +955,10 @@ fn cmd_failover(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
     let name = String::from_utf8_lossy(args[0]);
     let now = state.previous_time;
     let debug_config = state.debug_config.clone();
+    let announce_hostnames = state.announce_hostnames;
     let new_epoch = state.current_epoch.saturating_add(1);
     let myid = state.myid_hex();
-    let mut started = false;
+    let mut started_master_desc: Option<String> = None;
     let reply = match state.get_master_mut(&name) {
         Some(master) => {
             use crate::{FailoverState, InstanceFlags};
@@ -973,13 +974,20 @@ fn cmd_failover(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
             master.failover_start_time = sentinel_failover_start_time(now, new_epoch, &name, &myid);
             master.failover_state_change_time = now;
             master.failover_state = FailoverState::WaitStart;
-            started = true;
+            started_master_desc = Some(format!(
+                "master {} {} {}",
+                master.name,
+                master.addr.announced_host(announce_hostnames),
+                master.addr.port
+            ));
             RespFrame::SimpleString("OK".into())
         }
         None => missing_master_error(),
     };
-    if started {
+    if let Some(master_desc) = started_master_desc {
         state.current_epoch = new_epoch;
+        state.record_pubsub_event("+new-epoch", &new_epoch.to_string());
+        state.record_pubsub_event("+try-failover", &master_desc);
         state.flush_config_if_configured();
     }
     reply

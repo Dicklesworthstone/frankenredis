@@ -2788,7 +2788,7 @@ pub fn dispatch_argv_with_meta(
             return Err(script_noscript_command_error());
         }
         apply_client_reply_state(argv, &mut store.dispatch_client_ctx.client_reply)?;
-    } else {
+    } else if store.script_nesting_level == 0 {
         let state = &mut store.dispatch_client_ctx.client_reply;
         state.suppress_current_response = state.off || state.skip_next;
         state.skip_next = false;
@@ -2818,15 +2818,17 @@ pub fn dispatch_argv_with_meta(
         return Err(CommandError::Custom(SCRIPT_STALE_REPLICA_ERROR.to_string()));
     }
     // (frankenredis-replro) A script/function on a read-only replica must not
-    // write: the inner redis.call bypasses the runtime's top-level read-only
-    // gate, so reject the write here with the same -READONLY error a client
-    // write gets. (Top-level writes are already gated in the runtime; this only
-    // fires for the in-script case, script_nesting_level >= 1.)
+    // execute CMD_WRITE commands unless the client must be obeyed (master
+    // replication stream / AOF). Upstream script.c:359-377 returns early on
+    // `!(cmd->flags & CMD_WRITE)` BEFORE checking `repl_slave_ro`, so
+    // PUBLISH/SPUBLISH (CMD_MAY_REPLICATE without CMD_WRITE) are allowed on a
+    // read-only replica outside read-only scripts.
     if store.script_nesting_level >= 1
         && store.is_read_only_replica
+        && !store.must_obey_client
         && pre_resolved_meta.map_or_else(
-            || command_writes_or_may_replicate_in_readonly_script(argv),
-            |meta| meta.writes_or_may_replicate_in_readonly_script(argv),
+            || command_is_write_in_script(argv),
+            ResolvedCommandMeta::is_write_in_script,
         )
     {
         return Err(CommandError::Custom(
@@ -25977,7 +25979,7 @@ pub fn parse_client_tracking_state(argv: &[Vec<u8>]) -> Result<ClientTrackingSta
     let mut optin = false;
     let mut optout = false;
     let mut noloop = false;
-    let mut prefixes = BTreeSet::new();
+    let mut raw_prefixes: Vec<Vec<u8>> = Vec::new();
     let mut idx = 3usize;
     while idx < argv.len() {
         if argv[idx].eq_ignore_ascii_case(b"REDIRECT") {
@@ -26001,7 +26003,7 @@ pub fn parse_client_tracking_state(argv: &[Vec<u8>]) -> Result<ClientTrackingSta
             if idx + 1 >= argv.len() {
                 return Err(CommandError::SyntaxError);
             }
-            prefixes.insert(argv[idx + 1].clone());
+            raw_prefixes.push(argv[idx + 1].clone());
             idx += 2;
         } else if argv[idx].eq_ignore_ascii_case(b"BCAST") {
             bcast = true;
@@ -26035,7 +26037,7 @@ pub fn parse_client_tracking_state(argv: &[Vec<u8>]) -> Result<ClientTrackingSta
             ..ClientTrackingState::default()
         });
     }
-    if !bcast && !prefixes.is_empty() {
+    if !bcast && !raw_prefixes.is_empty() {
         return Err(CommandError::Custom(
             CLIENT_TRACKING_PREFIX_REQUIRES_BCAST.to_string(),
         ));
@@ -26054,6 +26056,21 @@ pub fn parse_client_tracking_state(argv: &[Vec<u8>]) -> Result<ClientTrackingSta
             CLIENT_TRACKING_OPTIN_OPTOUT_CONFLICT.to_string(),
         ));
     }
+
+    // Upstream tracking.c:137-148: reject overlapping provided prefixes.
+    for i in 0..raw_prefixes.len() {
+        for j in (i + 1)..raw_prefixes.len() {
+            if tracking_prefixes_overlap(&raw_prefixes[i], &raw_prefixes[j]) {
+                return Err(CommandError::Custom(format!(
+                    "ERR Prefix '{}' overlaps with another provided prefix '{}'. Prefixes for a single client must not overlap.",
+                    String::from_utf8_lossy(&raw_prefixes[i]),
+                    String::from_utf8_lossy(&raw_prefixes[j]),
+                )));
+            }
+        }
+    }
+
+    let mut prefixes: BTreeSet<Vec<u8>> = raw_prefixes.into_iter().collect();
 
     // Upstream tracking.c::enableTracking registers the empty prefix ""
     // for BCAST clients that pass no explicit PREFIX:
@@ -26079,9 +26096,45 @@ pub fn parse_client_tracking_state(argv: &[Vec<u8>]) -> Result<ClientTrackingSta
     })
 }
 
+fn tracking_prefixes_overlap(a: &[u8], b: &[u8]) -> bool {
+    let min_len = a.len().min(b.len());
+    a[..min_len] == b[..min_len]
+}
+
+pub fn tracking_argv_has_explicit_prefixes(argv: &[Vec<u8>]) -> bool {
+    let mut idx = 3usize;
+    while idx < argv.len() {
+        if argv[idx].eq_ignore_ascii_case(b"PREFIX") {
+            return true;
+        } else if argv[idx].eq_ignore_ascii_case(b"REDIRECT") {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    false
+}
+
 pub fn apply_client_tracking_update(
     current: &ClientTrackingState,
     requested: ClientTrackingState,
+) -> Result<ClientTrackingState, CommandError> {
+    apply_client_tracking_update_inner(current, requested, true)
+}
+
+pub fn apply_client_tracking_update_for_argv(
+    current: &ClientTrackingState,
+    requested: ClientTrackingState,
+    argv: &[Vec<u8>],
+) -> Result<ClientTrackingState, CommandError> {
+    let has_explicit_prefixes = tracking_argv_has_explicit_prefixes(argv);
+    apply_client_tracking_update_inner(current, requested, has_explicit_prefixes)
+}
+
+fn apply_client_tracking_update_inner(
+    current: &ClientTrackingState,
+    requested: ClientTrackingState,
+    has_explicit_prefixes: bool,
 ) -> Result<ClientTrackingState, CommandError> {
     if !requested.enabled {
         return Ok(ClientTrackingState::default());
@@ -26098,6 +26151,26 @@ pub fn apply_client_tracking_update(
             return Err(CommandError::Custom(
                 CLIENT_TRACKING_OPT_SWITCH_REQUIRES_DISABLE.to_string(),
             ));
+        }
+        // Upstream networking.c:3398 + tracking.c:115-135, 197-204: when already
+        // in BCAST mode, check explicitly provided prefixes against existing
+        // prefixes (numprefix == 0 skips the collision loop and adds "") and
+        // merge rather than overwriting existing prefixes.
+        if current.bcast && next.bcast {
+            if has_explicit_prefixes {
+                for new_prefix in &next.prefixes {
+                    for existing in &current.prefixes {
+                        if tracking_prefixes_overlap(existing, new_prefix) {
+                            return Err(CommandError::Custom(format!(
+                                "ERR Prefix '{}' overlaps with an existing prefix '{}'. Prefixes for a single client must not overlap.",
+                                String::from_utf8_lossy(new_prefix),
+                                String::from_utf8_lossy(existing),
+                            )));
+                        }
+                    }
+                }
+            }
+            next.prefixes.extend(current.prefixes.iter().cloned());
         }
         next.caching = current.caching;
     }
@@ -26631,7 +26704,7 @@ fn client_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandE
         }
         let current = store.dispatch_client_ctx.client_tracking.clone();
         store.dispatch_client_ctx.client_tracking =
-            apply_client_tracking_update(&current, requested)?;
+            apply_client_tracking_update_for_argv(&current, requested, argv)?;
         Ok(RespFrame::SimpleString("OK".to_string()))
     } else if sub.eq_ignore_ascii_case("CACHING") {
         // CLIENT CACHING YES|NO
@@ -33170,13 +33243,29 @@ fn sort_acl_unrestricted_key_access(argv: &[Vec<u8>], store: &Store) -> bool {
     let Some(permissions) = store.dispatch_client_ctx.acl_permissions.as_ref() else {
         return true;
     };
-    if permissions.all_keys && dispatch_acl_is_command_allowed(argv, permissions) {
+    let phys_db = {
+        let db = store.physical_db(store.dispatch_client_ctx.db_index);
+        (db != 0 && !command_resolves_keys_against_selected_db(argv)).then_some(db)
+    };
+    // Upstream sort.c:207 -> acl.c:1581-1605, 1757-1782: SORT BY/GET require
+    // CMD_KEY_ACCESS unrestricted key access (`allkeys`, `~*`, or `%R~*`) on a
+    // selector that also permits the full SORT command (command + key rules).
+    let selector_grants_unrestricted_read = |set: &DispatchAclPermissions| -> bool {
+        let has_unrestricted_read = set.all_keys
+            || set
+                .key_patterns
+                .iter()
+                .any(|pattern| pattern.read && pattern.pattern == b"*");
+        has_unrestricted_read
+            && dispatch_acl_permission_error_for_set(argv, set, None, phys_db).is_none()
+    };
+    if selector_grants_unrestricted_read(permissions) {
         return true;
     }
     permissions
         .selectors
         .iter()
-        .any(|selector| selector.all_keys && dispatch_acl_is_command_allowed(argv, selector))
+        .any(selector_grants_unrestricted_read)
 }
 
 fn sort_generic<const MOVE: bool>(
@@ -33221,8 +33310,8 @@ fn sort_generic<const MOVE: bool>(
                         "ERR BY option of SORT denied in Cluster mode.".to_string(),
                     ));
                 }
-                let has_full =
-                    *acl_full_key_access.get_or_insert_with(|| sort_acl_unrestricted_key_access(argv, store));
+                let has_full = *acl_full_key_access
+                    .get_or_insert_with(|| sort_acl_unrestricted_key_access(argv, store));
                 if !has_full {
                     return Ok(RespFrame::Error(
                         "ERR BY option of SORT denied due to insufficient ACL permissions."
@@ -33244,11 +33333,12 @@ fn sort_generic<const MOVE: bool>(
                     "ERR GET option of SORT denied in Cluster mode.".to_string(),
                 ));
             }
-            let has_full =
-                *acl_full_key_access.get_or_insert_with(|| sort_acl_unrestricted_key_access(argv, store));
+            let has_full = *acl_full_key_access
+                .get_or_insert_with(|| sort_acl_unrestricted_key_access(argv, store));
             if !has_full {
                 return Ok(RespFrame::Error(
-                    "ERR GET option of SORT denied due to insufficient ACL permissions.".to_string(),
+                    "ERR GET option of SORT denied due to insufficient ACL permissions."
+                        .to_string(),
                 ));
             }
             get_patterns.push(argv[i].clone());
@@ -91624,6 +91714,19 @@ mod tests {
             ]
         }
 
+        fn filter_non_overlapping_prefixes(prefixes: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+            let mut kept: Vec<Vec<u8>> = Vec::new();
+            for prefix in prefixes {
+                if kept
+                    .iter()
+                    .all(|existing| !crate::tracking_prefixes_overlap(existing, &prefix))
+                {
+                    kept.push(prefix);
+                }
+            }
+            kept
+        }
+
         fn valid_tracking_case_strategy() -> impl Strategy<Value = ValidTrackingCase> {
             (
                 tracking_flavor_strategy(),
@@ -91636,7 +91739,7 @@ mod tests {
                     ValidTrackingCase {
                         flavor,
                         redirect,
-                        prefixes,
+                        prefixes: filter_non_overlapping_prefixes(prefixes),
                         noloop,
                         order_seed,
                     }
@@ -91654,7 +91757,7 @@ mod tests {
                     ValidTrackingCase {
                         flavor: TrackingFlavor::Bcast,
                         redirect,
-                        prefixes,
+                        prefixes: filter_non_overlapping_prefixes(prefixes),
                         noloop,
                         order_seed,
                     }
@@ -91686,7 +91789,7 @@ mod tests {
                             base: ValidTrackingCase {
                                 flavor,
                                 redirect: Some(final_redirect),
-                                prefixes,
+                                prefixes: filter_non_overlapping_prefixes(prefixes),
                                 noloop,
                                 order_seed,
                             },
@@ -91987,26 +92090,23 @@ mod tests {
                 );
             }
 
-            /// MR: Repeating the same PREFIX tokens should not change the resulting tracking state.
+            /// Repeating the same PREFIX token must be rejected as an overlapping
+            /// prefix, matching upstream Redis tracking.c::checkPrefixCollisionsOrReply.
             #[test]
-            fn mr_client_tracking_duplicate_prefixes_are_idempotent(
+            fn mr_client_tracking_duplicate_prefixes_rejected(
                 case in bcast_tracking_case_strategy()
             ) {
-                let deduped = parse_client_tracking_state(&reordered_tracking_argv(&case))
-                    .expect("deduped tracking argv should parse");
-                let duplicated = parse_client_tracking_state(&duplicate_prefix_tracking_argv(&case))
-                    .expect("duplicated-prefix tracking argv should parse");
-
-                prop_assert_eq!(
-                    &deduped,
-                    &duplicated,
-                    "duplicate PREFIX options should collapse to the same tracking state",
-                );
-                prop_assert_eq!(
-                    client_trackinginfo_frame(&deduped, 2),
-                    client_trackinginfo_frame(&duplicated, 2),
-                    "TRACKINGINFO should ignore duplicate PREFIX tokens",
-                );
+                let err = parse_client_tracking_state(&duplicate_prefix_tracking_argv(&case))
+                    .expect_err("duplicate PREFIX options must be rejected as overlapping");
+                match err {
+                    crate::CommandError::Custom(msg) => {
+                        prop_assert!(
+                            msg.contains("overlaps with another provided prefix"),
+                            "unexpected duplicate prefix error: {msg}",
+                        );
+                    }
+                    other => prop_assert!(false, "unexpected error variant: {other:?}"),
+                }
             }
 
             /// Multiple REDIRECT options must be rejected matching upstream Redis networking.c.

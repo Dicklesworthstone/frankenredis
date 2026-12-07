@@ -309,19 +309,27 @@ impl BatchWriter {
             &mut self.free_owned_slots,
         );
         let mut cq = ring.completion();
-        for cqe in &mut cq {
-            let slot = cqe.user_data() as usize;
-            let Some(job) = slots.get_mut(slot).and_then(Option::take) else {
-                eprintln!("fatal: io_uring returned an unknown or duplicate owned-send slot");
-                std::process::abort();
-            };
-            free_slots.push(slot);
-            out.push(OwnedSendCompletion {
-                tag: job.tag,
-                bytes: job.bytes,
-                start: job.start,
-                outcome: SendOutcome::from_cqe_result(cqe.result()),
-            });
+        loop {
+            let mut drained_any = false;
+            for cqe in &mut cq {
+                drained_any = true;
+                let slot = cqe.user_data() as usize;
+                let Some(job) = slots.get_mut(slot).and_then(Option::take) else {
+                    eprintln!("fatal: io_uring returned an unknown or duplicate owned-send slot");
+                    std::process::abort();
+                };
+                free_slots.push(slot);
+                out.push(OwnedSendCompletion {
+                    tag: job.tag,
+                    bytes: job.bytes,
+                    start: job.start,
+                    outcome: SendOutcome::from_cqe_result(cqe.result()),
+                });
+            }
+            if !drained_any {
+                break;
+            }
+            cq.sync();
         }
     }
 

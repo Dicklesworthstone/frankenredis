@@ -10160,39 +10160,68 @@ impl Store {
     ) {
         let announce_hostnames = self.sentinel_state.announce_hostnames;
         let mut sdown_transition: Option<(&'static str, String)> = None;
+        let mut failover_events: Vec<(&'static str, String)> = Vec::new();
         if let Some(m) = self.sentinel_state.masters.get_mut(master) {
             let was_sdown = m.slaves.get(replica_key).is_some_and(|s| s.is_s_down());
+            let was_wait_promotion = m.failover_state == fr_sentinel::FailoverState::WaitPromotion;
+            let was_reconf_inprog = m
+                .slaves
+                .get(replica_key)
+                .is_some_and(|s| s.flags.contains(fr_sentinel::InstanceFlags::RECONF_INPROG));
+            let was_reconf_done = m
+                .slaves
+                .get(replica_key)
+                .is_some_and(|s| s.flags.contains(fr_sentinel::InstanceFlags::RECONF_DONE));
             fr_sentinel::failover::apply_replica_probe(m, replica_key, now_ms, info);
+            if was_wait_promotion
+                && m.failover_state == fr_sentinel::FailoverState::ReconfSlaves
+                && let Some(promoted) = m.promoted_slave.as_ref()
+            {
+                let slave_desc = format!(
+                    "slave {} {} {} @ {} {} {}",
+                    promoted.name,
+                    promoted.addr.announced_host(announce_hostnames),
+                    promoted.addr.port,
+                    m.name,
+                    m.addr.announced_host(announce_hostnames),
+                    m.addr.port
+                );
+                let master_desc = format!(
+                    "master {} {} {}",
+                    m.name,
+                    m.addr.announced_host(announce_hostnames),
+                    m.addr.port
+                );
+                failover_events.push(("+promoted-slave", slave_desc));
+                failover_events.push(("+failover-state-reconf-slaves", master_desc));
+            }
             if let Some(s) = m.slaves.get(replica_key) {
                 let now_sdown = s.is_s_down();
+                let slave_desc = format!(
+                    "slave {} {} {} @ {} {} {}",
+                    s.name,
+                    s.addr.announced_host(announce_hostnames),
+                    s.addr.port,
+                    m.name,
+                    m.addr.announced_host(announce_hostnames),
+                    m.addr.port
+                );
+                if !was_reconf_inprog && s.flags.contains(fr_sentinel::InstanceFlags::RECONF_INPROG)
+                {
+                    failover_events.push(("+slave-reconf-inprog", slave_desc.clone()));
+                }
+                if !was_reconf_done && s.flags.contains(fr_sentinel::InstanceFlags::RECONF_DONE) {
+                    failover_events.push(("+slave-reconf-done", slave_desc.clone()));
+                }
                 if !was_sdown && now_sdown {
-                    sdown_transition = Some((
-                        "+sdown",
-                        format!(
-                            "slave {} {} {} @ {} {} {}",
-                            s.name,
-                            s.addr.announced_host(announce_hostnames),
-                            s.addr.port,
-                            m.name,
-                            m.addr.announced_host(announce_hostnames),
-                            m.addr.port
-                        ),
-                    ));
+                    sdown_transition = Some(("+sdown", slave_desc));
                 } else if was_sdown && !now_sdown {
-                    sdown_transition = Some((
-                        "-sdown",
-                        format!(
-                            "slave {} {} {} @ {} {} {}",
-                            s.name,
-                            s.addr.announced_host(announce_hostnames),
-                            s.addr.port,
-                            m.name,
-                            m.addr.announced_host(announce_hostnames),
-                            m.addr.port
-                        ),
-                    ));
+                    sdown_transition = Some(("-sdown", slave_desc));
                 }
             }
+        }
+        for (event, desc) in failover_events {
+            self.sentinel_state.record_pubsub_event(event, &desc);
         }
         if !self.sentinel_state.tilt
             && let Some((event, desc)) = sdown_transition

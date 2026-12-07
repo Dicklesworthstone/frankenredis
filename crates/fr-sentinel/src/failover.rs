@@ -586,6 +586,7 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
     let mut finalize_ctx = None;
     let mut selected_promotion = None;
     let mut timed_out: Option<(&'static str, String)> = None;
+    let mut pubsub_events: Vec<(&'static str, String)> = Vec::new();
     {
         let Some(master) = state.masters.get_mut(master_name) else {
             return ios;
@@ -638,6 +639,16 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
                     &my_runid,
                 );
                 bump_epoch = Some(new_epoch);
+                pubsub_events.push(("+new-epoch", new_epoch.to_string()));
+                pubsub_events.push((
+                    "+try-failover",
+                    format!(
+                        "master {} {} {}",
+                        master.name,
+                        master.addr.announced_host(announce_hostnames),
+                        master.addr.port
+                    ),
+                ));
             }
 
             match master.failover_state {
@@ -710,6 +721,24 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
                                 p.addr.port,
                             )
                         });
+                    } else {
+                        // Upstream sentinel.c:5146-5148 (`sentinelFailoverSelectSlave`):
+                        // abort immediately when no eligible replica exists rather than
+                        // waiting for `failover_timeout`.
+                        let master_desc = format!(
+                            "master {} {} {}",
+                            master.name,
+                            master.addr.announced_host(announce_hostnames),
+                            master.addr.port
+                        );
+                        timed_out = Some(("-failover-abort-no-good-slave", master_desc));
+                        let mut ctx = FailoverContext::new();
+                        advance_failover_state(
+                            master,
+                            FailoverEvent::Abort("no good slave".to_string()),
+                            &mut ctx,
+                            now,
+                        );
                     }
                 }
                 FailoverState::SendSlaveofNoone => {
@@ -798,6 +827,17 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
                             });
                         }
                         if promoted_reachable && (!pending || finish_on_timeout) {
+                            let master_desc = format!(
+                                "master {} {} {}",
+                                master.name,
+                                master.addr.announced_host(announce_hostnames),
+                                master.addr.port
+                            );
+                            if finish_on_timeout {
+                                pubsub_events
+                                    .push(("+failover-end-for-timeout", master_desc.clone()));
+                            }
+                            pubsub_events.push(("+failover-end", master_desc));
                             let mut ctx = FailoverContext::new();
                             advance_failover_state(
                                 master,
@@ -816,18 +856,19 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
             }
         }
     }
+    for (event_type, desc) in pubsub_events {
+        state.record_pubsub_event(event_type, &desc);
+    }
     if let Some((abort_event, master_desc)) = timed_out {
         state.queue_notification_script(master_name, abort_event, &master_desc);
         return ios;
     }
     if let Some((old_host, old_port, slave_name, new_host, new_port)) = selected_promotion {
-        state.queue_notification_script(
-            master_name,
-            "+selected-slave",
-            &format!(
-                "slave {slave_name} {new_host} {new_port} @ {master_name} {old_host} {old_port}"
-            ),
+        let slave_desc = format!(
+            "slave {slave_name} {new_host} {new_port} @ {master_name} {old_host} {old_port}"
         );
+        state.queue_notification_script(master_name, "+selected-slave", &slave_desc);
+        state.record_pubsub_event("+failover-state-send-slaveof-noone", &slave_desc);
     }
     if let Some(ctx) = finalize_ctx {
         finalize_failover(state, master_name, &ctx, now);
@@ -907,23 +948,39 @@ fn evaluate_wait_start(state: &mut SentinelState, master_name: &str, my_runid: &
         .is_winner
     };
     let won = forced || elected;
-    let Some(master) = state.masters.get_mut(master_name) else {
-        return;
-    };
-    if won {
-        master.failover_state = FailoverState::SelectSlave;
-        master.failover_state_change_time = now;
-    } else {
-        let election_timeout = crate::ELECTION_TIMEOUT_MS.min(master.failover_timeout);
-        if now.saturating_sub(master.failover_start_time) > election_timeout {
-            let mut ctx = FailoverContext::new();
-            advance_failover_state(
-                master,
-                FailoverEvent::Abort("election timeout".to_string()),
-                &mut ctx,
-                now,
-            );
+    let announce_hostnames = state.announce_hostnames;
+    let mut events: Vec<(&'static str, String)> = Vec::new();
+    {
+        let Some(master) = state.masters.get_mut(master_name) else {
+            return;
+        };
+        let master_desc = format!(
+            "master {} {} {}",
+            master.name,
+            master.addr.announced_host(announce_hostnames),
+            master.addr.port
+        );
+        if won {
+            master.failover_state = FailoverState::SelectSlave;
+            master.failover_state_change_time = now;
+            events.push(("+elected-leader", master_desc.clone()));
+            events.push(("+failover-state-select-slave", master_desc));
+        } else {
+            let election_timeout = crate::ELECTION_TIMEOUT_MS.min(master.failover_timeout);
+            if now.saturating_sub(master.failover_start_time) > election_timeout {
+                let mut ctx = FailoverContext::new();
+                advance_failover_state(
+                    master,
+                    FailoverEvent::Abort("election timeout".to_string()),
+                    &mut ctx,
+                    now,
+                );
+                events.push(("-failover-abort-not-elected", master_desc));
+            }
         }
+    }
+    for (event_type, desc) in events {
+        state.record_pubsub_event(event_type, &desc);
     }
 }
 
@@ -935,6 +992,8 @@ pub fn apply_failover_io_result(state: &mut SentinelState, io: &FailoverIo, ok: 
     if !ok {
         return;
     }
+    let announce_hostnames = state.announce_hostnames;
+    let mut event: Option<(&'static str, String)> = None;
     match io {
         FailoverIo::PromoteReplica { master_name, .. } => {
             if let Some(master) = state.masters.get_mut(master_name)
@@ -942,6 +1001,20 @@ pub fn apply_failover_io_result(state: &mut SentinelState, io: &FailoverIo, ok: 
             {
                 let mut ctx = FailoverContext::new();
                 advance_failover_state(master, FailoverEvent::SlaveofNoOneSent, &mut ctx, now);
+                if let Some(promoted) = master.promoted_slave.as_ref() {
+                    event = Some((
+                        "+failover-state-wait-promotion",
+                        format!(
+                            "slave {} {} {} @ {} {} {}",
+                            promoted.name,
+                            promoted.addr.announced_host(announce_hostnames),
+                            promoted.addr.port,
+                            master.name,
+                            master.addr.announced_host(announce_hostnames),
+                            master.addr.port
+                        ),
+                    ));
+                }
             }
         }
         FailoverIo::ReconfigureReplica {
@@ -956,8 +1029,23 @@ pub fn apply_failover_io_result(state: &mut SentinelState, io: &FailoverIo, ok: 
                 slave.flags.remove(InstanceFlags::RECONF_INPROG);
                 slave.flags.remove(InstanceFlags::RECONF_DONE);
                 slave.slave_reconf_sent_time = now;
+                event = Some((
+                    "+slave-reconf-sent",
+                    format!(
+                        "slave {} {} {} @ {} {} {}",
+                        slave.name,
+                        slave.addr.announced_host(announce_hostnames),
+                        slave.addr.port,
+                        master.name,
+                        master.addr.announced_host(announce_hostnames),
+                        master.addr.port
+                    ),
+                ));
             }
         }
+    }
+    if let Some((event_type, desc)) = event {
+        state.record_pubsub_event(event_type, &desc);
     }
 }
 
@@ -2676,6 +2764,33 @@ mod tests {
         assert_eq!(
             state.get_master("mymaster").unwrap().failover_state,
             FailoverState::None
+        );
+    }
+
+    #[test]
+    fn wave29_select_slave_aborts_immediately_without_good_slave_and_emits_events() {
+        let mut state = SentinelState::new();
+        state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
+        let master = state.get_master_mut("mymaster").unwrap();
+        master.failover_state = FailoverState::SelectSlave;
+        master.flags.insert(InstanceFlags::FAILOVER_IN_PROGRESS);
+        master.failover_state_change_time = 10_000;
+        master.failover_start_time = 10_000;
+        master.failover_timeout = 180_000;
+
+        // No eligible replicas: must abort immediately rather than waiting 180s.
+        let ios = failover_step(&mut state, "mymaster", 10_001);
+        assert!(ios.is_empty());
+        assert_eq!(
+            state.get_master("mymaster").unwrap().failover_state,
+            FailoverState::None
+        );
+        let events = state.drain_pubsub_events();
+        assert!(
+            events.iter().any(|(ev, desc)| {
+                ev == "-failover-abort-no-good-slave" && desc == "master mymaster 127.0.0.1 6379"
+            }),
+            "expected immediate -failover-abort-no-good-slave, got {events:?}"
         );
     }
 }

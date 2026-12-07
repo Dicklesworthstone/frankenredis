@@ -297,17 +297,31 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
                         .values()
                         .any(|sentinel| sentinel.runid.as_deref() == Some(runid.as_str()))
                 });
-            let obsolete_runid = state
-                .get_master(&master_name)
-                .and_then(|master| master.sentinels.get(&sentinel_key))
-                .and_then(|sentinel| sentinel.runid.clone())
-                .filter(|existing_runid| existing_runid != &runid);
-            if let Some(obsolete_runid) = obsolete_runid {
+            let announce_hostnames = state.announce_hostnames;
+            let obsolete_sentinel = state.get_master(&master_name).and_then(|master| {
+                let other = master.sentinels.get(&sentinel_key)?;
+                let existing_runid = other.runid.clone()?;
+                if existing_runid == runid {
+                    return None;
+                }
+                let desc = format!(
+                    "sentinel {existing_runid} {} {} @ {} {} {}",
+                    other.addr.announced_host(announce_hostnames),
+                    other.addr.port,
+                    master.name,
+                    master.addr.announced_host(announce_hostnames),
+                    master.addr.port,
+                );
+                Some((existing_runid, desc))
+            });
+            if let Some((obsolete_runid, desc)) = obsolete_sentinel {
+                state.record_pubsub_event("+sentinel-invalid-addr", &desc);
                 remove_sentinel_runid_from_all_masters(state, &obsolete_runid);
             }
+            let epoch_advanced = current_epoch > state.current_epoch;
             advance_current_epoch(state, current_epoch);
-            let announce_hostnames = state.announce_hostnames;
             let mut sentinel_event: Option<(&'static str, String)> = None;
+            let mut config_update_desc: Option<String> = None;
             let switched_addrs = if let Some(master) = state.get_master_mut(&master_name) {
                 remove_matching_sentinel_from_master(master, &runid);
                 let mut sentinel =
@@ -317,6 +331,14 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
                 sentinel.initialize_created_link_state(now);
                 sentinel.runid = Some(runid.clone());
                 sentinel.last_hello_time = now;
+                let sentinel_desc = format!(
+                    "sentinel {runid} {} {} @ {} {} {}",
+                    addr.announced_host(announce_hostnames),
+                    addr.port,
+                    master.name,
+                    master.addr.announced_host(announce_hostnames),
+                    master.addr.port,
+                );
                 sentinel_event = Some(if should_update_runid_address {
                     // Upstream sentinel.c:2886-2888: address switch emits
                     // `+sentinel-address-switch` on the master instead of `+sentinel`.
@@ -332,25 +354,26 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
                         ),
                     )
                 } else {
-                    (
-                        "+sentinel",
-                        format!(
-                            "sentinel {runid} {} {} @ {} {} {}",
-                            addr.announced_host(announce_hostnames),
-                            addr.port,
-                            master.name,
-                            master.addr.announced_host(announce_hostnames),
-                            master.addr.port,
-                        ),
-                    )
+                    ("+sentinel", sentinel_desc.clone())
                 });
                 master.sentinels.insert(sentinel_key.clone(), sentinel);
-                apply_master_config_from_hello(master, master_addr, master_config_epoch, now)
+                let switched =
+                    apply_master_config_from_hello(master, master_addr, master_config_epoch, now);
+                if switched.is_some() {
+                    config_update_desc = Some(sentinel_desc);
+                }
+                switched
             } else {
                 None
             };
             if let Some((event_type, desc)) = sentinel_event {
                 state.record_pubsub_event(event_type, &desc);
+            }
+            if epoch_advanced {
+                state.record_pubsub_event("+new-epoch", &current_epoch.to_string());
+            }
+            if let Some(desc) = config_update_desc {
+                state.record_pubsub_event("+config-update-from", &desc);
             }
             queue_observer_reconfiguration(state, &master_name, switched_addrs);
             if should_update_runid_address {
@@ -366,19 +389,43 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
             master_addr,
             master_config_epoch,
         } => {
-            let mut config_changed = current_epoch > state.current_epoch;
+            let epoch_advanced = current_epoch > state.current_epoch;
+            let mut config_changed = epoch_advanced;
             advance_current_epoch(state, current_epoch);
+            let announce_hostnames = state.announce_hostnames;
+            let mut config_update_desc: Option<String> = None;
             let switched_addrs = if let Some(master) = state.get_master_mut(&master_name) {
+                let mut sentinel_desc: Option<String> = None;
                 if let Some(sentinel) = master.sentinels.get_mut(&sentinel_key) {
                     config_changed |= sentinel.addr != addr;
                     sentinel.addr = addr;
                     sentinel.last_hello_time = now;
+                    let peer_id = sentinel.runid.as_deref().unwrap_or(&sentinel.name);
+                    sentinel_desc = Some(format!(
+                        "sentinel {peer_id} {} {} @ {} {} {}",
+                        sentinel.addr.announced_host(announce_hostnames),
+                        sentinel.addr.port,
+                        master.name,
+                        master.addr.announced_host(announce_hostnames),
+                        master.addr.port,
+                    ));
                 }
                 config_changed |= master_config_epoch > master.config_epoch;
-                apply_master_config_from_hello(master, master_addr, master_config_epoch, now)
+                let switched =
+                    apply_master_config_from_hello(master, master_addr, master_config_epoch, now);
+                if switched.is_some() {
+                    config_update_desc = sentinel_desc;
+                }
+                switched
             } else {
                 None
             };
+            if epoch_advanced {
+                state.record_pubsub_event("+new-epoch", &current_epoch.to_string());
+            }
+            if let Some(desc) = config_update_desc {
+                state.record_pubsub_event("+config-update-from", &desc);
+            }
             queue_observer_reconfiguration(state, &master_name, switched_addrs);
             if config_changed {
                 state.flush_config_if_configured();
@@ -1618,8 +1665,9 @@ slave0:10.0.0.10,6379,online
         let action1 = process_hello_message(&state, &first_hello, 1000);
         apply_discovery_action(&mut state, action1, 1000);
         let events1 = state.drain_pubsub_events();
-        assert_eq!(events1.len(), 1);
+        assert_eq!(events1.len(), 2);
         assert_eq!(events1[0].0, "+sentinel");
+        assert_eq!(events1[1], ("+new-epoch".to_string(), "1".to_string()));
 
         let switched_hello = HelloMessage {
             sentinel_ip: "10.0.0.9".to_string(),
@@ -1638,6 +1686,26 @@ slave0:10.0.0.10,6379,online
             "{:?}",
             events2[0]
         );
+
+        // New sentinel runid reusing the same ip:port emits +sentinel-invalid-addr
+        // before removing the obsolete sentinel and adding the new one.
+        let replaced_hello = HelloMessage {
+            sentinel_ip: "10.0.0.9".to_string(),
+            sentinel_port: 26380,
+            sentinel_runid: "2222222222222222222222222222222222222222".to_string(),
+            current_epoch: 1,
+            master_name: "mymaster".to_string(),
+            master_ip: "127.0.0.1".to_string(),
+            master_port: 6379,
+            master_config_epoch: 0,
+        };
+        let action3 = process_hello_message(&state, &replaced_hello, 3000);
+        apply_discovery_action(&mut state, action3, 3000);
+        let events3 = state.drain_pubsub_events();
+        assert_eq!(events3.len(), 2);
+        assert_eq!(events3[0].0, "+sentinel-invalid-addr");
+        assert!(events3[0].1.contains(&peer_runid), "{:?}", events3[0]);
+        assert_eq!(events3[1].0, "+sentinel");
     }
 
     #[test]

@@ -239,7 +239,9 @@ fn field<'a>(frame: &'a RespFrame, name: &[u8]) -> &'a RespFrame {
     match frame {
         RespFrame::Map(Some(fields)) => &fields.iter().find(|(name, _)| *name == key).unwrap().1,
         RespFrame::Array(Some(fields)) => fields
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .find(|pair| pair[0] == key)
             .map(|pair| &pair[1])
             .unwrap(),
