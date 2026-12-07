@@ -391,13 +391,13 @@ fn cmd_remove(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
             m.addr.port
         )
     });
+    if let Some(desc) = removed_desc {
+        // Upstream sentinel.c:4094 emits LL_WARNING `-monitor` (both local
+        // Pub/Sub and notification-script) before removing the master.
+        state.queue_notification_script(&name, "-monitor", &desc);
+    }
     match state.remove(&name) {
-        Ok(()) => {
-            if let Some(desc) = removed_desc {
-                state.record_pubsub_event("-monitor", &desc);
-            }
-            cmd_flushconfig(state)
-        }
+        Ok(()) => cmd_flushconfig(state),
         Err(e) => RespFrame::Error(e.into()),
     }
 }

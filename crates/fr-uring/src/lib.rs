@@ -158,6 +158,12 @@ impl BatchWriter {
         })
     }
 
+    /// File descriptor that becomes readable when send CQEs are available.
+    #[must_use]
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.ring.as_raw_fd()
+    }
+
     /// Number of owned sends that can be published without waiting for a CQE.
     #[must_use]
     pub fn available_owned_slots(&self) -> usize {

@@ -6,7 +6,7 @@ pub mod discovery;
 pub mod failover;
 pub mod health;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub const PING_PERIOD_MS: u64 = 1000;
 pub const INFO_PERIOD_MS: u64 = 10000;
@@ -24,6 +24,7 @@ pub const DEFAULT_FAILOVER_TIMEOUT_MS: u64 = 180000;
 pub const SENTINEL_SCRIPT_MAX_QUEUE: usize = 256;
 pub const SENTINEL_SCRIPT_MAX_RUNNING: usize = 16;
 pub const SENTINEL_SCRIPT_MAX_RETRY: u32 = 10;
+pub const SENTINEL_PUBSUB_EVENT_MAX_QUEUE: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentinelDebugConfig {
@@ -187,7 +188,7 @@ impl SentinelAddr {
     }
 
     #[must_use]
-    pub(crate) fn announced_host(&self, announce_hostnames: bool) -> &str {
+    pub fn announced_host(&self, announce_hostnames: bool) -> &str {
         if announce_hostnames {
             &self.hostname
         } else {
@@ -437,10 +438,10 @@ pub struct SentinelState {
     pub debug_config: SentinelDebugConfig,
     pub config_file_path: Option<std::path::PathBuf>,
     pub(crate) running_script_children: HashMap<i64, std::process::Child>,
-    /// Sentinel Pub/Sub events (`+monitor`, `+sentinel`, `+sdown`, `+odown`,
-    /// `+switch-master`, etc.) queued for delivery to local `SUBSCRIBE` /
-    /// `PSUBSCRIBE` clients (mirrors `sentinel.c::sentinelEvent`).
-    pub pending_pubsub_events: Vec<(String, String)>,
+    /// Sentinel Pub/Sub events (`+monitor`, `-monitor`, `+sentinel`, `+sdown`,
+    /// `+odown`, `+switch-master`, etc.) queued for delivery to local
+    /// `SUBSCRIBE` / `PSUBSCRIBE` clients (mirrors `sentinel.c::sentinelEvent`).
+    pub pending_pubsub_events: VecDeque<(String, String)>,
 }
 
 impl Default for SentinelState {
@@ -516,7 +517,7 @@ impl SentinelState {
             debug_config: SentinelDebugConfig::default(),
             config_file_path: None,
             running_script_children: HashMap::new(),
-            pending_pubsub_events: Vec::new(),
+            pending_pubsub_events: VecDeque::new(),
         }
     }
 
@@ -633,12 +634,15 @@ impl SentinelState {
     }
 
     pub fn record_pubsub_event(&mut self, event_type: &str, event_description: &str) {
+        if self.pending_pubsub_events.len() >= SENTINEL_PUBSUB_EVENT_MAX_QUEUE {
+            self.pending_pubsub_events.pop_front();
+        }
         self.pending_pubsub_events
-            .push((event_type.to_string(), event_description.to_string()));
+            .push_back((event_type.to_string(), event_description.to_string()));
     }
 
     pub fn drain_pubsub_events(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.pending_pubsub_events)
+        self.pending_pubsub_events.drain(..).collect()
     }
 
     pub fn queue_notification_script(

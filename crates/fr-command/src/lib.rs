@@ -15566,7 +15566,7 @@ fn sunsubscribe_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, Co
     }
     if argv.len() < 2 {
         // Unsubscribe from all shard channels (sorted for deterministic order)
-        let mut channels: Vec<Vec<u8>> = store.subscribed_shard_channels.iter().cloned().collect();
+        let mut channels: Vec<Vec<u8>> = store.pubsub_shard_channels();
         channels.sort_unstable();
         if channels.is_empty() {
             return Ok(RespFrame::Array(Some(vec![
@@ -28390,7 +28390,7 @@ fn pubsub_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandE
                 "ERR unknown subcommand or wrong number of arguments for '{sub}'. Try PUBSUB HELP."
             )));
         }
-        let mut channels: Vec<Vec<u8>> = store.subscribed_shard_channels.iter().cloned().collect();
+        let mut channels: Vec<Vec<u8>> = store.pubsub_shard_channels();
         if argv.len() > 2 {
             let pattern = &argv[2];
             channels.retain(|ch| glob_match(pattern, ch));
@@ -33201,6 +33201,7 @@ fn sort_generic<const MOVE: bool>(
     let mut store_dest: Option<Vec<u8>> = None;
 
     let mut i = 2;
+    let mut acl_full_key_access: Option<bool> = None;
     while i < argv.len() {
         // (frankenredis-44iva) byte-match SORT options; non-UTF8 -> syntax error
         let arg = &argv[i];
@@ -33209,12 +33210,47 @@ fn sort_generic<const MOVE: bool>(
                 return Err(CommandError::SyntaxError); // (re7sp) Err -> Lua script-context suffix
             }
             i += 1;
-            by_pattern = Some(argv[i].clone());
+            let pat = argv[i].clone();
+            // Mirror upstream sort.c:235-252: BY with a real `*` pattern is
+            // refused in Cluster mode and when the caller lacks unrestricted
+            // ACL key access. Constant BY patterns (no `*`) are a dontsort
+            // no-op and stay allowed.
+            if pat.contains(&b'*') {
+                if store.cluster_enabled {
+                    return Ok(RespFrame::Error(
+                        "ERR BY option of SORT denied in Cluster mode.".to_string(),
+                    ));
+                }
+                let has_full =
+                    *acl_full_key_access.get_or_insert_with(|| sort_acl_unrestricted_key_access(argv, store));
+                if !has_full {
+                    return Ok(RespFrame::Error(
+                        "ERR BY option of SORT denied due to insufficient ACL permissions."
+                            .to_string(),
+                    ));
+                }
+            }
+            by_pattern = Some(pat);
         } else if arg.eq_ignore_ascii_case(b"GET") {
             if i + 1 >= argv.len() {
                 return Err(CommandError::SyntaxError); // (re7sp) Err -> Lua script-context suffix
             }
             i += 1;
+            // Mirror upstream sort.c:254-264: any GET token (`#` included) is
+            // refused in Cluster mode and when the caller lacks unrestricted
+            // ACL key access.
+            if store.cluster_enabled {
+                return Ok(RespFrame::Error(
+                    "ERR GET option of SORT denied in Cluster mode.".to_string(),
+                ));
+            }
+            let has_full =
+                *acl_full_key_access.get_or_insert_with(|| sort_acl_unrestricted_key_access(argv, store));
+            if !has_full {
+                return Ok(RespFrame::Error(
+                    "ERR GET option of SORT denied due to insufficient ACL permissions.".to_string(),
+                ));
+            }
             get_patterns.push(argv[i].clone());
         } else if arg.eq_ignore_ascii_case(b"LIMIT") {
             if i + 2 >= argv.len() {
@@ -33245,41 +33281,6 @@ fn sort_generic<const MOVE: bool>(
             return Err(CommandError::SyntaxError); // (re7sp) Err -> Lua script-context suffix
         }
         i += 1;
-    }
-
-    // ── Determine if sorting should be skipped (BY with constant pattern) ──
-    // (frankenredis-yx1wa) ACL: SORT's BY and GET dereference keys the SERVER picks at run time
-    // from a pattern, so a key-pattern check cannot see them in advance. Upstream's answer is to
-    // refuse the OPTION unless the caller has full key access (sort.c:245 and :260), and fr had no
-    // equivalent -- neither phrase appears anywhere in the workspace. A user restricted to
-    // `~allowed:*` could therefore run `SORT mylist BY secret:*->field` or `GET secret:*` and read
-    // keys outside its patterns. The reply carries the dereferenced VALUES, so this is a read
-    // primitive rather than an existence oracle. Same class as the PUBLISH channel-ACL bypass in
-    // project_borrowed_fastpath_skips_generic_check_vein.
-    //
-    // `acl_permissions` is None when no restriction applies, so the unrestricted default user is
-    // unaffected; only a user with a narrowed key set can be refused. That mirrors upstream's
-    // `if (u == NULL) return 1` at acl.c:1763.
-    if !sort_acl_unrestricted_key_access(argv, store) {
-        // BY is refused only for a REAL pattern. Upstream treats a BY with no `*` as the
-        // `dontsort` no-op, which dereferences nothing and stays allowed -- so refusing it would
-        // break a legal, harmless call.
-        if by_pattern.as_ref().is_some_and(|p| p.contains(&b'*')) {
-            return Ok(RespFrame::Error(
-                "ERR BY option of SORT denied due to insufficient ACL permissions.".to_string(),
-            ));
-        }
-        // GET is refused whenever it is PRESENT, `#` included. It is tempting to exempt `GET #`
-        // on the grounds that it returns the element itself and dereferences no other key, and
-        // that is a true statement about what `GET #` DOES -- but it is not what upstream CHECKS.
-        // sort.c:254-264 refuses on any `get` token, before the operation is even recorded, and
-        // `#` only becomes special much later in `lookupKeyByPattern`. Exempting it here accepts
-        // `SORT k GET #` from a restricted user that 7.2.4 refuses.
-        if !get_patterns.is_empty() {
-            return Ok(RespFrame::Error(
-                "ERR GET option of SORT denied due to insufficient ACL permissions.".to_string(),
-            ));
-        }
     }
 
     let dontsort = by_pattern.as_ref().is_some_and(|p| !p.contains(&b'*'));

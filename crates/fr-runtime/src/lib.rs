@@ -110,6 +110,29 @@ pub fn take_shutdown_signal() -> Option<i32> {
     (sig != 0).then_some(sig)
 }
 
+/// Peek whether a shutdown signal is currently pending without consuming it
+/// (used by busy-script yielding to abort read-only scripts promptly on SIGTERM/SIGINT).
+#[must_use]
+pub fn has_pending_shutdown_signal() -> bool {
+    PENDING_SHUTDOWN_SIGNAL.load(Ordering::Acquire) != 0
+}
+
+/// Restore default `SIGTERM`/`SIGINT` handlers inside a freshly forked RDB/AOF
+/// child so terminating the child kills it cleanly instead of setting the
+/// parent's shutdown flag (`bio`/child parity with upstream `server.c`).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn reset_child_signal_handlers() {
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&raw mut act.sa_mask);
+        act.sa_flags = 0;
+        let _ = libc::sigaction(libc::SIGTERM, &raw const act, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &raw const act, std::ptr::null_mut());
+    }
+}
+
 static PACKET_COUNTER: AtomicU64 = AtomicU64::new(1);
 static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[cfg(feature = "bench-reference")]
@@ -1717,6 +1740,39 @@ fn format_redis_config_token_bytes(bytes: &[u8]) -> String {
     out
 }
 
+/// Return the legacy/canonical alias peer for paired config directives so
+/// setting either name keeps `CONFIG GET`, `CONFIG REWRITE`, and live readers
+/// synchronized (mirrors upstream `config.c` `ALIAS_CONFIG` backing the same var).
+fn config_alias_peer(param: &str) -> Option<&'static str> {
+    match param {
+        "replica-read-only" => Some("slave-read-only"),
+        "slave-read-only" => Some("replica-read-only"),
+        "replica-serve-stale-data" => Some("slave-serve-stale-data"),
+        "slave-serve-stale-data" => Some("replica-serve-stale-data"),
+        "replica-priority" => Some("slave-priority"),
+        "slave-priority" => Some("replica-priority"),
+        "replica-announce-ip" => Some("slave-announce-ip"),
+        "slave-announce-ip" => Some("replica-announce-ip"),
+        "replica-announce-port" => Some("slave-announce-port"),
+        "slave-announce-port" => Some("replica-announce-port"),
+        "replica-ignore-maxmemory" => Some("slave-ignore-maxmemory"),
+        "slave-ignore-maxmemory" => Some("replica-ignore-maxmemory"),
+        "replica-lazy-flush" => Some("slave-lazy-flush"),
+        "slave-lazy-flush" => Some("replica-lazy-flush"),
+        "cluster-replica-validity-factor" => Some("cluster-slave-validity-factor"),
+        "cluster-slave-validity-factor" => Some("cluster-replica-validity-factor"),
+        "cluster-replica-no-failover" => Some("cluster-slave-no-failover"),
+        "cluster-slave-no-failover" => Some("cluster-replica-no-failover"),
+        "repl-ping-replica-period" => Some("repl-ping-slave-period"),
+        "repl-ping-slave-period" => Some("repl-ping-replica-period"),
+        "min-replicas-to-write" => Some("min-slaves-to-write"),
+        "min-slaves-to-write" => Some("min-replicas-to-write"),
+        "min-replicas-max-lag" => Some("min-slaves-max-lag"),
+        "min-slaves-max-lag" => Some("min-replicas-max-lag"),
+        _ => None,
+    }
+}
+
 /// Serialize one `(key, value)` entry from `CONFIG GET *` into zero, one, or
 /// multiple valid `redis.conf` lines for `CONFIG REWRITE`.
 fn append_config_rewrite_lines(lines: &mut Vec<String>, key: &str, val_bytes: &[u8]) {
@@ -1726,9 +1782,14 @@ fn append_config_rewrite_lines(lines: &mut Vec<String>, key: &str, val_bytes: &[
         "slaveof"
             | "slave-announce-ip"
             | "slave-announce-port"
+            | "slave-ignore-maxmemory"
+            | "slave-lazy-flush"
             | "slave-priority"
             | "slave-read-only"
             | "slave-serve-stale-data"
+            | "cluster-slave-no-failover"
+            | "cluster-slave-validity-factor"
+            | "repl-ping-slave-period"
             | "min-slaves-to-write"
             | "min-slaves-max-lag"
             | "hash-max-ziplist-entries"
@@ -4299,6 +4360,9 @@ struct ReplicationRuntimeState {
     /// Receive activity on the established upstream link. Outgoing ACKs are
     /// not evidence that the primary is alive.
     primary_last_io_ms: Option<u64>,
+    /// Timestamp when a connected replica link transitioned to disconnected
+    /// (mirrors upstream `server.repl_down_since`; `None` => report `-1`).
+    primary_link_down_since_ms: Option<u64>,
     /// Last primary-generated heartbeat. Cascading replicas forward the
     /// upstream stream verbatim and must never mint heartbeat bytes of their own.
     last_heartbeat_ms: Option<u64>,
@@ -4328,6 +4392,7 @@ impl ReplicationRuntimeState {
             role: ReplicationRoleState::Master,
             failover: CoordinatedFailoverState::Idle,
             primary_last_io_ms: None,
+            primary_link_down_since_ms: None,
             last_heartbeat_ms: None,
             backlog: BacklogWindow {
                 replid,
@@ -8030,8 +8095,11 @@ fn parse_aof_history_seq(name: &str, basename: &str) -> Option<u64> {
         && suffix != "incr.aof"
         && suffix != "base.rdb.envelope.json"
         && suffix != "base.rdb.symbols"
+        && suffix != "base.rdb.generation.json"
         && suffix != "base.aof.envelope.json"
         && suffix != "base.aof.symbols"
+        && suffix != "base.aof.generation.json"
+        && suffix != "incr.aof.generation.json"
     {
         return None;
     }
@@ -8556,6 +8624,9 @@ impl Runtime {
             state: "connecting",
         };
         self.server.replication_runtime_state.primary_last_io_ms = None;
+        self.server
+            .replication_runtime_state
+            .primary_link_down_since_ms = None;
         self.server.replication_runtime_state.last_heartbeat_ms = None;
         self.server.store.cluster_replication_offset = 0;
         self.refresh_store_replica_expiry_policy();
@@ -8826,7 +8897,14 @@ impl Runtime {
 
     #[must_use]
     pub fn sentinel_peer_auth(&self) -> Option<(Option<String>, String)> {
-        self.server.store.sentinel_peer_auth()
+        self.server.store.sentinel_peer_auth().or_else(|| {
+            // Upstream sentinel.c:2339-2344: when sentinel-pass is unset,
+            // fall back to requirepass for outbound peer Sentinel AUTH.
+            self.server
+                .auth_state
+                .requirepass()
+                .map(|pw| (None, String::from_utf8_lossy(pw).into_owned()))
+        })
     }
 
     /// (frankenredis-pkdgs) Fold one monitored master's PING/INFO probe outcome
@@ -10424,6 +10502,9 @@ impl Runtime {
         {
             *state = "connected";
         }
+        self.server
+            .replication_runtime_state
+            .primary_link_down_since_ms = None;
         self.record_replica_primary_io(now_ms);
         self.server.refresh_replica_ack_snapshots();
         Ok(())
@@ -10515,6 +10596,9 @@ impl Runtime {
         self.server.replication_runtime_state.role = ReplicationRoleState::Master;
         self.server.replication_runtime_state.backlog_idle_since_sec = None;
         self.server.replication_runtime_state.primary_last_io_ms = None;
+        self.server
+            .replication_runtime_state
+            .primary_link_down_since_ms = None;
         self.server.replication_runtime_state.last_heartbeat_ms = None;
         self.refresh_store_replica_expiry_policy();
         self.server.replication_selected_db = usize::MAX;
@@ -10525,11 +10609,38 @@ impl Runtime {
     }
 
     pub fn set_replica_connection_state(&mut self, state: &'static str) {
-        if state != "connected" {
+        let fallback_ms = self
+            .server
+            .replication_runtime_state
+            .primary_last_io_ms
+            .unwrap_or(0);
+        self.set_replica_connection_state_at(state, fallback_ms);
+    }
+
+    pub fn set_replica_connection_state_at(&mut self, state: &'static str, now_ms: u64) {
+        let was_connected = matches!(
+            self.server.replication_runtime_state.role,
+            ReplicationRoleState::Replica {
+                state: "connected",
+                ..
+            }
+        );
+        if state == "connected" {
+            self.server
+                .replication_runtime_state
+                .primary_link_down_since_ms = None;
+        } else {
             // Match replicationCacheMaster: resume from the last applied
             // execution unit, dropping an unfinished transaction and its bytes.
             self.discard_incomplete_replication_unit();
             self.server.replication_runtime_state.primary_last_io_ms = None;
+            // Match replication.c:3123: record disconnect time when leaving
+            // REPL_STATE_CONNECTED (leaving `None` => `-1` if never connected).
+            if was_connected && now_ms > 0 {
+                self.server
+                    .replication_runtime_state
+                    .primary_link_down_since_ms = Some(now_ms);
+            }
         }
         if state != "sync" {
             self.server.replication_runtime_state.sync_total_bytes = -1;
@@ -12522,6 +12633,61 @@ impl Runtime {
                 .entry(key.clone())
                 .or_default()
                 .insert(client_id);
+        }
+        self.enforce_tracking_table_max_keys();
+    }
+
+    /// Enforce `tracking-table-max-keys` (`0` = unlimited) by evicting excess
+    /// observed keys and queueing invalidations to their observers, matching
+    /// upstream `tracking.c::trackingLimitUsedSlots`.
+    fn enforce_tracking_table_max_keys(&mut self) {
+        let max_keys = self
+            .server
+            .config_overrides
+            .get("tracking-table-max-keys")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1_000_000);
+        if max_keys == 0 || self.server.client_tracking_observed_keys.len() <= max_keys {
+            return;
+        }
+        let excess = self.server.client_tracking_observed_keys.len() - max_keys;
+        let evicted_keys: Vec<Vec<u8>> = self
+            .server
+            .client_tracking_observed_keys
+            .keys()
+            .take(excess)
+            .cloned()
+            .collect();
+        for key in evicted_keys {
+            let Some(owner_ids) = self.server.client_tracking_observed_keys.remove(&key) else {
+                continue;
+            };
+            let mut targets: Vec<u64> = Vec::new();
+            for owner_id in owner_ids {
+                let Some(session) = self.client_session_including_current(owner_id) else {
+                    continue;
+                };
+                let tracking = &session.client_tracking;
+                if !tracking.enabled || tracking.bcast {
+                    continue;
+                }
+                // Upstream tracking.c:532 passes client=NULL so table eviction
+                // invalidates every observer regardless of NOLOOP.
+                let target_id = tracking.redirect.unwrap_or(owner_id);
+                if self.client_session_exists_including_current(target_id) {
+                    targets.push(target_id);
+                }
+            }
+            targets.sort_unstable();
+            for target_id in targets {
+                self.server
+                    .pubsub_outbox
+                    .entry(target_id)
+                    .or_default()
+                    .push(fr_store::PubSubMessage::Invalidate {
+                        keys: vec![key.clone()],
+                    });
+            }
         }
     }
 
@@ -54634,6 +54800,49 @@ impl Runtime {
         self.session.client_no_touch = ctx.client_no_touch;
     }
 
+    fn is_script_execution_command(argv: &[Vec<u8>]) -> bool {
+        let Some(cmd) = argv.first() else {
+            return false;
+        };
+        match cmd.len() {
+            4 => eq_ascii_token(cmd, b"EVAL"),
+            5 => eq_ascii_token(cmd, b"FCALL"),
+            7 => eq_ascii_token(cmd, b"EVALSHA") || eq_ascii_token(cmd, b"EVAL_RO"),
+            8 => eq_ascii_token(cmd, b"FCALL_RO"),
+            10 => eq_ascii_token(cmd, b"EVALSHA_RO"),
+            _ => false,
+        }
+    }
+
+    fn build_script_pubsub_snapshot(&self) -> fr_store::ScriptPubSubSnapshot {
+        let mut channel_counts =
+            std::collections::HashMap::with_capacity(self.server.pubsub_channel_subs.len());
+        for (channel, clients) in &self.server.pubsub_channel_subs {
+            if !clients.is_empty() {
+                channel_counts.insert(channel.clone(), clients.len());
+            }
+        }
+        let mut pattern_counts = Vec::with_capacity(self.server.pubsub_pattern_subs.len());
+        for (pattern, clients) in &self.server.pubsub_pattern_subs {
+            if !clients.is_empty() {
+                pattern_counts.push((pattern.clone(), clients.len()));
+            }
+        }
+        let mut shard_counts =
+            std::collections::HashMap::with_capacity(self.server.pubsub_shard_subs.len());
+        for (channel, clients) in &self.server.pubsub_shard_subs {
+            if !clients.is_empty() {
+                shard_counts.insert(channel.clone(), clients.len());
+            }
+        }
+        fr_store::ScriptPubSubSnapshot {
+            channel_counts,
+            pattern_counts,
+            shard_counts,
+            published: Vec::new(),
+        }
+    }
+
     fn dispatch_with_client_context(
         &mut self,
         argv: &[Vec<u8>],
@@ -54641,12 +54850,28 @@ impl Runtime {
         now_ms: u64,
     ) -> Result<RespFrame, CommandError> {
         self.refresh_current_dispatch_client_context(now_ms);
+        let install_pubsub_snapshot = self.server.store.script_pubsub_snapshot.is_none()
+            && Self::is_script_execution_command(argv);
+        if install_pubsub_snapshot {
+            self.server.store.script_pubsub_snapshot = Some(self.build_script_pubsub_snapshot());
+        }
         let mut result = fr_command::dispatch_argv_with_meta(
             argv,
             resolved_meta,
             &mut self.server.store,
             now_ms,
         );
+        if install_pubsub_snapshot
+            && let Some(snap) = self.server.store.script_pubsub_snapshot.take()
+        {
+            for (is_shard, channel, payload) in snap.published {
+                if is_shard {
+                    let _ = self.pubsub_spublish(&channel, &payload);
+                } else {
+                    let _ = self.pubsub_publish(&channel, &payload);
+                }
+            }
+        }
         self.sync_dispatch_client_context_to_session();
         if result.is_ok()
             && let Some(reply) = self.handle_deferred_store_runtime_action(now_ms)
@@ -54729,6 +54954,9 @@ impl Runtime {
                 x if x == pack_cmd_u64(b"INFO") => {
                     return self.handle_info_command(argv, now_ms);
                 }
+                x if x == pack_cmd_u64(b"ROLE") => {
+                    return Ok(self.handle_role_command(argv));
+                }
                 x if x == pack_cmd_u64(b"WAIT") => {
                     return Ok(self.handle_wait_command(argv));
                 }
@@ -54763,12 +54991,32 @@ impl Runtime {
                         return Ok(RespFrame::SimpleString("OK".to_string()));
                     }
                     if eq_ascii_token(sub, b"REPLICATE") && argv.len() >= 3 {
-                        if self
-                            .server
-                            .should_propagate_to(PropagationTargets::REPLICATION)
+                        if matches!(
+                            self.server.replication_runtime_state.role,
+                            ReplicationRoleState::Master
+                        ) && !self.suppress_propagation_capture
                         {
-                            self.server
-                                .append_propagation_record(&argv[2..], PropagationTargets::REPLICATION);
+                            if self
+                                .server
+                                .should_propagate_to(PropagationTargets::REPLICATION)
+                            {
+                                self.server.append_propagation_record(
+                                    &argv[2..],
+                                    PropagationTargets::REPLICATION,
+                                );
+                            } else if !self.server.replication_runtime_state.backlog_active
+                                && self.server.replication_runtime_state.replicas.is_empty()
+                            {
+                                // Upstream replication.c:454-459: advance
+                                // master_repl_offset by 1 when no backlog or
+                                // replicas are active.
+                                self.server.replication_ack_state.primary_offset.0 = self
+                                    .server
+                                    .replication_ack_state
+                                    .primary_offset
+                                    .0
+                                    .saturating_add(1);
+                            }
                         }
                         return Ok(RespFrame::SimpleString("OK".to_string()));
                     }
@@ -54793,6 +55041,9 @@ impl Runtime {
                 x if x == pack_cmd_u64(b"CONFIG") => {
                     return Ok(self.handle_config_command(argv, now_ms));
                 }
+                x if x == pack_cmd_u64(b"PUBSUB") => {
+                    return Ok(self.handle_pubsub_command(argv));
+                }
                 x if x == pack_cmd_u64(b"BGSAVE") => {
                     return Ok(self.handle_bgsave_command(argv, now_ms));
                 }
@@ -54810,6 +55061,9 @@ impl Runtime {
                 }
                 x if x == pack_cmd_u64(b"FLUSHDB") => {
                     return self.handle_flushdb_command(argv);
+                }
+                x if x == pack_cmd_u64(b"PUBLISH") => {
+                    return Ok(self.handle_publish_command(argv, now_ms));
                 }
                 x if x == pack_cmd_u64(b"SLAVEOF") => {
                     return Ok(self.handle_replicaof_command(argv));
@@ -54836,6 +55090,12 @@ impl Runtime {
                 }
                 x if x == pack_cmd_u64(b"READONLY") => {
                     return Ok(self.handle_readonly_command(argv));
+                }
+                x if x == pack_cmd_u64(b"SPUBLISH") => {
+                    return Ok(self.handle_spublish_command(argv));
+                }
+                x if x == pack_cmd_u64(b"REPLCONF") => {
+                    return Ok(self.handle_replconf_command(argv, now_ms));
                 }
                 _ => {}
             },
@@ -54965,7 +55225,7 @@ impl Runtime {
                     self.record_acl_auth_denied();
                     self.record_acl_log_event(
                         "auth",
-                        "AUTH".to_string(),
+                        String::from_utf8_lossy(&argv[0]).into_owned(),
                         username.to_vec(),
                         now_ms,
                     );
@@ -54987,7 +55247,7 @@ impl Runtime {
                     self.record_acl_auth_denied();
                     self.record_acl_log_event(
                         "auth",
-                        "AUTH".to_string(),
+                        String::from_utf8_lossy(&argv[0]).into_owned(),
                         username.to_vec(),
                         now_ms,
                     );
@@ -55097,7 +55357,7 @@ impl Runtime {
                     self.record_acl_auth_denied();
                     self.record_acl_log_event(
                         "auth",
-                        "AUTH".to_string(),
+                        String::from_utf8_lossy(&argv[0]).into_owned(),
                         username.to_vec(),
                         now_ms,
                     );
@@ -59288,6 +59548,7 @@ impl Runtime {
                 .config_overrides
                 .insert(param.to_string(), value.to_string());
         }
+        let mut tracking_table_max_keys_updated = false;
         for (param, value) in static_override_updates {
             if param == "cluster-require-full-coverage" {
                 let require_full_coverage = value.eq_ignore_ascii_case("yes");
@@ -59303,8 +59564,18 @@ impl Runtime {
                     .store
                     .cluster_preferred_endpoint_type
                     .clone_from(&value);
+            } else if param == "tracking-table-max-keys" {
+                tracking_table_max_keys_updated = true;
+            }
+            if let Some(alias) = config_alias_peer(&param) {
+                self.server
+                    .config_overrides
+                    .insert(alias.to_string(), value.clone());
             }
             self.server.config_overrides.insert(param, value);
+        }
+        if tracking_table_max_keys_updated {
+            self.enforce_tracking_table_max_keys();
         }
         self.server.store.lazyfree_lazy_server_del = self.server.lazyfree_lazy_server_del_enabled();
         if let Some(path) = next_threat_ledger_path {
@@ -60064,6 +60335,7 @@ impl Runtime {
         self.server
             .client_tracking_bcast_clients
             .remove(&self.session.client_id);
+        self.remove_client_tracking_observer(self.session.client_id);
         self.session.reset_connection_state(&self.server.auth_state);
         // Redis returns +RESET\r\n (a simple string "RESET")
         RespFrame::SimpleString("RESET".to_string())
@@ -60349,7 +60621,9 @@ impl Runtime {
         if self.server.rdb_bgsave_pid.is_some() {
             return RespFrame::Error("ERR Background save already in progress".to_string());
         }
-        if let Err(reply) = self.persist_snapshot_to_disk(now_ms, true, true) {
+        // Never overwrite an active BGREWRITEAOF child's AOF sequence from SAVE.
+        let write_aof = self.server.aof_rewrite_pid.is_none();
+        if let Err(reply) = self.persist_snapshot_to_disk(now_ms, true, write_aof) {
             return reply;
         }
         self.server.store.record_save(now_ms, false);
@@ -60422,6 +60696,7 @@ impl Runtime {
                     RespFrame::Error("ERR Can't bgsave: fork error".to_string())
                 }
                 0 => {
+                    reset_child_signal_handlers();
                     // Forked child: RDB only — see persist_snapshot_to_disk's
                     // write_aof note (frankenredis-ol9tz).
                     let result = self.persist_snapshot_to_disk(now_ms, true, false);
@@ -60564,6 +60839,7 @@ impl Runtime {
             return Err(error);
         }
         self.server.aof_current_seq = seq;
+        self.server.aof_incr_file = None;
         self.server.aof_current_size = base_bytes.len() as u64;
         self.server.aof_rewrite_base_size = self.server.aof_current_size;
         self.server.aof_last_incr_size = 0;
@@ -61204,6 +61480,7 @@ impl Runtime {
                 Err(std::io::Error::last_os_error().into())
             }
             0 => {
+                reset_child_signal_handlers();
                 let result = self
                     .render_aof_rewrite_base(now_ms, rewrite.rdb_preamble)
                     .and_then(|bytes| {
@@ -61242,21 +61519,53 @@ impl Runtime {
     }
 
     /// Schedule a graceful shutdown in response to `SIGINT`/`SIGTERM` (mirrors
-    /// upstream `server.shutdown_asap = 1` -> `prepareForShutdown(SHUTDOWN_NOFLAGS)`).
-    pub fn request_signal_shutdown(&mut self, now_ms: u64) {
+    /// upstream `server.c:1331-1338`, honoring `shutdown-on-sigint` and
+    /// `shutdown-on-sigterm` flags).
+    pub fn request_signal_shutdown(&mut self, sig: i32, now_ms: u64) {
         if self.server.shutdown_requested {
             return;
         }
+        const SIGINT_NUM: i32 = 2;
+        const SIGTERM_NUM: i32 = 15;
+        let param = if sig == SIGINT_NUM {
+            Some("shutdown-on-sigint")
+        } else if sig == SIGTERM_NUM {
+            Some("shutdown-on-sigterm")
+        } else {
+            None
+        };
+        let mut save = false;
+        let mut nosave = false;
+        let mut now = false;
+        let mut force = false;
+        if let Some(key) = param
+            && let Some(raw) = self.server.config_overrides.get(key)
+        {
+            for tok in raw.split_whitespace() {
+                if tok.eq_ignore_ascii_case("save") {
+                    save = true;
+                    nosave = false;
+                } else if tok.eq_ignore_ascii_case("nosave") {
+                    nosave = true;
+                    save = false;
+                } else if tok.eq_ignore_ascii_case("now") {
+                    now = true;
+                } else if tok.eq_ignore_ascii_case("force") {
+                    force = true;
+                }
+            }
+        }
         self.server.shutdown_requested = true;
         self.server.shutdown_generation = self.server.shutdown_generation.wrapping_add(1);
-        self.server.shutdown_nosave = self.sentinel_mode();
-        self.server.shutdown_save = false;
-        self.server.shutdown_force = false;
-        self.server.shutdown_now = false;
+        self.server.shutdown_nosave = nosave || (self.sentinel_mode() && !save);
+        self.server.shutdown_save = save;
+        self.server.shutdown_force = force;
+        self.server.shutdown_now = now;
         let timeout_secs = self.server.configured_shutdown_timeout_secs();
-        if timeout_secs != 0 && !self.server.is_ready_to_shutdown() {
+        if !now && timeout_secs != 0 && !self.server.is_ready_to_shutdown() {
             self.server.shutdown_deadline_ms =
                 Some(now_ms.saturating_add(timeout_secs.saturating_mul(1000)));
+            self.solicit_replica_ack();
         } else {
             self.server.shutdown_deadline_ms = None;
         }
@@ -61510,7 +61819,11 @@ impl Runtime {
         // receiver count: a subscriber may be attached to a replica, so the
         // message must travel down the replication stream. Mirrors upstream
         // publishCommand's forceCommandPropagation(c, PROPAGATE_REPL).
-        self.capture_replication_record_in_db(self.session.selected_db, argv);
+        // Inside EXEC, handle_exec_command collects PUBLISH into transaction_aof
+        // so MULTI/EXEC boundaries stay intact without double-propagating.
+        if !self.session.transaction_state.executing_exec {
+            self.capture_replication_record_in_db(self.session.selected_db, argv);
+        }
         RespFrame::Integer(receivers as i64)
     }
 
@@ -61747,7 +62060,9 @@ impl Runtime {
         }
         let receivers = self.pubsub_spublish(&argv[1], &argv[2]);
         // Sharded pub/sub propagates to replicas only, exactly like PUBLISH.
-        self.capture_replication_record_in_db(self.session.selected_db, argv);
+        if !self.session.transaction_state.executing_exec {
+            self.capture_replication_record_in_db(self.session.selected_db, argv);
+        }
         RespFrame::Integer(receivers as i64)
     }
 
@@ -62705,6 +63020,23 @@ master_sync_perc:{perc:.2}\r\n\
 master_sync_last_io_seconds_ago:{last_io_seconds_ago}\r\n"
                     );
                 }
+                if *state != "connected" {
+                    // Upstream server.c:6054-6059: emit elapsed seconds since
+                    // a previously connected primary link went down, or -1 if
+                    // never connected.
+                    let down_since_secs = self
+                        .server
+                        .replication_runtime_state
+                        .primary_link_down_since_ms
+                        .map_or(-1, |down_ms| {
+                            i64::try_from((now_ms / 1_000).saturating_sub(down_ms / 1_000))
+                                .unwrap_or(i64::MAX)
+                        });
+                    let _ = write!(
+                        info,
+                        "master_link_down_since_seconds:{down_since_secs}\r\n"
+                    );
+                }
                 let _ = write!(
                     info,
                     "slave_priority:{}\r\n\
@@ -63402,6 +63734,9 @@ replica_announced:{replica_announced}\r\n",
             state: "reconnect",
         };
         self.server.replication_runtime_state.primary_last_io_ms = None;
+        self.server
+            .replication_runtime_state
+            .primary_link_down_since_ms = None;
         self.server.replication_runtime_state.last_heartbeat_ms = None;
         self.refresh_store_replica_expiry_policy();
         self.disconnect_downstream_replicas();
@@ -63508,6 +63843,9 @@ replica_announced:{replica_announced}\r\n",
             state: "connecting",
         };
         self.server.replication_runtime_state.primary_last_io_ms = None;
+        self.server
+            .replication_runtime_state
+            .primary_link_down_since_ms = None;
         self.server.replication_runtime_state.last_heartbeat_ms = None;
         self.refresh_store_replica_expiry_policy();
         self.disconnect_blocked_clients_on_role_change();
@@ -64449,6 +64787,7 @@ replica_announced:{replica_announced}\r\n",
                             }
                         }
                     } else if !fast_store_cmd
+                        && !self.server.store.sentinel_mode
                         && !matches!(reply, RespFrame::Error(_))
                         && argv.first().is_some_and(|command| {
                             eq_ascii_token(command, b"PUBLISH")
@@ -120966,5 +121305,279 @@ mod rdb_key_integrity_tests {
                 "client|no-touch must not appear in sentinel ACL CAT {cat}"
             );
         }
+    }
+
+    #[test]
+    fn wave28_multi_exec_and_lua_live_pubsub_and_role_routing() {
+        let mut rt = Runtime::default_strict();
+        let sub_session = rt.new_session();
+        let pub_session = rt.new_session();
+        let sub_id = sub_session.client_id;
+
+        // Subscribe client 1 to direct channel, pattern, and shard channel.
+        let saved = rt.swap_session(sub_session);
+        let _ = rt.execute_frame(command(&[b"SUBSCRIBE", b"ch1"]), 1);
+        let _ = rt.execute_frame(command(&[b"PSUBSCRIBE", b"p*"]), 2);
+        let _ = rt.execute_frame(command(&[b"SSUBSCRIBE", b"sh1"]), 3);
+        let sub_session = rt.swap_session(pub_session);
+        rt.server.client_sessions.insert(sub_id, sub_session);
+
+        // MULTI/EXEC: PUBLISH, SPUBLISH, PUBSUB, ROLE, REPLCONF all hit live runtime handlers.
+        assert_eq!(
+            rt.execute_frame(command(&[b"MULTI"]), 10),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"PUBLISH", b"ch1", b"from-exec"]), 11),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SPUBLISH", b"sh1", b"from-exec-shard"]), 12),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"PUBSUB", b"NUMSUB", b"ch1"]), 13),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"PUBSUB", b"NUMPAT"]), 14),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"ROLE"]), 15),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLCONF", b"listening-port", b"6380"]), 16),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        let RespFrame::Array(Some(exec_replies)) = rt.execute_frame(command(&[b"EXEC"]), 17) else {
+            panic!("EXEC must return array");
+        };
+        assert_eq!(exec_replies[0], RespFrame::Integer(1));
+        assert_eq!(exec_replies[1], RespFrame::Integer(1));
+        assert_eq!(
+            exec_replies[2],
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"ch1".to_vec())),
+                RespFrame::Integer(1),
+            ]))
+        );
+        assert_eq!(exec_replies[3], RespFrame::Integer(1));
+        assert!(matches!(&exec_replies[4], RespFrame::Array(Some(r)) if r[0] == RespFrame::BulkString(Some(b"master".to_vec()))));
+        assert_eq!(exec_replies[5], RespFrame::SimpleString("OK".to_string()));
+
+        let exec_msgs: Vec<_> = rt
+            .drain_pubsub_outboxes()
+            .into_iter()
+            .filter(|(cid, _)| *cid == sub_id)
+            .flat_map(|(_, msgs)| msgs)
+            .collect();
+        assert_eq!(exec_msgs.len(), 2, "{exec_msgs:?}");
+
+        // Lua EVAL: PUBLISH/SPUBLISH/PUBSUB observe live subscribers and deliver messages.
+        let lua_reply = rt.execute_frame(
+            command(&[
+                b"EVAL",
+                b"return {redis.call('PUBLISH','ch1','from-lua'), redis.call('PUBLISH','pfoo','from-lua-pat'), redis.call('SPUBLISH','sh1','from-lua-shard'), redis.call('PUBSUB','NUMPAT'), redis.call('PUBSUB','SHARDCHANNELS')}",
+                b"0",
+            ]),
+            20,
+        );
+        assert_eq!(
+            lua_reply,
+            RespFrame::Array(Some(vec![
+                RespFrame::Integer(1),
+                RespFrame::Integer(1),
+                RespFrame::Integer(1),
+                RespFrame::Integer(1),
+                RespFrame::Array(Some(vec![RespFrame::BulkString(Some(b"sh1".to_vec()))])),
+            ]))
+        );
+        let lua_msgs: Vec<_> = rt
+            .drain_pubsub_outboxes()
+            .into_iter()
+            .filter(|(cid, _)| *cid == sub_id)
+            .flat_map(|(_, msgs)| msgs)
+            .collect();
+        assert_eq!(lua_msgs.len(), 3, "{lua_msgs:?}");
+        let _ = rt.swap_session(saved);
+    }
+
+    #[test]
+    fn wave28_config_aliases_tracking_acl_log_debug_replicate_and_replica_down_since() {
+        let mut rt = Runtime::default_strict();
+        rt.set_enable_debug_command("yes");
+
+        // Config alias synchronization: setting legacy slave-* updates canonical replica-*.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"CONFIG",
+                    b"SET",
+                    b"slave-announce-ip",
+                    b"10.1.2.3",
+                    b"slave-announce-port",
+                    b"6399",
+                    b"slave-read-only",
+                    b"no",
+                ]),
+                100,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.replica_announce_ip(),
+            Some(Some("10.1.2.3".to_string()))
+        );
+        assert_eq!(rt.replica_announce_port(), Some(Some(6399)));
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"replica-read-only"]), 101),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"replica-read-only".to_vec())),
+                RespFrame::BulkString(Some(b"no".to_vec())),
+            ]))
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"slave-read-only"]), 102),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"slave-read-only".to_vec())),
+                RespFrame::BulkString(Some(b"no".to_vec())),
+            ]))
+        );
+
+        // tracking-table-max-keys eviction & RESET observer cleanup.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"tracking-table-max-keys", b"1"]), 103),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"HELLO", b"3"]), 104).to_bytes()[0],
+            b'%'
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"TRACKING", b"ON"]), 105),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let _ = rt.execute_frame(command(&[b"GET", b"tk1"]), 106);
+        let _ = rt.execute_frame(command(&[b"GET", b"tk2"]), 107);
+        assert_eq!(rt.server.client_tracking_observed_keys.len(), 1);
+        let cur_id = rt.client_id();
+        let evictions: Vec<_> = rt
+            .drain_pubsub_outboxes()
+            .into_iter()
+            .filter(|(cid, _)| *cid == cur_id)
+            .flat_map(|(_, msgs)| msgs)
+            .collect();
+        assert_eq!(evictions.len(), 1, "expected 1 table-eviction invalidation");
+        assert_eq!(
+            rt.execute_frame(command(&[b"RESET"]), 108),
+            RespFrame::SimpleString("RESET".to_string())
+        );
+        assert!(
+            rt.server.client_tracking_observed_keys.is_empty(),
+            "RESET must clean client_tracking_observed_keys"
+        );
+
+        // HELLO 3 AUTH logs object="HELLO" in ACL LOG.
+        assert_eq!(
+            rt.execute_frame(command(&[b"ACL", b"LOG", b"RESET"]), 109),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let bad_hello = rt.execute_frame(
+            command(&[b"HELLO", b"3", b"AUTH", b"nosuchuser", b"wrongpass"]),
+            110,
+        );
+        assert!(matches!(bad_hello, RespFrame::Error(e) if e.starts_with("WRONGPASS")));
+        let acl_log = rt.execute_frame(command(&[b"ACL", b"LOG", b"1"]), 111);
+        let acl_text = String::from_utf8_lossy(&acl_log.to_bytes()).into_owned();
+        assert!(acl_text.contains("HELLO"), "{acl_text}");
+
+        // DEBUG REPLICATE advances master_repl_offset by 1 even with no backlog/replicas.
+        let off_before = rt.replication_primary_offset().0;
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"REPLICATE", b"SET", b"a", b"1"]), 112),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.replication_primary_offset().0, off_before + 1);
+
+        // shutdown-on-sigterm honors nosave + now.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"shutdown-on-sigterm", b"nosave now"]),
+                113
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        rt.request_signal_shutdown(15, 114);
+        assert!(rt.server.shutdown_requested);
+        assert!(rt.server.shutdown_nosave);
+        assert!(rt.server.shutdown_now);
+        assert!(rt.server.shutdown_deadline_ms.is_none());
+        rt.cancel_shutdown();
+
+        // Cluster-mode SORT BY / GET restrictions.
+        rt.server.store.cluster_enabled = true;
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CLUSTER", b"ADDSLOTSRANGE", b"0", b"16383"]),
+                114
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let _ = rt.execute_frame(command(&[b"RPUSH", b"cl", b"2", b"1"]), 115);
+        assert_eq!(
+            rt.execute_frame(command(&[b"SORT", b"cl", b"BY", b"w_*"]), 116),
+            RespFrame::Error("ERR BY option of SORT denied in Cluster mode.".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SORT", b"cl", b"GET", b"#"]), 117),
+            RespFrame::Error("ERR GET option of SORT denied in Cluster mode.".to_string())
+        );
+        // Constant BY (no '*') remains allowed in Cluster mode.
+        assert!(matches!(
+            rt.execute_frame(command(&[b"SORT", b"cl", b"BY", b"nosort"]), 118),
+            RespFrame::Array(Some(_))
+        ));
+        rt.server.store.cluster_enabled = false;
+
+        // INFO replication master_link_down_since_seconds: -1 before first connect,
+        // absent while connected, elapsed seconds after disconnect.
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLICAOF", b"127.0.0.1", b"6399"]), 10_000),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let RespFrame::BulkString(Some(info1)) =
+            rt.execute_frame(command(&[b"INFO", b"replication"]), 11_000)
+        else {
+            panic!("INFO replication must return bulk string");
+        };
+        let info1 = String::from_utf8_lossy(&info1);
+        assert!(
+            info1.contains("master_link_down_since_seconds:-1\r\n"),
+            "{info1}"
+        );
+        rt.set_replica_connection_state_at("connected", 12_000);
+        let RespFrame::BulkString(Some(info2)) =
+            rt.execute_frame(command(&[b"INFO", b"replication"]), 13_000)
+        else {
+            panic!("INFO replication must return bulk string");
+        };
+        let info2 = String::from_utf8_lossy(&info2);
+        assert!(
+            !info2.contains("master_link_down_since_seconds:"),
+            "{info2}"
+        );
+        rt.set_replica_connection_state_at("reconnect", 20_000);
+        let RespFrame::BulkString(Some(info3)) =
+            rt.execute_frame(command(&[b"INFO", b"replication"]), 25_000)
+        else {
+            panic!("INFO replication must return bulk string");
+        };
+        let info3 = String::from_utf8_lossy(&info3);
+        assert!(
+            info3.contains("master_link_down_since_seconds:5\r\n"),
+            "{info3}"
+        );
     }
 }

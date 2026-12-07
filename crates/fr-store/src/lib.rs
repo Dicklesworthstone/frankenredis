@@ -566,6 +566,21 @@ pub enum PubSubMessage {
     Invalidate { keys: Vec<Vec<u8>> },
 }
 
+/// Snapshot of runtime-managed multi-client Pub/Sub subscriptions installed
+/// around script execution (`EVAL`/`EVALSHA`/`FCALL`), allowing `redis.call`
+/// to observe live subscribers and queue messages for runtime delivery.
+#[derive(Debug, Default)]
+pub struct ScriptPubSubSnapshot {
+    /// Active channel -> subscriber count (only non-zero entries).
+    pub channel_counts: HashMap<Vec<u8>, usize>,
+    /// Active `(pattern, subscriber_count)` pairs (only non-zero entries).
+    pub pattern_counts: Vec<(Vec<u8>, usize)>,
+    /// Active shard channel -> subscriber count (only non-zero entries).
+    pub shard_counts: HashMap<Vec<u8>, usize>,
+    /// Messages published during the script: `(is_shard, channel, payload)`.
+    pub published: Vec<(bool, Vec<u8>, Vec<u8>)>,
+}
+
 /// A single SLOWLOG entry recording a command that exceeded the threshold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlowlogEntry {
@@ -8526,6 +8541,9 @@ pub struct Store {
     pub subscribed_shard_channels: HashSet<Vec<u8>>,
     /// Pub/Sub: pending messages for delivery.
     pub pubsub_pending: Vec<PubSubMessage>,
+    /// Optional runtime Pub/Sub snapshot installed while executing a Lua script
+    /// or Redis Function so `PUBLISH`/`SPUBLISH`/`PUBSUB` observe live clients.
+    pub script_pubsub_snapshot: Option<ScriptPubSubSnapshot>,
     /// Function libraries: library_name → FunctionLibrary.
     // (perf) foldhash — library name keys (set by the auth-gated FUNCTION LOAD; bounded), speeds up
     // every FCALL lookup.
@@ -9314,6 +9332,7 @@ impl Default for Store {
             subscribed_patterns: HashSet::new(),
             subscribed_shard_channels: HashSet::new(),
             pubsub_pending: Vec::new(),
+            script_pubsub_snapshot: None,
             function_libraries: HashMap::default(),
             function_generation: next_function_generation(),
             hash_field_expires: BTreeMap::new(),
@@ -10001,6 +10020,7 @@ impl Store {
     /// unit-tested fr-sentinel health/discovery primitives.
     pub fn apply_sentinel_probe_result(&mut self, name: &str, now_ms: u64, info: Option<&str>) {
         let in_tilt = self.sentinel_state.tilt;
+        let announce_hostnames = self.sentinel_state.announce_hostnames;
         let (health, odown, master_desc, quorum) = {
             let Some(master) = self.sentinel_state.masters.get_mut(name) else {
                 return;
@@ -10049,7 +10069,9 @@ impl Store {
                 odown,
                 format!(
                     "master {} {} {}",
-                    master.name, master.addr.ip, master.addr.port
+                    master.name,
+                    master.addr.announced_host(announce_hostnames),
+                    master.addr.port
                 ),
                 master.quorum,
             )
@@ -10136,6 +10158,7 @@ impl Store {
         now_ms: u64,
         info: Option<&str>,
     ) {
+        let announce_hostnames = self.sentinel_state.announce_hostnames;
         let mut sdown_transition: Option<(&'static str, String)> = None;
         if let Some(m) = self.sentinel_state.masters.get_mut(master) {
             let was_sdown = m.slaves.get(replica_key).is_some_and(|s| s.is_s_down());
@@ -10147,7 +10170,12 @@ impl Store {
                         "+sdown",
                         format!(
                             "slave {} {} {} @ {} {} {}",
-                            s.name, s.addr.ip, s.addr.port, m.name, m.addr.ip, m.addr.port
+                            s.name,
+                            s.addr.announced_host(announce_hostnames),
+                            s.addr.port,
+                            m.name,
+                            m.addr.announced_host(announce_hostnames),
+                            m.addr.port
                         ),
                     ));
                 } else if was_sdown && !now_sdown {
@@ -10155,7 +10183,12 @@ impl Store {
                         "-sdown",
                         format!(
                             "slave {} {} {} @ {} {} {}",
-                            s.name, s.addr.ip, s.addr.port, m.name, m.addr.ip, m.addr.port
+                            s.name,
+                            s.addr.announced_host(announce_hostnames),
+                            s.addr.port,
+                            m.name,
+                            m.addr.announced_host(announce_hostnames),
+                            m.addr.port
                         ),
                     ));
                 }
@@ -44020,6 +44053,17 @@ impl Store {
     /// In Redis, each matching direct subscription gets a `message` push,
     /// and each matching pattern subscription gets a separate `pmessage` push.
     pub fn publish(&mut self, channel: &[u8], message: &[u8]) -> usize {
+        if let Some(snap) = self.script_pubsub_snapshot.as_mut() {
+            let mut receivers = snap.channel_counts.get(channel).copied().unwrap_or(0);
+            for (pattern, count) in &snap.pattern_counts {
+                if glob_match(pattern, channel) {
+                    receivers = receivers.saturating_add(*count);
+                }
+            }
+            snap.published
+                .push((false, channel.to_vec(), message.to_vec()));
+            return receivers;
+        }
         let mut receivers = 0;
         // Check direct channel subscriptions
         if self.subscribed_channels.contains(channel) {
@@ -44046,6 +44090,12 @@ impl Store {
     /// Publish a message to a shard channel. Returns number of shard subscribers
     /// that received it.
     pub fn spublish(&mut self, channel: &[u8], message: &[u8]) -> usize {
+        if let Some(snap) = self.script_pubsub_snapshot.as_mut() {
+            let receivers = snap.shard_counts.get(channel).copied().unwrap_or(0);
+            snap.published
+                .push((true, channel.to_vec(), message.to_vec()));
+            return receivers;
+        }
         if self.subscribed_shard_channels.contains(channel) {
             self.pubsub_pending.push(PubSubMessage::SMessage {
                 channel: channel.to_vec(),
@@ -44118,16 +44168,25 @@ impl Store {
 
     /// Return the number of subscribed channels.
     pub fn pubsub_numsub_count(&self, channel: &[u8]) -> usize {
+        if let Some(snap) = self.script_pubsub_snapshot.as_ref() {
+            return snap.channel_counts.get(channel).copied().unwrap_or(0);
+        }
         usize::from(self.subscribed_channels.contains(channel))
     }
 
     /// Return the number of pattern subscriptions.
     pub fn pubsub_numpat(&self) -> usize {
+        if let Some(snap) = self.script_pubsub_snapshot.as_ref() {
+            return snap.pattern_counts.len();
+        }
         self.subscribed_patterns.len()
     }
 
     /// Return the number of shard subscribers for a shard channel.
     pub fn pubsub_shardnumsub_count(&self, channel: &[u8]) -> usize {
+        if let Some(snap) = self.script_pubsub_snapshot.as_ref() {
+            return snap.shard_counts.get(channel).copied().unwrap_or(0);
+        }
         usize::from(self.subscribed_shard_channels.contains(channel))
     }
 
@@ -44145,7 +44204,18 @@ impl Store {
 
     /// Return all subscribed channel names.
     pub fn pubsub_channels(&self) -> Vec<Vec<u8>> {
+        if let Some(snap) = self.script_pubsub_snapshot.as_ref() {
+            return snap.channel_counts.keys().cloned().collect();
+        }
         self.subscribed_channels.iter().cloned().collect()
+    }
+
+    /// Return all subscribed shard channel names.
+    pub fn pubsub_shard_channels(&self) -> Vec<Vec<u8>> {
+        if let Some(snap) = self.script_pubsub_snapshot.as_ref() {
+            return snap.shard_counts.keys().cloned().collect();
+        }
+        self.subscribed_shard_channels.iter().cloned().collect()
     }
 
     #[must_use]

@@ -50,8 +50,6 @@ OUT_OF_SCOPE_FILES = {
 # decided. An entry that fr LATER gains fails the gate: a stale exemption is how a list like this
 # stops meaning anything.
 ACCEPTED_ABSENT = {
-    "BY option of SORT denied in Cluster mode.": "cluster-only; fr has no cluster mode",
-    "GET option of SORT denied in Cluster mode.": "cluster-only; fr has no cluster mode",
     "SUBSCRIBE isn't allowed for a DENY BLOCKING client":
         "CORRECTLY absent. Upstream guards this with (DENY_BLOCKING && !CLIENT_MULTI) "
         "(pubsub.c:536) -- MULTI is exempted for backward compatibility -- and fr's only "

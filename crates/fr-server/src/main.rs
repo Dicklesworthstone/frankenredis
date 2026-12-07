@@ -101,6 +101,7 @@ const UNIX_LISTENER_TOKEN: usize = MAX_LISTENERS - 1;
 /// TCP listeners may use every listener token except the one reserved above.
 const MAX_TCP_LISTENERS: usize = MAX_LISTENERS - 1;
 const BACKGROUND_WAKE_TOKEN: Token = Token(usize::MAX);
+const URING_WRITER_WAKE_TOKEN: Token = Token(usize::MAX - 1);
 const WRITER_POOL_WORKERS: usize = 2;
 const WRITER_QUEUE_BOUND: usize = 1024;
 const SHARDED_SET_GET_TOTAL_QUEUE_BOUND: usize = 65_536;
@@ -113,7 +114,8 @@ const SHARDED_SET_GET_MAX_COMMANDS_PER_BATCH: usize = 16;
 const SHARDED_SET_GET_MAX_STAGED: usize = SHARDED_SET_GET_TOTAL_QUEUE_BOUND;
 const SHARED_NOTHING_WAKE_TOKEN: Token = Token(0);
 const SHARED_NOTHING_URING_TOKEN: Token = Token(1);
-const SHARED_NOTHING_FIRST_CLIENT_TOKEN: usize = 2;
+const SHARED_NOTHING_URING_WRITE_TOKEN: Token = Token(2);
+const SHARED_NOTHING_FIRST_CLIENT_TOKEN: usize = 3;
 
 const REPLICA_ACK_INTERVAL_MS: u64 = 1_000;
 const REPLICA_RECONNECT_BACKOFF_MS: u64 = 250;
@@ -1435,6 +1437,13 @@ enum BusyHookAnswer {
 /// The `fr_store` busy-script hook: called by the interpreter, on the event-loop thread,
 /// every couple of milliseconds once a script has run past `busy-reply-threshold`.
 fn serve_clients_during_busy_script(busy: &mut fr_store::BusyScriptState<'_>) {
+    // Upstream scripting.c: a pending SIGTERM/SIGINT aborts a busy read-only
+    // script so the event loop can run graceful shutdown promptly instead of
+    // hanging forever behind an infinite loop.
+    if fr_runtime::has_pending_shutdown_signal() && !busy.wrote {
+        busy.killed = true;
+        return;
+    }
     BUSY_HOOK_CLIENTS.with(|registry| {
         let Ok(mut registry) = registry.try_borrow_mut() else {
             return;
@@ -3249,6 +3258,21 @@ fn run_shared_nothing_worker(
             return;
         }
     }
+    #[cfg(feature = "io-uring-writes")]
+    if let Some(writer) = uring.writer.as_ref() {
+        let ring_fd = writer.as_raw_fd();
+        let mut ring_source = SourceFd(&ring_fd);
+        if let Err(err) = poll.registry().register(
+            &mut ring_source,
+            SHARED_NOTHING_URING_WRITE_TOKEN,
+            Interest::READABLE,
+        ) {
+            eprintln!(
+                "error: shared-nothing shard {worker_idx} failed to poll io_uring writer: {err}"
+            );
+            return;
+        }
+    }
 
     // Reactor-local runtime. It holds NO keys -- every keyed command executes
     // against `partitions` -- and exists only for this reactor's own connection
@@ -3321,6 +3345,15 @@ fn run_shared_nothing_worker(
                 &mut write_tokens,
                 &mut uring_jobs,
             );
+            drain_uring_completions(
+                writer,
+                &mut clients,
+                &mut runtime,
+                &mut poll,
+                &mut write_tokens,
+                &mut closing_tokens,
+                &mut uring_completions,
+            );
         }
 
         reap_shared_nothing_connections(
@@ -3350,16 +3383,10 @@ fn run_shared_nothing_worker(
             },
         );
 
-        #[cfg(feature = "io-uring-writes")]
-        let poll_timeout = uring
-            .writer
-            .as_ref()
-            .is_some_and(fr_uring::BatchWriter::has_owned_in_flight)
-            .then_some(Duration::ZERO);
-        #[cfg(not(feature = "io-uring-writes"))]
-        let poll_timeout = None;
-
-        match poll.poll(&mut events, poll_timeout) {
+        // Both multishot receive and batched write rings are registered on `poll`
+        // via SourceFd, so epoll wakes immediately when any CQE arrives without
+        // burning CPU in a zero-timeout spin loop.
+        match poll.poll(&mut events, None) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
@@ -3370,7 +3397,10 @@ fn run_shared_nothing_worker(
 
         for event in &events {
             let token = event.token();
-            if token == SHARED_NOTHING_WAKE_TOKEN || token == SHARED_NOTHING_URING_TOKEN {
+            if token == SHARED_NOTHING_WAKE_TOKEN
+                || token == SHARED_NOTHING_URING_TOKEN
+                || token == SHARED_NOTHING_URING_WRITE_TOKEN
+            {
                 continue;
             }
             if event.is_readable() || event.is_read_closed() {
@@ -3424,12 +3454,12 @@ fn install_shared_nothing_connections(
             Err(mpsc::TryRecvError::Empty) => return true,
             Err(mpsc::TryRecvError::Disconnected) => return false,
         };
-        if *next_token == SHARED_NOTHING_WAKE_TOKEN.0 {
+        if *next_token < SHARED_NOTHING_FIRST_CLIENT_TOKEN {
             *next_token = SHARED_NOTHING_FIRST_CLIENT_TOKEN;
         }
         let token = Token(*next_token);
         *next_token = next_token.wrapping_add(1);
-        if *next_token == SHARED_NOTHING_WAKE_TOKEN.0 {
+        if *next_token < SHARED_NOTHING_FIRST_CLIENT_TOKEN {
             *next_token = SHARED_NOTHING_FIRST_CLIENT_TOKEN;
         }
 
@@ -6357,6 +6387,18 @@ fn main() -> ExitCode {
     let mut uring_writer = if io_uring_output {
         match fr_uring::BatchWriter::new(fr_uring::DEFAULT_RING_ENTRIES) {
             Ok(writer) => {
+                let ring_fd = writer.as_raw_fd();
+                let mut ring_source = SourceFd(&ring_fd);
+                if let Err(e) = poll.registry().register(
+                    &mut ring_source,
+                    URING_WRITER_WAKE_TOKEN,
+                    Interest::READABLE,
+                ) {
+                    eprintln!(
+                        "error: --io-uring-output failed to register ring fd on poll: {e}"
+                    );
+                    return ExitCode::from(1);
+                }
                 URING_WRITES_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("io_uring batched output enabled");
                 Some(writer)
@@ -6624,7 +6666,7 @@ fn main() -> ExitCode {
                 _ => "shutdown signal",
             };
             eprintln!("info: Received {label} scheduling shutdown...");
-            runtime.request_signal_shutdown(now_ms());
+            runtime.request_signal_shutdown(sig, now_ms());
         }
         let poll_timeout =
             if runtime.server.shutdown_requested && runtime.server.shutdown_deadline_ms.is_none() {
@@ -6642,7 +6684,7 @@ fn main() -> ExitCode {
                         _ => "shutdown signal",
                     };
                     eprintln!("info: Received {label} scheduling shutdown...");
-                    runtime.request_signal_shutdown(now_ms());
+                    runtime.request_signal_shutdown(sig, now_ms());
                 }
                 continue;
             }
@@ -6734,6 +6776,9 @@ fn main() -> ExitCode {
                         &mut runtime,
                         writer_pool.is_some(),
                     );
+                }
+                token if token == URING_WRITER_WAKE_TOKEN => {
+                    // Ready io_uring write CQEs were drained right after poll() returned.
                 }
                 token if token == BACKGROUND_WAKE_TOKEN => {
                     drain_writer_completions(
@@ -7064,6 +7109,15 @@ fn main() -> ExitCode {
                 &mut poll,
                 &mut write_tokens,
                 &mut uring_jobs,
+            );
+            drain_uring_completions(
+                writer,
+                &mut clients,
+                &mut runtime,
+                &mut poll,
+                &mut write_tokens,
+                &mut closing_tokens,
+                &mut uring_completions,
             );
         }
 
@@ -7547,12 +7601,18 @@ fn accept_unix_connections(
                 // The accepted unix address is not a `std::net::SocketAddr` and carries no useful
                 // per-client information -- every client on this listener shares the one path -- so
                 // it is dropped and `session.unix_path` records the path instead.
-                if *next_handle < MAX_LISTENERS || Token(*next_handle) == BACKGROUND_WAKE_TOKEN {
+                if *next_handle < MAX_LISTENERS
+                    || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
+                    || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
+                {
                     *next_handle = MAX_LISTENERS;
                 }
                 let conn_handle = Token(*next_handle);
                 *next_handle = next_handle.wrapping_add(1);
-                if *next_handle < MAX_LISTENERS || Token(*next_handle) == BACKGROUND_WAKE_TOKEN {
+                if *next_handle < MAX_LISTENERS
+                    || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
+                    || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
+                {
                     *next_handle = MAX_LISTENERS;
                 }
 
@@ -7626,14 +7686,20 @@ fn accept_connections(
 
         match listener.accept() {
             Ok((mut stream, peer_addr)) => {
-                if *next_handle < MAX_LISTENERS || Token(*next_handle) == BACKGROUND_WAKE_TOKEN {
+                if *next_handle < MAX_LISTENERS
+                    || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
+                    || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
+                {
                     *next_handle = MAX_LISTENERS;
                 }
                 let conn_handle = Token(*next_handle);
                 *next_handle = next_handle.wrapping_add(1);
                 // Avoid colliding with the reserved listener token range
-                // (0..MAX_LISTENERS). (frankenredis-jd75g)
-                if *next_handle < MAX_LISTENERS || Token(*next_handle) == BACKGROUND_WAKE_TOKEN {
+                // (0..MAX_LISTENERS) or internal wake tokens. (frankenredis-jd75g)
+                if *next_handle < MAX_LISTENERS
+                    || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
+                    || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
+                {
                     *next_handle = MAX_LISTENERS;
                 }
 
@@ -40625,8 +40691,10 @@ fn process_argv_frame(
         // replicas attached.
         let solicit_ack = matches!(
             blocked.op,
-            BlockingOp::Wait { .. } | BlockingOp::Waitaof { .. } | BlockingOp::Shutdown { .. }
-        );
+            BlockingOp::Wait { .. } | BlockingOp::Waitaof { .. }
+        ) || (matches!(blocked.op, BlockingOp::Shutdown { .. })
+            && !runtime.server.shutdown_now
+            && !runtime.server.is_ready_to_shutdown());
         if let BlockingOp::Wait {
             required_offset, ..
         }
@@ -41010,8 +41078,10 @@ impl SentinelProbe {
         hello: Option<&str>,
         now_ms: u64,
     ) -> io::Result<Self> {
-        let mut link = sentinel_io::Link::connect(&target.endpoint, now_ms)?;
         let master = target.key.master_name.as_str();
+        let auth_cmd = runtime.sentinel_mapped_command(master, "AUTH");
+        let mut link =
+            sentinel_io::Link::connect_with_auth_cmd(&target.endpoint, &auth_cmd, now_ms)?;
         let ping_cmd = runtime.sentinel_mapped_command(master, "PING");
         let publish_cmd = runtime.sentinel_mapped_command(master, "PUBLISH");
         let info_cmd = runtime.sentinel_mapped_command(master, "INFO");
@@ -41086,7 +41156,8 @@ fn open_sentinel_hello_sub(
     target: SentinelTarget,
     now_ms: u64,
 ) -> io::Result<SentinelHelloSub> {
-    let mut link = sentinel_io::Link::connect(&target.endpoint, now_ms)?;
+    let auth_cmd = runtime.sentinel_mapped_command(&target.key.master_name, "AUTH");
+    let mut link = sentinel_io::Link::connect_with_auth_cmd(&target.endpoint, &auth_cmd, now_ms)?;
     let subscribe_cmd = runtime.sentinel_mapped_command(&target.key.master_name, "SUBSCRIBE");
     link.queue(&[subscribe_cmd.as_bytes(), b"__sentinel__:hello"]);
     Ok(SentinelHelloSub { target, link })
@@ -41292,8 +41363,10 @@ impl SentinelFailoverCommand {
         .filter(|target| target.endpoint.ip == *ip && target.endpoint.port == port)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "stale Sentinel failover target"))?;
         let master = &runtime.server_state().store().sentinel_state.masters[master_name];
+        let auth_cmd = runtime.sentinel_mapped_command(master_name, "AUTH");
         let slaveof_cmd = runtime.sentinel_mapped_command(master_name, "SLAVEOF");
-        let mut link = sentinel_io::Link::connect(&target.endpoint, now_ms)?;
+        let mut link =
+            sentinel_io::Link::connect_with_auth_cmd(&target.endpoint, &auth_cmd, now_ms)?;
         match &io {
             fr_store::SentinelFailoverIo::PromoteReplica { .. } => {
                 link.queue(&[slaveof_cmd.as_bytes(), b"NO", b"ONE"])
@@ -41428,6 +41501,9 @@ fn run_sentinel_monitoring_tick(runtime: &mut Runtime, now_ms: u64, state: &mut 
     // Existing traffic advances every tick. No connect, authentication, read
     // or write in this path waits for a remote peer.
     state.advance(runtime, now_ms);
+    // Deliver Pub/Sub events queued by gossip/probe completions immediately,
+    // without waiting for the next 1s probe interval.
+    runtime.deliver_sentinel_pubsub_events();
     if now_ms.saturating_sub(state.last_probe_ms) < SENTINEL_PROBE_INTERVAL_MS {
         return;
     }
@@ -42250,6 +42326,8 @@ impl ReplicaHandshake {
                             if matches!(parsed_reply, fr_repl::PsyncReply::FullResync { .. }) {
                                 self.snapshot_reply = Some(line);
                                 self.phase = ReplicaHandshakePhase::Snapshot;
+                                runtime.set_replica_connection_state_at("sync", now_ms);
+                                runtime.update_replica_sync_progress(-1, 0, now_ms);
                             } else {
                                 runtime
                                     .apply_replication_sync_payload(&line, &[], now_ms)
@@ -42301,18 +42379,17 @@ impl ReplicaHandshake {
                                     ReplicaSnapshotFraming::Length(length)
                                 });
                             connection.read_buf.drain(..end + 2);
-                            let total_bytes = match self.snapshot_framing.as_ref() {
-                                Some(ReplicaSnapshotFraming::Length(length)) => {
-                                    i64::try_from(*length).unwrap_or(i64::MAX)
+                            let (total_bytes, read_bytes) = match self.snapshot_framing.as_ref() {
+                                Some(ReplicaSnapshotFraming::Length(length)) => (
+                                    i64::try_from(*length).unwrap_or(i64::MAX),
+                                    connection.read_buf.len().min(*length) as u64,
+                                ),
+                                Some(ReplicaSnapshotFraming::Eof { .. }) => {
+                                    (0, connection.read_buf.len() as u64)
                                 }
-                                Some(ReplicaSnapshotFraming::Eof { .. }) => 0,
-                                None => -1,
+                                None => (-1, 0),
                             };
-                            runtime.update_replica_sync_progress(
-                                total_bytes,
-                                connection.read_buf.len() as u64,
-                                now_ms,
-                            );
+                            runtime.update_replica_sync_progress(total_bytes, read_bytes, now_ms);
                         }
                     }
                     let complete = match self.snapshot_framing.as_mut() {
@@ -42368,18 +42445,17 @@ impl ReplicaHandshake {
                     if read_replica_handshake_chunk(connection, runtime.server.query_buffer_limit)?
                     {
                         self.last_io_ms = now_ms;
-                        let total_bytes = match self.snapshot_framing.as_ref() {
-                            Some(ReplicaSnapshotFraming::Length(length)) => {
-                                i64::try_from(*length).unwrap_or(i64::MAX)
+                        let (total_bytes, read_bytes) = match self.snapshot_framing.as_ref() {
+                            Some(ReplicaSnapshotFraming::Length(length)) => (
+                                i64::try_from(*length).unwrap_or(i64::MAX),
+                                connection.read_buf.len().min(*length) as u64,
+                            ),
+                            Some(ReplicaSnapshotFraming::Eof { .. }) => {
+                                (0, connection.read_buf.len() as u64)
                             }
-                            Some(ReplicaSnapshotFraming::Eof { .. }) => 0,
-                            None => -1,
+                            None => (-1, 0),
                         };
-                        runtime.update_replica_sync_progress(
-                            total_bytes,
-                            connection.read_buf.len() as u64,
-                            now_ms,
-                        );
+                        runtime.update_replica_sync_progress(total_bytes, read_bytes, now_ms);
                     } else {
                         return Ok(None);
                     }
@@ -42664,6 +42740,61 @@ fn drain_replica_stream(
     }
 }
 
+fn drive_connected_replica_link(
+    runtime: &mut Runtime,
+    replica_sync: &mut ReplicaSyncState,
+    now_ms: u64,
+) {
+    let Some(connection) = replica_sync.connection.as_mut() else {
+        return;
+    };
+    queue_replica_periodic_ack(runtime, connection, now_ms);
+    if let Err(err) = validate_replica_write_buffer_limit(
+        connection,
+        runtime.replica_link_output_hard_limit(),
+    ) {
+        replica_sync.schedule_retry(now_ms);
+        runtime.set_replica_connection_state_at("reconnect", now_ms);
+        eprintln!("warn: replica stream write failed: {err}");
+        return;
+    }
+    if let Err(err) = flush_replica_primary_writes(connection) {
+        replica_sync.schedule_retry(now_ms);
+        runtime.set_replica_connection_state_at("reconnect", now_ms);
+        eprintln!("warn: replica stream write failed: {err}");
+        return;
+    }
+    match drain_replica_stream(runtime, connection, now_ms) {
+        Ok(false) => {
+            // Match replicationCron's whole-second, strictly-greater
+            // timeout. Read first so bytes arriving at the boundary renew
+            // the link; outgoing periodic ACKs never renew this clock.
+            if (now_ms / 1_000).saturating_sub(connection.last_read_ms / 1_000)
+                > runtime.server.repl_timeout_sec
+            {
+                replica_sync.schedule_retry(now_ms);
+                runtime.set_replica_connection_state_at("reconnect", now_ms);
+                eprintln!("warn: primary replication timeout: no data nor PING received");
+                return;
+            }
+            if let Err(err) = flush_replica_primary_writes(connection) {
+                replica_sync.schedule_retry(now_ms);
+                runtime.set_replica_connection_state_at("reconnect", now_ms);
+                eprintln!("warn: replica stream write failed: {err}");
+            }
+        }
+        Ok(true) => {
+            replica_sync.schedule_retry(now_ms);
+            runtime.set_replica_connection_state_at("reconnect", now_ms);
+        }
+        Err(err) => {
+            replica_sync.schedule_retry(now_ms);
+            runtime.set_replica_connection_state_at("reconnect", now_ms);
+            eprintln!("warn: replica stream read failed: {err}");
+        }
+    }
+}
+
 fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState, now_ms: u64) {
     runtime.update_failover_status(now_ms);
     runtime.replication_heartbeat(now_ms);
@@ -42673,56 +42804,8 @@ fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState
         replica_sync.failover_reply_uncertain = false;
         replica_sync.retry_after_ms = 0;
     }
-    if let Some(connection) = replica_sync.connection.as_mut() {
-        queue_replica_periodic_ack(runtime, connection, now_ms);
-        if let Err(err) = validate_replica_write_buffer_limit(
-            connection,
-            runtime.replica_link_output_hard_limit(),
-        ) {
-            replica_sync.schedule_retry(now_ms);
-            runtime.set_replica_connection_state("reconnect");
-            eprintln!("warn: replica stream write failed: {err}");
-            return;
-        }
-        if let Err(err) = flush_replica_primary_writes(connection) {
-            replica_sync.schedule_retry(now_ms);
-            runtime.set_replica_connection_state("reconnect");
-            eprintln!("warn: replica stream write failed: {err}");
-            return;
-        }
-        match drain_replica_stream(runtime, connection, now_ms) {
-            Ok(false) => {
-                // Match replicationCron's whole-second, strictly-greater
-                // timeout. Read first so bytes arriving at the boundary renew
-                // the link; outgoing periodic ACKs never renew this clock.
-                if (now_ms / 1_000).saturating_sub(connection.last_read_ms / 1_000)
-                    > runtime.server.repl_timeout_sec
-                {
-                    replica_sync.schedule_retry(now_ms);
-                    runtime.set_replica_connection_state("reconnect");
-                    eprintln!("warn: primary replication timeout: no data nor PING received");
-                    return;
-                }
-                if let Err(err) = flush_replica_primary_writes(connection) {
-                    replica_sync.schedule_retry(now_ms);
-                    runtime.set_replica_connection_state("reconnect");
-                    eprintln!("warn: replica stream write failed: {err}");
-                    return;
-                }
-            }
-            Ok(true) => {
-                replica_sync.schedule_retry(now_ms);
-                runtime.set_replica_connection_state("reconnect");
-            }
-            Err(err) => {
-                replica_sync.schedule_retry(now_ms);
-                runtime.set_replica_connection_state("reconnect");
-                eprintln!("warn: replica stream read failed: {err}");
-            }
-        }
-    }
-
     if replica_sync.connection.is_some() {
+        drive_connected_replica_link(runtime, replica_sync, now_ms);
         return;
     }
     let Some((host, port)) = runtime.replica_sync_target() else {
@@ -42737,12 +42820,14 @@ fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState
 
     if replica_sync.handshake.is_none() {
         let Some((requested_replid, requested_offset)) = runtime.replica_psync_request() else {
-            runtime.set_replica_connection_state("reconnect");
+            runtime.set_replica_connection_state_at("reconnect", now_ms);
             eprintln!("warn: replica sync request unavailable for {host}:{port}");
             return;
         };
-        runtime.set_replica_connection_state("sync");
-        runtime.update_replica_sync_progress(-1, 0, now_ms);
+        // Keep state in `connecting` until `+FULLRESYNC` is received so
+        // `INFO replication` does not report `master_sync_in_progress:1`
+        // during TCP connect/AUTH/PING/REPLCONF or `+CONTINUE` partial resyncs.
+        runtime.set_replica_connection_state_at("connecting", now_ms);
         let live_announce_ip = runtime
             .replica_announce_ip()
             .unwrap_or_else(|| replica_sync.announce_ip.clone());
@@ -42762,7 +42847,7 @@ fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState
             Ok(handshake) => replica_sync.handshake = Some(handshake),
             Err(err) => {
                 replica_sync.schedule_retry(now_ms);
-                runtime.set_replica_connection_state("reconnect");
+                runtime.set_replica_connection_state_at("reconnect", now_ms);
                 eprintln!("warn: replica sync with {host}:{port} failed: {err}");
                 return;
             }
@@ -42774,9 +42859,16 @@ fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState
     };
     match handshake.advance(runtime, now_ms) {
         Ok(Some(connection)) => {
+            let needs_immediate_drive =
+                !connection.read_buf.is_empty() || now_ms >= connection.next_ack_ms;
             replica_sync.handshake = None;
             replica_sync.connection = Some(connection);
             replica_sync.retry_after_ms = 0;
+            if needs_immediate_drive {
+                // Flush the post-diskless `$EOF:` ACK and drain any delta bytes
+                // coalesced behind the RDB without waiting for the next poll tick.
+                drive_connected_replica_link(runtime, replica_sync, now_ms);
+            }
         }
         Ok(None) => {}
         Err(err) => {
@@ -42804,7 +42896,7 @@ fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState
             }
             if runtime.replica_sync_target().is_some() {
                 replica_sync.schedule_retry(now_ms);
-                runtime.set_replica_connection_state("reconnect");
+                runtime.set_replica_connection_state_at("reconnect", now_ms);
             } else {
                 // An explicit PSYNC rejection can abort a coordinated failover.
                 replica_sync.handshake = None;

@@ -44,11 +44,19 @@ pub(super) struct Link {
 
 impl Link {
     pub fn connect(endpoint: &Endpoint, now_ms: u64) -> io::Result<Self> {
+        Self::connect_with_auth_cmd(endpoint, "AUTH", now_ms)
+    }
+
+    pub fn connect_with_auth_cmd(
+        endpoint: &Endpoint,
+        auth_cmd: &str,
+        now_ms: u64,
+    ) -> io::Result<Self> {
         let stream: TcpStream = mio::net::TcpStream::connect(endpoint.socket_addr()?)?.into();
         stream.set_nodelay(true)?;
         let mut auth_buf = Vec::new();
         if let Some((user, pass)) = endpoint.auth.as_ref() {
-            let mut args = vec![b"AUTH".as_slice()];
+            let mut args = vec![auth_cmd.as_bytes()];
             if let Some(user) = user {
                 args.push(user.as_bytes());
             }

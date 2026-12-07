@@ -582,9 +582,10 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
     let mut ios = Vec::new();
     let mut bump_epoch = None;
     let mut evaluate_election = false;
+    let announce_hostnames = state.announce_hostnames;
     let mut finalize_ctx = None;
     let mut selected_promotion = None;
-    let mut timed_out = false;
+    let mut timed_out: Option<(&'static str, String)> = None;
     {
         let Some(master) = state.masters.get_mut(master_name) else {
             return ios;
@@ -599,7 +600,18 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
                 FailoverState::ReconfSlaves | FailoverState::UpdateConfig
             )
         {
-            timed_out = true;
+            let abort_event = match master.failover_state {
+                FailoverState::WaitStart => "-failover-abort-not-elected",
+                FailoverState::SelectSlave => "-failover-abort-no-good-slave",
+                _ => "-failover-abort-slave-timeout",
+            };
+            let master_desc = format!(
+                "master {} {} {}",
+                master.name,
+                master.addr.announced_host(announce_hostnames),
+                master.addr.port
+            );
+            timed_out = Some((abort_event, master_desc));
             let mut ctx = FailoverContext::new();
             advance_failover_state(master, FailoverEvent::Timeout, &mut ctx, now);
         } else {
@@ -691,9 +703,10 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
                         );
                         selected_promotion = master.promoted_slave.as_ref().map(|p| {
                             (
-                                master.addr.ip.clone(),
+                                master.addr.announced_host(announce_hostnames).to_string(),
                                 master.addr.port,
-                                p.addr.ip.clone(),
+                                p.name.clone(),
+                                p.addr.announced_host(announce_hostnames).to_string(),
                                 p.addr.port,
                             )
                         });
@@ -803,16 +816,16 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
             }
         }
     }
-    if timed_out {
-        state.queue_notification_script(master_name, "-failover-abort-timeout", master_name);
+    if let Some((abort_event, master_desc)) = timed_out {
+        state.queue_notification_script(master_name, abort_event, &master_desc);
         return ios;
     }
-    if let Some((old_ip, old_port, new_ip, new_port)) = selected_promotion {
+    if let Some((old_host, old_port, slave_name, new_host, new_port)) = selected_promotion {
         state.queue_notification_script(
             master_name,
             "+selected-slave",
             &format!(
-                "slave {new_ip}:{new_port} {new_ip} {new_port} @ {master_name} {old_ip} {old_port}"
+                "slave {slave_name} {new_host} {new_port} @ {master_name} {old_host} {old_port}"
             ),
         );
     }
