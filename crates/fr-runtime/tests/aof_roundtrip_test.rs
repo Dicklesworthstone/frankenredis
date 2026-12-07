@@ -1477,3 +1477,169 @@ fn repeated_expiry_options_preserve_final_deadlines_in_aof_and_replication() {
         }
     }
 }
+
+// These snapshots have valid Redis checksums and a valid leading key. The
+// corruption is in collection membership, so a successful envelope check must
+// not permit a loader to publish the prefix or silently collapse the duplicate.
+fn duplicate_plain_collection_snapshot(rdb_type: u8, expire_ms: Option<u64>) -> Vec<u8> {
+    let mut bytes = b"REDIS0011\x00\x06staged\x03new".to_vec();
+    if let Some(deadline) = expire_ms {
+        bytes.push(0xfc);
+        bytes.extend_from_slice(&deadline.to_le_bytes());
+    }
+    bytes.push(rdb_type);
+    bytes.extend_from_slice(b"\x07corrupt\x02");
+    match rdb_type {
+        2 => bytes.extend_from_slice(b"\x01m\x01m"),
+        3 => bytes.extend_from_slice(b"\x01m\x011\x01m\x012"),
+        5 => {
+            for score in [1.0_f64, 2.0_f64] {
+                bytes.extend_from_slice(b"\x01m");
+                bytes.extend_from_slice(&score.to_le_bytes());
+            }
+        }
+        _ => panic!("unexpected plain collection type"),
+    }
+    bytes.push(0xff);
+    let checksum = fr_persist::crc64_redis(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
+fn assert_rejected_snapshot_preserved_dataset(runtime: &mut Runtime) {
+    assert_eq!(
+        runtime.execute_frame(command(&[b"GET", b"keep"]), 2000),
+        RespFrame::BulkString(Some(b"safe".to_vec()))
+    );
+    assert_eq!(
+        runtime.execute_frame(command(&[b"PTTL", b"keep"]), 2000),
+        RespFrame::Integer(7000)
+    );
+    assert_eq!(
+        runtime.execute_frame(command(&[b"EXISTS", b"staged", b"corrupt", b"tail"]), 2000),
+        RespFrame::Integer(0)
+    );
+}
+
+#[test]
+fn rdb_load_rejects_duplicate_collections_before_publishing_or_expiring_them() {
+    for rdb_type in [2, 3, 5] {
+        for expire_ms in [None, Some(1500)] {
+            let path = expiry_aof_path(&format!("duplicate_rdb_{rdb_type}_{expire_ms:?}"))
+                .with_extension("rdb");
+            let bytes = duplicate_plain_collection_snapshot(rdb_type, expire_ms);
+            std::fs::write(&path, &bytes).expect("write corrupt snapshot");
+            let mut runtime = Runtime::default_strict();
+            runtime.set_rdb_path(path.clone());
+            assert_eq!(
+                runtime.execute_frame(
+                    command(&[b"SET", b"keep", b"safe", b"PXAT", b"9000"]),
+                    1000,
+                ),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            let original_records = runtime.aof_records().to_vec();
+
+            assert_eq!(
+                runtime.load_rdb(2000),
+                Err(PersistError::InvalidFrame),
+                "type {rdb_type}, expiry {expire_ms:?}"
+            );
+            assert_eq!(runtime.aof_records(), original_records.as_slice());
+            assert_eq!(std::fs::read(&path).expect("read original snapshot"), bytes);
+            assert_rejected_snapshot_preserved_dataset(&mut runtime);
+        }
+    }
+}
+
+#[test]
+fn corrupt_aof_preamble_is_not_published_or_repaired_as_a_torn_tail() {
+    for rdb_type in [2, 3, 5] {
+        let path = expiry_aof_path(&format!("duplicate_aof_preamble_{rdb_type}"));
+        let mut bytes = duplicate_plain_collection_snapshot(rdb_type, None);
+        bytes.extend_from_slice(&fr_persist::encode_aof_stream(&[aof_record(&[
+            b"SET", b"tail", b"unsafe",
+        ])]));
+        bytes.extend_from_slice(b"*2\r\n$3\r\nSET\r\n$4\r\n");
+        std::fs::write(&path, &bytes).expect("write corrupt preamble and torn tail");
+
+        let mut runtime = Runtime::default_strict();
+        runtime.set_aof_path(path.clone());
+        assert_eq!(
+            runtime.execute_frame(
+                command(&[b"CONFIG", b"SET", b"aof-load-truncated", b"yes"]),
+                1000,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            runtime.execute_frame(
+                command(&[b"SET", b"keep", b"safe", b"PXAT", b"9000"]),
+                1000,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let original_records = runtime.aof_records().to_vec();
+
+        assert_eq!(runtime.load_aof(2000), Err(PersistError::InvalidFrame));
+        assert_eq!(runtime.aof_records(), original_records.as_slice());
+        assert_eq!(
+            std::fs::read(&path).expect("read unrepaired source"),
+            bytes,
+            "an invalid RDB body must not authorize truncating the AOF"
+        );
+        assert_rejected_snapshot_preserved_dataset(&mut runtime);
+    }
+}
+
+#[test]
+fn fullresync_rejects_duplicate_collections_without_replacing_replica_history() {
+    let original_snapshot = fr_persist::encode_rdb(
+        &[RdbEntry {
+            db: 0,
+            key: b"keep".to_vec(),
+            value: RdbValue::String(b"safe".to_vec()),
+            expire_ms: Some(9000),
+        }],
+        &[],
+    );
+    for rdb_type in [2, 3, 5] {
+        let path = expiry_aof_path(&format!("duplicate_fullresync_{rdb_type}"))
+            .with_extension("rdb");
+        let mut runtime = Runtime::default_strict();
+        runtime.set_rdb_path(path.clone());
+        assert_eq!(
+            runtime.configure_startup_replica("127.0.0.1", 6380),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        runtime
+            .apply_replication_sync_payload(
+                "FULLRESYNC aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 123",
+                &original_snapshot,
+                1000,
+            )
+            .expect("initialize replica with a valid snapshot");
+        runtime.set_replica_connection_state("reconnect");
+        let original_request = runtime.replica_psync_request();
+        assert_eq!(original_request, Some(("a".repeat(40), 124)));
+        let original_offset = runtime.replication_primary_offset();
+        let original_records = runtime.aof_records().to_vec();
+
+        assert_eq!(
+            runtime.apply_replication_sync_payload(
+                "FULLRESYNC bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 999",
+                &duplicate_plain_collection_snapshot(rdb_type, None),
+                2000,
+            ),
+            Err(PersistError::InvalidFrame)
+        );
+        assert_eq!(runtime.replica_psync_request(), original_request);
+        assert_eq!(runtime.replication_primary_offset(), original_offset);
+        assert_eq!(runtime.aof_records(), original_records.as_slice());
+        assert_eq!(
+            std::fs::read(&path).expect("read retained replica snapshot"),
+            original_snapshot
+        );
+        assert_rejected_snapshot_preserved_dataset(&mut runtime);
+    }
+}
