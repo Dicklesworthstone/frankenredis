@@ -3390,15 +3390,14 @@ fn run_shared_nothing_worker(
         // WRITABLE disarmed, poll with zero timeout so we submit them immediately
         // instead of sleeping forever in epoll_wait.
         #[cfg(feature = "io-uring-writes")]
-        let poll_timeout = (uring
-            .writer
-            .as_ref()
-            .is_some_and(|writer| has_submittable_uring_writes(&clients, &write_tokens, writer))
-            || uring
+        let poll_timeout =
+            (uring.writer.as_ref().is_some_and(|writer| {
+                has_submittable_uring_writes(&clients, &write_tokens, writer)
+            }) || uring
                 .receiver
                 .as_mut()
                 .is_some_and(MultishotReceiver::has_pending_cqes))
-        .then_some(Duration::ZERO);
+            .then_some(Duration::ZERO);
         #[cfg(not(feature = "io-uring-writes"))]
         let poll_timeout = None;
 
@@ -7531,7 +7530,8 @@ fn main() -> ExitCode {
         // multiply full O(N) client scans by 50x while `hz < 10` still tracks cron.
         let client_scan_interval_ms = cron_interval_ms.max(100);
         let client_timeout_sec = runtime.server.client_timeout_sec;
-        if client_timeout_sec > 0 && ts.saturating_sub(last_idle_scan_ms) >= client_scan_interval_ms {
+        if client_timeout_sec > 0 && ts.saturating_sub(last_idle_scan_ms) >= client_scan_interval_ms
+        {
             last_idle_scan_ms = ts;
             let timeout_ms = client_timeout_sec * 1000;
             for (&token, conn) in clients.iter_mut() {
