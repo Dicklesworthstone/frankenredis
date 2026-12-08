@@ -591,7 +591,7 @@ impl SentinelState {
             self.tilt_start_time = now;
             self.record_pubsub_event("+tilt", "#tilt mode entered");
         } else if self.tilt
-            && now.saturating_sub(self.tilt_start_time) > self.debug_config.tilt_period
+            && now.saturating_sub(self.tilt_start_time) >= self.debug_config.tilt_period
         {
             self.tilt = false;
             self.record_pubsub_event("-tilt", "#tilt mode exited");
@@ -730,9 +730,11 @@ impl SentinelState {
                     if retryable
                         && self.scripts_queue[idx].retry_count + 1 < SENTINEL_SCRIPT_MAX_RETRY
                     {
+                        let backoff = retry_delay
+                            .saturating_mul(1u64 << self.scripts_queue[idx].retry_count.min(30));
                         self.scripts_queue[idx].retry_count += 1;
                         self.scripts_queue[idx].pid = None;
-                        self.scripts_queue[idx].start_time_ms = now_ms.saturating_add(retry_delay);
+                        self.scripts_queue[idx].start_time_ms = now_ms.saturating_add(backoff);
                         idx += 1;
                     } else {
                         self.scripts_queue.remove(idx);
@@ -744,10 +746,12 @@ impl SentinelState {
                         let _ = child.wait();
                         self.running_scripts = self.running_scripts.saturating_sub(1);
                         if self.scripts_queue[idx].retry_count + 1 < SENTINEL_SCRIPT_MAX_RETRY {
+                            let backoff = retry_delay.saturating_mul(
+                                1u64 << self.scripts_queue[idx].retry_count.min(30),
+                            );
                             self.scripts_queue[idx].retry_count += 1;
                             self.scripts_queue[idx].pid = None;
-                            self.scripts_queue[idx].start_time_ms =
-                                now_ms.saturating_add(retry_delay);
+                            self.scripts_queue[idx].start_time_ms = now_ms.saturating_add(backoff);
                             idx += 1;
                         } else {
                             self.scripts_queue.remove(idx);

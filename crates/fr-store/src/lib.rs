@@ -564,6 +564,8 @@ pub enum PubSubMessage {
     SUnsubscribe { channel: Vec<u8>, count: usize },
     /// Client-side caching invalidation: `["invalidate", [keys...]]`.
     Invalidate { keys: Vec<Vec<u8>> },
+    /// Client-side caching broken redirect push: `["tracking-redir-broken", target_id]`.
+    TrackingRedirBroken { target_id: u64 },
 }
 
 /// Snapshot of runtime-managed multi-client Pub/Sub subscriptions installed
@@ -8109,6 +8111,24 @@ pub struct ScriptPropagationRecord {
     pub targets: u8,
 }
 
+/// Chronological per-inner-command side-effect record emitted by Lua `redis.call`
+/// / `redis.pcall` so the runtime can drive keyspace notifications, client
+/// tracking (reads and invalidations in exact order), and blocked-key wakeups
+/// using the original pre-rewrite command and exact post-command key state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptSideEffectRecord {
+    pub db: usize,
+    pub argv: Vec<Vec<u8>>,
+    pub del_removed: Vec<Vec<u8>>,
+    pub popped_key: Option<Vec<u8>>,
+    pub xadd_trimmed: bool,
+    pub post_key_presence: Vec<(Vec<u8>, bool)>,
+    pub is_write_dirty: bool,
+    pub is_flush_or_swap: bool,
+    pub tracking_read_keys: Vec<Vec<u8>>,
+    pub skip_keyspace_notify: bool,
+}
+
 /// (frankenredis-4kuqc) Number of distinct in-flight SCAN cursors whose resume
 /// points are cached. Bounds the per-call linear probe (tiny) and the memory;
 /// scans beyond this many interleaved cursors fall back to the skip walk.
@@ -8692,6 +8712,10 @@ pub struct Store {
     /// `script.c::scriptVerifyOOM` short-circuits on it before every other test, so an
     /// allow-oom script keeps writing over maxmemory exactly as upstream allows.
     pub script_allow_oom: bool,
+    /// Set by `lua_eval` before each inner command dispatch to reflect whether
+    /// the current script has already dirtied the dataset (`SCRIPT_WRITE_DIRTY`),
+    /// so `scriptVerifyOOM` stops rejecting once the script has written.
+    pub script_wrote_live: bool,
     /// Declared or first dynamically accessed slot for the current script.
     pub script_cluster_slot: Option<u16>,
     /// Compat EVAL and allow-cross-slot-keys permit different slots between
@@ -8750,11 +8774,14 @@ pub struct Store {
     pub script_propagation_mode: u8,
     /// Commands emitted by the active Lua script together with their propagation masks.
     pub script_propagation_records: Vec<ScriptPropagationRecord>,
-    /// (frankenredis-ax9ox) Original argv of each `redis.call` the active script
-    /// ran, for the MONITOR `lua`-addressed feed. Only populated when MONITOR
-    /// clients are attached (gated by dispatch_client_ctx.monitors_active);
+    /// Chronological per-inner-command side effects (notifications, tracking
+    /// reads/invalidations, flush/swap, ready-key wakeups) from the active script.
+    pub script_side_effect_records: Vec<ScriptSideEffectRecord>,
+    /// (frankenredis-ax9ox) `(db_index, argv)` of each `redis.call` the active
+    /// script ran, for the MONITOR `lua`-addressed feed. Only populated when
+    /// MONITOR clients are attached (gated by dispatch_client_ctx.monitors_active);
     /// drained + fed by the runtime after the EVAL command itself is mirrored.
-    pub script_monitor_records: Vec<Vec<Vec<u8>>>,
+    pub script_monitor_records: Vec<(usize, Vec<Vec<u8>>)>,
     /// Keys read by the READONLY commands a script ran, for client-side-caching tracking.
     /// Upstream call() remembers the keys of each inner read-only command for the calling
     /// client (never the script's declared KEYS); filled only while the caller tracks in
@@ -9393,6 +9420,7 @@ impl Default for Store {
             busy_reply_threshold_ms: 5000,
             script_read_only: false,
             script_allow_oom: false,
+            script_wrote_live: false,
             script_cluster_slot: None,
             script_allow_cross_slot: false,
             is_read_only_replica: false,
@@ -9403,6 +9431,7 @@ impl Default for Store {
             lua_error_line: 1,
             script_propagation_mode: SCRIPT_PROPAGATE_ALL,
             script_propagation_records: Vec::new(),
+            script_side_effect_records: Vec::new(),
             script_monitor_records: Vec::new(),
             script_tracking_read_keys: Vec::new(),
             expires_count: 0,
@@ -10158,12 +10187,21 @@ impl Store {
         now_ms: u64,
         info: Option<&str>,
     ) {
+        // Upstream sentinel.c:2666 (`sentinelRefreshInstanceInfo`): during TILT
+        // mode, ignore replica role/promotion/reconf transitions completely.
+        if self.sentinel_state.tilt {
+            return;
+        }
         let announce_hostnames = self.sentinel_state.announce_hostnames;
         let mut sdown_transition: Option<(&'static str, String)> = None;
         let mut failover_events: Vec<(&'static str, String)> = Vec::new();
         if let Some(m) = self.sentinel_state.masters.get_mut(master) {
             let was_sdown = m.slaves.get(replica_key).is_some_and(|s| s.is_s_down());
             let was_wait_promotion = m.failover_state == fr_sentinel::FailoverState::WaitPromotion;
+            let was_reconf_sent = m
+                .slaves
+                .get(replica_key)
+                .is_some_and(|s| s.flags.contains(fr_sentinel::InstanceFlags::RECONF_SENT));
             let was_reconf_inprog = m
                 .slaves
                 .get(replica_key)
@@ -10206,11 +10244,18 @@ impl Store {
                     m.addr.announced_host(announce_hostnames),
                     m.addr.port
                 );
-                if !was_reconf_inprog && s.flags.contains(fr_sentinel::InstanceFlags::RECONF_INPROG)
+                let entered_reconf_done =
+                    !was_reconf_done && s.flags.contains(fr_sentinel::InstanceFlags::RECONF_DONE);
+                // Upstream sentinel.c:2746-2764 emits both +slave-reconf-inprog
+                // and +slave-reconf-done sequentially when a RECONF_SENT replica
+                // finishes syncing before the next INFO refresh.
+                if !was_reconf_inprog
+                    && (s.flags.contains(fr_sentinel::InstanceFlags::RECONF_INPROG)
+                        || (was_reconf_sent && entered_reconf_done))
                 {
                     failover_events.push(("+slave-reconf-inprog", slave_desc.clone()));
                 }
-                if !was_reconf_done && s.flags.contains(fr_sentinel::InstanceFlags::RECONF_DONE) {
+                if entered_reconf_done {
                     failover_events.push(("+slave-reconf-done", slave_desc.clone()));
                 }
                 if !was_sdown && now_sdown {
@@ -10223,12 +10268,22 @@ impl Store {
         for (event, desc) in failover_events {
             self.sentinel_state.record_pubsub_event(event, &desc);
         }
-        if !self.sentinel_state.tilt
-            && let Some((event, desc)) = sdown_transition
-        {
+        if let Some((event, desc)) = sdown_transition {
             self.sentinel_state
                 .queue_notification_script(master, event, &desc);
         }
+    }
+
+    /// Shortest probe interval across monitored masters (upstream probes every
+    /// `min(1000, down_after_period)` ms so short `down-after-milliseconds` works).
+    #[must_use]
+    pub fn sentinel_min_probe_interval_ms(&self) -> u64 {
+        self.sentinel_state
+            .masters
+            .values()
+            .map(|m| m.down_after_period.clamp(100, 1_000))
+            .min()
+            .unwrap_or(1_000)
     }
 
     /// Configured `(auth_user, auth_pass)` for outbound probes/commands against
@@ -10645,6 +10700,16 @@ impl Store {
     pub fn clear_script_propagation_state(&mut self) {
         self.script_propagation_mode = SCRIPT_PROPAGATE_ALL;
         self.script_propagation_records.clear();
+        self.script_side_effect_records.clear();
+    }
+
+    pub fn record_script_side_effect(&mut self, record: ScriptSideEffectRecord) {
+        self.script_side_effect_records.push(record);
+    }
+
+    #[must_use]
+    pub fn take_script_side_effect_records(&mut self) -> Vec<ScriptSideEffectRecord> {
+        std::mem::take(&mut self.script_side_effect_records)
     }
 
     pub fn record_script_propagation(&mut self, argv: &[Vec<u8>]) {
@@ -10665,19 +10730,18 @@ impl Store {
             });
     }
 
-    /// (frankenredis-ax9ox) Record a `redis.call` argv for the MONITOR `lua`
-    /// feed, but only when MONITOR clients are attached — so script-heavy
-    /// workloads pay nothing when nobody is monitoring.
-    pub fn record_script_monitor(&mut self, argv: &[Vec<u8>]) {
+    /// (frankenredis-ax9ox) Record a `redis.call` `(db, argv)` for the MONITOR
+    /// `lua` feed, only when MONITOR clients are attached.
+    pub fn record_script_monitor(&mut self, db: usize, argv: &[Vec<u8>]) {
         if self.dispatch_client_ctx.monitors_active {
-            self.script_monitor_records.push(argv.to_vec());
+            self.script_monitor_records.push((db, argv.to_vec()));
         }
     }
 
-    /// (frankenredis-ax9ox) Drain the script's recorded `redis.call` argvs for
-    /// the runtime to mirror to MONITOR with the `lua` address.
+    /// (frankenredis-ax9ox) Drain the script's recorded `redis.call` `(db, argv)`
+    /// entries for the runtime to mirror to MONITOR with the `lua` address.
     #[must_use]
-    pub fn take_script_monitor_records(&mut self) -> Vec<Vec<Vec<u8>>> {
+    pub fn take_script_monitor_records(&mut self) -> Vec<(usize, Vec<Vec<u8>>)> {
         std::mem::take(&mut self.script_monitor_records)
     }
 

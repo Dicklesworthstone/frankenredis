@@ -1552,6 +1552,10 @@ fn pubsub_message_to_frame(msg: &fr_store::PubSubMessage) -> RespFrame {
                 payload,
             ]))
         }
+        fr_store::PubSubMessage::TrackingRedirBroken { target_id } => RespFrame::Array(Some(vec![
+            RespFrame::BulkString(Some(b"tracking-redir-broken".to_vec())),
+            RespFrame::Integer(*target_id as i64),
+        ])),
     }
 }
 

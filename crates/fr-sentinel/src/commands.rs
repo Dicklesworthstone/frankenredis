@@ -225,6 +225,7 @@ pub(crate) fn sentinel_vote_leader(
 ) -> (Option<String>, u64) {
     if requested_epoch > state.current_epoch {
         state.current_epoch = requested_epoch;
+        state.record_pubsub_event("+new-epoch", &requested_epoch.to_string());
         state.flush_config_if_configured();
     }
     let current_epoch = state.current_epoch;
@@ -245,6 +246,10 @@ pub(crate) fn sentinel_vote_leader(
 
     let result = (master.leader.clone(), master.leader_epoch);
     if voted {
+        state.record_pubsub_event(
+            "+vote-for-leader",
+            &format!("{requested_runid} {current_epoch}"),
+        );
         // Redis persists leader_epoch before returning the vote. The leader
         // identity itself is deliberately transient: the persisted epoch is
         // what prevents a second vote after a restart. On an I/O failure Redis

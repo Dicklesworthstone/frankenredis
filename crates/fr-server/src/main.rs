@@ -5288,6 +5288,9 @@ struct StartupConfig {
     /// Each entry is (directive name, arguments joined by a space) because
     /// `CONFIG SET` takes a single value string -- `save "900 1"` included.
     passthrough: Vec<(String, String)>,
+    /// Expanded `sentinel ...` lines collected from the root config and any
+    /// recursively `include`d files so Sentinel mode honors `include`.
+    sentinel_lines: Vec<String>,
 }
 
 impl StartupConfig {
@@ -5394,9 +5397,19 @@ fn resolve_startup_persistence(
     }
 }
 
-fn load_startup_config_file(path: &str) -> Result<StartupConfig, String> {
+fn load_startup_config_with_includes(
+    config_path: Option<&str>,
+    cli_includes: &[String],
+) -> Result<StartupConfig, String> {
     let mut directives = Vec::new();
-    load_startup_config_directives_recursive(std::path::Path::new(path), 0, &mut directives)?;
+    if let Some(path) = config_path {
+        load_startup_config_directives_recursive(std::path::Path::new(path), 0, &mut directives)?;
+    }
+    for pattern in cli_includes {
+        for included in resolve_config_include_paths(pattern)? {
+            load_startup_config_directives_recursive(&included, 1, &mut directives)?;
+        }
+    }
     startup_config_from_directives(&directives)
 }
 
@@ -5417,12 +5430,11 @@ fn load_startup_config_directives_recursive(
         .map_err(|err| format!("failed to read config file '{}': {err}", path.display()))?;
     let parsed = parse_redis_config_bytes(&input)
         .map_err(|err| format!("failed to parse config file '{}': {err}", path.display()))?;
-    let base_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     for directive in parsed.directives {
         if directive.name.eq_ignore_ascii_case(b"include") {
             expect_config_arg_count(&directive, 1)?;
             let pattern = config_arg_string(&directive, 0)?;
-            let resolved = resolve_config_include_paths(base_dir, &pattern)?;
+            let resolved = resolve_config_include_paths(&pattern)?;
             for included in resolved {
                 load_startup_config_directives_recursive(&included, depth + 1, out)?;
             }
@@ -5433,41 +5445,115 @@ fn load_startup_config_directives_recursive(
     Ok(())
 }
 
-fn resolve_config_include_paths(
-    base_dir: &std::path::Path,
-    pattern: &str,
-) -> Result<Vec<std::path::PathBuf>, String> {
-    let raw = std::path::Path::new(pattern);
-    let candidate = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        base_dir.join(raw)
-    };
+/// Resolve an `include` pattern matching upstream `config.c:678-708`:
+/// - Relative patterns resolve against the current working directory.
+/// - Literal paths (no `*`/`?`/`[`) are returned verbatim so a missing file
+///   fails startup loudly.
+/// - Glob patterns expand across all path segments (e.g. `conf.d/*/extra.conf`)
+///   in sorted order and gracefully yield zero matches if nothing matches.
+fn resolve_config_include_paths(pattern: &str) -> Result<Vec<std::path::PathBuf>, String> {
     let has_glob = pattern.contains('*') || pattern.contains('?') || pattern.contains('[');
     if !has_glob {
-        return Ok(vec![candidate]);
+        return Ok(vec![std::path::PathBuf::from(pattern)]);
     }
-    let Some(file_pat) = candidate.file_name().and_then(|n| n.to_str()) else {
-        return Ok(Vec::new());
-    };
-    let parent = candidate
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        // Upstream config.c ignores glob include patterns that match zero files.
-        return Ok(Vec::new());
-    };
-    let mut matches = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if let Some(name_str) = name.to_str()
-            && fr_store::glob_match(file_pat.as_bytes(), name_str.as_bytes())
-        {
-            matches.push(entry.path());
+    let mut candidates = vec![std::path::PathBuf::new()];
+    for component in std::path::Path::new(pattern).components() {
+        let mut next = Vec::new();
+        match component {
+            std::path::Component::RootDir => {
+                for cur in candidates {
+                    next.push(cur.join(std::path::MAIN_SEPARATOR_STR));
+                }
+            }
+            std::path::Component::CurDir => {
+                for cur in candidates {
+                    next.push(if cur.as_os_str().is_empty() {
+                        std::path::PathBuf::from(".")
+                    } else {
+                        cur.join(".")
+                    });
+                }
+            }
+            std::path::Component::ParentDir => {
+                for cur in candidates {
+                    next.push(cur.join(".."));
+                }
+            }
+            std::path::Component::Prefix(prefix) => {
+                for cur in candidates {
+                    next.push(cur.join(prefix.as_os_str()));
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    continue;
+                };
+                let seg_is_glob =
+                    seg_str.contains('*') || seg_str.contains('?') || seg_str.contains('[');
+                if seg_is_glob {
+                    for cur in candidates {
+                        let dir = if cur.as_os_str().is_empty() {
+                            std::path::Path::new(".")
+                        } else {
+                            cur.as_path()
+                        };
+                        let Ok(entries) = std::fs::read_dir(dir) else {
+                            continue;
+                        };
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            if let Some(name_str) = name.to_str()
+                                && fr_store::glob_match(seg_str.as_bytes(), name_str.as_bytes())
+                            {
+                                let path = if cur.as_os_str().is_empty() {
+                                    std::path::PathBuf::from(name_str)
+                                } else {
+                                    cur.join(name_str)
+                                };
+                                next.push(path);
+                            }
+                        }
+                    }
+                } else {
+                    for cur in candidates {
+                        next.push(cur.join(seg));
+                    }
+                }
+            }
+        }
+        candidates = next;
+        if candidates.is_empty() {
+            break;
         }
     }
-    matches.sort();
-    Ok(matches)
+    candidates.retain(|p| p.is_file());
+    candidates.sort();
+    Ok(candidates)
+}
+
+fn format_sentinel_directive_line(directive: &fr_config::ParsedConfigDirective) -> String {
+    let mut line = String::from("sentinel");
+    for arg in &directive.args {
+        line.push(' ');
+        let token = String::from_utf8_lossy(arg);
+        if token.is_empty()
+            || token
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\\')
+        {
+            line.push('"');
+            for ch in token.chars() {
+                if ch == '"' || ch == '\\' {
+                    line.push('\\');
+                }
+                line.push(ch);
+            }
+            line.push('"');
+        } else {
+            line.push_str(&token);
+        }
+    }
+    line
 }
 
 fn startup_config_from_directives(
@@ -5610,20 +5696,22 @@ fn startup_config_from_directives(
                 config.enable_hash_field_ttl = Some(config_arg_string(directive, 0)?);
             }
             b"sentinel" => {
-                // Parsed by `runtime.load_sentinel_config_file` when running in sentinel mode.
+                // Collected from both root and recursively `include`d files, then
+                // parsed by Sentinel startup loading when running in sentinel mode.
+                config
+                    .sentinel_lines
+                    .push(format_sentinel_directive_line(directive));
             }
             b"save" => {
-                // Upstream redis.conf specifies multiple `save <sec> <changes>`
-                // lines that accumulate (`save ""` clears). Forwarding each line
-                // separately to CONFIG SET would overwrite all earlier rules.
+                // Upstream redis.conf specifies `save ""` (clear) or one or more
+                // `<sec> <changes>` pairs across lines that accumulate in encounter order.
                 if directive.args.len() == 1 && directive.args[0].is_empty() {
                     accumulated_save_pairs = Some(Vec::new());
-                } else if directive.args.len() == 2 {
-                    let sec = String::from_utf8_lossy(&directive.args[0]).into_owned();
-                    let changes = String::from_utf8_lossy(&directive.args[1]).into_owned();
+                } else if directive.args.len() >= 2 && directive.args.len().is_multiple_of(2) {
                     let pairs = accumulated_save_pairs.get_or_insert_with(Vec::new);
-                    pairs.push(sec);
-                    pairs.push(changes);
+                    for arg in &directive.args {
+                        pairs.push(String::from_utf8_lossy(arg).into_owned());
+                    }
                 } else {
                     config.passthrough.push((
                         "save".to_string(),
@@ -5790,6 +5878,7 @@ fn main() -> ExitCode {
     // from the config file's so it can be applied LAST and win, matching how the
     // named flags above already override their config-file counterparts.
     let mut cli_passthrough: Vec<(String, String)> = Vec::new();
+    let mut cli_includes: Vec<String> = Vec::new();
     let mut file_passthrough: Vec<(String, String)> = Vec::new();
     let mut sharded_set_get_workers: Option<usize> = None;
     let mut key_sharded_set_get_workers: Option<usize> = None;
@@ -6017,6 +6106,14 @@ fn main() -> ExitCode {
             // recognise still aborts startup, with CONFIG SET's reason attached.
             // A `--flag` with no following value is still an immediate error,
             // since every config directive takes one.
+            "--include" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --include requires a file path or glob pattern");
+                    return ExitCode::from(1);
+                }
+                cli_includes.push(args[i].clone());
+            }
             other if other.starts_with("--") && other.len() > 2 => {
                 let Some(first_value) = args.get(i + 1) else {
                     eprintln!("error: {other} requires a value");
@@ -6121,14 +6218,15 @@ fn main() -> ExitCode {
     let mut config_cluster_enabled = false;
     let mut config_cluster_dir: Option<String> = None;
     let mut loaded_startup_config: Option<StartupConfig> = None;
-    if let Some(path) = &config_path {
-        let startup_config = match load_startup_config_file(path) {
-            Ok(config) => config,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::from(1);
-            }
-        };
+    if config_path.is_some() || !cli_includes.is_empty() {
+        let startup_config =
+            match load_startup_config_with_includes(config_path.as_deref(), &cli_includes) {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
         config_enable_debug_command = startup_config.enable_debug_command.clone();
         config_enable_hash_field_ttl = startup_config.enable_hash_field_ttl.clone();
         config_cluster_enabled = startup_config.cluster_enabled.unwrap_or(false);
@@ -6228,6 +6326,19 @@ fn main() -> ExitCode {
     //   accepts. That trades a silent drop for a dead server, which is worse.
     //   A warning still fixes the original defect: the operator learns the
     //   directive did not take effect, where before there was nothing at all.
+    // Upstream loadServerConfig appends CLI `--save <sec> <changes>` to any
+    // `save` rules from the config file (while `--save ""` clears them).
+    if let Some((_, file_save)) = file_passthrough
+        .iter()
+        .rfind(|(k, _)| k.eq_ignore_ascii_case("save"))
+        && !file_save.is_empty()
+        && let Some((_, cli_save)) = cli_passthrough
+            .iter_mut()
+            .rfind(|(k, _)| k.eq_ignore_ascii_case("save"))
+        && !cli_save.is_empty()
+    {
+        *cli_save = format!("{file_save} {cli_save}");
+    }
     for (source, name, value) in effective_persistence
         .config_aof_name_directives
         .iter()
@@ -6272,12 +6383,22 @@ fn main() -> ExitCode {
         runtime.set_sentinel_listening_port(port);
     }
     runtime.set_config_file_path(config_path.as_deref().map(std::path::PathBuf::from));
-    if sentinel_mode
-        && let Some(path) = config_path.as_deref()
-        && let Err(err) = runtime.load_sentinel_config_file(std::path::Path::new(path))
-    {
-        eprintln!("error: sentinel config file '{path}': {err}");
-        return ExitCode::from(1);
+    if sentinel_mode {
+        if let Some(cfg) = loaded_startup_config.as_ref()
+            && !cfg.sentinel_lines.is_empty()
+        {
+            let text = cfg.sentinel_lines.join("\n");
+            if let Err(err) = runtime.load_sentinel_config_text(&text) {
+                let label = config_path.as_deref().unwrap_or("--include");
+                eprintln!("error: sentinel config '{label}': {err}");
+                return ExitCode::from(1);
+            }
+        } else if let Some(path) = config_path.as_deref()
+            && let Err(err) = runtime.load_sentinel_config_file(std::path::Path::new(path))
+        {
+            eprintln!("error: sentinel config file '{path}': {err}");
+            return ExitCode::from(1);
+        }
     }
     // CLI flag wins over config-file directive; both override the
     // runtime's "no" default which mirrors upstream Redis 7.2's
@@ -6618,25 +6739,14 @@ fn main() -> ExitCode {
     // possibly `-`-prefixed, not a single address. Bind them all; if that fails
     // and some were optional, drop the optional ones and try the required set
     // rather than refusing to start.
-    let (all_binds, required_binds) = split_bind_spec(&bind_addr);
-    let mut cur_binds: Vec<String> = all_binds;
+    // Keep raw tokens (including optional `-` prefixes) in `cur_binds` so
+    // `bind_and_register` and later `CONFIG SET port` rebinds preserve
+    // per-address optionality matching upstream `server.c:2454-2486`.
+    let mut cur_binds: Vec<String> = bind_addr.split_whitespace().map(str::to_string).collect();
     let mut cur_listen_port: u16 = port;
     let mut listeners: Vec<TcpListener> =
         match bind_and_register(&poll, &cur_binds, cur_listen_port) {
             Ok(l) => l,
-            Err(first_err) if cur_binds.len() != required_binds.len() => {
-                eprintln!(
-                    "warning: {first_err}; retrying without the optional (-prefixed) addresses"
-                );
-                cur_binds = required_binds;
-                match bind_and_register(&poll, &cur_binds, cur_listen_port) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-            }
             Err(e) => {
                 eprintln!("error: {e}");
                 return ExitCode::from(1);
@@ -6784,6 +6894,7 @@ fn main() -> ExitCode {
             .is_some_and(|writer| has_submittable_uring_writes(&clients, &write_tokens, writer));
         #[cfg(not(feature = "io-uring-writes"))]
         let has_uring_ready_writes = false;
+        let cron_interval_ms = (1000u64 / runtime.server_hz().max(1)).max(1);
         let poll_timeout = if tick_plan.poll_timeout_ms == 0
             || has_deferred
             || has_ready_blocked
@@ -6792,43 +6903,43 @@ fn main() -> ExitCode {
             || (runtime.server.shutdown_requested && runtime.server.shutdown_deadline_ms.is_none())
         {
             Some(std::time::Duration::from_millis(0))
-        } else if replica_sync.handshake.is_some()
-            || sentinel_io.has_pending_io()
-            || (runtime.is_failover_in_progress() && !replica_sync.failover_reply_uncertain)
-            || runtime.server.shutdown_requested
-        {
-            // The upstream socket advances without blocking the client event loop.
-            Some(std::time::Duration::from_millis(10))
-        } else if has_blocked || has_paused {
-            // Bound sleep to the nearest blocked/pause deadline without ever
-            // exceeding the base tick cadence (`tick_plan.poll_timeout_ms`), so
-            // short CLIENT PAUSE / BLPOP / WAIT timeouts do not overshoot.
-            let mut nearest_deadline_ms: Option<u64> = None;
-            if has_paused && runtime.server.client_pause_deadline_ms > 0 {
-                nearest_deadline_ms = Some(runtime.server.client_pause_deadline_ms);
-            }
-            for token in &blocked_tokens {
-                if let Some(deadline) = clients
-                    .get(token)
-                    .and_then(|c| c.blocked.as_ref())
-                    .map(|b| b.deadline_ms)
-                    .filter(|&d| d < u64::MAX)
-                {
-                    nearest_deadline_ms = Some(match nearest_deadline_ms {
-                        Some(cur) => cur.min(deadline),
-                        None => deadline,
-                    });
+        } else {
+            let mut bounded_ms = if replica_sync.handshake.is_some()
+                || sentinel_io.has_pending_io()
+                || (runtime.is_failover_in_progress() && !replica_sync.failover_reply_uncertain)
+                || runtime.server.shutdown_requested
+            {
+                // The upstream socket advances without blocking the client event loop.
+                10u64.min(cron_interval_ms)
+            } else {
+                tick_plan.poll_timeout_ms.min(cron_interval_ms)
+            };
+            if has_blocked || has_paused {
+                // Bound sleep to the nearest blocked/pause deadline so short
+                // CLIENT PAUSE / BLPOP / WAIT timeouts do not overshoot even
+                // while handshakes, Sentinel I/O, or shutdown grace are active.
+                let mut nearest_deadline_ms: Option<u64> = None;
+                if has_paused && runtime.server.client_pause_deadline_ms > 0 {
+                    nearest_deadline_ms = Some(runtime.server.client_pause_deadline_ms);
+                }
+                for token in &blocked_tokens {
+                    if let Some(deadline) = clients
+                        .get(token)
+                        .and_then(|c| c.blocked.as_ref())
+                        .map(|b| b.deadline_ms)
+                        .filter(|&d| d < u64::MAX)
+                    {
+                        nearest_deadline_ms = Some(match nearest_deadline_ms {
+                            Some(cur) => cur.min(deadline),
+                            None => deadline,
+                        });
+                    }
+                }
+                if let Some(deadline) = nearest_deadline_ms {
+                    bounded_ms = bounded_ms.min(deadline.saturating_sub(now_ms()));
                 }
             }
-            let bounded_ms = match nearest_deadline_ms {
-                Some(deadline) => deadline
-                    .saturating_sub(now_ms())
-                    .min(tick_plan.poll_timeout_ms),
-                None => tick_plan.poll_timeout_ms,
-            };
             Some(std::time::Duration::from_millis(bounded_ms))
-        } else {
-            Some(std::time::Duration::from_millis(tick_plan.poll_timeout_ms))
         };
 
         if let Some(sig) = fr_runtime::take_shutdown_signal() {
@@ -7084,8 +7195,10 @@ fn main() -> ExitCode {
         // documented on the field rather than hidden here.
         let cron_started_us = now_unix_time().us;
 
-        // Run active expiry: Slow cycle at hz cron cadence (~100 ms), Fast on intermediate ticks.
-        if ts.saturating_sub(last_slow_expire_ms) >= 100 {
+        // Run active expiry: Slow cycle at configured `hz` cron cadence
+        // (`1000 / hz` ms), Fast on intermediate ticks.
+        let cron_interval_ms = (1000u64 / runtime.server_hz().max(1)).max(1);
+        if ts.saturating_sub(last_slow_expire_ms) >= cron_interval_ms {
             let _ = runtime.run_server_cron_active_expire_cycle(ts);
             last_slow_expire_ms = ts;
         } else {
@@ -7094,9 +7207,9 @@ fn main() -> ExitCode {
         // Evict after a maxmemory change without waiting for a write.
         runtime.run_background_eviction(ts);
 
-        // Sample instantaneous ops/sec and throughput once per tick.
+        // Sample instantaneous ops/sec and throughput at configured `hz` cadence.
         let elapsed = ts.saturating_sub(last_ops_sample_ms);
-        if elapsed >= 100 {
+        if elapsed >= cron_interval_ms {
             runtime.record_ops_sec_sample(elapsed);
             last_ops_sample_ms = ts;
         }
@@ -7337,10 +7450,10 @@ fn main() -> ExitCode {
         }
 
         // Disconnect clients that have exceeded the configured idle timeout.
-        // Throttled to ~10 Hz (redis clientsCron cadence): the sweep is O(connected
-        // clients), so running it every event-loop wakeup wasted O(N) per iteration.
+        // Throttled to configured `hz` cadence (redis clientsCron): the sweep is
+        // O(connected clients), so running it every wakeup wastes O(N) work.
         let client_timeout_sec = runtime.server.client_timeout_sec;
-        if client_timeout_sec > 0 && ts.saturating_sub(last_idle_scan_ms) >= 100 {
+        if client_timeout_sec > 0 && ts.saturating_sub(last_idle_scan_ms) >= cron_interval_ms {
             last_idle_scan_ms = ts;
             let timeout_ms = client_timeout_sec * 1000;
             for (&token, conn) in clients.iter_mut() {
@@ -7384,7 +7497,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        if ts.saturating_sub(last_soft_limit_scan_ms) >= 100 {
+        if ts.saturating_sub(last_soft_limit_scan_ms) >= cron_interval_ms {
             last_soft_limit_scan_ms = ts;
             enforce_output_soft_limits(&mut clients, &runtime, &mut closing_tokens, ts);
         }
@@ -7517,23 +7630,50 @@ fn main() -> ExitCode {
 /// fr booting on such a host -- the same shape as the `tcp-backlog` regression
 /// in e38641d46, where refusing what a stock file legitimately carries was worse
 /// than the bug being fixed.
-fn split_bind_spec(spec: &str) -> (Vec<String>, Vec<String>) {
-    let mut all = Vec::new();
-    let mut required = Vec::new();
-    for token in spec.split_whitespace() {
-        let (addr, optional) = match token.strip_prefix('-') {
-            Some(rest) => (rest, true),
-            None => (token, false),
-        };
-        if addr.is_empty() {
-            continue;
-        }
-        all.push(addr.to_string());
-        if !optional {
-            required.push(addr.to_string());
-        }
+/// Normalize a single Redis `bind` token (matching upstream `server.c:2455-2475`
+/// and `anet.c:458-461`):
+/// - Leading `-` marks the address optional (`EADDRNOTAVAIL` is skipped instead of fatal).
+/// - `*` maps to `0.0.0.0` and `::*` maps to `::`.
+fn parse_bind_token(token: &str, port: u16) -> Result<(SocketAddr, bool), String> {
+    let (raw_addr, optional) = match token.strip_prefix('-') {
+        Some(rest) => (rest, true),
+        None => (token, false),
+    };
+    let mapped = match raw_addr {
+        "*" => "0.0.0.0",
+        "::*" => "::",
+        other => other,
+    };
+    let host_port = if mapped.contains(':') && !mapped.starts_with('[') {
+        format!("[{mapped}]:{port}")
+    } else {
+        format!("{mapped}:{port}")
+    };
+    let sa: SocketAddr = match host_port.parse() {
+        Ok(sa) => sa,
+        Err(parse_err) => std::net::ToSocketAddrs::to_socket_addrs(&(mapped, port))
+            .ok()
+            .and_then(|mut iter| iter.next())
+            .ok_or_else(|| format!("invalid bind address '{host_port}': {parse_err}"))?,
+    };
+    Ok((sa, optional))
+}
+
+fn is_skippable_bind_error(err: &io::Error, optional: bool) -> bool {
+    let raw = err.raw_os_error();
+    if optional
+        && (err.kind() == ErrorKind::AddrNotAvailable
+            || (cfg!(target_os = "linux") && raw == Some(99)))
+    {
+        return true;
     }
-    (all, required)
+    // Upstream server.c:2472-2475 skips unsupported socket/protocol families
+    // (ENOPROTOOPT=92, EPROTONOSUPPORT=93, ESOCKTNOSUPPORT=94, EPFNOSUPPORT=96,
+    // EAFNOSUPPORT=97 on Linux) even for non-optional entries.
+    if cfg!(target_os = "linux") && matches!(raw, Some(92 | 93 | 94 | 96 | 97)) {
+        return true;
+    }
+    false
 }
 
 /// Bind and register the configured Unix domain socket, if one is configured.
@@ -7578,25 +7718,19 @@ fn bind_and_register(poll: &Poll, addrs: &[String], port: u16) -> Result<Vec<Tcp
         ));
     }
     let mut listeners: Vec<TcpListener> = Vec::with_capacity(addrs.len());
-    for a in addrs {
-        // (frankenredis-5rru3) An IPv6 literal must be BRACKETED before the port
-        // is appended: `format!("{a}:{port}")` turns `::1` into `::1:6379`, which
-        // is not a parseable SocketAddr, so every IPv6 bind failed with "invalid
-        // bind address". This was invisible until the `bind` directive stopped
-        // being truncated to its first address -- the old parser only ever
-        // reached here with `127.0.0.1`, so the formatting bug had nothing to
-        // act on. Fixing the truncation alone would have turned a silent IPv4-only
-        // server into one that refuses to start on the stock config.
-        let host_port = if a.contains(':') && !a.starts_with('[') {
-            format!("[{a}]:{port}")
-        } else {
-            format!("{a}:{port}")
-        };
-        let sa: SocketAddr = host_port
-            .parse()
-            .map_err(|e| format!("invalid bind address '{host_port}': {e}"))?;
-        let listener = TcpListener::bind(sa).map_err(|e| format!("failed to bind to {sa}: {e}"))?;
-        listeners.push(listener);
+    for raw in addrs {
+        if raw.is_empty() || raw == "-" {
+            continue;
+        }
+        let (sa, optional) = parse_bind_token(raw, port)?;
+        match TcpListener::bind(sa) {
+            Ok(listener) => listeners.push(listener),
+            Err(e) if is_skippable_bind_error(&e, optional) => {
+                eprintln!("warning: Could not create server TCP listening socket {sa}: {e}");
+                continue;
+            }
+            Err(e) => return Err(format!("failed to bind to {sa}: {e}")),
+        }
     }
     for (i, listener) in listeners.iter_mut().enumerate() {
         if let Err(e) = poll
@@ -7630,23 +7764,11 @@ fn rebind_listeners(
     new_binds: &[String],
     new_port: u16,
 ) -> bool {
-    let (all_new, required_new) = split_bind_spec(&new_binds.join(" "));
-    let (all_old, required_old) = split_bind_spec(&old_binds.join(" "));
     for old in listeners.iter_mut() {
         let _ = poll.registry().deregister(old);
     }
     listeners.clear(); // drop closes the old sockets, freeing their addresses
-    let bind_result = match bind_and_register(poll, &all_new, new_port) {
-        Ok(new_listeners) => Ok(new_listeners),
-        Err(first_err) if all_new.len() != required_new.len() => {
-            eprintln!(
-                "warning: CONFIG SET port/bind: {first_err}; retrying without optional (-prefixed) addresses"
-            );
-            bind_and_register(poll, &required_new, new_port)
-        }
-        Err(e) => Err(e),
-    };
-    match bind_result {
+    match bind_and_register(poll, new_binds, new_port) {
         Ok(new_listeners) => {
             *listeners = new_listeners;
             true
@@ -7655,14 +7777,7 @@ fn rebind_listeners(
             eprintln!(
                 "warn: CONFIG SET port/bind: rebind failed ({e}); restoring previous listeners"
             );
-            let restore = bind_and_register(poll, &all_old, old_port).or_else(|_| {
-                if all_old.len() != required_old.len() {
-                    bind_and_register(poll, &required_old, old_port)
-                } else {
-                    Err(String::new())
-                }
-            });
-            match restore {
+            match bind_and_register(poll, old_binds, old_port) {
                 Ok(restored) => *listeners = restored,
                 Err(e2) => eprintln!("error: failed to restore previous listeners: {e2}"),
             }
@@ -7773,18 +7888,18 @@ fn accept_unix_connections(
         // Same maxclients gate and same reply as the TCP path: upstream's
         // networking.c::acceptCommonHandler answers before closing so the client learns why.
         if let Err(e) = validate_accept_path(clients.len(), runtime.server.max_clients, true) {
-            while let Ok((mut stream, _)) = listener.accept() {
+            const MAX_ACCEPTS_PER_CALL: usize = 1000;
+            for _ in 0..MAX_ACCEPTS_PER_CALL {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
                 eprintln!(
                     "warn: rejecting new unix connection: {} ({})",
                     e.reason_code(),
                     clients.len()
                 );
                 let mut scratch = [0u8; 256];
-                while let Ok(n) = stream.read(&mut scratch) {
-                    if n == 0 {
-                        break;
-                    }
-                }
+                let _ = stream.read(&mut scratch);
                 let _ = stream.write_all(b"-ERR max number of clients reached\r\n");
                 let _ = stream.flush();
                 let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -7853,26 +7968,20 @@ fn accept_connections(
     loop {
         // Check maxclients gate via fr-eventloop before accepting.
         if let Err(e) = validate_accept_path(clients.len(), runtime.server.max_clients, true) {
-            // Drain ALL pending connections from the backlog.
-            while let Ok((mut stream, _)) = listener.accept() {
+            // Mirror upstream networking.c:1232 (MAX_ACCEPTS_PER_CALL = 1000)
+            // and never loop unboundedly reading client input on rejected sockets.
+            const MAX_ACCEPTS_PER_CALL: usize = 1000;
+            for _ in 0..MAX_ACCEPTS_PER_CALL {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
                 eprintln!(
                     "warn: rejecting new connection: {} ({})",
                     e.reason_code(),
                     clients.len()
                 );
-                // (frankenredis) Match upstream networking.c::acceptCommonHandler:
-                // reply "-ERR max number of clients reached" before closing so the
-                // client learns why, instead of seeing a bare TCP reset. The socket
-                // is mio-nonblocking; drain any request bytes the client already
-                // sent so the subsequent close is a clean FIN that delivers the
-                // reply rather than an RST that can discard it. Best-effort
-                // throughout, exactly like upstream's connWrite-and-free.
                 let mut scratch = [0u8; 256];
-                while let Ok(n) = stream.read(&mut scratch) {
-                    if n == 0 {
-                        break;
-                    }
-                }
+                let _ = stream.read(&mut scratch);
                 let _ = stream.write_all(b"-ERR max number of clients reached\r\n");
                 let _ = stream.flush();
                 let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -41625,6 +41734,7 @@ impl SentinelFailoverCommand {
 #[derive(Default)]
 struct SentinelIoState {
     last_probe_ms: u64,
+    last_failover_step_ms: u64,
     hello_subs: HashMap<SentinelTargetKey, SentinelHelloSub>,
     peer_links: HashMap<SocketAddr, SentinelPeerLink>,
     probes: HashMap<SentinelTargetKey, SentinelProbe>,
@@ -41721,8 +41831,13 @@ impl SentinelIoState {
                     if let Some(ok) = outcome {
                         runtime.sentinel_apply_failover_io_result(&command.io, ok, now_ms);
                         false
+                    } else if now_ms.saturating_sub(command.started_ms)
+                        < sentinel_io::RESPONSE_TIMEOUT_MS
+                    {
+                        true
                     } else {
-                        now_ms.saturating_sub(command.started_ms) < sentinel_io::RESPONSE_TIMEOUT_MS
+                        runtime.sentinel_apply_failover_io_result(&command.io, false, now_ms);
+                        false
                     }
                 }
                 Ok(_)
@@ -41741,6 +41856,7 @@ impl SentinelIoState {
 }
 
 fn run_sentinel_monitoring_tick(runtime: &mut Runtime, now_ms: u64, state: &mut SentinelIoState) {
+    const SENTINEL_FAILOVER_STEP_INTERVAL_MS: u64 = 100;
     if !runtime.sentinel_mode() {
         return;
     }
@@ -41749,69 +41865,81 @@ fn run_sentinel_monitoring_tick(runtime: &mut Runtime, now_ms: u64, state: &mut 
     // or write in this path waits for a remote peer.
     state.advance(runtime, now_ms);
     // Deliver Pub/Sub events queued by gossip/probe completions immediately,
-    // without waiting for the next 1s probe interval.
+    // without waiting for the next probe interval.
     runtime.deliver_sentinel_pubsub_events();
-    if now_ms.saturating_sub(state.last_probe_ms) < SENTINEL_PROBE_INTERVAL_MS {
+
+    let probe_interval_ms = runtime
+        .sentinel_min_probe_interval_ms()
+        .min(SENTINEL_PROBE_INTERVAL_MS);
+    let probe_due = now_ms.saturating_sub(state.last_probe_ms) >= probe_interval_ms;
+    let failover_step_due = probe_due
+        || now_ms.saturating_sub(state.last_failover_step_ms) >= SENTINEL_FAILOVER_STEP_INTERVAL_MS;
+    if !failover_step_due {
         return;
     }
-    state.last_probe_ms = now_ms;
 
-    // Act on observations completed above before snapshotting the next round.
-    // A topology finalized here must not leave a newly opened probe pointing
-    // at the previous role/address only to cancel it later in the same tick.
+    // Advance the failover state machine at 10 Hz (matching upstream sentinelTimer)
+    // so multi-step failovers complete in ~500ms rather than 5+ seconds.
+    state.last_failover_step_ms = now_ms;
     let failover_io = runtime.sentinel_failover_step(now_ms);
 
-    // Refresh after gossip: a hello consumed above can replace the primary.
-    let mut keys: Vec<_> = runtime
-        .sentinel_monitor_targets()
-        .into_iter()
-        .map(|(master_name, _, _)| SentinelTargetKey {
-            master_name,
-            replica_key: None,
-        })
-        .collect();
-    keys.extend(runtime.sentinel_replica_targets().into_iter().map(
-        |(master_name, replica_key, _, _)| SentinelTargetKey {
-            master_name,
-            replica_key: Some(replica_key),
-        },
-    ));
-    let targets: Vec<_> = keys
-        .into_iter()
-        .filter_map(|key| SentinelTarget::current(runtime, key))
-        .collect();
-    // Reconnects share the probe cadence. Previously failed hello connects
-    // retried on every event-loop turn, before the probe throttle.
-    for target in &targets {
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            state.hello_subs.entry(target.key.clone())
-            && let Ok(sub) = open_sentinel_hello_sub(runtime, target.clone(), now_ms)
-        {
-            entry.insert(sub);
+    if probe_due {
+        state.last_probe_ms = now_ms;
+
+        // Refresh after gossip and failover step: a hello or finalized failover
+        // can replace the primary before opening the next round of probes.
+        let mut keys: Vec<_> = runtime
+            .sentinel_monitor_targets()
+            .into_iter()
+            .map(|(master_name, _, _)| SentinelTargetKey {
+                master_name,
+                replica_key: None,
+            })
+            .collect();
+        keys.extend(runtime.sentinel_replica_targets().into_iter().map(
+            |(master_name, replica_key, _, _)| SentinelTargetKey {
+                master_name,
+                replica_key: Some(replica_key),
+            },
+        ));
+        let targets: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| SentinelTarget::current(runtime, key))
+            .collect();
+        // Reconnects share the probe cadence. Previously failed hello connects
+        // retried on every event-loop turn, before the probe throttle.
+        for target in &targets {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                state.hello_subs.entry(target.key.clone())
+                && let Ok(sub) = open_sentinel_hello_sub(runtime, target.clone(), now_ms)
+            {
+                entry.insert(sub);
+            }
         }
-    }
-    let mut hellos_by_master = HashMap::new();
-    for target in targets
-        .iter()
-        .filter(|target| target.key.replica_key.is_none())
-    {
-        if let Some(hello) = runtime.sentinel_take_hello_to_publish(&target.key.master_name, now_ms)
+        let mut hellos_by_master = HashMap::new();
+        for target in targets
+            .iter()
+            .filter(|target| target.key.replica_key.is_none())
         {
-            hellos_by_master.insert(target.key.master_name.clone(), hello);
+            if let Some(hello) =
+                runtime.sentinel_take_hello_to_publish(&target.key.master_name, now_ms)
+            {
+                hellos_by_master.insert(target.key.master_name.clone(), hello);
+            }
         }
-    }
-    for target in targets {
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            state.probes.entry(target.key.clone())
-        {
-            let hello = hellos_by_master
-                .get(&target.key.master_name)
-                .map(String::as_str);
-            match SentinelProbe::open(runtime, target.clone(), hello, now_ms) {
-                Ok(probe) => {
-                    entry.insert(probe);
+        for target in targets {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                state.probes.entry(target.key.clone())
+            {
+                let hello = hellos_by_master
+                    .get(&target.key.master_name)
+                    .map(String::as_str);
+                match SentinelProbe::open(runtime, target.clone(), hello, now_ms) {
+                    Ok(probe) => {
+                        entry.insert(probe);
+                    }
+                    Err(_) => target.apply_probe_result(runtime, now_ms, None),
                 }
-                Err(_) => target.apply_probe_result(runtime, now_ms, None),
             }
         }
     }
@@ -44805,9 +44933,12 @@ fn drain_uring_completions(
 
 #[cfg(feature = "io-uring-writes")]
 fn restore_uring_unsent_bytes(conn: &mut ClientConnection, mut prior: Vec<u8>, start: usize) {
+    if start > 0 {
+        prior.drain(..start);
+    }
     prior.append(&mut conn.write_buf);
     conn.write_buf = prior;
-    conn.write_pos = start;
+    conn.write_pos = 0;
 }
 
 struct OutputDriveContext<'a> {
@@ -56068,6 +56199,7 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
                 // field and must NOT appear here, which is what would break if
                 // the catch-all were ever placed before a named arm.
                 passthrough: vec![("timeout".to_string(), "30".to_string())],
+                sentinel_lines: Vec::new(),
             }
         );
         assert_eq!(

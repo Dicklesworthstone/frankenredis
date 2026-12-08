@@ -2881,6 +2881,21 @@ pub fn rdb_compression_enabled() -> bool {
     RDB_COMPRESSION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Process-global mirror of Redis `server.rdb_checksum`. When disabled, RDB
+/// encoding writes an 8-byte zero trailer and RDB decoding skips CRC64
+/// verification (matching `rdb.c: if (server.rdb_checksum) ...`).
+static RDB_CHECKSUM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set by the runtime when `rdbchecksum` is applied, at startup and on CONFIG SET.
+pub fn set_rdb_checksum(enabled: bool) {
+    RDB_CHECKSUM.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[must_use]
+pub fn rdb_checksum_enabled() -> bool {
+    RDB_CHECKSUM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// True if an RDB-encoded string carries the `0xC3` LZF special encoding.
 ///
 /// A holder of a RETAINED rdb string needs this to know whether splicing it back
@@ -3624,7 +3639,11 @@ impl RdbStreamEncoder {
     #[must_use]
     pub fn finish(mut self) -> Vec<u8> {
         self.buf.push(RDB_OPCODE_EOF);
-        let checksum = crc64_redis(&self.buf);
+        let checksum = if rdb_checksum_enabled() {
+            crc64_redis(&self.buf)
+        } else {
+            0
+        };
         self.buf.extend_from_slice(&checksum.to_le_bytes());
         self.buf
     }
@@ -3737,7 +3756,11 @@ pub fn encode_rdb_string_entries_with_functions(
     }
 
     buf.push(RDB_OPCODE_EOF);
-    let checksum = crc64_redis(&buf);
+    let checksum = if rdb_checksum_enabled() {
+        crc64_redis(&buf)
+    } else {
+        0
+    };
     buf.extend_from_slice(&checksum.to_le_bytes());
 
     buf
@@ -3918,7 +3941,11 @@ fn encode_rdb_internal(
 
     // EOF
     buf.push(RDB_OPCODE_EOF);
-    let checksum = crc64_redis(&buf);
+    let checksum = if rdb_checksum_enabled() {
+        crc64_redis(&buf)
+    } else {
+        0
+    };
     buf.extend_from_slice(&checksum.to_le_bytes());
 
     buf
@@ -4015,7 +4042,11 @@ fn encode_rdb_borrowed_internal<'a>(
 
     // EOF
     buf.push(RDB_OPCODE_EOF);
-    let checksum = crc64_redis(&buf);
+    let checksum = if rdb_checksum_enabled() {
+        crc64_redis(&buf)
+    } else {
+        0
+    };
     buf.extend_from_slice(&checksum.to_le_bytes());
 
     buf
@@ -7998,9 +8029,11 @@ fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
                             .try_into()
                             .map_err(|_| PersistError::InvalidFrame)?,
                     );
-                    let actual_checksum = crc64_redis(&data[..cursor]);
-                    if expected_checksum != 0 && expected_checksum != actual_checksum {
-                        return Err(PersistError::InvalidFrame);
+                    if rdb_checksum_enabled() && expected_checksum != 0 {
+                        let actual_checksum = crc64_redis(&data[..cursor]);
+                        if expected_checksum != actual_checksum {
+                            return Err(PersistError::InvalidFrame);
+                        }
                     }
                     cursor += RDB_CHECKSUM_LEN;
                 }
@@ -15462,10 +15495,9 @@ mod tests {
                 blob.extend_from_slice(encoded);
                 match type_byte {
                     RDB_TYPE_SET => {}
-                    RDB_TYPE_HASH => rdb_encode_string(
-                        &mut blob,
-                        if index == 0 { b"first" } else { b"second" },
-                    ),
+                    RDB_TYPE_HASH => {
+                        rdb_encode_string(&mut blob, if index == 0 { b"first" } else { b"second" })
+                    }
                     RDB_TYPE_ZSET => {
                         blob.extend_from_slice(if index == 0 { b"\x011" } else { b"\x012" });
                     }
@@ -15504,15 +15536,17 @@ mod tests {
                     }
                     other => panic!("unexpected plain collection {other:?}"),
                 };
-                assert_eq!(actual, members, "type {type_byte} lost or reordered members");
+                assert_eq!(
+                    actual, members,
+                    "type {type_byte} lost or reordered members"
+                );
             }
         }
     }
 
     #[test]
     fn rdb_plain_hash_reader_leaves_duplicate_policy_to_runtime() {
-        let bytes =
-            plain_collection_rdb_with_members(RDB_TYPE_HASH, &[b"field", b"field"], None);
+        let bytes = plain_collection_rdb_with_members(RDB_TYPE_HASH, &[b"field", b"field"], None);
         let (entries, _) = decode_rdb(&bytes).expect("plain hash is structurally valid");
         assert_eq!(
             entries[0].value,
@@ -16212,9 +16246,8 @@ mod tests {
     fn rdb_quicklist_2_validated_retained_nodes_reencode_byte_identically() {
         let values = [b"".as_slice(), b"-17", b"\x00\xff", b"repeated-value"];
         let mixed = super::encode_listpack_strings_blob(&values).expect("mixed node");
-        let mut repeated =
-            super::encode_listpack_strings_blob(&[b"repeated-value".as_slice(); 50])
-                .expect("compressible node");
+        let mut repeated = super::encode_listpack_strings_blob(&[b"repeated-value".as_slice(); 50])
+            .expect("compressible node");
         repeated[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
         let empty = build_listpack_for_test(&[]);
         for compress in [false, true] {

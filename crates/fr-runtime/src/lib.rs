@@ -15,9 +15,10 @@ use std::{
 use fr_command::{
     CLIENT_PAUSE_MODE_INVALID, CLIENT_PAUSE_TIMEOUT_INVALID, CommandError, MigrateKeySpec,
     apply_client_caching_mode, apply_client_reply_state, apply_client_tracking_update_for_argv,
-    build_unknown_args_preview, client_tracking_getredir_value, client_trackinginfo_frame,
-    command_table_row_is_visible, commands_in_acl_category, dispatch_argv, execute_migrate,
-    frame_to_argv, parse_client_tracking_state, parse_f64_arg, parse_migrate_request,
+    build_unknown_args_preview, client_tracking_getredir_value,
+    client_trackinginfo_frame_with_broken_redirect, command_table_row_is_visible,
+    commands_in_acl_category, dispatch_argv, execute_migrate, frame_to_argv,
+    parse_client_tracking_state, parse_f64_arg, parse_migrate_request,
 };
 use fr_config::{
     DecisionAction, DriftSeverity, HardenedDeviationCategory, Mode, RuntimePolicy, ThreatClass,
@@ -5316,6 +5317,12 @@ pub struct ServerState {
     /// Set when `CONFIG SET appendonly yes` turns AOF on: the next flush must
     /// write a fresh base (upstream startAppendOnly's rewrite) before appending.
     aof_base_pending: bool,
+    /// True while a forked AOF rewrite child is building the initial base
+    /// (`AOF_WAIT_REWRITE`), so non-force SHUTDOWN refuses to exit (`server.c:4373`).
+    aof_initial_rewrite_in_progress: bool,
+    /// Latched when `solicit_replica_ack` is called during a write/expiry pause
+    /// (`CLIENT PAUSE` / shutdown grace) so `REPLCONF GETACK *` fires once unpaused.
+    pending_replica_getack: bool,
     /// Upstream `server.rdb_bgsave_scheduled` (rdb.c:3660) -- the RDB twin of
     /// [`Self::aof_rewrite_scheduled`], honoured from the same place by
     /// [`Self::maybe_run_scheduled_bgsave`].
@@ -5477,6 +5484,8 @@ impl Default for ServerState {
             aof_rewrite_percentage: 100,
             aof_rewrite_min_size: 64 * 1024 * 1024,
             aof_base_pending: false,
+            aof_initial_rewrite_in_progress: false,
+            pending_replica_getack: false,
             aof_selected_db: 0,
             replication_selected_db: 0,
             debug_reload_snapshot: None,
@@ -5920,6 +5929,16 @@ impl ServerState {
             )
             || (self.shutdown_requested && self.shutdown_deadline_ms.is_some());
         self.store.set_expiry_deletion_paused(paused);
+        if !paused
+            && std::mem::take(&mut self.pending_replica_getack)
+            && !self.replication_runtime_state.replicas.is_empty()
+        {
+            self.capture_replication_only_record(&[
+                b"REPLCONF".to_vec(),
+                b"GETACK".to_vec(),
+                b"*".to_vec(),
+            ]);
+        }
         paused
     }
 
@@ -6227,25 +6246,57 @@ impl ServerState {
                 .is_some_and(|s| !s.is_empty())
     }
 
-    /// Upstream `tracking.c:299-313` (`sendTrackingMessage`): only deliver
-    /// tracking invalidations to RESP3 clients, or to redirected RESP2 clients
-    /// that are in Pub/Sub mode. Never inject unsolicited frames onto a normal
-    /// RESP2 connection.
-    fn can_deliver_tracking_invalidation_to(
+    /// Upstream `tracking.c:273-313` (`sendTrackingMessage`):
+    /// - When a redirected target no longer exists, mark `broken_redirect` and
+    ///   signal `["tracking-redir-broken", target_id]` to a RESP3 owner.
+    /// - Otherwise deliver only to RESP3 targets or redirected RESP2 targets in
+    ///   Pub/Sub mode.
+    fn tracking_delivery_status(
         &self,
         target_id: u64,
         using_redirection: bool,
         active_session: Option<&ClientSession>,
-    ) -> bool {
+    ) -> TrackingDeliveryStatus {
         let target = if let Some(s) = active_session.filter(|s| s.client_id == target_id) {
             s
         } else if let Some(s) = self.client_sessions.get(&target_id) {
             s
         } else {
-            return false;
+            return if using_redirection {
+                TrackingDeliveryStatus::BrokenRedirect(target_id)
+            } else {
+                TrackingDeliveryStatus::Skip
+            };
         };
-        target.resp_protocol_version == 3
+        if target.resp_protocol_version == 3
             || (using_redirection && self.is_client_in_pubsub_mode(target_id))
+        {
+            TrackingDeliveryStatus::Deliver
+        } else {
+            TrackingDeliveryStatus::Skip
+        }
+    }
+
+    fn record_broken_tracking_redirect(
+        &mut self,
+        owner_id: u64,
+        target_id: u64,
+        active_session: Option<&mut ClientSession>,
+    ) {
+        let mut owner_resp3 = false;
+        if let Some(s) = active_session.filter(|s| s.client_id == owner_id) {
+            s.client_tracking_broken_redirect = true;
+            owner_resp3 = s.resp_protocol_version == 3;
+        } else if let Some(s) = self.client_sessions.get_mut(&owner_id) {
+            s.client_tracking_broken_redirect = true;
+            owner_resp3 = s.resp_protocol_version == 3;
+        }
+        if owner_resp3 {
+            self.pubsub_outbox
+                .entry(owner_id)
+                .or_default()
+                .push(fr_store::PubSubMessage::TrackingRedirBroken { target_id });
+        }
     }
 
     fn invalidate_tracking_for_expired_keys_with_active(
@@ -6256,9 +6307,6 @@ impl ServerState {
         if keys.is_empty() {
             return;
         }
-        // Non-bcast clients: remove each expired key from the tracking table and
-        // remember its observers (upstream deletes the key from the table on
-        // invalidation; a later read re-adds it).
         let observed: Vec<(
             Vec<u8>,
             std::collections::HashSet<u64, foldhash::quality::RandomState>,
@@ -6271,8 +6319,8 @@ impl ServerState {
             })
             .collect();
 
-        // Bcast clients: one batched invalidate per target for the keys that
-        // match the client's tracked prefixes.
+        let mut broken_redirects: Vec<(u64, u64)> = Vec::new();
+
         if !self.client_tracking_bcast_clients.is_empty() {
             let bcast_ids: Vec<u64> = self.client_tracking_bcast_clients.iter().copied().collect();
             for owner_id in bcast_ids {
@@ -6287,15 +6335,25 @@ impl ServerState {
                     continue;
                 }
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if !self.can_deliver_tracking_invalidation_to(
+                match self.tracking_delivery_status(
                     target_id,
                     tracking.redirect.is_some(),
                     active_session,
                 ) {
-                    continue;
+                    TrackingDeliveryStatus::Deliver => {}
+                    TrackingDeliveryStatus::BrokenRedirect(missing_id) => {
+                        if keys.iter().any(|k| {
+                            tracking
+                                .prefixes
+                                .iter()
+                                .any(|p| k.starts_with(p.as_slice()))
+                        }) {
+                            broken_redirects.push((owner_id, missing_id));
+                        }
+                        continue;
+                    }
+                    TrackingDeliveryStatus::Skip => continue,
                 }
-                // (frankenredis-b8z6y) Push unconditionally; dedup once (O(K)) at the
-                // flush instead of an O(K) rescan per push.
                 for key in keys {
                     Self::queue_tracking_bcast_key(
                         &mut self.tracking_bcast_pending,
@@ -6321,12 +6379,16 @@ impl ServerState {
                     continue;
                 }
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if self.can_deliver_tracking_invalidation_to(
+                match self.tracking_delivery_status(
                     target_id,
                     tracking.redirect.is_some(),
                     active_session,
                 ) {
-                    targets.push(target_id);
+                    TrackingDeliveryStatus::Deliver => targets.push(target_id),
+                    TrackingDeliveryStatus::BrokenRedirect(missing_id) => {
+                        broken_redirects.push((owner_id, missing_id));
+                    }
+                    TrackingDeliveryStatus::Skip => {}
                 }
             }
             targets.sort_unstable();
@@ -6337,6 +6399,9 @@ impl ServerState {
                     },
                 );
             }
+        }
+        for (owner_id, target_id) in broken_redirects {
+            self.record_broken_tracking_redirect(owner_id, target_id, None);
         }
     }
 
@@ -7190,6 +7255,9 @@ pub struct ClientSession {
     client_no_touch: bool,
     /// Client-side caching / tracking configuration.
     client_tracking: ClientTrackingState,
+    /// Upstream `CLIENT_TRACKING_BROKEN_REDIR`: set when a redirected tracking
+    /// target disconnects before invalidation delivery (`tracking.c:276`).
+    client_tracking_broken_redirect: bool,
     /// Per-client direct reply suppression state for CLIENT REPLY.
     client_reply: ClientReplyState,
     /// Client peer address (set on connection accept).
@@ -7269,6 +7337,7 @@ impl Clone for ClientSession {
             client_no_evict: self.client_no_evict,
             client_no_touch: self.client_no_touch,
             client_tracking: self.client_tracking.clone(),
+            client_tracking_broken_redirect: self.client_tracking_broken_redirect,
             client_reply: self.client_reply.clone(),
             peer_addr: self.peer_addr,
             local_addr: self.local_addr,
@@ -7601,6 +7670,7 @@ impl Default for ClientSession {
             client_no_evict: false,
             client_no_touch: false,
             client_tracking: ClientTrackingState::default(),
+            client_tracking_broken_redirect: false,
             client_reply: ClientReplyState::default(),
             peer_addr: None,
             local_addr: None,
@@ -7947,6 +8017,13 @@ struct ThreatEventInput<'a> {
     reason: String,
     input_source: ThreatInputDigestSource<'a>,
     output: &'a RespFrame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackingDeliveryStatus {
+    Deliver,
+    Skip,
+    BrokenRedirect(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8556,6 +8633,10 @@ impl Runtime {
         self.server.store.sentinel_parse_config(&text)
     }
 
+    pub fn load_sentinel_config_text(&mut self, text: &str) -> Result<(), String> {
+        self.server.store.sentinel_parse_config(text)
+    }
+
     /// Set the `enable-debug-command` knob. Accepts `"no"`, `"local"`,
     /// `"yes"` (case-insensitive); any other value normalizes to `"no"`
     /// (the safe default, matching upstream's `enable-debug-command`
@@ -8944,6 +9025,16 @@ impl Runtime {
     #[must_use]
     pub fn sentinel_monitor_targets(&self) -> Vec<(String, String, u16)> {
         self.server.store.sentinel_monitor_targets()
+    }
+
+    #[must_use]
+    pub fn sentinel_min_probe_interval_ms(&self) -> u64 {
+        self.server.store.sentinel_min_probe_interval_ms()
+    }
+
+    #[must_use]
+    pub fn server_hz(&self) -> u64 {
+        self.server.hz
     }
 
     /// Map a command name through a monitored master's `sentinel rename-command`
@@ -10873,14 +10964,16 @@ impl Runtime {
     /// offset-tracked stream as writes. PING is replication-only: it changes
     /// neither the dataset nor the AOF's durability frontier.
     pub fn replication_heartbeat(&mut self, now_ms: u64) {
+        if !self.has_connected_replicas() {
+            // Upstream replicationCron expires an idle backlog on cascading
+            // replicas as well as masters once downstream replicas disconnect.
+            self.expire_idle_replication_backlog(now_ms / 1_000);
+            return;
+        }
         if !matches!(
             self.server.replication_runtime_state.role,
             ReplicationRoleState::Master
         ) {
-            return;
-        }
-        if !self.has_connected_replicas() {
-            self.expire_idle_replication_backlog(now_ms / 1_000);
             return;
         }
         // Coordinated failover freezes the offset that the target must ACK.
@@ -10946,7 +11039,13 @@ impl Runtime {
     /// (advancing master_repl_offset like upstream) but `command_is_replication_only`
     /// keeps it out of the AOF. No-op when no replica is attached.
     pub fn solicit_replica_ack(&mut self) {
-        if self.server.store.expiry_deletion_paused() || !self.has_connected_replicas() {
+        if !self.has_connected_replicas() {
+            return;
+        }
+        if self.server.store.expiry_deletion_paused() {
+            // Latch so `REPLCONF GETACK *` is dispatched as soon as pause lifts
+            // (upstream `server.c:1694-1697`).
+            self.server.pending_replica_getack = true;
             return;
         }
         self.server.capture_replication_only_record(&[
@@ -12554,6 +12653,7 @@ impl Runtime {
         // command via trackingHandlePendingKeyInvalidations).
         let mut bcast_invalidations: BTreeMap<u64, BTreeMap<Vec<u8>, Vec<Vec<u8>>>> =
             BTreeMap::new();
+        let mut broken_redirects: Vec<(u64, u64)> = Vec::new();
         if !self.server.client_tracking_bcast_clients.is_empty() {
             let bcast_owner_ids: Vec<u64> = self
                 .server
@@ -12576,12 +12676,24 @@ impl Runtime {
                 }
 
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if !self.server.can_deliver_tracking_invalidation_to(
+                match self.server.tracking_delivery_status(
                     target_id,
                     tracking.redirect.is_some(),
                     Some(&self.session),
                 ) {
-                    continue;
+                    TrackingDeliveryStatus::Deliver => {}
+                    TrackingDeliveryStatus::BrokenRedirect(missing_id) => {
+                        if keys.iter().any(|k| {
+                            tracking
+                                .prefixes
+                                .iter()
+                                .any(|p| k.starts_with(p.as_slice()))
+                        }) {
+                            broken_redirects.push((owner_id, missing_id));
+                        }
+                        continue;
+                    }
+                    TrackingDeliveryStatus::Skip => continue,
                 }
 
                 for key in keys {
@@ -12624,12 +12736,16 @@ impl Runtime {
                     continue;
                 }
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if self.server.can_deliver_tracking_invalidation_to(
+                match self.server.tracking_delivery_status(
                     target_id,
                     tracking.redirect.is_some(),
                     Some(&self.session),
                 ) {
-                    targets.push(target_id);
+                    TrackingDeliveryStatus::Deliver => targets.push(target_id),
+                    TrackingDeliveryStatus::BrokenRedirect(missing_id) => {
+                        broken_redirects.push((owner_id, missing_id));
+                    }
+                    TrackingDeliveryStatus::Skip => {}
                 }
             }
             // The owner set's iteration order is unspecified; sort so multi-
@@ -12646,21 +12762,20 @@ impl Runtime {
                     });
             }
         }
+        for (owner_id, target_id) in broken_redirects {
+            self.server
+                .record_broken_tracking_redirect(owner_id, target_id, Some(&mut self.session));
+        }
     }
 
     /// Send a flush-all client-tracking invalidation. Upstream
     /// db.c::signalFlushedDb → trackingInvalidateKeysOnFlush emits a single
     /// `invalidate` push carrying a NULL payload to every tracking client when
     /// the keyspace is flushed (FLUSHALL/FLUSHDB), telling each one to evict
-    /// its entire client-side cache. fr previously emitted nothing, leaving a
-    /// tracking client with stale cached entries after a flush.
-    /// (frankenredis-o90ga)
-    ///
-    /// The NULL payload is carried as an `Invalidate` with an EMPTY key vector
-    /// — a value the per-key path never produces (it guards `!keys.is_empty()`)
-    /// — which the frame encoder renders as `invalidate` + RESP3 null.
+    /// its entire client-side cache.
     fn queue_client_tracking_flush_invalidation(&mut self) {
         let mut targets: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut broken_redirects: Vec<(u64, u64)> = Vec::new();
         for (owner_id, session) in self
             .server
             .client_sessions
@@ -12675,13 +12790,23 @@ impl Runtime {
             // Upstream tracking.c:468-484 (trackingInvalidateKeysOnFlush):
             // FLUSHDB/FLUSHALL invalidates every tracking client (including NOLOOP).
             let target_id = tracking.redirect.unwrap_or(*owner_id);
-            if self.server.can_deliver_tracking_invalidation_to(
+            match self.server.tracking_delivery_status(
                 target_id,
                 tracking.redirect.is_some(),
                 Some(&self.session),
             ) {
-                targets.insert(target_id);
+                TrackingDeliveryStatus::Deliver => {
+                    targets.insert(target_id);
+                }
+                TrackingDeliveryStatus::BrokenRedirect(missing_id) => {
+                    broken_redirects.push((*owner_id, missing_id));
+                }
+                TrackingDeliveryStatus::Skip => {}
             }
+        }
+        for (owner_id, target_id) in broken_redirects {
+            self.server
+                .record_broken_tracking_redirect(owner_id, target_id, Some(&mut self.session));
         }
         for target_id in targets {
             self.server
@@ -12757,6 +12882,7 @@ impl Runtime {
                 continue;
             };
             let mut targets: Vec<u64> = Vec::new();
+            let mut broken_redirects: Vec<(u64, u64)> = Vec::new();
             for owner_id in owner_ids {
                 let Some(session) = self.client_session_including_current(owner_id) else {
                     continue;
@@ -12768,13 +12894,24 @@ impl Runtime {
                 // Upstream tracking.c:532 passes client=NULL so table eviction
                 // invalidates every observer regardless of NOLOOP.
                 let target_id = tracking.redirect.unwrap_or(owner_id);
-                if self.server.can_deliver_tracking_invalidation_to(
+                match self.server.tracking_delivery_status(
                     target_id,
                     tracking.redirect.is_some(),
                     Some(&self.session),
                 ) {
-                    targets.push(target_id);
+                    TrackingDeliveryStatus::Deliver => targets.push(target_id),
+                    TrackingDeliveryStatus::BrokenRedirect(missing_id) => {
+                        broken_redirects.push((owner_id, missing_id));
+                    }
+                    TrackingDeliveryStatus::Skip => {}
                 }
+            }
+            for (owner_id, target_id) in broken_redirects {
+                self.server.record_broken_tracking_redirect(
+                    owner_id,
+                    target_id,
+                    Some(&mut self.session),
+                );
             }
             targets.sort_unstable();
             for target_id in targets {
@@ -13285,6 +13422,8 @@ impl Runtime {
     /// contains every mutation accepted after the child's snapshot boundary.
     fn finish_aof_rewrite(&mut self, child_success: bool, now_ms: u64) {
         self.server.aof_rewrite_pid = None;
+        let was_initial_rewrite = self.server.aof_initial_rewrite_in_progress;
+        self.server.aof_initial_rewrite_in_progress = false;
         let started_sec = self.server.aof_rewrite_start_time_sec.take();
         let generation = self.server.aof_rewrite_generation.take();
         let success = if child_success {
@@ -13301,6 +13440,9 @@ impl Runtime {
         } else {
             false
         };
+        if !success && was_initial_rewrite {
+            self.server.aof_base_pending = true;
+        }
         if let Some(started_sec) = started_sec {
             self.server.store.stat_aof_last_rewrite_time_sec =
                 Some((now_ms / 1000).saturating_sub(started_sec));
@@ -13455,18 +13597,50 @@ impl Runtime {
 
     #[allow(unsafe_code)]
     fn terminate_and_wait_for_child_processes(&mut self) -> std::io::Result<()> {
+        // Upstream server.c:4352-4386 (`killRDBChild` / `killAppendOnlyChild`):
+        // terminate obsolete RDB/AOF children on shutdown and reap them without
+        // falsely marking `rdb_last_bgsave_status` / `aof_last_bgrewrite_status`
+        // as failed if shutdown is later aborted.
         #[cfg(unix)]
         {
-            if let Some(pid) = self.server.rdb_bgsave_pid {
-                // SAFETY: pid was spawned by this process via fork() for RDB BGSAVE.
+            let reap_killed = |pid: i32| -> std::io::Result<()> {
+                // SAFETY: pid was spawned by this process via fork().
                 let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+                loop {
+                    let mut status = 0;
+                    // SAFETY: waitpid writes to local `status` for our child pid.
+                    let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.raw_os_error() == Some(libc::ECHILD) {
+                            return Ok(());
+                        }
+                        return Err(err);
+                    }
+                    return Ok(());
+                }
+            };
+            if let Some(pid) = self.server.rdb_bgsave_pid {
+                reap_killed(pid)?;
+                self.server.rdb_bgsave_pid = None;
+                self.server.rdb_bgsave_start_time_sec = None;
+                self.server.rdb_bgsave_dirty_at_start = None;
             }
             if let Some(pid) = self.server.aof_rewrite_pid {
-                // SAFETY: pid was spawned by this process via fork() for AOF rewrite.
-                let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+                reap_killed(pid)?;
+                self.server.aof_rewrite_pid = None;
+                self.server.aof_rewrite_start_time_sec = None;
+                self.server.aof_rewrite_generation = None;
+                if self.server.aof_initial_rewrite_in_progress {
+                    self.server.aof_initial_rewrite_in_progress = false;
+                    self.server.aof_base_pending = true;
+                }
             }
         }
-        self.try_wait_for_child_processes()
+        Ok(())
     }
 
     #[allow(unsafe_code)]
@@ -52214,6 +52388,7 @@ impl Runtime {
                 Some(m) => m.clone(),
                 None => Vec::new(),
             };
+            self.apply_existing_client_reply_suppression_to_undispatched_reply();
             return RespFrame::Array(Some(vec![
                 RespFrame::BulkString(Some(b"pong".to_vec())),
                 RespFrame::BulkString(Some(msg)),
@@ -52414,6 +52589,7 @@ impl Runtime {
             self.server.record_latency_sample(argv, elapsed_us, now_ms);
             self.server
                 .record_command_histogram(argv, resolved_canonical, elapsed_us, &reply);
+            self.apply_existing_client_reply_suppression_to_undispatched_reply();
             return reply;
         }
 
@@ -52695,7 +52871,7 @@ impl Runtime {
         if !self.server.store.script_monitor_records.is_empty()
             && Self::command_is_script_entrypoint(argv)
         {
-            self.feed_script_monitor_commands(now_ms, self.session.selected_db);
+            self.feed_script_monitor_commands(now_ms);
         }
 
         // Check if this was a MONITOR command — flag the client
@@ -52722,12 +52898,12 @@ impl Runtime {
         // Ok vs Err: Lua does not roll back writes executed before an error, so
         // committed inner writes must still propagate and fire side effects.
         let is_lua_script = Self::command_is_script_entrypoint(argv);
+        if is_lua_script {
+            self.apply_script_side_effects(now_ms);
+        }
         let raw_script_records = self.take_raw_script_propagation_records(argv);
         let handled_script = raw_script_records.is_some();
         if let Some(raw_records) = raw_script_records {
-            if is_lua_script {
-                self.apply_script_write_side_effects(&raw_records);
-            }
             let captured = self.filter_script_propagation_records_for_capture(raw_records);
             if !captured.is_empty() {
                 self.capture_script_propagation_records(&captured);
@@ -52833,44 +53009,39 @@ impl Runtime {
                         // Keyspace notifications: publish events for modified keys.
                         if self.server.store.notify_keyspace_events != 0 {
                             let db = self.session.selected_db;
+                            let popped_key = Self::multi_key_pop_key(argv, &reply);
                             self.emit_write_keyspace_notifications(
                                 argv,
                                 &cmd_keys,
                                 db,
                                 &del_removed_keys,
                                 &restore_discard_deletions,
+                                popped_key,
+                                None,
+                                None,
                             );
                             self.deliver_keyspace_notifications();
                         }
                     }
                 } else if !cmd_keys.is_empty()
-                    && !matches!(reply, RespFrame::Error(_))
-                    && self.should_record_client_tracking_keys()
-                    && !argv
-                        .first()
-                        .is_some_and(|command| fr_command::is_write_command(command))
                     && !is_lua_script
+                    && self.should_record_client_tracking_keys()
+                    && !matches!(&reply, RespFrame::Error(msg) if !msg.starts_with("WRONGTYPE "))
+                    && resolved_meta
+                        .unwrap_or_else(|| fr_command::resolve_command_meta(argv))
+                        .is_readonly()
                 {
                     self.record_client_tracking_keys(&cmd_keys);
                 }
                 reply
             }
             Err(err) => {
-                // (frankenredis-prz8f) A read command that accessed a key but
-                // errored with WRONGTYPE still records the key in upstream's
-                // client-tracking table — trackingRememberKeys runs in
-                // afterCommand off the command's key specs regardless of the error
-                // reply — so a later write to that key invalidates the client.
-                // Validation errors (wrong arity, syntax, bad integer) are
-                // rejected before any key is accessed, so ONLY the post-access
-                // WrongType error registers. Read commands only: writes invalidate,
-                // they never register read-tracking interest.
                 if matches!(err, CommandError::Store(fr_store::StoreError::WrongType))
-                    && self.should_record_client_tracking_keys()
-                    && !argv
-                        .first()
-                        .is_some_and(|command| fr_command::is_write_command(command))
                     && !is_lua_script
+                    && self.should_record_client_tracking_keys()
+                    && resolved_meta
+                        .unwrap_or_else(|| fr_command::resolve_command_meta(argv))
+                        .is_readonly()
                 {
                     let keys =
                         set_command_keys(argv).unwrap_or_else(|| fr_command::command_keys(argv));
@@ -52879,13 +53050,11 @@ impl Runtime {
                 (err).to_resp()
             }
         };
-        // A script is tracked by what it READ, not by its declared KEYS: upstream
-        // remembers the keys of each read-only command the script ran (and skips
-        // the EVAL_RO/FCALL_RO entrypoint itself). Drain on both Ok and Err so a
-        // mid-script error never leaks read keys into the next command.
+        // Non-Lua commands never populate `script_tracking_read_keys`, and Lua
+        // scripts already applied tracking reads + invalidations chronologically
+        // in `apply_script_side_effects()`. Drain defensively so nothing leaks.
         if !self.server.store.script_tracking_read_keys.is_empty() {
-            let keys = std::mem::take(&mut self.server.store.script_tracking_read_keys);
-            self.record_client_tracking_keys(&keys);
+            self.server.store.script_tracking_read_keys.clear();
         }
         // Expiry can be the only effect of a read or of a failed command.
         // Deliver its notifications before returning either reply; successful
@@ -53051,7 +53220,9 @@ impl Runtime {
             "del"
         } else if cmd.eq_ignore_ascii_case(b"COPY") {
             "copy_to"
-        } else if cmd.eq_ignore_ascii_case(b"RESTORE") {
+        } else if cmd.eq_ignore_ascii_case(b"RESTORE")
+            || cmd.eq_ignore_ascii_case(b"RESTORE-ASKING")
+        {
             "restore"
         } else if cmd.eq_ignore_ascii_case(b"SETBIT") {
             "setbit"
@@ -53119,9 +53290,31 @@ impl Runtime {
             // with the destination-side notification.
             "lpush"
         } else if cmd.eq_ignore_ascii_case(b"LMPOP") || cmd.eq_ignore_ascii_case(b"BLMPOP") {
-            "lpop"
+            let numkeys_idx = if cmd.eq_ignore_ascii_case(b"BLMPOP") {
+                2
+            } else {
+                1
+            };
+            let is_right = argv
+                .get(numkeys_idx)
+                .and_then(|a| std::str::from_utf8(a).ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|n| argv.get(numkeys_idx + 1 + n))
+                .is_some_and(|dir| dir.eq_ignore_ascii_case(b"RIGHT"));
+            if is_right { "rpop" } else { "lpop" }
         } else if cmd.eq_ignore_ascii_case(b"ZMPOP") || cmd.eq_ignore_ascii_case(b"BZMPOP") {
-            "zpopmin"
+            let numkeys_idx = if cmd.eq_ignore_ascii_case(b"BZMPOP") {
+                2
+            } else {
+                1
+            };
+            let is_max = argv
+                .get(numkeys_idx)
+                .and_then(|a| std::str::from_utf8(a).ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|n| argv.get(numkeys_idx + 1 + n))
+                .is_some_and(|dir| dir.eq_ignore_ascii_case(b"MAX"));
+            if is_max { "zpopmax" } else { "zpopmin" }
         } else if cmd.eq_ignore_ascii_case(b"BZPOPMIN") {
             "zpopmin"
         } else if cmd.eq_ignore_ascii_case(b"BZPOPMAX") {
@@ -53286,6 +53479,10 @@ impl Runtime {
             || cmd.eq_ignore_ascii_case(b"INCRBYFLOAT")
             || cmd.eq_ignore_ascii_case(b"GETEX")
             || cmd.eq_ignore_ascii_case(b"SETBIT")
+            || cmd.eq_ignore_ascii_case(b"BITOP")
+            || cmd.eq_ignore_ascii_case(b"BITFIELD")
+            || cmd.eq_ignore_ascii_case(b"PFADD")
+            || cmd.eq_ignore_ascii_case(b"PFMERGE")
         {
             fr_store::NOTIFY_STRING
         } else if cmd.eq_ignore_ascii_case(b"LPUSH")
@@ -53330,6 +53527,9 @@ impl Runtime {
             || cmd.eq_ignore_ascii_case(b"ZINCRBY")
             || cmd.eq_ignore_ascii_case(b"ZPOPMIN")
             || cmd.eq_ignore_ascii_case(b"ZPOPMAX")
+            || cmd.eq_ignore_ascii_case(b"ZREMRANGEBYRANK")
+            || cmd.eq_ignore_ascii_case(b"ZREMRANGEBYSCORE")
+            || cmd.eq_ignore_ascii_case(b"ZREMRANGEBYLEX")
             || cmd.eq_ignore_ascii_case(b"ZRANGESTORE")
             || cmd.eq_ignore_ascii_case(b"ZINTERSTORE")
             || cmd.eq_ignore_ascii_case(b"ZUNIONSTORE")
@@ -53338,12 +53538,17 @@ impl Runtime {
             || cmd.eq_ignore_ascii_case(b"BZMPOP")
             || cmd.eq_ignore_ascii_case(b"BZPOPMIN")
             || cmd.eq_ignore_ascii_case(b"BZPOPMAX")
+            || cmd.eq_ignore_ascii_case(b"GEOADD")
+            || cmd.eq_ignore_ascii_case(b"GEOSEARCHSTORE")
+            || cmd.eq_ignore_ascii_case(b"GEORADIUS")
+            || cmd.eq_ignore_ascii_case(b"GEORADIUSBYMEMBER")
         {
             fr_store::NOTIFY_ZSET
         } else if cmd.eq_ignore_ascii_case(b"XADD")
             || cmd.eq_ignore_ascii_case(b"XDEL")
             || cmd.eq_ignore_ascii_case(b"XTRIM")
             || cmd.eq_ignore_ascii_case(b"XGROUP")
+            || cmd.eq_ignore_ascii_case(b"XSETID")
         {
             fr_store::NOTIFY_STREAM
         } else {
@@ -53594,14 +53799,14 @@ impl Runtime {
     /// mirror the `redis.call` commands the script ran, each with the `lua`
     /// address (upstream shows `[db lua] "cmd" ...`), gated by the same
     /// admin/skip_monitor exclusion as normal commands.
-    fn feed_script_monitor_commands(&mut self, now_ms: u64, db: usize) {
+    fn feed_script_monitor_commands(&mut self, now_ms: u64) {
         if self.server.monitor_clients.is_empty() {
             // Still drain so records never leak into a later command.
             let _ = self.server.store.take_script_monitor_records();
             return;
         }
         let records = self.server.store.take_script_monitor_records();
-        for argv in records {
+        for (db, argv) in records {
             if command_should_feed_monitors(&argv) {
                 self.feed_monitors_lua(&argv, now_ms, db);
             }
@@ -53677,13 +53882,17 @@ impl Runtime {
                 .any(|queued| {
                     match fr_command::script_effective_command_flags(&queued.argv, store) {
                         Some(flags) => flags.write,
-                        None => queued.argv.first().is_some_and(|name| {
-                            fr_command::is_write_command(name) || command_is_may_replicate(name)
-                        }),
+                        None => {
+                            fr_command::is_write_argv(&queued.argv)
+                                || queued
+                                    .argv
+                                    .first()
+                                    .is_some_and(|name| command_is_may_replicate(name))
+                        }
                     }
                 });
         }
-        fr_command::is_write_command(cmd) || command_is_may_replicate(cmd)
+        fr_command::is_write_argv(argv) || command_is_may_replicate(cmd)
     }
 
     pub fn execute_bytes(&mut self, input: &[u8], now_ms: u64) -> Vec<u8> {
@@ -53804,15 +54013,16 @@ impl Runtime {
         if self.execution_source == ExecutionSource::AofLoad
             || !matches!(special_command, Some(RuntimeSpecialCommand::Exec))
             || !self.session.transaction_state.in_transaction
-            || self.server.maxmemory_bytes == 0
         {
             return None;
         }
-        if matches!(
-            self.server.replication_runtime_state.role,
-            ReplicationRoleState::Replica { .. }
-        ) && self.server.replica_ignore_maxmemory_enabled()
+        if self.server.maxmemory_bytes == 0
+            || (matches!(
+                self.server.replication_runtime_state.role,
+                ReplicationRoleState::Replica { .. }
+            ) && self.server.replica_ignore_maxmemory_enabled())
         {
+            self.server.store.over_maxmemory_live = false;
             return None;
         }
         let store = &self.server.store;
@@ -53828,7 +54038,12 @@ impl Runtime {
                     |flags| flags.denyoom,
                 )
             });
-        if !any_denyoom || self.refresh_over_maxmemory(now_ms).status == EvictionLoopStatus::Ok {
+        // Always refresh `over_maxmemory_live` before EXEC (like upstream
+        // `processCommand()` -> `performEvictions()`), so queued compat
+        // EVAL/EVALSHA scripts (which are not flagged CMD_DENYOOM) still see
+        // an up-to-date OOM verdict on their inner write commands.
+        let eviction = self.refresh_over_maxmemory(now_ms);
+        if !any_denyoom || eviction.status == EvictionLoopStatus::Ok {
             return None;
         }
         Some(RespFrame::Error(
@@ -53874,18 +54089,18 @@ impl Runtime {
             self.server.store.over_maxmemory_live = false;
             return None;
         }
-        // Redis only enforces maxmemory on write-ish commands. Reads should not
-        // trigger eviction loops or overwrite the last eviction result.
+        // Redis only rejects OOM on denyoom commands, while under eviction
+        // policies `processCommand` runs `performEvictions` on reads too so
+        // memory pressure is relieved without rejecting reads. Under
+        // `noeviction`, reads cannot evict and skip the loop entirely.
         //
-        // (frankenredis-oo3aw) A SCRIPT ENTRYPOINT is the exception, and it is why this gate is
-        // reached at all for EVAL. `command_advances_replication_offset` is false for EVAL, so
-        // before this the eviction loop never ran for a script and fr had no equivalent of
-        // upstream's `server.pre_command_oom_state` to sample. Upstream calls `performEvictions`
-        // from processCommand for EVERY command when maxmemory is set and records the verdict
-        // before dispatch; fr narrows that to writes for cost, so scripts have to be added back
-        // explicitly or the per-inner-call gate has nothing to read.
+        // (frankenredis-oo3aw) A SCRIPT ENTRYPOINT is always sampled so the
+        // per-inner-call gate reads a fresh `over_maxmemory_live` verdict.
         let script_entrypoint = Self::command_is_script_entrypoint(argv);
         if !Self::command_advances_replication_offset(argv) && !script_entrypoint {
+            if self.server.store.maxmemory_policy != MaxmemoryPolicy::Noeviction {
+                let _ = self.refresh_over_maxmemory(now_ms);
+            }
             return None;
         }
 
@@ -54017,6 +54232,30 @@ impl Runtime {
             .collect()
     }
 
+    fn multi_key_pop_key<'a>(argv: &[Vec<u8>], reply: &'a RespFrame) -> Option<&'a [u8]> {
+        let is_multi_key_pop = argv.first().is_some_and(|c| {
+            c.eq_ignore_ascii_case(b"BLPOP")
+                || c.eq_ignore_ascii_case(b"BRPOP")
+                || c.eq_ignore_ascii_case(b"LMPOP")
+                || c.eq_ignore_ascii_case(b"BLMPOP")
+                || c.eq_ignore_ascii_case(b"ZMPOP")
+                || c.eq_ignore_ascii_case(b"BZMPOP")
+                || c.eq_ignore_ascii_case(b"BZPOPMIN")
+                || c.eq_ignore_ascii_case(b"BZPOPMAX")
+        });
+        if !is_multi_key_pop {
+            return None;
+        }
+        match reply {
+            RespFrame::Array(Some(items)) => match items.first() {
+                Some(RespFrame::BulkString(Some(key))) => Some(key.as_slice()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_write_keyspace_notifications(
         &mut self,
         argv: &[Vec<u8>],
@@ -54024,7 +54263,19 @@ impl Runtime {
         db: usize,
         del_removed_keys: &[Vec<u8>],
         restore_discard_deletions: &[Vec<u8>],
+        popped_key: Option<&[u8]>,
+        post_key_presence: Option<&[(Vec<u8>, bool)]>,
+        xadd_trimmed_override: Option<bool>,
     ) {
+        let key_present_after = |store: &Store, key: &[u8]| -> bool {
+            if let Some(map) = post_key_presence
+                && let Some((_, present)) = map.iter().find(|(k, _)| k.as_slice() == key)
+            {
+                return *present;
+            }
+            let phys = store.encode_logical_db_key_cow(db, key);
+            store.key_is_present(phys.as_ref())
+        };
         let event = Self::command_to_keyspace_event(argv);
         let event_type = Self::command_to_notify_type(argv);
         let is_rename = argv
@@ -54076,11 +54327,7 @@ impl Runtime {
                 &cmd_keys[0],
                 db,
             );
-            let src_phys = self
-                .server
-                .store
-                .encode_logical_db_key_cow(db, &cmd_keys[0]);
-            if !self.server.store.key_is_present(src_phys.as_ref()) {
+            if !key_present_after(&self.server.store, &cmd_keys[0]) {
                 self.server.store.notify_keyspace_event(
                     fr_store::NOTIFY_GENERIC,
                     "del",
@@ -54102,17 +54349,32 @@ impl Runtime {
                 db,
             );
         } else if is_copy && cmd_keys.len() >= 2 {
+            let mut target_db = db;
+            let mut i = 3;
+            while i < argv.len() {
+                if argv[i].eq_ignore_ascii_case(b"DB") {
+                    if let Some(parsed) = argv
+                        .get(i + 1)
+                        .and_then(|a| std::str::from_utf8(a).ok())
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        target_db = parsed;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
             self.server
                 .store
-                .notify_keyspace_event(event_type, event, &cmd_keys[1], db);
+                .notify_keyspace_event(event_type, event, &cmd_keys[1], target_db);
         } else if argv.first().is_some_and(|c| Self::is_store_command(c)) && !cmd_keys.is_empty() {
             let dest = if Self::store_command_dest_is_last(&argv[0]) {
                 &cmd_keys[cmd_keys.len() - 1]
             } else {
                 &cmd_keys[0]
             };
-            let dest_phys = self.server.store.encode_logical_db_key_cow(db, dest);
-            if self.server.store.key_is_present(dest_phys.as_ref()) {
+            if key_present_after(&self.server.store, dest) {
                 self.server
                     .store
                     .notify_keyspace_event(event_type, event, dest, db);
@@ -54167,6 +54429,10 @@ impl Runtime {
                     .store
                     .notify_keyspace_event(event_type, event, logical, db);
             }
+        } else if let Some(popped) = popped_key {
+            self.server
+                .store
+                .notify_keyspace_event(event_type, event, popped, db);
         } else {
             for key in cmd_keys {
                 self.server
@@ -54184,12 +54450,14 @@ impl Runtime {
                 );
             }
         }
+        let xadd_trimmed = xadd_trimmed_override.unwrap_or_else(|| {
+            std::mem::take(&mut self.server.store.last_xadd_trimmed)
+        });
         if argv
             .first()
             .is_some_and(|c| c.eq_ignore_ascii_case(b"XADD"))
-            && self.server.store.last_xadd_trimmed
+            && xadd_trimmed
         {
-            self.server.store.last_xadd_trimmed = false;
             for key in cmd_keys {
                 self.server.store.notify_keyspace_event(
                     fr_store::NOTIFY_STREAM,
@@ -54203,48 +54471,97 @@ impl Runtime {
             .first()
             .is_some_and(|c| Self::command_can_empty_collection(c))
         {
-            for key in cmd_keys {
-                let phys = self.server.store.encode_logical_db_key_cow(db, key);
-                if !self.server.store.key_is_present(phys.as_ref()) {
+            if let Some(popped) = popped_key {
+                if !key_present_after(&self.server.store, popped) {
                     self.server.store.notify_keyspace_event(
                         fr_store::NOTIFY_GENERIC,
                         "del",
-                        key,
+                        popped,
                         db,
                     );
+                }
+            } else {
+                for key in cmd_keys {
+                    if !key_present_after(&self.server.store, key) {
+                        self.server.store.notify_keyspace_event(
+                            fr_store::NOTIFY_GENERIC,
+                            "del",
+                            key,
+                            db,
+                        );
+                    }
                 }
             }
         }
     }
 
-    /// Apply blocking-wakeup, client-tracking invalidation, and keyspace
-    /// notifications for every inner write executed by a Lua script / FCALL.
-    /// Runs BEFORE propagation target filtering so `redis.set_repl(REPL_NONE)`
-    /// or standalone no-AOF servers still fire local side effects accurately.
-    fn apply_script_write_side_effects(&mut self, raw_records: &[fr_store::ScriptPropagationRecord]) {
-        let del_removed_keys = if self.server.store.has_last_del_removed() {
-            self.server.store.take_last_del_removed()
-        } else {
-            Vec::new()
-        };
+    /// Apply blocking-wakeup, client-tracking reads/invalidations, and keyspace
+    /// notifications in chronological order for every inner command executed by
+    /// a Lua script / FCALL, using the original pre-rewrite command and exact
+    /// per-command post-execution state.
+    fn apply_script_side_effects(&mut self, now_ms: u64) {
+        let records = self.server.store.take_script_side_effect_records();
+        self.server.store.script_tracking_read_keys.clear();
+        if self.server.store.has_last_del_removed() {
+            let _ = self.server.store.take_last_del_removed();
+        }
+        self.server.store.last_xadd_trimmed = false;
+        if records.is_empty() {
+            if self.server.store.notify_keyspace_events != 0
+                && !self.server.store.keyspace_notifications.is_empty()
+            {
+                self.deliver_keyspace_notifications();
+            }
+            return;
+        }
         let need_ready = !self.server.blocked_client_ids.is_empty();
-        let need_tracking = !self.server.client_tracking_observed_keys.is_empty()
-            || !self.server.client_tracking_bcast_clients.is_empty();
         let need_notify = self.server.store.notify_keyspace_events != 0;
-        let mut del_cursor = 0usize;
 
-        for record in raw_records {
+        for record in records {
+            if !record.tracking_read_keys.is_empty() && self.should_record_client_tracking_keys() {
+                self.record_client_tracking_keys(&record.tracking_read_keys);
+            }
             let Some(cmd) = record.argv.first() else {
                 continue;
             };
-            if eq_ascii_token(cmd, b"PUBLISH") || eq_ascii_token(cmd, b"SPUBLISH") {
-                continue;
-            }
-            if eq_ascii_token(cmd, b"FLUSHDB") || eq_ascii_token(cmd, b"FLUSHALL") {
+            if record.is_flush_or_swap {
                 self.queue_client_tracking_flush_invalidation();
+                if need_ready && eq_ascii_token(cmd, b"SWAPDB") {
+                    let db1 = record
+                        .argv
+                        .get(1)
+                        .and_then(|a| std::str::from_utf8(a).ok())
+                        .and_then(|s| s.parse::<usize>().ok());
+                    let db2 = record
+                        .argv
+                        .get(2)
+                        .and_then(|a| std::str::from_utf8(a).ok())
+                        .and_then(|s| s.parse::<usize>().ok());
+                    if let (Some(db1), Some(db2)) = (db1, db2)
+                        && db1 != db2
+                    {
+                        for db in [db1, db2] {
+                            let keys: Vec<Vec<u8>> = self
+                                .server
+                                .store
+                                .keys_matching_in_db_with_slices(db, b"*", now_ms, |matched| {
+                                    matched.iter().map(|key| key.to_vec()).collect()
+                                });
+                            for key in keys {
+                                self.server.ready_keys.insert(key);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
-            let cmd_keys = if need_ready || need_notify {
+            if !record.is_write_dirty
+                || eq_ascii_token(cmd, b"PUBLISH")
+                || eq_ascii_token(cmd, b"SPUBLISH")
+            {
+                continue;
+            }
+            let cmd_keys = if need_ready || (need_notify && !record.skip_keyspace_notify) {
                 fr_command::command_keys(&record.argv)
             } else {
                 Vec::new()
@@ -54254,53 +54571,27 @@ impl Runtime {
                     self.server.ready_keys.insert(key.clone());
                 }
             }
-            if need_tracking {
+            if !self.server.client_tracking_observed_keys.is_empty()
+                || !self.server.client_tracking_bcast_clients.is_empty()
+            {
                 let write_keys = fr_command::command_write_keys(&record.argv);
                 self.queue_client_tracking_invalidations(&write_keys);
             }
-            if need_notify {
-                if eq_ascii_token(cmd, b"DEL") || eq_ascii_token(cmd, b"UNLINK") {
-                    let event = Self::command_to_keyspace_event(&record.argv);
-                    let event_type = Self::command_to_notify_type(&record.argv);
-                    for arg_key in &record.argv[1..] {
-                        if let Some(removed) = del_removed_keys.get(del_cursor) {
-                            let (rem_db, logical) = self.server.store.decode_logical_db_key(removed);
-                            if rem_db == record.db && logical == arg_key.as_slice() {
-                                self.server.store.notify_keyspace_event(
-                                    event_type,
-                                    event,
-                                    logical,
-                                    record.db,
-                                );
-                                del_cursor += 1;
-                            }
-                        }
-                    }
-                } else {
-                    self.emit_write_keyspace_notifications(
-                        &record.argv,
-                        &cmd_keys,
-                        record.db,
-                        &[],
-                        &[],
-                    );
-                }
+            if need_notify && !record.skip_keyspace_notify {
+                self.emit_write_keyspace_notifications(
+                    &record.argv,
+                    &cmd_keys,
+                    record.db,
+                    &record.del_removed,
+                    &[],
+                    record.popped_key.as_deref(),
+                    Some(&record.post_key_presence),
+                    Some(record.xadd_trimmed),
+                );
             }
         }
-        if need_notify {
-            while let Some(removed) = del_removed_keys.get(del_cursor) {
-                let (rem_db, logical) = self.server.store.decode_logical_db_key(removed);
-                self.server.store.notify_keyspace_event(
-                    fr_store::NOTIFY_GENERIC,
-                    "del",
-                    logical,
-                    rem_db,
-                );
-                del_cursor += 1;
-            }
-            if !self.server.store.keyspace_notifications.is_empty() {
-                self.deliver_keyspace_notifications();
-            }
+        if need_notify && !self.server.store.keyspace_notifications.is_empty() {
+            self.deliver_keyspace_notifications();
         }
     }
 
@@ -54401,7 +54692,7 @@ impl Runtime {
             }
             _ => {}
         }
-        fr_command::is_write_command(command)
+        fr_command::is_write_argv(argv)
     }
 
     fn namespace_argv_for_selected_db<'a>(
@@ -57310,6 +57601,7 @@ impl Runtime {
         let mut next_enable_debug_command: Option<String> = None;
         let mut next_bind_addrs: Option<Vec<String>> = None;
         let mut next_rdb_compression: Option<bool> = None;
+        let mut next_rdb_checksum: Option<bool> = None;
         let mut next_maxmemory: Option<usize> = None;
         let mut next_maxmemory_policy: Option<MaxmemoryPolicy> = None;
         let mut next_lfu_decay_time: Option<u64> = None;
@@ -58586,54 +58878,23 @@ impl Runtime {
             if parameter.eq_ignore_ascii_case("port") {
                 // (frankenredis-zyx9q) Upstream config.c declares port as
                 // createIntConfig(0, 65535, MODIFIABLE_CONFIG) with the
-                // updatePort apply hook: CONFIG SET rebinds the listening
-                // socket synchronously and returns
-                // "Unable to listen on this port. Check server logs." if the
-                // new port can't be bound. Existing client connections survive
-                // — only the listener moves. We int/range-validate, then (in a
-                // standalone server, i.e. bind_addr set) test-bind the new
-                // address to reproduce the bind-failure error path and hand the
-                // live rebind to the event loop via pending_port_change.
+                // updatePort apply hook. Validate range here and defer the
+                // listener test-bind until after the pair loop so a batch
+                // setting both `port` and `bind` (in either order) validates
+                // the final `(bind_addrs, port)` combination.
                 let parsed = match parse_int_config_value("port", &pair[1], 0, 65535) {
                     Ok(value) => value as u16,
                     Err(resp) => return resp,
                 };
-                if !self.server.bind_addr.is_empty() && parsed != 0 && parsed != self.server_port()
-                {
-                    // Test-bind EVERY current bind address at the NEW port
-                    // (frankenredis-jd75g: the list may hold >1 after CONFIG SET
-                    // bind), reproducing changeListener's all-or-nothing bind.
-                    // Skipped when port == 0 (TCP disabled) or unchanged, and
-                    // optional `-`-prefixed addresses ignore bind failure per
-                    // upstream `config.c` / `connSocketListen`.
-                    let bind_addrs = next_bind_addrs.as_ref().unwrap_or(&self.server.bind_addrs);
-                    for addr in bind_addrs {
-                        let (optional, raw_addr) = match addr.strip_prefix('-') {
-                            Some(stripped) => (true, stripped),
-                            None => (false, addr.as_str()),
-                        };
-                        if std::net::TcpListener::bind((raw_addr, parsed)).is_err() && !optional {
-                            return config_set_failed(
-                                "port",
-                                "Unable to listen on this port. Check server logs.",
-                            );
-                        }
-                    }
-                }
-                // Test-binds are dropped here. Queue the actual event-loop
-                // rebind only after every pair in this batch has validated.
                 next_server_port = Some(parsed);
                 continue;
             }
             if parameter.eq_ignore_ascii_case("bind") {
                 // (frankenredis-jd75g) Upstream config.c declares bind as a
-                // MODIFIABLE_CONFIG | MULTI_ARG_CONFIG special config: the value
-                // is split on whitespace into up to CONFIG_BINDADDR_MAX (16)
-                // addresses (setConfigBindOption), then applyBind rebinds every
-                // listener — returning "Failed to bind to specified addresses."
-                // if any can't be bound, and keeping the old listeners. A single
-                // empty value means "bind nothing" (zero addresses). Existing
-                // client connections survive; only the listeners move.
+                // MODIFIABLE_CONFIG | MULTI_ARG_CONFIG special config: split on
+                // whitespace into up to CONFIG_BINDADDR_MAX (16) addresses,
+                // then validate/rebind after the pair loop against the final
+                // effective port.
                 let value = match std::str::from_utf8(&pair[1]) {
                     Ok(v) => v,
                     Err(_) => return CommandError::InvalidUtf8Argument.to_resp(),
@@ -58641,33 +58902,6 @@ impl Runtime {
                 let addrs: Vec<String> = value.split_whitespace().map(|s| s.to_string()).collect();
                 if addrs.len() > 16 {
                     return config_set_failed("bind", "Too many bind addresses specified.");
-                }
-                if !self.server.bind_addr.is_empty() {
-                    // Standalone server: test-bind each ADDED non-optional
-                    // address at the effective port (when non-zero) to reproduce
-                    // applyBind's all-or-nothing error path before signalling
-                    // the event-loop rebind. Addresses already in the live set
-                    // are skipped — the server itself currently holds them.
-                    let port = next_server_port.unwrap_or_else(|| self.server_port());
-                    if port != 0 {
-                        for addr in &addrs {
-                            let (optional, raw_addr) = match addr.strip_prefix('-') {
-                                Some(stripped) => (true, stripped),
-                                None => (false, addr.as_str()),
-                            };
-                            if self.server.bind_addrs.iter().any(|cur| {
-                                cur == addr || cur.strip_prefix('-').unwrap_or(cur) == raw_addr
-                            }) {
-                                continue;
-                            }
-                            if std::net::TcpListener::bind((raw_addr, port)).is_err() && !optional {
-                                return config_set_failed(
-                                    "bind",
-                                    "Failed to bind to specified addresses.",
-                                );
-                            }
-                        }
-                    }
                 }
                 // bind_addr stays as the startup standalone-mode sentinel; the
                 // live address list lives in bind_addrs. CONFIG GET bind echoes
@@ -59237,6 +59471,7 @@ impl Runtime {
                         | "protected-mode"
                         | "rdb-del-sync-files"
                         | "rdb-save-incremental-fsync"
+                        | "rdbchecksum"
                         | "rdbcompression"
                         | "repl-disable-tcp-nodelay"
                         | "repl-diskless-sync"
@@ -59265,6 +59500,8 @@ impl Runtime {
                             // emitted 4,374 bytes where fr emitted 1,338.
                             if canonical == "rdbcompression" {
                                 next_rdb_compression = Some(s.eq_ignore_ascii_case("yes"));
+                            } else if canonical == "rdbchecksum" {
+                                next_rdb_checksum = Some(s.eq_ignore_ascii_case("yes"));
                             }
                         }
                         _ => {
@@ -59506,6 +59743,72 @@ impl Runtime {
                 fast_cycle_sample_limit: defaults.fast_cycle_sample_limit.saturating_mul(effort),
             };
         }
+        if (next_server_port.is_some() || next_bind_addrs.is_some())
+            && !self.server.bind_addr.is_empty()
+        {
+            let current_port = self.server_port();
+            let target_port = next_server_port.unwrap_or(current_port);
+            let target_addrs = next_bind_addrs.as_ref().unwrap_or(&self.server.bind_addrs);
+            let port_changed = target_port != current_port;
+            if target_port != 0 && (port_changed || next_bind_addrs.is_some()) {
+                fn normalize_bind_host(addr: &str) -> (bool, &str) {
+                    let (optional, raw) = match addr.strip_prefix('-') {
+                        Some(stripped) => (true, stripped),
+                        None => (false, addr),
+                    };
+                    let mapped = match raw {
+                        "*" => "0.0.0.0",
+                        "::*" => "::",
+                        other => other,
+                    };
+                    (optional, mapped)
+                }
+                let cur_has_wildcard = self.server.bind_addrs.iter().any(|cur| {
+                    let (_, mapped) = normalize_bind_host(cur);
+                    mapped == "0.0.0.0" || mapped == "::"
+                });
+                for addr in target_addrs {
+                    let (optional, mapped) = normalize_bind_host(addr);
+                    if !port_changed
+                        && self
+                            .server
+                            .bind_addrs
+                            .iter()
+                            .any(|cur| normalize_bind_host(cur).1 == mapped)
+                    {
+                        continue;
+                    }
+                    if let Err(err) = std::net::TcpListener::bind((mapped, target_port)) {
+                        let raw_errno = err.raw_os_error();
+                        let skippable_optional = optional
+                            && (err.kind() == std::io::ErrorKind::AddrNotAvailable
+                                || (cfg!(target_os = "linux") && raw_errno == Some(99)));
+                        let skippable_family = cfg!(target_os = "linux")
+                            && matches!(raw_errno, Some(92 | 93 | 94 | 96 | 97));
+                        let skippable_own_wildcard = !port_changed
+                            && err.kind() == std::io::ErrorKind::AddrInUse
+                            && (cur_has_wildcard
+                                || ((mapped == "0.0.0.0" || mapped == "::")
+                                    && !self.server.bind_addrs.is_empty()));
+                        if skippable_optional || skippable_family || skippable_own_wildcard {
+                            continue;
+                        }
+                        if next_bind_addrs.is_some()
+                            && (!port_changed || err.kind() != std::io::ErrorKind::AddrInUse)
+                        {
+                            return config_set_failed(
+                                "bind",
+                                "Failed to bind to specified addresses.",
+                            );
+                        }
+                        return config_set_failed(
+                            "port",
+                            "Unable to listen on this port. Check server logs.",
+                        );
+                    }
+                }
+            }
+        }
         if let Some(port) = next_server_port {
             if !self.server.bind_addr.is_empty() && port != self.server_port() {
                 self.server.pending_port_change = Some(port);
@@ -59520,6 +59823,9 @@ impl Runtime {
         }
         if let Some(enabled) = next_rdb_compression {
             fr_persist::set_rdb_compression(enabled);
+        }
+        if let Some(enabled) = next_rdb_checksum {
+            fr_persist::set_rdb_checksum(enabled);
         }
         if let Some(requirepass) = next_requirepass {
             // CONFIG SET requirepass should bridge ACL defaults without dropping this session.
@@ -60229,22 +60535,25 @@ impl Runtime {
                 {
                     continue;
                 }
-                if let Some(addr) = &filter_addr
-                    && session.peer_addr.map(|peer| peer.to_string()).as_deref()
-                        != Some(addr.as_str())
-                {
-                    continue;
+                if let Some(addr) = &filter_addr {
+                    let reported_addr = match (&session.unix_path, session.peer_addr) {
+                        (Some(path), _) => Some(format!("{path}:0")),
+                        (None, Some(peer)) => Some(peer.to_string()),
+                        (None, None) => None,
+                    };
+                    if reported_addr.as_deref() != Some(addr.as_str()) {
+                        continue;
+                    }
                 }
                 if let Some(laddr) = &filter_laddr {
-                    // Every fr client reports the same local address —
-                    // 127.0.0.1:<server_port> — in CLIENT INFO/LIST (see
-                    // client_info_line_for_session). A LADDR filter therefore
-                    // matches all clients when it equals that reported string
-                    // and none otherwise, mirroring the laddr clients actually
-                    // advertise (previously LADDR matched nothing, so CLIENT
-                    // KILL LADDR <real-laddr> killed 0 vs upstream's all).
-                    // (br-frankenredis-clkilladdr / frankenredis-2n10q)
-                    let reported = format!("127.0.0.1:{}", self.server.store.server_port);
+                    // Match the exact `laddr=` string reported by
+                    // `client_info_line_for_session` (Unix socket `<path>:0`,
+                    // real `session.local_addr`, or `127.0.0.1:<server_port>`).
+                    let reported = match (&session.unix_path, session.local_addr) {
+                        (Some(path), _) => format!("{path}:0"),
+                        (None, Some(local)) => local.to_string(),
+                        (None, None) => format!("127.0.0.1:{}", self.server.store.server_port),
+                    };
                     if laddr.as_str() != reported {
                         continue;
                     }
@@ -60360,6 +60669,7 @@ impl Runtime {
             }
             self.refresh_client_tracking_bcast_membership(self.session.client_id, &tracking);
             self.session.client_tracking = tracking;
+            self.session.client_tracking_broken_redirect = false;
             RespFrame::SimpleString("OK".to_string())
         } else if sub.eq_ignore_ascii_case("CACHING") {
             // CLIENT CACHING YES|NO — valid only in OPTIN / OPTOUT tracking modes.
@@ -60387,9 +60697,10 @@ impl Runtime {
             if argv.len() != 2 {
                 return client_wrong_subcommand_arity(sub);
             }
-            client_trackinginfo_frame(
+            client_trackinginfo_frame_with_broken_redirect(
                 &self.session.client_tracking,
                 self.session.resp_protocol_version,
+                self.session.client_tracking_broken_redirect,
             )
         } else if sub.eq_ignore_ascii_case("UNBLOCK") {
             // CLIENT UNBLOCK client-id [TIMEOUT|ERROR]
@@ -61692,6 +62003,7 @@ impl Runtime {
                 return Err(error);
             }
         };
+        let was_initial_aof_rewrite = self.server.aof_base_pending;
         self.server.aof_current_seq = generation.sequence;
         self.server.aof_last_incr_size = 0;
         self.server.aof_incr_file = None;
@@ -61735,6 +62047,7 @@ impl Runtime {
             }
             pid => {
                 self.server.aof_rewrite_pid = Some(pid);
+                self.server.aof_initial_rewrite_in_progress = was_initial_aof_rewrite;
                 self.server.aof_rewrite_start_time_sec = Some(now_ms / 1000);
                 self.server.aof_rewrite_generation = Some(rewrite);
                 self.server.store.stat_aof_rewrites =
@@ -61752,6 +62065,16 @@ impl Runtime {
             )
             || (self.server.shutdown_requested && self.server.shutdown_deadline_ms.is_some());
         self.server.store.set_expiry_deletion_paused(paused);
+        if !paused
+            && std::mem::take(&mut self.server.pending_replica_getack)
+            && self.has_connected_replicas()
+        {
+            self.server.capture_replication_only_record(&[
+                b"REPLCONF".to_vec(),
+                b"GETACK".to_vec(),
+                b"*".to_vec(),
+            ]);
+        }
     }
 
     fn cancel_shutdown(&mut self) {
@@ -61838,9 +62161,9 @@ impl Runtime {
         }
 
         // Upstream server.c:4373-4382: refuse to exit while writing the initial
-        // AOF base unless SHUTDOWN FORCE was requested.
+        // AOF base (`AOF_WAIT_REWRITE`) unless SHUTDOWN FORCE was requested.
         if self.server.aof_rewrite_pid.is_some()
-            && self.server.aof_base_pending
+            && self.server.aof_initial_rewrite_in_progress
             && !self.server.shutdown_force
         {
             self.cancel_shutdown();
@@ -63665,9 +63988,10 @@ replica_announced:{replica_announced}\r\n",
         };
         let required_replicas = match parse_i64_arg(&argv[2]) {
             Ok(value) if value >= 0 => usize::try_from(value).unwrap_or(usize::MAX),
-            _ => {
+            Ok(_) => {
                 return RespFrame::Error("ERR value is out of range, must be positive".to_string());
             }
+            Err(_) => return CommandError::InvalidInteger.to_resp(),
         };
         match parse_i64_arg(&argv[3]) {
             Ok(value) if value < 0 => {
@@ -64932,7 +65256,7 @@ replica_announced:{replica_announced}\r\n",
             if !self.server.monitor_clients.is_empty() && queued_meta.should_feed_monitors() {
                 self.feed_monitors(argv, now_ms, self.session.selected_db);
                 if is_lua_script && !self.server.store.script_monitor_records.is_empty() {
-                    self.feed_script_monitor_commands(now_ms, self.session.selected_db);
+                    self.feed_script_monitor_commands(now_ms);
                 }
             }
 
@@ -64994,6 +65318,9 @@ replica_announced:{replica_announced}\r\n",
                 transaction_aof.push((self.session.selected_db, del_argv, PropagationTargets::ALL));
             }
 
+            if is_lua_script {
+                self.apply_script_side_effects(now_ms);
+            }
             let raw_script_records = if fast_store_cmd {
                 None
             } else {
@@ -65001,9 +65328,6 @@ replica_announced:{replica_announced}\r\n",
             };
             let handled_script = raw_script_records.is_some();
             if let Some(raw_records) = raw_script_records {
-                if is_lua_script {
-                    self.apply_script_write_side_effects(&raw_records);
-                }
                 let records = self.filter_script_propagation_records_for_capture(raw_records);
                 if !records.is_empty() {
                     transaction_dirty = true;
@@ -65085,12 +65409,16 @@ replica_announced:{replica_announced}\r\n",
                                 }
                                 if need_notify {
                                     let db = self.session.selected_db;
+                                    let popped_key = Self::multi_key_pop_key(argv, &reply);
                                     self.emit_write_keyspace_notifications(
                                         argv,
                                         &cmd_keys,
                                         db,
                                         &del_removed_keys,
                                         &restore_discard_deletions,
+                                        popped_key,
+                                        None,
+                                        None,
                                     );
                                     self.deliver_keyspace_notifications();
                                 }
@@ -65117,11 +65445,9 @@ replica_announced:{replica_announced}\r\n",
                             PropagationTargets::REPLICATION,
                         ));
                     } else if !is_lua_script
-                        && !matches!(reply, RespFrame::Error(_))
+                        && !matches!(&reply, RespFrame::Error(msg) if !msg.starts_with("WRONGTYPE "))
                         && self.should_record_client_tracking_keys()
-                        && !argv
-                            .first()
-                            .is_some_and(|command| fr_command::is_write_command(command))
+                        && queued_meta.is_readonly()
                     {
                         let keys = set_command_keys(argv)
                             .unwrap_or_else(|| fr_command::command_keys(argv));
@@ -65133,9 +65459,7 @@ replica_announced:{replica_announced}\r\n",
                     if !is_lua_script
                         && matches!(err, CommandError::Store(fr_store::StoreError::WrongType))
                         && self.should_record_client_tracking_keys()
-                        && !argv
-                            .first()
-                            .is_some_and(|command| fr_command::is_write_command(command))
+                        && queued_meta.is_readonly()
                     {
                         let keys = set_command_keys(argv)
                             .unwrap_or_else(|| fr_command::command_keys(argv));
@@ -65145,8 +65469,7 @@ replica_announced:{replica_announced}\r\n",
                 }
             }
             if !self.server.store.script_tracking_read_keys.is_empty() {
-                let keys = std::mem::take(&mut self.server.store.script_tracking_read_keys);
-                self.record_client_tracking_keys(&keys);
+                self.server.store.script_tracking_read_keys.clear();
             }
             if let Some(protocols) = &mut reply_protocols {
                 *protocols.last_mut().expect("queued command protocol") =
@@ -83378,7 +83701,7 @@ mod tests {
                 RespFrame::SimpleString("OK".to_string()),
                 RespFrame::SimpleString("OK".to_string()),
                 RespFrame::Error(
-                    "Target instance replied with error: BUSYKEY Target key name already exists."
+                    "ERR Target instance replied with error: BUSYKEY Target key name already exists."
                         .to_string()
                 ),
                 RespFrame::SimpleString("OK".to_string()),
@@ -122246,7 +122569,7 @@ mod rdb_key_integrity_tests {
         rt.set_sentinel_mode(false);
 
         rt.server.aof_rewrite_pid = Some(999_999);
-        rt.server.aof_base_pending = true;
+        rt.server.aof_initial_rewrite_in_progress = true;
         rt.server.shutdown_requested = true;
         rt.server.shutdown_force = false;
         let err = rt
@@ -122257,6 +122580,148 @@ mod rdb_key_integrity_tests {
             RespFrame::Error("ERR Writing initial AOF, can't exit.".to_string())
         );
         rt.server.aof_rewrite_pid = None;
-        rt.server.aof_base_pending = false;
+        rt.server.aof_initial_rewrite_in_progress = false;
+    }
+
+    #[test]
+    fn wave30_runtime_parity_regressions() {
+        let mut rt = Runtime::default_strict();
+
+        // 1. WAITAOF non-integer numreplicas returns integer parse error.
+        assert_eq!(
+            rt.execute_frame(command(&[b"WAITAOF", b"0", b"abc", b"0"]), 1),
+            RespFrame::Error("ERR value is not an integer or out of range".to_string())
+        );
+
+        // 2. SCRIPT LOAD rejects invalid shebangs at load time.
+        assert!(matches!(
+            rt.execute_frame(command(&[b"SCRIPT", b"LOAD", b"#!python\nreturn 1"]), 2),
+            RespFrame::Error(msg) if msg.contains("Unknown lua shebang")
+        ));
+
+        // 3. Lua XGROUP CREATE and PFCOUNT blocked in EVAL_RO; XGROUP HELP allowed during PAUSE WRITE.
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[
+                    b"EVAL_RO",
+                    b"return redis.call('XGROUP', 'CREATE', 's', 'g', '$', 'MKSTREAM')",
+                    b"1",
+                    b"s"
+                ]),
+                3
+            ),
+            RespFrame::Error(msg) if msg.contains("Write commands are not allowed from read-only scripts")
+        ));
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[b"EVAL_RO", b"return redis.call('PFCOUNT', 'h')", b"1", b"h"]),
+                4
+            ),
+            RespFrame::Error(msg) if msg.contains("Write commands are not allowed from read-only scripts")
+        ));
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"PAUSE", b"5000", b"WRITE"]), 5),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(!rt.is_command_paused(&[b"XGROUP".to_vec(), b"HELP".to_vec()], 5));
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"UNPAUSE"]), 6),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // 4. CLIENT KILL ADDR/LADDR match Unix domain socket `<path>:0`.
+        let mut unix_peer = rt.new_session();
+        let unix_client_id = unix_peer.client_id;
+        unix_peer.unix_path = Some(std::sync::Arc::from("/tmp/wave30.sock"));
+        rt.record_client_session(&unix_peer);
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CLIENT", b"KILL", b"ADDR", b"/tmp/wave30.sock:0"]),
+                7
+            ),
+            RespFrame::Integer(1)
+        );
+        assert_eq!(
+            std::mem::take(&mut rt.server.pending_client_kills),
+            vec![unix_client_id]
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CLIENT", b"KILL", b"LADDR", b"/tmp/wave30.sock:0"]),
+                8
+            ),
+            RespFrame::Integer(1)
+        );
+        assert_eq!(
+            std::mem::take(&mut rt.server.pending_client_kills),
+            vec![unix_client_id]
+        );
+
+        // 5. CLIENT REPLY SKIP suppresses TIME reply.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"REPLY", b"SKIP"]), 9),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(rt.suppress_current_network_reply());
+        let _ = rt.execute_frame(command(&[b"TIME"]), 10);
+        assert!(rt.suppress_current_network_reply());
+        let _ = rt.execute_frame(command(&[b"PING"]), 11);
+        assert!(!rt.suppress_current_network_reply());
+
+        // 6. Broken tracking redirect emits `tracking-redir-broken` push and sets `broken_redirect`.
+        let redir_peer = rt.new_session();
+        let redir_target = redir_peer.client_id;
+        rt.record_client_session(&redir_peer);
+        let owner_session = rt.new_session();
+        let owner = owner_session.client_id;
+        let caller_session = rt.swap_session(owner_session);
+        assert!(matches!(
+            rt.execute_frame(command(&[b"HELLO", b"3"]), 12),
+            RespFrame::Map(_)
+        ));
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"CLIENT",
+                    b"TRACKING",
+                    b"ON",
+                    b"REDIRECT",
+                    redir_target.to_string().as_bytes()
+                ]),
+                12
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let _ = rt.execute_frame(command(&[b"GET", b"broken-k"]), 13);
+        let owner_session = rt.swap_session(caller_session);
+        rt.record_client_session(&owner_session);
+        rt.remove_client_session(redir_target);
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"broken-k", b"v"]), 14),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let outboxes = rt.drain_pubsub_outboxes();
+        let owner_pushes: Vec<fr_store::PubSubMessage> = outboxes
+            .into_iter()
+            .filter(|(id, _)| *id == owner)
+            .flat_map(|(_, msgs)| msgs)
+            .collect();
+        assert!(owner_pushes.iter().any(|msg| matches!(
+            msg,
+            fr_store::PubSubMessage::TrackingRedirBroken { target_id } if *target_id == redir_target
+        )));
+        let updated_owner = rt
+            .server
+            .client_sessions
+            .get(&owner)
+            .expect("owner session recorded")
+            .clone();
+        let _ = rt.swap_session(updated_owner);
+        let tracking_info = rt.execute_frame(command(&[b"CLIENT", b"TRACKINGINFO"]), 15);
+        let info_str = format!("{tracking_info:?}");
+        assert!(
+            info_str.contains("broken_redirect"),
+            "expected broken_redirect flag in CLIENT TRACKINGINFO: {info_str}"
+        );
     }
 }

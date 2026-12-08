@@ -167,6 +167,7 @@ fn sort_store_key_index(argv: &[Vec<u8>]) -> Option<usize> {
             i += 1;
         } else if arg.eq_ignore_ascii_case(b"STORE") && i + 1 < argv.len() {
             found = Some(i + 1);
+            i += 1;
         }
         i += 1;
     }
@@ -2793,98 +2794,30 @@ pub fn dispatch_argv_with_meta(
         state.suppress_current_response = state.off || state.skip_next;
         state.skip_next = false;
     }
-    if store.script_nesting_level >= 1
-        && store.script_read_only
+    // Upstream script.c:524-555 gate ordering inside Lua scripts:
+    //   1. Arity / unknown command (if invalid, let handler report it)
+    //   2. NOSCRIPT (handled above)
+    //   3. Stale replica (`scriptVerifyAllowStale`)
+    //   4. ACL (`scriptVerifyACL`)
+    //   5. Write command allow (`scriptVerifyWriteCommandAllow`: RO-script, RO-replica, disk, quorum)
+    //   6. OOM (`scriptVerifyOOM`)
+    //   7. Cluster state (`scriptVerifyClusterState`)
+    let script_gates_eligible = store.script_nesting_level >= 1
         && pre_resolved_meta.map_or_else(
-            || command_writes_or_may_replicate_in_readonly_script(argv),
-            |meta| meta.writes_or_may_replicate_in_readonly_script(argv),
-        )
-    {
-        return Err(read_only_script_write_command_error());
-    }
-    // (frankenredis-oo3aw follow-up) Upstream's `scriptVerifyAllowStale` (script.c:482), run at
-    // scriptCall:534 -- BEFORE the ACL and write-allow checks below, which is why it sits here
-    // rather than beside them. A script's inner redis.call never passes the runtime's own stale
-    // gate, so on a replica whose master link is down with `replica-serve-stale-data no` a script
-    // could serve exactly the data that setting exists to withhold.
-    //
-    // `command_is_stale` is the same per-RESOLVED-command flag the runtime gate reads, so the two
-    // agree by construction rather than by a second allowlist -- `object|help` is stale while
-    // `object|encoding` is not, and only the resolved answer can express that.
-    if store.script_nesting_level >= 1
+            || check_full_command_arity(argv).is_ok(),
+            |meta| meta.canonical.is_some() && meta.arity_ok,
+        );
+    if script_gates_eligible
         && store.script_stale_replica
         && !pre_resolved_meta.map_or_else(|| command_is_stale(argv), |meta| meta.stale_allowed)
     {
         return Err(CommandError::Custom(SCRIPT_STALE_REPLICA_ERROR.to_string()));
     }
-    // (frankenredis-replro) A script/function on a read-only replica must not
-    // execute CMD_WRITE commands unless the client must be obeyed (master
-    // replication stream / AOF). Upstream script.c:359-377 returns early on
-    // `!(cmd->flags & CMD_WRITE)` BEFORE checking `repl_slave_ro`, so
-    // PUBLISH/SPUBLISH (CMD_MAY_REPLICATE without CMD_WRITE) are allowed on a
-    // read-only replica outside read-only scripts.
-    if store.script_nesting_level >= 1
-        && store.is_read_only_replica
-        && !store.must_obey_client
-        && pre_resolved_meta.map_or_else(
-            || command_is_write_in_script(argv),
-            ResolvedCommandMeta::is_write_in_script,
-        )
-    {
-        return Err(CommandError::Custom(
-            "READONLY You can't write against a read only replica.".to_string(),
-        ));
-    }
-    // (frankenredis-oo3aw follow-up) The rest of `scriptVerifyWriteCommandAllow` (script.c:344):
-    // the disk-error gate at :379 and the min-replicas gate at :387.
-    //
-    // WHY A SECOND COPY EXISTS AT ALL. Upstream wraps every `scriptPrepareForRun` check in
-    // `if (!(script_flags & SCRIPT_FLAG_EVAL_COMPAT_MODE))` (script.c:140), so a body with no
-    // `#!` -- which is nearly every EVAL in the wild -- reaches NONE of them, and upstream
-    // refuses its writes here instead. fr had the prepare half only (`eval` runs that chain
-    // under `script.starts_with(b"#!")`, correctly), so a shebang-less script wrote straight
-    // through an active RDB/AOF disk error and through a failed `min-replicas-to-write` quorum:
-    // the two conditions those settings exist to stop writes on. Measured, not inferred -- with
-    // `stop-writes-on-bgsave-error` biting, a direct SET was refused while
-    // `EVAL "return redis.call('SET',KEYS[1],'v')" 1 k` answered OK.
-    //
-    // CMD_WRITE ONLY. `command_is_write_in_script`, not its may-replicate superset: upstream
-    // returns early at :360 on `!(cmd->flags & CMD_WRITE)`, so PUBLISH from a shebang-less
-    // script passes both of these and is refused only by the read-only-script check above.
-    //
-    // ORDER. Disk before quorum, matching :379 before :387, so a host failing both answers
-    // MISCONF -- the same one upstream answers.
-    //
-    // NOT PORTED: upstream's `SCRIPT_WRITE_DIRTY` early-return at :365 ("if the script already
-    // made a modification to the dataset, we can't fail it on unpredictable error state"). It is
-    // unobservable for these two checks. Both read server state that only the event loop
-    // updates -- `writeCommandsDeniedByDiskError` from the persistence result, the good-replica
-    // count from `refreshGoodSlavesCount` on a replica ack -- and no event loop turn happens
-    // inside a script, which runs atomically. So neither verdict can flip between one inner
-    // write and the next, and the exemption can never be the difference between two answers.
-    if store.script_nesting_level >= 1
-        && (store.script_inner_disk_write_denial.is_some() || !store.good_replicas_ok)
-        && pre_resolved_meta.map_or_else(
-            || command_is_write_in_script(argv),
-            ResolvedCommandMeta::is_write_in_script,
-        )
-    {
-        if let Some(message) = store.script_inner_disk_write_denial {
-            return Err(CommandError::Custom(message.to_string()));
-        }
-        if !store.good_replicas_ok {
-            return Err(CommandError::Custom(fr_store::NOREPLICAS_ERROR.to_string()));
-        }
-    }
     // (frankenredis-7ymk5) P0 security fix: ACL permissions must be
     // enforced for every dispatched command, not only for those running
-    // inside a Lua script. The previous gate scoped this check to
-    // script_nesting_level >= 1, so any authenticated non-default user
-    // could bypass their command/key/channel restrictions by issuing
-    // commands directly. Default user has all_commands=true so the
-    // helper short-circuits to None and the cost on the hot path is
-    // negligible.
-    if (!store.dispatch_client_ctx.acl_checked_by_runtime || store.script_nesting_level >= 1)
+    // inside a Lua script. Inside scripts, runs BEFORE write-allow and OOM
+    // gates matching upstream script.c:538-548.
+    if (!store.dispatch_client_ctx.acl_checked_by_runtime || script_gates_eligible)
         && let Some(permissions) = &store.dispatch_client_ctx.acl_permissions
         && let Some(permission_error) = dispatch_acl_permission_error_for_argv(
             argv,
@@ -2963,6 +2896,64 @@ pub fn dispatch_argv_with_meta(
             username: store.dispatch_client_ctx.authenticated_user.clone(),
         });
         return Err(error);
+    }
+    if script_gates_eligible
+        && store.script_read_only
+        && pre_resolved_meta.map_or_else(
+            || command_writes_or_may_replicate_in_readonly_script(argv),
+            |meta| meta.writes_or_may_replicate_in_readonly_script(argv),
+        )
+    {
+        return Err(read_only_script_write_command_error());
+    }
+    // (frankenredis-replro) A script/function on a read-only replica must not
+    // execute CMD_WRITE commands unless the client must be obeyed (master
+    // replication stream / AOF). Upstream script.c:359-377 returns early on
+    // `!(cmd->flags & CMD_WRITE)` BEFORE checking `repl_slave_ro`, so
+    // PUBLISH/SPUBLISH (CMD_MAY_REPLICATE without CMD_WRITE) are allowed on a
+    // read-only replica outside read-only scripts.
+    if script_gates_eligible
+        && store.is_read_only_replica
+        && !store.must_obey_client
+        && pre_resolved_meta.map_or_else(
+            || command_is_write_in_script(argv),
+            ResolvedCommandMeta::is_write_in_script,
+        )
+    {
+        return Err(CommandError::Custom(
+            "READONLY You can't write against a read only replica.".to_string(),
+        ));
+    }
+    if script_gates_eligible
+        && (store.script_inner_disk_write_denial.is_some() || !store.good_replicas_ok)
+        && pre_resolved_meta.map_or_else(
+            || command_is_write_in_script(argv),
+            ResolvedCommandMeta::is_write_in_script,
+        )
+    {
+        if let Some(message) = store.script_inner_disk_write_denial {
+            return Err(CommandError::Custom(message.to_string()));
+        }
+        if !store.good_replicas_ok {
+            return Err(CommandError::Custom(fr_store::NOREPLICAS_ERROR.to_string()));
+        }
+    }
+    // Upstream script.c:546 (`scriptVerifyOOM`): runs AFTER arity, NOSCRIPT,
+    // stale, ACL, and write-allow checks, using effective subcommand denyoom.
+    if script_gates_eligible
+        && !store.script_allow_oom
+        && !store.script_wrote_live
+        && store.maxmemory_bytes_live != 0
+        && !store.must_obey_client
+        && store.over_maxmemory_live
+        && pre_resolved_meta.map_or_else(
+            || resolve_command_meta(argv).is_denyoom(),
+            ResolvedCommandMeta::is_denyoom,
+        )
+    {
+        return Err(CommandError::Custom(
+            "OOM command not allowed when used memory > 'maxmemory'.".to_string(),
+        ));
     }
     if store.cluster_enabled
         && store.script_nesting_level >= 1
@@ -3368,6 +3359,23 @@ pub fn is_write_command(cmd: &[u8]) -> bool {
             | CommandId::Migrate
             | CommandId::Pfdebug
     )
+}
+
+/// Subcommand-aware write check: excludes read-only subcommands like `XGROUP HELP`
+/// whose parent (`XGROUP`) is in the coarse `is_write_command` set.
+#[must_use]
+pub fn is_write_argv(argv: &[Vec<u8>]) -> bool {
+    let Some(cmd) = argv.first() else {
+        return false;
+    };
+    if cmd.eq_ignore_ascii_case(b"XGROUP")
+        && argv
+            .get(1)
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"HELP"))
+    {
+        return false;
+    }
+    is_write_command(cmd)
 }
 
 /// Returns true for commands that carry CMD_NO_MULTI in upstream Redis 7.2.4
@@ -17308,7 +17316,7 @@ pub fn execute_migrate(
     }
 
     let reply = if let Some(err) = first_target_error {
-        RespFrame::Error(format!("Target instance replied with error: {err}"))
+        RespFrame::Error(format!("ERR Target instance replied with error: {err}"))
     } else if let Some(err) = read_error {
         err.to_resp()
     } else {
@@ -21420,8 +21428,7 @@ fn command_is_write_in_script(argv: &[Vec<u8>]) -> bool {
         if is_hget_command(raw_cmd) {
             return false;
         }
-        command_table_index(raw_cmd)
-            .is_some_and(|idx| (COMMAND_TABLE_FLAG_MASKS[idx] & CMD_FLAG_WRITE) != 0)
+        resolve_command_meta(argv).is_write_in_script()
     })
 }
 
@@ -21433,7 +21440,9 @@ fn command_writes_or_may_replicate_in_readonly_script(argv: &[Vec<u8>]) -> bool 
     let Some(raw_cmd) = argv.first() else {
         return false;
     };
-    raw_cmd.eq_ignore_ascii_case(b"PUBLISH") || raw_cmd.eq_ignore_ascii_case(b"SPUBLISH")
+    raw_cmd.eq_ignore_ascii_case(b"PUBLISH")
+        || raw_cmd.eq_ignore_ascii_case(b"SPUBLISH")
+        || raw_cmd.eq_ignore_ascii_case(b"PFCOUNT")
 }
 
 // Redis 7.2.4 ACL categories - must match vendored exactly.
@@ -21998,13 +22007,13 @@ impl ResolvedCommandMeta {
     #[inline]
     #[must_use]
     pub const fn is_denyoom(self) -> bool {
-        (self.parent_flag_mask & CMD_FLAG_DENYOOM) != 0
+        (self.effective_flag_mask & CMD_FLAG_DENYOOM) != 0
     }
 
     #[inline]
     #[must_use]
     pub const fn is_write_in_script(self) -> bool {
-        (self.parent_flag_mask & CMD_FLAG_WRITE) != 0
+        (self.effective_flag_mask & CMD_FLAG_WRITE) != 0
     }
 
     #[inline]
@@ -22014,6 +22023,7 @@ impl ResolvedCommandMeta {
             || argv.first().is_some_and(|raw_cmd| {
                 raw_cmd.eq_ignore_ascii_case(b"PUBLISH")
                     || raw_cmd.eq_ignore_ascii_case(b"SPUBLISH")
+                    || raw_cmd.eq_ignore_ascii_case(b"PFCOUNT")
             })
     }
 
@@ -25922,23 +25932,28 @@ pub fn client_trackinginfo_frame(
     state: &ClientTrackingState,
     resp_protocol_version: i64,
 ) -> RespFrame {
+    client_trackinginfo_frame_with_broken_redirect(state, resp_protocol_version, false)
+}
+
+pub fn client_trackinginfo_frame_with_broken_redirect(
+    state: &ClientTrackingState,
+    resp_protocol_version: i64,
+    broken_redirect: bool,
+) -> RespFrame {
+    let mut flags = client_tracking_flags(state);
+    if state.enabled && broken_redirect {
+        flags.push(RespFrame::BulkString(Some(b"broken_redirect".to_vec())));
+    }
     let prefixes: Vec<RespFrame> = state
         .prefixes
         .iter()
         .map(|prefix| RespFrame::BulkString(Some(prefix.clone())))
         .collect();
-    // Mirror upstream networking.c::trackingInfoCommand which uses
-    // addReplyMapLen(c, 3) — RESP3 wire shape is a Map, RESP2 a flat
-    // Array of alternating k/v pairs. Same pattern as hgetall.
-    // The `flags` value is emitted via setDeferredSetLen, so in RESP3
-    // it is a Set (~) — not a plain Array; only `prefixes` stays an
-    // Array. In RESP2 a Set degrades to an Array, matching the legacy
-    // wire shape below. (frankenredis-i40x2)
     if resp_protocol_version == 3 {
         RespFrame::Map(Some(vec![
             (
                 RespFrame::BulkString(Some(b"flags".to_vec())),
-                RespFrame::Set(Some(client_tracking_flags(state))),
+                RespFrame::Set(Some(flags)),
             ),
             (
                 RespFrame::BulkString(Some(b"redirect".to_vec())),
@@ -25952,7 +25967,7 @@ pub fn client_trackinginfo_frame(
     } else {
         RespFrame::Array(Some(vec![
             RespFrame::BulkString(Some(b"flags".to_vec())),
-            RespFrame::Array(Some(client_tracking_flags(state))),
+            RespFrame::Array(Some(flags)),
             RespFrame::BulkString(Some(b"redirect".to_vec())),
             RespFrame::Integer(client_tracking_getredir_value(state)),
             RespFrame::BulkString(Some(b"prefixes".to_vec())),
@@ -26269,7 +26284,9 @@ pub fn apply_client_reply_state(
             return Ok(());
         }
         Err(CommandError::InvalidUtf8Argument) => {
-            // Non-UTF8 mode byte: Redis returns error without state change
+            // Non-UTF8 mode byte: preserve existing OFF/SKIP reply suppression.
+            state.suppress_current_response = prior_off || prior_skip_next;
+            state.skip_next = false;
             return Err(CommandError::InvalidUtf8Argument);
         }
         Err(e) => {
@@ -28052,6 +28069,10 @@ pub fn pubsub_message_to_frame(msg: PubSubMessage) -> RespFrame {
                 payload,
             ]))
         }
+        PubSubMessage::TrackingRedirBroken { target_id } => RespFrame::Array(Some(vec![
+            RespFrame::BulkString(Some(b"tracking-redir-broken".to_vec())),
+            RespFrame::Integer(target_id as i64),
+        ])),
     }
 }
 
@@ -28147,6 +28168,11 @@ pub fn encode_pubsub_message_for_protocol_into(
                     encode_bulk_string_slice(Some(&key), false, out);
                 }
             }
+        }
+        PubSubMessage::TrackingRedirBroken { target_id } => {
+            out.extend_from_slice(if resp3 { b">2\r\n" } else { b"*2\r\n" });
+            encode_bulk_string_slice(Some(b"tracking-redir-broken"), false, out);
+            RespFrame::Integer(target_id as i64).encode_into(out);
         }
     }
 }
@@ -29497,6 +29523,11 @@ fn script_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandE
         // hashing first and only failing later at EVAL time, so callers
         // got a SHA back for unparseable Lua. Pre-validate via the same
         // lex+parse path EVAL uses so the rejection happens at LOAD time.
+        // Upstream eval.c:438 (`luaCreateFunction` -> `evalExtractShebangFlags`)
+        // validates the shebang engine and flags before compiling or caching.
+        if let Err(msg) = script_shebang_invalid_error(&argv[2]) {
+            return Err(CommandError::Custom(msg));
+        }
         if lua_eval::compile_check(&argv[2]).is_err() {
             // (frankenredis-5qhz7) Surface the true error line, not a hardcoded 1.
             return Err(CommandError::Custom(format!(
@@ -32084,11 +32115,10 @@ fn blmpop(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame,
         return Ok(RespFrame::Error("ERR syntax error".to_string()));
     }
     let direction_idx = 3_usize.saturating_add(numkeys);
-    let direction =
-        std::str::from_utf8(&argv[direction_idx]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-    let is_left = if direction.eq_ignore_ascii_case("LEFT") {
+    let direction = &argv[direction_idx];
+    let is_left = if direction.eq_ignore_ascii_case(b"LEFT") {
         true
-    } else if direction.eq_ignore_ascii_case("RIGHT") {
+    } else if direction.eq_ignore_ascii_case(b"RIGHT") {
         false
     } else {
         return Ok(RespFrame::Error("ERR syntax error".to_string()));
@@ -32102,8 +32132,8 @@ fn blmpop(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame,
     let mut count_seen = false;
     let mut idx = direction_idx + 1;
     while idx < argv.len() {
-        let opt = std::str::from_utf8(&argv[idx]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-        if !count_seen && opt.eq_ignore_ascii_case("COUNT") {
+        let opt = &argv[idx];
+        if !count_seen && opt.eq_ignore_ascii_case(b"COUNT") {
             idx += 1;
             if idx >= argv.len() {
                 return Ok(RespFrame::Error("ERR syntax error".to_string()));
@@ -32124,37 +32154,19 @@ fn blmpop(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame,
     }
     for ki in 0..numkeys {
         let key = &argv[3 + ki];
-        // (frankenredis-oks10) Upstream t_list.c::lmpopGenericCommand
-        // (shared by LMPOP and BLMPOP) calls checkType on each key and
-        // returns WRONGTYPE immediately on the first wrongtype hit.
-        // fr previously swallowed all errors as `Err(_) => continue`,
-        // which silently skipped wrongtype keys and returned the
-        // empty-array fallthrough — diverging from vendored. Mirror
-        // LMPOP's explicit StoreError::WrongType handling.
-        let llen = match store.llen(key, now_ms) {
-            Ok(n) => n,
-            Err(StoreError::WrongType) => {
-                return Err(CommandError::Store(StoreError::WrongType));
-            }
-            Err(e) => return Err(CommandError::Store(e)),
+        let popped = if is_left {
+            store.lpop_count(key, count, now_ms)
+        } else {
+            store.rpop_count(key, count, now_ms)
         };
-        if llen == 0 {
+        let Some(values) = popped.map_err(CommandError::Store)? else {
             continue;
-        }
-        let pop_count = count.min(llen);
-        let mut elements = Vec::with_capacity(pop_count);
-        for _ in 0..pop_count {
-            let val = if is_left {
-                store.lpop(key, now_ms)
-            } else {
-                store.rpop(key, now_ms)
-            };
-            match val {
-                Ok(Some(v)) => elements.push(RespFrame::BulkString(Some(v))),
-                _ => break,
-            }
-        }
-        if !elements.is_empty() {
+        };
+        if !values.is_empty() {
+            let elements = values
+                .into_iter()
+                .map(|v| RespFrame::BulkString(Some(v)))
+                .collect();
             return Ok(RespFrame::Array(Some(vec![
                 logical_key_reply(store, key),
                 RespFrame::Array(Some(elements)),
@@ -32376,11 +32388,10 @@ fn bzmpop(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame,
         return Ok(RespFrame::Error("ERR syntax error".to_string()));
     }
     let direction_idx = 3_usize.saturating_add(numkeys);
-    let direction =
-        std::str::from_utf8(&argv[direction_idx]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-    let use_min = if direction.eq_ignore_ascii_case("MIN") {
+    let direction = &argv[direction_idx];
+    let use_min = if direction.eq_ignore_ascii_case(b"MIN") {
         true
-    } else if direction.eq_ignore_ascii_case("MAX") {
+    } else if direction.eq_ignore_ascii_case(b"MAX") {
         false
     } else {
         return Ok(RespFrame::Error("ERR syntax error".to_string()));
@@ -32392,8 +32403,8 @@ fn bzmpop(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame,
     let mut count_seen = false;
     let mut idx = direction_idx + 1;
     while idx < argv.len() {
-        let opt = std::str::from_utf8(&argv[idx]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-        if !count_seen && opt.eq_ignore_ascii_case("COUNT") {
+        let opt = &argv[idx];
+        if !count_seen && opt.eq_ignore_ascii_case(b"COUNT") {
             idx += 1;
             if idx >= argv.len() {
                 return Ok(RespFrame::Error("ERR syntax error".to_string()));
@@ -87066,7 +87077,7 @@ mod tests {
         assert_eq!(
             outcome.reply,
             RespFrame::Error(
-                "Target instance replied with error: BUSYKEY Target key name already exists."
+                "ERR Target instance replied with error: BUSYKEY Target key name already exists."
                     .to_string()
             )
         );
@@ -87242,7 +87253,7 @@ mod tests {
             assert_eq!(
                 outcome.reply,
                 RespFrame::Error(format!(
-                    "Target instance replied with error: {target_error}"
+                    "ERR Target instance replied with error: {target_error}"
                 ))
             );
             assert!(outcome.deleted_keys.is_empty());

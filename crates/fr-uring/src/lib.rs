@@ -675,70 +675,79 @@ impl MultishotReceiver {
         self.submit_one(entry, "multishot receive cancellation")
     }
 
-    /// Drain every currently available CQE. Provided buffers are lent to the
-    /// callback and recycled immediately after it returns.
+    /// Drain every currently available CQE, looping `cq.sync()` until empty so
+    /// CQEs published by the kernel while the callback dispatches commands are
+    /// reaped before returning to an edge-triggered (`EPOLLET`) `mio::Poll`.
+    /// Provided buffers are lent to the callback and recycled immediately after
+    /// it returns.
     pub fn drain(&mut self, mut apply: impl FnMut(MultishotRecvEvent<'_>)) {
         let (ring, provided, active) = (&mut self.ring, &mut self.provided, &mut self.active);
         let mut cq = ring.completion();
-        for cqe in &mut cq {
-            let tag = cqe.user_data();
-            if tag & CANCEL_USER_DATA_BIT != 0 {
-                // The original receive CQE owns request retirement and any
-                // selected buffer. The cancellation CQE is only an ack.
-                continue;
+        loop {
+            cq.sync();
+            if cq.is_empty() {
+                break;
             }
-
-            let flags = cqe.flags();
-            let request_ended = !cqueue::more(flags);
-            if request_ended {
-                active.remove(&tag);
-            }
-            let selected = cqueue::buffer_select(flags);
-            let result = cqe.result();
-            if result > 0 {
-                let Some(bid) = selected else {
-                    eprintln!("fatal: multishot receive data CQE omitted its selected buffer");
-                    std::process::abort();
-                };
-                let count = result as usize;
-                let Some(buffer) = provided.buffers.get(usize::from(bid)) else {
-                    eprintln!("fatal: multishot receive selected an unknown buffer");
-                    std::process::abort();
-                };
-                if count > buffer.len() {
-                    eprintln!("fatal: multishot receive exceeded its selected buffer");
-                    std::process::abort();
+            for cqe in &mut cq {
+                let tag = cqe.user_data();
+                if tag & CANCEL_USER_DATA_BIT != 0 {
+                    // The original receive CQE owns request retirement and any
+                    // selected buffer. The cancellation CQE is only an ack.
+                    continue;
                 }
-                apply(MultishotRecvEvent {
-                    tag,
-                    outcome: MultishotRecvOutcome::Data(&buffer[..count]),
-                    request_ended,
-                });
-            } else {
-                let outcome = if result == 0 {
-                    MultishotRecvOutcome::Closed
-                } else {
-                    let errno = -result;
-                    if errno == libc::EAGAIN
-                        || errno == libc::EWOULDBLOCK
-                        || errno == libc::EINTR
-                        || errno == libc::ENOBUFS
-                    {
-                        MultishotRecvOutcome::Retry
-                    } else if errno == libc::ECANCELED {
-                        MultishotRecvOutcome::Cancelled
-                    } else {
-                        MultishotRecvOutcome::Failed(errno)
+
+                let flags = cqe.flags();
+                let request_ended = !cqueue::more(flags);
+                if request_ended {
+                    active.remove(&tag);
+                }
+                let selected = cqueue::buffer_select(flags);
+                let result = cqe.result();
+                if result > 0 {
+                    let Some(bid) = selected else {
+                        eprintln!("fatal: multishot receive data CQE omitted its selected buffer");
+                        std::process::abort();
+                    };
+                    let count = result as usize;
+                    let Some(buffer) = provided.buffers.get(usize::from(bid)) else {
+                        eprintln!("fatal: multishot receive selected an unknown buffer");
+                        std::process::abort();
+                    };
+                    if count > buffer.len() {
+                        eprintln!("fatal: multishot receive exceeded its selected buffer");
+                        std::process::abort();
                     }
-                };
-                apply(MultishotRecvEvent {
-                    tag,
-                    outcome,
-                    request_ended,
-                });
-            }
-            if let Some(bid) = selected {
-                provided.recycle(bid);
+                    apply(MultishotRecvEvent {
+                        tag,
+                        outcome: MultishotRecvOutcome::Data(&buffer[..count]),
+                        request_ended,
+                    });
+                } else {
+                    let outcome = if result == 0 {
+                        MultishotRecvOutcome::Closed
+                    } else {
+                        let errno = -result;
+                        if errno == libc::EAGAIN
+                            || errno == libc::EWOULDBLOCK
+                            || errno == libc::EINTR
+                            || errno == libc::ENOBUFS
+                        {
+                            MultishotRecvOutcome::Retry
+                        } else if errno == libc::ECANCELED {
+                            MultishotRecvOutcome::Cancelled
+                        } else {
+                            MultishotRecvOutcome::Failed(errno)
+                        }
+                    };
+                    apply(MultishotRecvEvent {
+                        tag,
+                        outcome,
+                        request_ended,
+                    });
+                }
+                if let Some(bid) = selected {
+                    provided.recycle(bid);
+                }
             }
         }
     }

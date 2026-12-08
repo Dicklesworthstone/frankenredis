@@ -14331,56 +14331,13 @@ impl<'a> LuaState<'a> {
         let saved_in_script = self.store.dispatch_client_ctx.in_script;
         self.store.dispatch_client_ctx.resp_protocol_version = self.resp_version;
         self.store.dispatch_client_ctx.in_script = true;
-        // (frankenredis-oo3aw) UPSTREAM'S scriptVerifyOOM, per inner call. Every conjunct is
-        // upstream's, in upstream's order: an allow-oom script is exempt outright; otherwise a
-        // deny-oom command is refused while maxmemory is set, the pre-command OOM sample says the
-        // server was already over it when the script STARTED, and this script has not written
-        // yet. `over_maxmemory_live` is published by the runtime before dispatch, so it is
-        // sampled once per script rather than re-derived per call.
-        //
-        // Rejecting EVAL itself at dispatch would be wrong -- it over-refuses read-only bodies
-        // that 7.2.4 runs happily over maxmemory -- which is why the gate lives here, on the
-        // inner call, exactly where upstream puts it.
-        if !self.store.script_allow_oom
-            && !self.script_wrote
-            && self.store.maxmemory_bytes_live != 0
-            // (frankenredis-obeyclient-strlen-qxdyn) Upstream's scriptVerifyOOM carries FIVE
-            // conjuncts (script.c:405-412) and this gate shipped with four. The missing one sits
-            // right here, commented in upstream as "Don't care about mem for replicas or AOF":
-            //
-            //     server.maxmemory && !mustObeyClient(run_ctx->original_client) && ...
-            //
-            // Without it a replica over its own maxmemory refuses a write its master's script
-            // already applied, and an AOF written before maxmemory was lowered stops replaying --
-            // the same silent divergence the APPEND and bit-offset caps had, reached through a
-            // different door. The flag is published on Store by `with_execution_source`, which is
-            // what wraps script execution on the replay paths.
-            && !self.store.must_obey_client
-            && self.store.over_maxmemory_live
-            && resolved_meta.is_denyoom()
-        {
-            self.store.dispatch_client_ctx.resp_protocol_version = saved_resp_version;
-            self.store.dispatch_client_ctx.in_script = saved_in_script;
-            if let Some(canonical) = resolved_meta.canonical {
-                self.store.record_command_histogram_canonical_with_kind(
-                    canonical,
-                    0,
-                    fr_store::CommandRecordKind::Rejected,
-                );
-            }
-            let oom_msg = "OOM command not allowed when used memory > 'maxmemory'.".to_string();
-            return if is_pcall {
-                self.pcall_errors.push(oom_msg.clone());
-                let t = LuaTable::new();
-                t.set(
-                    LuaValue::Str(b"err".to_vec()),
-                    LuaValue::Str(oom_msg.into_bytes()),
-                );
-                Ok(LuaValue::Table(t))
-            } else {
-                Err(oom_msg)
-            };
+        // Sync SCRIPT_WRITE_DIRTY so dispatch_argv_with_meta's scriptVerifyOOM
+        // runs in upstream order (arity -> NOSCRIPT -> stale -> ACL -> write-allow -> OOM).
+        self.store.script_wrote_live = self.script_wrote;
+        if self.store.has_last_del_removed() {
+            let _ = self.store.take_last_del_removed();
         }
+        self.store.last_xadd_trimmed = false;
         // (BlackThrush 2026-08-27, frankenredis-ekwyb) NAMESPACE THE KEYS FOR THE CALLER'S
         // SELECTed DATABASE.
         //
@@ -14403,9 +14360,8 @@ impl<'a> LuaState<'a> {
         //
         // db 0 borrows and copies NOTHING, matching the runtime's own `Cow::Borrowed`
         // fast path -- the overwhelmingly common case pays only the `db == 0` test.
-        let phys_db = self
-            .store
-            .physical_db(self.store.dispatch_client_ctx.db_index);
+        let db_before = self.store.dispatch_client_ctx.db_index;
+        let phys_db = self.store.physical_db(db_before);
         let namespaced: Option<Vec<Vec<u8>>> =
             if phys_db == 0 || crate::command_resolves_keys_against_selected_db(argv) {
                 None
@@ -14515,7 +14471,7 @@ impl<'a> LuaState<'a> {
                 // post-exec point, matching redis) and drained by the runtime
                 // after the EVAL command's own monitor line; no-op when no
                 // MONITOR clients are attached.
-                self.store.record_script_monitor(argv);
+                self.store.record_script_monitor(db_before, argv);
                 let dirty_after = self.store.dirty;
                 // (frankenredis-oo3aw) First write in this script's context: from here the OOM
                 // gate stops firing, because upstream will not stop a script mid-way.
@@ -14567,12 +14523,99 @@ impl<'a> LuaState<'a> {
                         self.store.record_script_propagation(argv);
                     }
                 }
-                // Upstream call() remembers the keys of every READONLY command a script
-                // runs for the calling client's client-side cache (default tracking mode).
+                // Chronological per-inner-command side-effect capture for the
+                // runtime (keyspace notifications using the ORIGINAL pre-rewrite
+                // command, tracking reads/invalidations in exact order, per-command
+                // DEL/UNLINK removed keys and post-command key presence, SWAPDB/FLUSH).
+                let is_flush_or_swap = argv.first().is_some_and(|cmd| {
+                    crate::eq_ascii_command(cmd, b"FLUSHDB")
+                        || crate::eq_ascii_command(cmd, b"FLUSHALL")
+                        || crate::eq_ascii_command(cmd, b"SWAPDB")
+                });
+                let is_del_or_unlink = argv.first().is_some_and(|cmd| {
+                    crate::eq_ascii_command(cmd, b"DEL") || crate::eq_ascii_command(cmd, b"UNLINK")
+                });
+                let del_removed = if is_del_or_unlink {
+                    if self.store.has_last_del_removed() {
+                        self.store.take_last_del_removed()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    if self.store.has_last_del_removed() {
+                        let _ = self.store.take_last_del_removed();
+                    }
+                    Vec::new()
+                };
+                let xadd_trimmed = std::mem::take(&mut self.store.last_xadd_trimmed);
+                let is_write_dirty = dirty_after > dirty_before;
                 let tracking = &self.store.dispatch_client_ctx.client_tracking;
-                if tracking.enabled && !tracking.bcast && resolved_meta.is_readonly() {
+                let tracking_read_keys = if tracking.enabled
+                    && !tracking.bcast
+                    && resolved_meta.is_readonly()
+                    && !matches!(&frame, RespFrame::Error(msg) if !msg.starts_with("WRONGTYPE "))
+                {
                     let keys = crate::command_keys(argv);
-                    self.store.script_tracking_read_keys.extend(keys);
+                    self.store
+                        .script_tracking_read_keys
+                        .extend(keys.iter().cloned());
+                    keys
+                } else {
+                    Vec::new()
+                };
+                let popped_key = if is_write_dirty
+                    && argv.first().is_some_and(|cmd| {
+                        crate::eq_ascii_command(cmd, b"LMPOP")
+                            || crate::eq_ascii_command(cmd, b"ZMPOP")
+                    }) {
+                    match &frame {
+                        RespFrame::Array(Some(items)) => match items.first() {
+                            Some(RespFrame::BulkString(Some(key))) => Some(key.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let skip_keyspace_notify = !restore_discard_deletions.is_empty()
+                    || argv.first().is_some_and(|cmd| {
+                        crate::eq_ascii_command(cmd, b"XREADGROUP")
+                            || crate::eq_ascii_command(cmd, b"XCLAIM")
+                            || crate::eq_ascii_command(cmd, b"XAUTOCLAIM")
+                    });
+                let post_key_presence = if is_write_dirty
+                    && self.store.notify_keyspace_events != 0
+                    && !skip_keyspace_notify
+                {
+                    let phys_db = self
+                        .store
+                        .physical_db(self.store.dispatch_client_ctx.db_index);
+                    crate::command_keys(argv)
+                        .into_iter()
+                        .map(|k| {
+                            let stored = fr_store::encode_db_key(phys_db, &k);
+                            let present = self.store.key_is_present(&stored);
+                            (k, present)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if is_write_dirty || is_flush_or_swap || !tracking_read_keys.is_empty() {
+                    self.store
+                        .record_script_side_effect(fr_store::ScriptSideEffectRecord {
+                            db: self.store.dispatch_client_ctx.db_index,
+                            argv: argv.to_vec(),
+                            del_removed,
+                            popped_key,
+                            xadd_trimmed,
+                            post_key_presence,
+                            is_write_dirty,
+                            is_flush_or_swap,
+                            tracking_read_keys,
+                            skip_keyspace_notify,
+                        });
                 }
                 // (frankenredis-0czgc) redis.call must RAISE a command error reply
                 // (aborting the script), not return it as a value; redis.pcall packages
@@ -14608,6 +14651,33 @@ impl<'a> LuaState<'a> {
                 ))
             }
             Err(err_msg) => {
+                // Upstream server.c:3654-3666 tracks keys of READONLY commands
+                // even when they fail with WRONGTYPE inside Lua scripts.
+                if err_msg.starts_with("WRONGTYPE ") {
+                    let tracking = &self.store.dispatch_client_ctx.client_tracking;
+                    if tracking.enabled && !tracking.bcast && resolved_meta.is_readonly() {
+                        let keys = crate::command_keys(argv);
+                        if !keys.is_empty() {
+                            self.store
+                                .script_tracking_read_keys
+                                .extend(keys.iter().cloned());
+                            self.store.record_script_side_effect(
+                                fr_store::ScriptSideEffectRecord {
+                                    db: self.store.dispatch_client_ctx.db_index,
+                                    argv: argv.to_vec(),
+                                    del_removed: Vec::new(),
+                                    popped_key: None,
+                                    xadd_trimmed: false,
+                                    post_key_presence: Vec::new(),
+                                    is_write_dirty: false,
+                                    is_flush_or_swap: false,
+                                    tracking_read_keys: keys,
+                                    skip_keyspace_notify: true,
+                                },
+                            );
+                        }
+                    }
+                }
                 // (frankenredis-0czgc) apply the script command-lookup rewrites
                 // uniformly — intercepted paths (e.g. acl_script_result) produce the
                 // raw command error, bypassing the dispatch-Err branch's rewrite.
@@ -14636,9 +14706,11 @@ fn is_script_precheck_rejection(err_msg: &str) -> bool {
         || err_msg == "ERR This Redis command is not allowed from script"
         || err_msg == "READONLY You can't write against a read only replica."
         || err_msg.starts_with("NOPERM ")
+        || err_msg.starts_with("ERR ACL failure in script:")
         || err_msg.starts_with("MASTERDOWN ")
         || err_msg.starts_with("MISCONF ")
         || err_msg.starts_with("NOREPLICAS ")
+        || err_msg.starts_with("OOM ")
         || err_msg.starts_with("ERR Script attempted to ")
 }
 
