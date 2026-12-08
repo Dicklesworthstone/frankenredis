@@ -102,6 +102,7 @@ const UNIX_LISTENER_TOKEN: usize = MAX_LISTENERS - 1;
 const MAX_TCP_LISTENERS: usize = MAX_LISTENERS - 1;
 const BACKGROUND_WAKE_TOKEN: Token = Token(usize::MAX);
 const URING_WRITER_WAKE_TOKEN: Token = Token(usize::MAX - 1);
+const REPLICA_PRIMARY_TOKEN: Token = Token(usize::MAX - 2);
 const WRITER_POOL_WORKERS: usize = 2;
 const WRITER_QUEUE_BOUND: usize = 1024;
 const SHARDED_SET_GET_TOTAL_QUEUE_BOUND: usize = 65_536;
@@ -941,7 +942,8 @@ struct LargeSetReadState {
 }
 
 struct ReplicaPrimaryConnection {
-    stream: StdTcpStream,
+    stream: TcpStream,
+    poll_interest: Option<Interest>,
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
     snapshot_trailer_pending: bool,
@@ -958,6 +960,7 @@ struct ReplicaPrimaryConnection {
 
 #[derive(Clone, Copy)]
 enum ReplicaHandshakeReply {
+    Ping,
     Simple(&'static str),
     Psync,
 }
@@ -982,6 +985,7 @@ struct ReplicaHandshake {
     commands: VecDeque<(Vec<u8>, ReplicaHandshakeReply)>,
     phase: ReplicaHandshakePhase,
     last_io_ms: u64,
+    last_keepalive_ms: u64,
     failover_psync: bool,
     snapshot_reply: Option<String>,
     snapshot_framing: Option<ReplicaSnapshotFraming>,
@@ -5540,32 +5544,7 @@ fn format_sentinel_directive_line(directive: &fr_config::ParsedConfigDirective) 
     for arg in &directive.args {
         line.push(' ');
         let token = String::from_utf8_lossy(arg);
-        if !token.is_empty()
-            && token.chars().all(|c| {
-                !c.is_ascii_whitespace()
-                    && !c.is_ascii_control()
-                    && !matches!(c, '"' | '\'' | '\\' | '#')
-            })
-        {
-            line.push_str(&token);
-        } else {
-            line.push('"');
-            for ch in token.chars() {
-                match ch {
-                    '"' => line.push_str("\\\""),
-                    '\\' => line.push_str("\\\\"),
-                    '\n' => line.push_str("\\n"),
-                    '\r' => line.push_str("\\r"),
-                    '\t' => line.push_str("\\t"),
-                    c if c.is_ascii_control() => {
-                        use std::fmt::Write as _;
-                        let _ = write!(line, "\\x{:02x}", u32::from(c));
-                    }
-                    c => line.push(c),
-                }
-            }
-            line.push('"');
-        }
+        line.push_str(&fr_store::quote_sentinel_config_arg(&token));
     }
     line
 }
@@ -6361,6 +6340,12 @@ fn main() -> ExitCode {
     {
         *cli_save = format!("{file_save} {cli_save}");
     }
+    // Upstream sentinel.c:484 disables protected-mode by default in Sentinel
+    // mode so multi-host Sentinel clusters can talk unless the operator
+    // explicitly sets `protected-mode yes` in config or CLI.
+    if sentinel_mode {
+        let _ = runtime.execute_startup_config_directive(b"protected-mode", b"no", now_ms());
+    }
     for (source, name, value) in effective_persistence
         .config_aof_name_directives
         .iter()
@@ -6409,20 +6394,7 @@ fn main() -> ExitCode {
         if let Some(cfg) = loaded_startup_config.as_ref()
             && !cfg.sentinel_lines.is_empty()
         {
-            let mut sentinel_lines = Vec::with_capacity(cfg.sentinel_lines.len() + 1);
-            if let Some((_, loglevel)) = cli_passthrough
-                .iter()
-                .rfind(|(k, _)| k.eq_ignore_ascii_case("loglevel"))
-                .or_else(|| {
-                    file_passthrough
-                        .iter()
-                        .rfind(|(k, _)| k.eq_ignore_ascii_case("loglevel"))
-                })
-            {
-                sentinel_lines.push(format!("loglevel {loglevel}"));
-            }
-            sentinel_lines.extend(cfg.sentinel_lines.iter().cloned());
-            let text = sentinel_lines.join("\n");
+            let text = cfg.sentinel_lines.join("\n");
             if let Err(err) = runtime.load_sentinel_config_text(&text) {
                 let label = config_path.as_deref().unwrap_or("--include");
                 eprintln!("error: sentinel config '{label}': {err}");
@@ -6433,6 +6405,20 @@ fn main() -> ExitCode {
         {
             eprintln!("error: sentinel config file '{path}': {err}");
             return ExitCode::from(1);
+        }
+        // Apply effective loglevel unconditionally (even when config has zero
+        // `sentinel ...` lines or `--loglevel` overrides sentinel.conf) without
+        // prepending synthetic lines that would shift config error line numbers.
+        if let Some((_, loglevel)) = cli_passthrough
+            .iter()
+            .rfind(|(k, _)| k.eq_ignore_ascii_case("loglevel"))
+            .or_else(|| {
+                file_passthrough
+                    .iter()
+                    .rfind(|(k, _)| k.eq_ignore_ascii_case("loglevel"))
+            })
+        {
+            runtime.set_sentinel_loglevel(loglevel.clone());
         }
     }
     // CLI flag wins over config-file directive; both override the
@@ -6923,7 +6909,12 @@ fn main() -> ExitCode {
         let has_deferred_replication = replica_sync
             .connection
             .as_ref()
-            .is_some_and(|connection| connection.read_deferred);
+            .is_some_and(|connection| connection.read_deferred)
+            || replica_sync
+                .handshake
+                .as_ref()
+                .and_then(|handshake| handshake.connection.as_ref())
+                .is_some_and(|connection| connection.read_deferred);
         #[cfg(feature = "io-uring-writes")]
         let has_uring_ready_writes = uring_writer
             .as_ref()
@@ -7063,9 +7054,11 @@ fn main() -> ExitCode {
             &mut sharded_staging,
         );
 
+        let mut drained_accept_listeners: TokenSet = TokenSet::default();
         if !deferred_accept_listeners.is_empty() {
             let pending_listeners: Vec<Token> = deferred_accept_listeners.drain().collect();
             for tok in pending_listeners {
+                drained_accept_listeners.insert(tok);
                 if tok.0 == UNIX_LISTENER_TOKEN {
                     if let (Some(listener), Some(path)) =
                         (unix_listener.as_ref(), unix_socket_path.as_deref())
@@ -7106,8 +7099,9 @@ fn main() -> ExitCode {
                 // `0..MAX_LISTENERS` and a shrinking bind set could otherwise let the TCP arm
                 // claim it.
                 tok if tok.0 == UNIX_LISTENER_TOKEN => {
-                    if let (Some(listener), Some(path)) =
-                        (unix_listener.as_ref(), unix_socket_path.as_deref())
+                    if !drained_accept_listeners.contains(&tok)
+                        && let (Some(listener), Some(path)) =
+                            (unix_listener.as_ref(), unix_socket_path.as_deref())
                         && accept_unix_connections(
                             listener,
                             path,
@@ -7122,20 +7116,26 @@ fn main() -> ExitCode {
                     }
                 }
                 listener_tok if listener_tok.0 < listeners.len() => {
-                    if accept_connections(
-                        &listeners[listener_tok.0],
-                        &mut poll,
-                        &mut clients,
-                        &mut client_id_to_token,
-                        &mut next_handle,
-                        &mut runtime,
-                        writer_pool.is_some(),
-                    ) {
+                    if !drained_accept_listeners.contains(&listener_tok)
+                        && accept_connections(
+                            &listeners[listener_tok.0],
+                            &mut poll,
+                            &mut clients,
+                            &mut client_id_to_token,
+                            &mut next_handle,
+                            &mut runtime,
+                            writer_pool.is_some(),
+                        )
+                    {
                         deferred_accept_listeners.insert(listener_tok);
                     }
                 }
                 token if token == URING_WRITER_WAKE_TOKEN => {
                     // Ready io_uring write CQEs were drained right after poll() returned.
+                }
+                token if token == REPLICA_PRIMARY_TOKEN => {
+                    // Upstream primary socket readiness wakes the event loop immediately;
+                    // `drive_replica_sync` drains it below in the same tick.
                 }
                 token if token == BACKGROUND_WAKE_TOKEN => {
                     drain_writer_completions(
@@ -7296,8 +7296,11 @@ fn main() -> ExitCode {
         let cron_duration_us = now_unix_time().us.saturating_sub(cron_started_us);
 
         // Drive the primary link from the main loop so replicas can sustain
-        // online deltas, ACK traffic, and reconnect after link loss.
+        // online deltas, ACK traffic, and reconnect after link loss, and keep
+        // the upstream socket registered with `poll` so incoming writes/GETACKs
+        // wake the loop immediately instead of waiting for the next cron tick.
         drive_replica_sync(&mut runtime, &mut replica_sync, ts);
+        sync_replica_poll_registration(&mut poll, &mut replica_sync);
 
         apply_pending_client_unblocks(PendingClientUnblocksContext {
             clients: &mut clients,
@@ -7591,7 +7594,8 @@ fn main() -> ExitCode {
         if pending_port.is_some() || pending_binds.is_some() {
             let target_port = pending_port.unwrap_or(cur_listen_port);
             let target_binds = pending_binds.unwrap_or_else(|| cur_binds.clone());
-            deferred_accept_listeners.clear();
+            // Preserve a deferred Unix listener accept across TCP rebinds.
+            deferred_accept_listeners.retain(|tok| tok.0 == UNIX_LISTENER_TOKEN);
             if rebind_listeners(
                 &mut poll,
                 &mut listeners,
@@ -8006,6 +8010,7 @@ fn accept_unix_connections(
                 if *next_handle < MAX_LISTENERS
                     || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
                     || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
+                    || Token(*next_handle) == REPLICA_PRIMARY_TOKEN
                 {
                     *next_handle = MAX_LISTENERS;
                 }
@@ -8014,6 +8019,7 @@ fn accept_unix_connections(
                 if *next_handle < MAX_LISTENERS
                     || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
                     || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
+                    || Token(*next_handle) == REPLICA_PRIMARY_TOKEN
                 {
                     *next_handle = MAX_LISTENERS;
                 }
@@ -8094,6 +8100,7 @@ fn accept_connections(
                 if *next_handle < MAX_LISTENERS
                     || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
                     || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
+                    || Token(*next_handle) == REPLICA_PRIMARY_TOKEN
                 {
                     *next_handle = MAX_LISTENERS;
                 }
@@ -8104,6 +8111,7 @@ fn accept_connections(
                 if *next_handle < MAX_LISTENERS
                     || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
                     || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
+                    || Token(*next_handle) == REPLICA_PRIMARY_TOKEN
                 {
                     *next_handle = MAX_LISTENERS;
                 }
@@ -8121,7 +8129,7 @@ fn accept_connections(
                 // after boot too.
                 if runtime.server.protected_mode_enabled()
                     && runtime.server.default_user_is_nopass()
-                    && !peer_addr.ip().is_loopback()
+                    && !peer_addr.ip().to_canonical().is_loopback()
                 {
                     // Upstream's wording, verbatim, because operators search for it and because
                     // it is the only place the four remedies are enumerated.
@@ -40957,11 +40965,7 @@ fn process_argv_frame(
     //     so a subscribed DEBUG must get the protected/arity error from
     //     handle_debug_command_gate (which runs before the runtime context
     //     gate), not the context wording this fast gate would emit.
-    if runtime.is_in_subscription_mode()
-        && runtime.client_session().resp_protocol_version() != 3
-        && !argv
-            .first()
-            .is_some_and(|command| command.eq_ignore_ascii_case(b"DEBUG"))
+    if runtime.pubsub_fast_gate_applicable(argv)
         && fr_command::check_full_command_arity(argv).is_ok()
         && let Some(reject) = check_subscription_mode_gate(argv, true)
     {
@@ -41478,6 +41482,9 @@ struct SentinelProbe {
     started_ms: u64,
     reply_index: usize,
     publishes_hello: bool,
+    script_cmd: String,
+    allow_script_kill: bool,
+    script_kill_sent: bool,
 }
 
 impl SentinelProbe {
@@ -41494,6 +41501,9 @@ impl SentinelProbe {
         let ping_cmd = runtime.sentinel_mapped_command(master, "PING");
         let publish_cmd = runtime.sentinel_mapped_command(master, "PUBLISH");
         let info_cmd = runtime.sentinel_mapped_command(master, "INFO");
+        let script_cmd = runtime.sentinel_mapped_command(master, "SCRIPT");
+        let allow_script_kill =
+            runtime.sentinel_target_allows_script_kill(master, target.key.replica_key.as_deref());
         link.queue(&[ping_cmd.as_bytes()]);
         if let Some(hello) = hello {
             link.queue(&[
@@ -41509,6 +41519,9 @@ impl SentinelProbe {
             started_ms: now_ms,
             reply_index: 0,
             publishes_hello: hello.is_some(),
+            script_cmd,
+            allow_script_kill,
+            script_kill_sent: false,
         })
     }
 
@@ -41521,8 +41534,9 @@ impl SentinelProbe {
         let info_index = if self.publishes_hello { 2 } else { 1 };
         for frame in self.link.advance(parser, limit, now_ms)? {
             if self.reply_index == 0 {
-                // Upstream sentinel.c:2806-2811 (`sentinelPingReplyCallback`):
-                // +PONG, -LOADING, and -MASTERDOWN all prove the target is alive.
+                // Upstream sentinel.c:2806-2831 (`sentinelPingReplyCallback`):
+                // +PONG, -LOADING, and -MASTERDOWN all prove the target is alive;
+                // -BUSY while S_DOWN sends `<mapped SCRIPT> KILL` once.
                 let ping_alive = match &frame {
                     RespFrame::SimpleString(reply) => reply.eq_ignore_ascii_case("PONG"),
                     RespFrame::Error(msg) => {
@@ -41531,6 +41545,15 @@ impl SentinelProbe {
                     _ => false,
                 };
                 if !ping_alive {
+                    if let RespFrame::Error(msg) = &frame
+                        && msg.starts_with("BUSY")
+                        && self.allow_script_kill
+                        && !self.script_kill_sent
+                    {
+                        self.link.queue(&[self.script_cmd.as_bytes(), b"KILL"]);
+                        let _ = self.link.advance(parser, limit, now_ms);
+                        self.script_kill_sent = true;
+                    }
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "Sentinel target did not PONG",
@@ -41711,15 +41734,14 @@ fn drain_sentinel_peer_link(
     let limit = runtime.server.query_buffer_limit.min(1 << 16);
     for frame in link.link.advance(parser_config, limit, now_ms)? {
         if let Some((ask, config_epoch, _)) = link.pending.pop_front() {
-            let current = runtime
-                .server_state()
-                .store()
-                .sentinel_state
+            let sentinel_state = &runtime.server_state().store().sentinel_state;
+            let announce_hostnames = sentinel_state.announce_hostnames;
+            let current = sentinel_state
                 .masters
                 .get(&ask.master_name)
                 .is_some_and(|master| {
                     master.config_epoch == config_epoch
-                        && master.addr.ip == ask.master_ip
+                        && master.addr.announced_host(announce_hostnames) == ask.master_ip
                         && master.addr.port == ask.master_port
                         && master.sentinels.get(&ask.sentinel_key).is_some_and(|peer| {
                             peer.addr.ip == ask.ip && peer.addr.port == ask.port
@@ -41901,6 +41923,12 @@ impl SentinelIoState {
                     false
                 }
                 Err(_) => {
+                    if probe.script_kill_sent {
+                        runtime.mark_sentinel_script_kill_sent(
+                            &probe.target.key.master_name,
+                            probe.target.key.replica_key.as_deref(),
+                        );
+                    }
                     probe.target.apply_probe_result(runtime, now_ms, None);
                     false
                 }
@@ -42331,6 +42359,27 @@ fn expect_simple_string(frame: RespFrame, expected: &str) -> io::Result<()> {
     }
 }
 
+fn expect_replica_ping_reply(frame: RespFrame) -> io::Result<()> {
+    // Upstream replication.c:2663-2674: PING runs BEFORE AUTH and accepts any
+    // positive simple string (`+PONG`) or an auth/ACL error (`-NOAUTH`,
+    // `-NOPERM`, or legacy `-ERR operation not permitted`), allowing
+    // least-privilege replication users without `+ping`.
+    match frame {
+        RespFrame::SimpleString(_) => Ok(()),
+        RespFrame::Error(ref msg)
+            if msg.starts_with("NOAUTH")
+                || msg.starts_with("NOPERM")
+                || msg.starts_with("ERR operation not permitted") =>
+        {
+            Ok(())
+        }
+        other => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("unexpected replication PING reply: {other:?}"),
+        )),
+    }
+}
+
 fn replica_handshake_read_timeout(runtime: &Runtime) -> Duration {
     Duration::from_secs(runtime.server.repl_timeout_sec.max(1))
 }
@@ -42355,6 +42404,14 @@ fn sync_replica_with_primary(
     let parser_config = runtime.internal_link_parser_config();
     let mut read_buf = Vec::new();
 
+    stream.write_all(&replica_handshake_frame(&[b"PING"]).to_bytes())?;
+    expect_replica_ping_reply(read_frame_from_stream(
+        &mut stream,
+        &mut read_buf,
+        &parser_config,
+        runtime.server.query_buffer_limit,
+    )?)?;
+
     if let Some((masteruser, masterauth)) = runtime.replica_primary_auth() {
         let mut auth_argv = vec![b"AUTH".as_slice()];
         if let Some(masteruser) = masteruser.as_ref() {
@@ -42372,17 +42429,6 @@ fn sync_replica_with_primary(
             "OK",
         )?;
     }
-
-    stream.write_all(&replica_handshake_frame(&[b"PING"]).to_bytes())?;
-    expect_simple_string(
-        read_frame_from_stream(
-            &mut stream,
-            &mut read_buf,
-            &parser_config,
-            runtime.server.query_buffer_limit,
-        )?,
-        "PONG",
-    )?;
 
     // (frankenredis-w1djx) Upstream sends the ANNOUNCE port here when one is configured,
     // falling back to the real port -- `if (server.slave_announce_port) port = ...` in
@@ -42492,7 +42538,8 @@ fn sync_replica_with_primary(
     stream.set_write_timeout(None)?;
     stream.set_nonblocking(true)?;
     Ok(ReplicaPrimaryConnection {
-        stream,
+        stream: TcpStream::from_std(stream),
+        poll_interest: None,
         read_buf,
         write_buf: Vec::new(),
         snapshot_trailer_pending: false,
@@ -42536,6 +42583,13 @@ impl ReplicaHandshake {
         };
 
         let mut commands = VecDeque::new();
+        // Upstream replication.c:2646-2696 sends PING before AUTH and accepts
+        // +PONG / -NOAUTH / -NOPERM so least-privilege replication ACL users
+        // without `+ping` can still authenticate and sync.
+        commands.push_back((
+            replica_handshake_frame(&[b"PING"]).to_bytes(),
+            ReplicaHandshakeReply::Ping,
+        ));
         if let Some((masteruser, masterauth)) = runtime.replica_primary_auth() {
             let mut args = vec![b"AUTH".as_slice()];
             if let Some(user) = masteruser.as_ref() {
@@ -42547,10 +42601,6 @@ impl ReplicaHandshake {
                 ReplicaHandshakeReply::Simple("OK"),
             ));
         }
-        commands.push_back((
-            replica_handshake_frame(&[b"PING"]).to_bytes(),
-            ReplicaHandshakeReply::Simple("PONG"),
-        ));
         let listening_port = announce_port
             .unwrap_or_else(|| runtime.server_port())
             .to_string();
@@ -42590,6 +42640,7 @@ impl ReplicaHandshake {
             commands,
             phase: ReplicaHandshakePhase::Connecting,
             last_io_ms: now_ms,
+            last_keepalive_ms: now_ms,
             failover_psync,
             snapshot_reply: None,
             snapshot_framing: None,
@@ -42647,6 +42698,9 @@ impl ReplicaHandshake {
             ));
         }
 
+        if let Some(connection) = self.connection.as_mut() {
+            connection.read_deferred = false;
+        }
         for _ in 0..64 {
             if matches!(self.phase, ReplicaHandshakePhase::Connecting) {
                 if self.connection.is_none() {
@@ -42655,10 +42709,10 @@ impl ReplicaHandshake {
                     })?;
                     match TcpStream::connect(address) {
                         Ok(stream) => {
-                            let stream: StdTcpStream = stream.into();
                             let _ = stream.set_nodelay(true);
                             self.connection = Some(ReplicaPrimaryConnection {
                                 stream,
+                                poll_interest: None,
                                 read_buf: Vec::new(),
                                 write_buf: Vec::new(),
                                 snapshot_trailer_pending: false,
@@ -42766,6 +42820,10 @@ impl ReplicaHandshake {
                         }
                     };
                     match reply {
+                        ReplicaHandshakeReply::Ping => {
+                            expect_replica_ping_reply(frame)?;
+                            self.queue_next_command()?;
+                        }
                         ReplicaHandshakeReply::Simple(expected) => {
                             expect_simple_string(frame, expected)?;
                             self.queue_next_command()?;
@@ -42828,6 +42886,13 @@ impl ReplicaHandshake {
                     }
                 }
                 ReplicaHandshakePhase::Snapshot => {
+                    // Upstream replication.c:1741-1748: send a best-effort `\n`
+                    // keepalive byte at most once per second while transferring
+                    // the RDB so the primary does not time out the replica.
+                    if now_ms.saturating_sub(self.last_keepalive_ms) >= REPLICA_ACK_INTERVAL_MS {
+                        let _ = connection.stream.write(b"\n");
+                        self.last_keepalive_ms = now_ms;
+                    }
                     if self.snapshot_framing.is_none() {
                         drain_leading_replication_keepalive_bytes(&mut connection.read_buf);
                         if let Some(end) = find_crlf(&connection.read_buf) {
@@ -42855,12 +42920,8 @@ impl ReplicaHandshake {
                                                 "invalid replication snapshot length",
                                             )
                                         })?;
-                                    if length > runtime.server.query_buffer_limit {
-                                        return Err(io::Error::new(
-                                            ErrorKind::InvalidData,
-                                            "replication snapshot exceeds query buffer limit",
-                                        ));
-                                    }
+                                    // Upstream networking.c:2700 exempts the
+                                    // master RDB transfer from query-buffer-limit.
                                     ReplicaSnapshotFraming::Length(length)
                                 });
                             connection.read_buf.drain(..end + 2);
@@ -42927,8 +42988,7 @@ impl ReplicaHandshake {
                         connection.last_read_ms = now_ms;
                         return Ok(self.connection.take());
                     }
-                    if read_replica_handshake_chunk(connection, runtime.server.query_buffer_limit)?
-                    {
+                    if read_replica_handshake_chunk(connection, usize::MAX)? {
                         self.last_io_ms = now_ms;
                         let (total_bytes, read_bytes) = match self.snapshot_framing.as_ref() {
                             Some(ReplicaSnapshotFraming::Length(length)) => (
@@ -42946,6 +43006,9 @@ impl ReplicaHandshake {
                     }
                 }
             }
+        }
+        if let Some(connection) = self.connection.as_mut() {
+            connection.read_deferred = true;
         }
         Ok(None)
     }
@@ -43352,6 +43415,11 @@ fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState
                 // Flush the post-diskless `$EOF:` ACK and drain any delta bytes
                 // coalesced behind the RDB without waiting for the next poll tick.
                 drive_connected_replica_link(runtime, replica_sync, now_ms);
+            } else if let Some(connection) = replica_sync.connection.as_mut() {
+                // Handshake stops right on the PSYNC/RDB boundary without
+                // reading to WouldBlock; schedule one immediate drain tick so
+                // EPOLLET cannot miss delta bytes already buffered in the kernel.
+                connection.read_deferred = true;
             }
         }
         Ok(None) => {}
@@ -43387,6 +43455,56 @@ fn drive_replica_sync(runtime: &mut Runtime, replica_sync: &mut ReplicaSyncState
                 replica_sync.retry_after_ms = 0;
             }
             eprintln!("warn: replica sync with {host}:{port} failed: {err}");
+        }
+    }
+}
+
+fn sync_replica_poll_registration(poll: &mut Poll, replica_sync: &mut ReplicaSyncState) {
+    let target = if let Some(connection) = replica_sync.connection.as_mut() {
+        let desired = if connection.write_buf.is_empty() {
+            Interest::READABLE
+        } else {
+            Interest::READABLE | Interest::WRITABLE
+        };
+        Some((connection, desired))
+    } else if let Some(handshake) = replica_sync.handshake.as_mut()
+        && let Some(connection) = handshake.connection.as_mut()
+    {
+        let desired = if matches!(
+            handshake.phase,
+            ReplicaHandshakePhase::Connecting | ReplicaHandshakePhase::Writing(_)
+        ) || !connection.write_buf.is_empty()
+        {
+            Interest::READABLE | Interest::WRITABLE
+        } else {
+            Interest::READABLE
+        };
+        Some((connection, desired))
+    } else {
+        None
+    };
+
+    if let Some((connection, desired)) = target {
+        match connection.poll_interest {
+            None => {
+                if poll
+                    .registry()
+                    .register(&mut connection.stream, REPLICA_PRIMARY_TOKEN, desired)
+                    .is_ok()
+                {
+                    connection.poll_interest = Some(desired);
+                }
+            }
+            Some(current) if current != desired => {
+                if poll
+                    .registry()
+                    .reregister(&mut connection.stream, REPLICA_PRIMARY_TOKEN, desired)
+                    .is_ok()
+                {
+                    connection.poll_interest = Some(desired);
+                }
+            }
+            Some(_) => {}
         }
     }
 }
@@ -45044,9 +45162,8 @@ fn drain_uring_completions(
 #[cfg(feature = "io-uring-writes")]
 fn restore_uring_unsent_bytes(conn: &mut ClientConnection, mut prior: Vec<u8>, start: usize) {
     // Amortized O(1) compaction: avoid O(N^2) memmove on every partial write of
-    // a large reply while still reclaiming dead prefixes once half-consumed or
-    // when appending fresh output past 64 KiB.
-    let compact = start >= prior.len() / 2 || (start >= 65_536 && !conn.write_buf.is_empty());
+    // a large reply while reclaiming dead prefixes once half-consumed.
+    let compact = start >= prior.len() / 2;
     if compact && start > 0 {
         prior.drain(..start);
         prior.append(&mut conn.write_buf);
@@ -45623,6 +45740,7 @@ mod tests {
     use fr_protocol::{ParserConfig, RespFrame};
     use fr_runtime::{PlainBitfieldGetCmd, Runtime};
     use mio::Token;
+    use mio::net::TcpStream;
     use std::io::{ErrorKind, Write};
     use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
     use std::thread;
@@ -57102,6 +57220,9 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
                     started_ms: 1_000,
                     reply_index: 0,
                     publishes_hello: false,
+                    script_cmd: "SCRIPT".to_string(),
+                    allow_script_kill: false,
+                    script_kill_sent: false,
                 },
             );
             let master = runtime
@@ -57677,7 +57798,8 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         )
         .expect("handshake");
         handshake.connection = Some(ReplicaPrimaryConnection {
-            stream,
+            stream: TcpStream::from_std(stream),
+            poll_interest: None,
             read_buf: Vec::new(),
             write_buf: replica_handshake_frame(&[
                 b"PSYNC",
@@ -57918,6 +58040,15 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
             let parser = ParserConfig::default();
             let mut read_buf = Vec::new();
 
+            let ping = read_frame_from_stream(&mut stream, &mut read_buf, &parser, usize::MAX)
+                .expect("read ping");
+            assert_eq!(ping, replica_handshake_frame(&[b"PING"]));
+            stream
+                .write_all(
+                    &RespFrame::Error("NOAUTH Authentication required.".to_string()).to_bytes(),
+                )
+                .expect("write noauth to ping");
+
             let auth = read_frame_from_stream(&mut stream, &mut read_buf, &parser, usize::MAX)
                 .expect("read auth");
             assert_eq!(
@@ -57927,13 +58058,6 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
             stream
                 .write_all(&RespFrame::SimpleString("OK".to_string()).to_bytes())
                 .expect("write auth ok");
-
-            let ping = read_frame_from_stream(&mut stream, &mut read_buf, &parser, usize::MAX)
-                .expect("read ping");
-            assert_eq!(ping, replica_handshake_frame(&[b"PING"]));
-            stream
-                .write_all(&RespFrame::SimpleString("PONG".to_string()).to_bytes())
-                .expect("write pong");
 
             let replconf_port =
                 read_frame_from_stream(&mut stream, &mut read_buf, &parser, usize::MAX)
@@ -58574,7 +58698,8 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         wire.extend_from_slice(increment);
         let split = ping.len() + 5;
         let mut connection = ReplicaPrimaryConnection {
-            stream,
+            stream: TcpStream::from_std(stream),
+            poll_interest: None,
             read_buf: wire[..split].to_vec(),
             write_buf: Vec::new(),
             snapshot_trailer_pending: false,
@@ -58797,7 +58922,8 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
             .set_nonblocking(true)
             .expect("nonblocking replica link");
         let mut link = ReplicaPrimaryConnection {
-            stream,
+            stream: TcpStream::from_std(stream),
+            poll_interest: None,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
             snapshot_trailer_pending: false,
@@ -58965,7 +59091,8 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
             .expect("establish replica link");
         let mut sync = ReplicaSyncState::new();
         sync.connection = Some(ReplicaPrimaryConnection {
-            stream,
+            stream: TcpStream::from_std(stream),
+            poll_interest: None,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
             snapshot_trailer_pending: false,
@@ -59550,7 +59677,8 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
 
         let mut replica_sync = ReplicaSyncState::new();
         replica_sync.connection = Some(ReplicaPrimaryConnection {
-            stream,
+            stream: TcpStream::from_std(stream),
+            poll_interest: None,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
             snapshot_trailer_pending: false,
@@ -59594,7 +59722,8 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
         let (server_stream, _) = listener.accept().expect("accept");
         drop(server_stream);
         replica_sync.connection = Some(ReplicaPrimaryConnection {
-            stream,
+            stream: TcpStream::from_std(stream),
+            poll_interest: None,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
             snapshot_trailer_pending: false,
@@ -59642,7 +59771,8 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .expect("set replica stream read timeout");
         let mut connection = ReplicaPrimaryConnection {
-            stream,
+            stream: TcpStream::from_std(stream),
+            poll_interest: None,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
             snapshot_trailer_pending: false,
@@ -59708,7 +59838,8 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
             .set_read_timeout(Some(std::time::Duration::from_secs(30)))
             .expect("set replica stream read timeout");
         let mut connection = ReplicaPrimaryConnection {
-            stream,
+            stream: TcpStream::from_std(stream),
+            poll_interest: None,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
             snapshot_trailer_pending: false,

@@ -5034,7 +5034,7 @@ struct BackgroundAofRewrite {
     target: std::path::PathBuf,
 }
 
-type TrackingBcastPending = BTreeMap<(u64, u64), BTreeMap<Vec<u8>, Vec<Vec<u8>>>>;
+type TrackingBcastPending = BTreeMap<(u64, u64, bool), BTreeMap<Vec<u8>, Vec<Vec<u8>>>>;
 
 #[derive(Debug)]
 pub struct ServerState {
@@ -5630,19 +5630,21 @@ impl Default for ServerState {
 }
 
 impl ServerState {
-    /// Queue a BCAST invalidation of `key` for `(owner_id, target_id)` under each of the owner's
-    /// `prefixes` it matches, or under the empty prefix when the owner tracks every key.
+    /// Queue a BCAST invalidation of `key` for `(owner_id, target_id, using_redirection)` under
+    /// each of the owner's `prefixes` it matches, or under the empty prefix when the owner tracks
+    /// every key.
     fn queue_tracking_bcast_key(
         pending: &mut TrackingBcastPending,
         owner_id: u64,
         target_id: u64,
+        using_redirection: bool,
         prefixes: &BTreeSet<Vec<u8>>,
         key: &[u8],
     ) {
-        let pair = (owner_id, target_id);
+        let triple = (owner_id, target_id, using_redirection);
         if prefixes.is_empty() {
             pending
-                .entry(pair)
+                .entry(triple)
                 .or_default()
                 .entry(Vec::new())
                 .or_default()
@@ -5652,7 +5654,7 @@ impl ServerState {
         for prefix in prefixes {
             if key.starts_with(prefix) {
                 pending
-                    .entry(pair)
+                    .entry(triple)
                     .or_default()
                     .entry(prefix.clone())
                     .or_default()
@@ -5670,8 +5672,9 @@ impl ServerState {
             return;
         }
         let mut broken_redirects: Vec<(u64, u64)> = Vec::new();
-        for ((owner_id, target_id), by_prefix) in std::mem::take(&mut self.tracking_bcast_pending) {
-            let using_redirection = owner_id != target_id;
+        for ((owner_id, target_id, using_redirection), by_prefix) in
+            std::mem::take(&mut self.tracking_bcast_pending)
+        {
             match self.tracking_delivery_status(target_id, using_redirection, active_session) {
                 TrackingDeliveryStatus::Deliver => {
                     for (_prefix, keys) in by_prefix {
@@ -6379,6 +6382,7 @@ impl ServerState {
                         &mut self.tracking_bcast_pending,
                         owner_id,
                         target_id,
+                        tracking.redirect.is_some(),
                         &tracking.prefixes,
                         key,
                     );
@@ -8349,6 +8353,15 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement.cluster_announce_port = original.cluster_announce_port;
     replacement.cluster_bus_port = original.cluster_bus_port;
     replacement.cluster_allow_replica_migration = original.cluster_allow_replica_migration;
+    replacement.cluster_replica_no_failover = original.cluster_replica_no_failover;
+    replacement.server_hz = original.server_hz;
+    replacement.effective_server_hz = original.effective_server_hz;
+    replacement.server_repl_backlog_size = original.server_repl_backlog_size;
+    replacement.server_maxclients = original.server_maxclients;
+    replacement.maxmemory_bytes_live = original.maxmemory_bytes_live;
+    replacement.forward_hash_field_ttl_enabled = original.forward_hash_field_ttl_enabled;
+    replacement.active_expire_enabled = original.active_expire_enabled;
+    replacement.track_del_removed = original.track_del_removed;
     replacement
         .cluster_preferred_endpoint_type
         .clone_from(&original.cluster_preferred_endpoint_type);
@@ -8883,6 +8896,17 @@ impl Runtime {
 
     fn apply_startup_cluster_announce_overrides(&mut self) -> bool {
         let mut changed = false;
+        if let Some(port) = self
+            .server
+            .config_overrides
+            .get("cluster-announce-port")
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|&port| port != 0)
+            && self.server.store.cluster_announce_port != Some(port)
+        {
+            self.server.store.cluster_announce_port = Some(port);
+            changed = true;
+        }
         if let Some(ip) = self
             .server
             .config_overrides
@@ -8954,6 +8978,12 @@ impl Runtime {
             .server
             .store
             .cluster_announce_port
+            .or_else(|| {
+                self.server
+                    .config_overrides
+                    .get("cluster-announce-port")
+                    .and_then(|value| value.parse::<u16>().ok())
+            })
             .filter(|&port| port != 0)
             .unwrap_or(listen_port);
         let configured = self
@@ -9160,6 +9190,20 @@ impl Runtime {
         self.server.store.sentinel_min_probe_interval_ms()
     }
 
+    /// Set the Sentinel loglevel directly (used at startup even when
+    /// `sentinel.conf` has no `sentinel ...` lines yet, so `SENTINEL FLUSHCONFIG`
+    /// never overwrites `loglevel` back to `notice`).
+    pub fn set_sentinel_loglevel(&mut self, level: String) {
+        self.server.store.sentinel_state.loglevel = level.to_ascii_lowercase();
+    }
+
+    /// Synchronize the store's dynamic `effective_server_hz` field (emitted as
+    /// `hz:` in `INFO server`) from `server_hz()`.
+    pub fn sync_effective_server_hz(&mut self) {
+        self.server.store.server_hz = self.server.hz.clamp(1, 500);
+        self.server.store.effective_server_hz = self.server_hz();
+    }
+
     /// Effective server cron frequency, honoring upstream `dynamic-hz` scaling
     /// (`server.c:1273-1283`: double `hz` up to 500 while `clients / hz > 200`).
     #[must_use]
@@ -9191,6 +9235,23 @@ impl Runtime {
         self.server
             .store
             .sentinel_mapped_command(master_name, cmd)
+    }
+
+    #[must_use]
+    pub fn sentinel_target_allows_script_kill(
+        &self,
+        master_name: &str,
+        replica_key: Option<&str>,
+    ) -> bool {
+        self.server
+            .store
+            .sentinel_target_allows_script_kill(master_name, replica_key)
+    }
+
+    pub fn mark_sentinel_script_kill_sent(&mut self, master_name: &str, replica_key: Option<&str>) {
+        self.server
+            .store
+            .mark_sentinel_script_kill_sent(master_name, replica_key);
     }
 
     /// Live `replica-announce-ip` override (`None` = never overridden via CONFIG,
@@ -10757,7 +10818,16 @@ impl Runtime {
                 // pre-sync dataset on restart. Do not start scheduled jobs
                 // while waiting: they must snapshot the replacement store.
                 wait_for_children(self)?;
-                let saved_snapshot = if !diskless && let Some(path) = self.server.rdb_path.as_ref()
+                let rdb_del_sync_files = self
+                    .server
+                    .config_overrides
+                    .get("rdb-del-sync-files")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+                    && self.server.rdb_save_points.is_empty()
+                    && !self.server.store.aof_enabled;
+                let saved_snapshot = if !diskless
+                    && !rdb_del_sync_files
+                    && let Some(path) = self.server.rdb_path.as_ref()
                 {
                     if self.server.rdb_fec_enabled {
                         fr_persist::write_rdb_bytes_with_sidecar(path, payload, now_ms)?;
@@ -11684,6 +11754,9 @@ impl Runtime {
             .remove(&client_id);
         self.server.client_tracking_bcast_clients.remove(&client_id);
         self.server
+            .tracking_bcast_pending
+            .retain(|&(owner, _, _), _| owner != client_id);
+        self.server
             .client_tracking_broken_redirects
             .remove(&client_id);
         self.remove_client_tracking_observer(client_id);
@@ -12185,6 +12258,9 @@ impl Runtime {
     pub fn cleanup_disconnected_client(&mut self, client_id: u64) {
         self.disable_monitor(client_id);
         self.server.client_tracking_bcast_clients.remove(&client_id);
+        self.server
+            .tracking_bcast_pending
+            .retain(|&(owner, _, _), _| owner != client_id);
         self.server
             .client_tracking_broken_redirects
             .remove(&client_id);
@@ -12857,6 +12933,7 @@ impl Runtime {
                         &mut bcast_invalidations,
                         owner_id,
                         target_id,
+                        tracking.redirect.is_some(),
                         &tracking.prefixes,
                         key,
                     );
@@ -51466,12 +51543,21 @@ impl Runtime {
         // No eager digest computation here. Threat events compute their own
         // digests on demand inside record_threat_event, so the success path
         // pays nothing for the evidence ledger.
+        // Upstream `db.c:117-119` & `script.c:209`: CLIENT NO-TOUCH suppresses
+        // LRU/LFU updates for normal commands (except `TOUCH`), MUST be scoped
+        // per queued command inside `EXEC` (so `TOUCH` and mid-tx toggles work),
+        // and does NOT leak into Lua/Function scripts (which execute on a fake
+        // script client without `CLIENT_NO_TOUCH`).
         let disable_touch = self.session.client_no_touch
             && argv_result
                 .as_ref()
                 .ok()
                 .and_then(|argv| argv.first())
-                .map(|cmd| !eq_ascii_token(cmd, b"TOUCH"))
+                .map(|cmd| {
+                    !eq_ascii_token(cmd, b"TOUCH")
+                        && !eq_ascii_token(cmd, b"EXEC")
+                        && !Self::command_is_script_entrypoint(std::slice::from_ref(cmd))
+                })
                 .unwrap_or(false);
         let reply = fr_store::with_touch_disabled(disable_touch, || {
             self.execute_frame_internal(
@@ -52979,6 +53065,8 @@ impl Runtime {
         // end-instant instead of a fresh clock read; `finish_chained_command`
         // takes the single end read and records it for the next command. Cuts
         // the generic long-tail path from 2 clock_gettime/cmd to 1.
+        self.server.store.track_del_removed = !self.server.client_tracking_observed_keys.is_empty()
+            || !self.server.client_tracking_bcast_clients.is_empty();
         let start = self.chained_command_start_pre();
         let handled_migrate = argv
             .first()
@@ -53216,6 +53304,19 @@ impl Runtime {
                         {
                             if let Some(popped) = popped_key {
                                 self.queue_client_tracking_invalidations(&[popped.to_vec()]);
+                            } else if argv.first().is_some_and(|c| {
+                                c.eq_ignore_ascii_case(b"DEL") || c.eq_ignore_ascii_case(b"UNLINK")
+                            }) {
+                                let removed_logical: Vec<Vec<u8>> = del_removed_keys
+                                    .iter()
+                                    .map(|k| {
+                                        fr_store::decode_db_key(k)
+                                            .map_or_else(|| k.clone(), |(_, logical)| logical.to_vec())
+                                    })
+                                    .collect();
+                                if !removed_logical.is_empty() {
+                                    self.queue_client_tracking_invalidations(&removed_logical);
+                                }
                             } else {
                                 let write_keys = fr_command::command_write_keys(argv);
                                 self.queue_client_tracking_invalidations(&write_keys);
@@ -54791,6 +54892,20 @@ impl Runtime {
             {
                 if let Some(popped) = record.popped_key.as_ref() {
                     self.queue_client_tracking_invalidations(std::slice::from_ref(popped));
+                } else if record.argv.first().is_some_and(|c| {
+                    c.eq_ignore_ascii_case(b"DEL") || c.eq_ignore_ascii_case(b"UNLINK")
+                }) {
+                    let removed_logical: Vec<Vec<u8>> = record
+                        .del_removed
+                        .iter()
+                        .map(|k| {
+                            fr_store::decode_db_key(k)
+                                .map_or_else(|| k.clone(), |(_, logical)| logical.to_vec())
+                        })
+                        .collect();
+                    if !removed_logical.is_empty() {
+                        self.queue_client_tracking_invalidations(&removed_logical);
+                    }
                 } else {
                     let write_keys = fr_command::command_write_keys(&record.argv);
                     self.queue_client_tracking_invalidations(&write_keys);
@@ -55104,17 +55219,101 @@ impl Runtime {
         }
     }
 
+    /// Whether `fr-server`'s pre-pause RESP2 Pub/Sub rejection fast gate may
+    /// safely reject `argv` without bypassing upstream `server.c:3878-4067`
+    /// precedence (NOAUTH, ACL NOPERM, CLUSTER MOVED/ASK, CMD_PROTECTED
+    /// `DEBUG`/`MODULE`).
+    #[must_use]
+    pub fn pubsub_fast_gate_applicable(&self, argv: &[Vec<u8>]) -> bool {
+        if !self.is_in_subscription_mode() || self.session.resp_protocol_version == 3 {
+            return false;
+        }
+        if self.session.requires_auth(&self.server.auth_state)
+            || self.server.store.cluster_enabled
+        {
+            return false;
+        }
+        if argv.first().is_some_and(|cmd| {
+            cmd.eq_ignore_ascii_case(b"DEBUG") || cmd.eq_ignore_ascii_case(b"MODULE")
+        }) {
+            return false;
+        }
+        self.acl_permission_error(argv, None).is_none()
+    }
+
     /// Record a RESP2 Pub/Sub context rejection made by `fr-server` before full
-    /// dispatch so `INFO commandstats` (`rejected_calls`), `MULTI` `exec_abort`,
-    /// and `CLIENT REPLY OFF|SKIP` match the runtime rejection path and upstream
+    /// dispatch so `INFO commandstats` (`rejected_calls`), `INFO stats` /
+    /// `INFO errorstats`, `MULTI` `exec_abort` (or `EXEC` discard), and
+    /// `CLIENT REPLY OFF|SKIP` match the runtime rejection path and upstream
     /// `server.c::processCommand`.
     pub fn record_pubsub_gate_rejection(&mut self, argv: &[Vec<u8>]) {
         self.server.record_command_rejected(argv, None);
+        self.server.store.stat_total_error_replies += 1;
+        if self.execution_source.counts_as_unexpected_error_reply() {
+            self.server.store.stat_unexpected_error_replies += 1;
+        }
+        *self
+            .server
+            .store
+            .errorstats_per_type
+            .entry("ERR".to_string())
+            .or_insert(0) += 1;
         if self.session.transaction_state.in_transaction {
-            self.session.transaction_state.exec_abort = true;
-            self.session.transaction_state.mark_active();
+            if argv
+                .first()
+                .is_some_and(|cmd| cmd.eq_ignore_ascii_case(b"EXEC"))
+            {
+                // Upstream `server.c:3716` (`execCommandAbort`): rejecting EXEC
+                // discards the transaction rather than leaving MULTI open.
+                let queued = std::mem::take(&mut self.session.transaction_state.command_queue);
+                self.session.transaction_state.recycle_command_queue(queued);
+                self.session.transaction_state.in_transaction = false;
+                self.session.transaction_state.queued_has_write = false;
+                self.session.transaction_state.watched_keys.clear();
+                self.session.transaction_state.watch_dirty = false;
+                self.session.transaction_state.exec_abort = false;
+                self.session.transaction_state.mark_pristine();
+            } else {
+                self.session.transaction_state.exec_abort = true;
+                self.session.transaction_state.mark_active();
+            }
         }
         self.apply_existing_client_reply_suppression_to_undispatched_reply();
+    }
+
+    /// O(1)-per-key non-expiring dirty check for `CLIENT INFO` / `CLIENT LIST`
+    /// `'d'` flag (`networking.c:2789` `CLIENT_DIRTY_CAS`): avoids O(N)
+    /// collection hashing/set-sorting and does not fire early on passively
+    /// expired keys that have not yet been reaped.
+    fn session_watch_is_dirty_for_client_info(&self, session: &ClientSession) -> bool {
+        if session.transaction_state.watch_dirty {
+            return true;
+        }
+        for watched in &session.transaction_state.watched_keys {
+            if watched.lifecycle.changed() {
+                return true;
+            }
+            let physical = self
+                .server
+                .store
+                .encode_logical_db_key_cow(watched.logical_db, &watched.logical_key);
+            let current_mod = self
+                .server
+                .store
+                .key_modification_count_raw(physical.as_ref());
+            let existed_at_watch = watched.fingerprint != 0;
+            let exists_now = current_mod.is_some();
+            let swapped_with_present_key = self.server.store.db_swap_epoch(watched.logical_db)
+                != watched.swap_epoch
+                && (existed_at_watch || exists_now);
+            if current_mod.unwrap_or(0) != watched.modification_count
+                || exists_now != existed_at_watch
+                || swapped_with_present_key
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn session_watch_is_dirty(&self, session: &ClientSession, now_ms: u64) -> bool {
@@ -55220,7 +55419,7 @@ impl Runtime {
                 flag_chars.push('B');
             }
         }
-        if self.session_watch_is_dirty(session, now_ms) {
+        if self.session_watch_is_dirty_for_client_info(session) {
             flag_chars.push('d');
         }
         if session.unix_path.is_some() {
@@ -56962,9 +57161,20 @@ impl Runtime {
             }
         }
 
-        // Resolve symlinks so CONFIG REWRITE updates the target in place rather
-        // than unlinking a symlinked config file (matching upstream config.c).
-        let target_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Resolve symlinks (including dangling symlinks via `read_link`) so
+        // CONFIG REWRITE updates the symlink target in place rather than
+        // unlinking a symlinked config file.
+        let target_path = match std::fs::canonicalize(path) {
+            Ok(resolved) => resolved,
+            Err(_) => match std::fs::read_link(path) {
+                Ok(link_target) if link_target.is_absolute() => link_target,
+                Ok(link_target) => path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or(link_target.clone(), |parent| parent.join(&link_target)),
+                Err(_) => path.to_path_buf(),
+            },
+        };
         let existing_perms = std::fs::metadata(&target_path)
             .ok()
             .map(|meta| meta.permissions());
@@ -57050,9 +57260,14 @@ impl Runtime {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let canonical = canonical_rewrite_directive_name(&first_token);
-                if canonical == "user" && self.server.acl_file_path.is_none() {
+                if canonical == "user" {
+                    // Upstream config.c:1416-1423 (`rewriteConfigUserOption`):
+                    // always consume old `user` directives; when `aclfile` is
+                    // configured, drop them so `aclfile` and `user` never coexist.
                     if !emitted_users {
-                        lines.extend(acl_lines.iter().cloned());
+                        if self.server.acl_file_path.is_none() {
+                            lines.extend(acl_lines.iter().cloned());
+                        }
                         emitted_users = true;
                     }
                     continue;
@@ -57090,11 +57305,14 @@ impl Runtime {
 
         let content = lines.join("\n") + "\n";
         let tmp_path = {
+            static REWRITE_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = REWRITE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut name = target_path
                 .file_name()
                 .map(std::ffi::OsString::from)
                 .unwrap_or_else(|| std::ffi::OsString::from("redis.conf"));
-            name.push(".fr-rewrite.tmp");
+            name.push(format!(".fr-rewrite.{}.{seq}.tmp", std::process::id()));
             target_path.with_file_name(name)
         };
         let mut created_tmp = false;
@@ -59911,6 +60129,28 @@ impl Runtime {
                         }
                     }
                 }
+                if canonical == "unixsocketperm" {
+                    // Upstream config.c:3189 declares `unixsocketperm` as OCTAL_CONFIG [0, 0777].
+                    let s = match std::str::from_utf8(value_bytes) {
+                        Ok(v) => v,
+                        Err(_) => return CommandError::InvalidUtf8Argument.to_resp(),
+                    };
+                    match u32::from_str_radix(s, 8) {
+                        Ok(v) if v <= 0o777 => {}
+                        Ok(_) => {
+                            return config_set_failed(
+                                canonical,
+                                "argument must be between 0 and 777 inclusive",
+                            );
+                        }
+                        Err(_) => {
+                            return config_set_failed(
+                                canonical,
+                                "argument couldn't be parsed into an integer",
+                            );
+                        }
+                    }
+                }
                 if matches!(
                     canonical,
                     "tcp-keepalive"
@@ -60135,7 +60375,7 @@ impl Runtime {
             let target_port = next_server_port.unwrap_or(current_port);
             let target_addrs = next_bind_addrs.as_ref().unwrap_or(&self.server.bind_addrs);
             let port_changed = target_port != current_port;
-            if target_port != 0 && (port_changed || next_bind_addrs.is_some()) {
+            if port_changed || next_bind_addrs.is_some() {
                 fn normalize_bind_host(addr: &str) -> (bool, &str) {
                     let (optional, raw) = match addr.strip_prefix('-') {
                         Some(stripped) => (true, stripped),
@@ -60152,11 +60392,19 @@ impl Runtime {
                     };
                     (optional, mapped)
                 }
+                fn canonical_bind_key(mapped: &str) -> String {
+                    mapped
+                        .parse::<std::net::IpAddr>()
+                        .map_or_else(|_| mapped.to_ascii_lowercase(), |ip| ip.to_string())
+                }
                 let cur_has_wildcard = self.server.bind_addrs.iter().any(|cur| {
                     let (_, mapped) = normalize_bind_host(cur);
-                    mapped == "0.0.0.0" || mapped == "::"
+                    mapped
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_unspecified())
                 });
-                let mut seen_normalized: HashSet<&str> = HashSet::with_capacity(target_addrs.len());
+                let mut seen_normalized: HashSet<String> =
+                    HashSet::with_capacity(target_addrs.len());
                 let mut target_has_v4_wildcard = false;
                 let mut target_has_v4_specific = false;
                 let mut target_has_v6_wildcard = false;
@@ -60165,10 +60413,11 @@ impl Runtime {
                     Vec::with_capacity(target_addrs.len());
                 for addr in target_addrs {
                     let (optional, mapped) = normalize_bind_host(addr);
-                    if !seen_normalized.insert(mapped) {
+                    if !seen_normalized.insert(canonical_bind_key(mapped)) {
                         return config_set_failed("bind", "Failed to bind to specified addresses.");
                     }
-                    if let Ok(ip) = mapped.parse::<std::net::IpAddr>() {
+                    let parsed_ip = mapped.parse::<std::net::IpAddr>().ok();
+                    if let Some(ip) = parsed_ip {
                         match ip {
                             std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
                                 target_has_v4_wildcard = true;
@@ -60184,25 +60433,51 @@ impl Runtime {
                             }
                             _ => {}
                         }
+                    } else if target_port == 0 {
+                        // Even when `port 0` disables TCP listening, validate
+                        // that specified bind addresses resolve/parse cleanly.
+                        if std::net::ToSocketAddrs::to_socket_addrs(&(mapped, 0u16)).is_err() {
+                            return config_set_failed(
+                                "bind",
+                                "Failed to bind to specified addresses.",
+                            );
+                        }
                     }
                     if (target_has_v4_wildcard && target_has_v4_specific)
                         || (target_has_v6_wildcard && target_has_v6_specific)
                     {
                         return config_set_failed("bind", "Failed to bind to specified addresses.");
                     }
-                    if !port_changed
+                    if target_port == 0 {
+                        continue;
+                    }
+                    let mapped_key = canonical_bind_key(mapped);
+                    let cur_same_required = !port_changed
                         && self.server.bind_addrs.iter().any(|cur| {
                             let (cur_opt, cur_mapped) = normalize_bind_host(cur);
-                            !cur_opt && cur_mapped == mapped
-                        })
-                    {
+                            !cur_opt && canonical_bind_key(cur_mapped) == mapped_key
+                        });
+                    if cur_same_required {
                         continue;
                     }
                     let cur_optional_same = !port_changed
                         && self.server.bind_addrs.iter().any(|cur| {
                             let (cur_opt, cur_mapped) = normalize_bind_host(cur);
-                            cur_opt && cur_mapped == mapped
+                            cur_opt && canonical_bind_key(cur_mapped) == mapped_key
                         });
+                    // An optional specific address that is actually bindable on
+                    // this host (e.g. `0.0.0.0 -127.0.0.1`) still conflicts with
+                    // a same-family wildcard in `rebind_listeners` (EADDRINUSE,
+                    // not EADDRNOTAVAIL). Probe on port 0 to check local availability.
+                    if optional
+                        && let Some(ip) = parsed_ip
+                        && !ip.is_unspecified()
+                        && ((ip.is_ipv4() && target_has_v4_wildcard)
+                            || (ip.is_ipv6() && target_has_v6_wildcard))
+                        && std::net::TcpListener::bind((ip, 0u16)).is_ok()
+                    {
+                        return config_set_failed("bind", "Failed to bind to specified addresses.");
+                    }
                     match std::net::TcpListener::bind((mapped, target_port)) {
                         Ok(listener) => test_listeners.push(listener),
                         Err(err) => {
@@ -60212,12 +60487,12 @@ impl Runtime {
                                     || (cfg!(target_os = "linux") && raw_errno == Some(99)));
                             let skippable_family = cfg!(target_os = "linux")
                                 && matches!(raw_errno, Some(92 | 93 | 94 | 96 | 97));
+                            let is_unspecified = parsed_ip.is_some_and(|ip| ip.is_unspecified());
                             let skippable_own_listener = !port_changed
                                 && err.kind() == std::io::ErrorKind::AddrInUse
                                 && (cur_optional_same
                                     || cur_has_wildcard
-                                    || ((mapped == "0.0.0.0" || mapped == "::")
-                                        && !self.server.bind_addrs.is_empty()));
+                                    || (is_unspecified && !self.server.bind_addrs.is_empty()));
                             if skippable_optional || skippable_family || skippable_own_listener {
                                 continue;
                             }
@@ -60332,6 +60607,7 @@ impl Runtime {
         if let Some(hz) = next_hz {
             self.server.hz = hz;
             self.server.store.server_hz = hz;
+            self.sync_effective_server_hz();
         }
         if let Some(mc) = next_maxclients {
             self.server.max_clients = mc;
@@ -60426,11 +60702,18 @@ impl Runtime {
         }
         if rdb_path_changed {
             let previous_default_aof = self.server.default_aof_config_path();
+            let aof_was_default =
+                self.server.aof_config_path.as_ref() == Some(&previous_default_aof);
             self.server.rdb_path = Some(next_rdb_path);
-            if (!self.server.store.aof_enabled || next_appendonly == Some(false))
-                && self.server.aof_config_path.as_ref() == Some(&previous_default_aof)
-            {
-                self.server.aof_config_path = None;
+            if aof_was_default {
+                if !self.server.store.aof_enabled || next_appendonly == Some(false) {
+                    self.server.aof_config_path = None;
+                } else {
+                    let rebased = self.server.default_aof_config_path();
+                    self.server.aof_config_path = Some(rebased.clone());
+                    self.server.aof_path = Some(rebased);
+                    self.server.aof_incr_file = None;
+                }
             }
         }
         self.server.acl_file_path = next_acl_file_path;
@@ -60534,6 +60817,10 @@ impl Runtime {
             } else if param == "cluster-allow-replica-migration" {
                 self.server.store.cluster_allow_replica_migration =
                     value.eq_ignore_ascii_case("yes");
+            } else if param == "cluster-replica-no-failover"
+                || param == "cluster-slave-no-failover"
+            {
+                self.server.store.cluster_replica_no_failover = value.eq_ignore_ascii_case("yes");
             } else if param == "cluster-preferred-endpoint-type" {
                 self.server
                     .store
@@ -60592,6 +60879,7 @@ impl Runtime {
         if tracking_table_max_keys_updated {
             self.enforce_tracking_table_max_keys();
         }
+        self.sync_effective_server_hz();
         self.server.store.lazyfree_lazy_server_del = self.server.lazyfree_lazy_server_del_enabled();
         if let Some(path) = next_threat_ledger_path {
             self.server.threat_ledger_path = path;
@@ -61019,7 +61307,7 @@ impl Runtime {
                     continue;
                 }
                 if let Some(user) = &filter_user
-                    && session.authenticated_user.as_deref() != Some(user.as_slice())
+                    && session.current_user_name() != user.as_slice()
                 {
                     continue;
                 }
@@ -61155,6 +61443,10 @@ impl Runtime {
             if !tracking.enabled || tracking.bcast {
                 self.remove_client_tracking_observer(self.session.client_id);
             }
+            let owner_id = self.session.client_id;
+            self.server
+                .tracking_bcast_pending
+                .retain(|&(owner, _, _), _| owner != owner_id);
             self.refresh_client_tracking_bcast_membership(self.session.client_id, &tracking);
             self.session.client_tracking = tracking;
             self.server
@@ -63545,6 +63837,7 @@ impl Runtime {
         let is_persistence = section_requested("persistence");
         let is_replication = section_requested("replication");
         let is_keyspace = section_requested("keyspace");
+        self.sync_effective_server_hz();
         // (frankenredis-zfu61 perf) INFO memory reads the clients.normal /
         // clients.slaves aggregates; refresh them lazily here (only when the
         // memory section is actually requested) instead of on every command.
@@ -65605,71 +65898,78 @@ replica_announced:{replica_announced}\r\n",
             // then calls each queued command directly: evicting here could delete
             // data an earlier command in the same transaction just created.
             let dirty_before = self.server.store.dirty;
+            self.server.store.track_del_removed = !self.server.client_tracking_observed_keys.is_empty()
+                || !self.server.client_tracking_bcast_clients.is_empty();
             let start = self.chained_command_start_pre();
             let fast_store_cmd = Self::is_exec_fast_store_command(queued_meta.canonical);
             let mut handled_migrate = false;
             let mut migrate_deleted_keys = Vec::new();
-            let result = if fast_store_cmd {
-                if !dispatch_ctx_synced {
-                    self.refresh_current_dispatch_client_context(now_ms);
-                    dispatch_ctx_synced = true;
-                }
-                if self.session.selected_db == 0 && self.server.store.physical_db(0) == 0 {
-                    fr_command::dispatch_argv_with_meta(
-                        argv,
-                        Some(queued_meta),
-                        &mut self.server.store,
-                        now_ms,
-                    )
-                } else {
-                    let namespaced = self.namespace_argv_for_selected_db(argv);
-                    fr_command::dispatch_argv_with_meta(
-                        &namespaced,
-                        Some(queued_meta),
-                        &mut self.server.store,
-                        now_ms,
-                    )
-                }
-            } else {
-                dispatch_ctx_synced = false;
-                // (frankenredis-ozrro) UNWATCH queues like any other command (upstream
-                // processCommand does not exempt it), but the replay dispatcher only knows
-                // db-scoped commands, so replaying it answered "unknown command 'UNWATCH'".
-                // At this point EXEC has ALREADY cleared `watched_keys` above, so the queued
-                // UNWATCH has nothing left to do and answers +OK -- which is exactly what
-                // vendored Redis 7.2.4 returns as that element of the EXEC array.
-                handled_migrate = argv
-                    .first()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(b"MIGRATE"));
-                if let Some(unix_time_us) = unix_time_us
-                    && argv
-                        .first()
-                        .is_some_and(|name| eq_ascii_token(name, b"TIME"))
-                {
-                    Ok(Self::handle_time_command_with_unix_time_us(
-                        argv,
-                        unix_time_us,
-                    ))
-                } else if handled_migrate {
-                    self.handle_migrate_command(argv, now_ms).map(|outcome| {
-                        migrate_deleted_keys = outcome.deleted_keys;
-                        outcome.reply
-                    })
-                } else if argv
-                    .first()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(b"UNWATCH"))
-                {
-                    if argv.len() == 1 {
-                        Ok(RespFrame::SimpleString("OK".to_string()))
+            let queued_disable_touch = self.session.client_no_touch
+                && !argv.first().is_some_and(|name| eq_ascii_token(name, b"TOUCH"))
+                && !Self::command_is_script_entrypoint(argv);
+            let result = fr_store::with_touch_disabled(queued_disable_touch, || {
+                if fast_store_cmd {
+                    if !dispatch_ctx_synced {
+                        self.refresh_current_dispatch_client_context(now_ms);
+                        dispatch_ctx_synced = true;
+                    }
+                    if self.session.selected_db == 0 && self.server.store.physical_db(0) == 0 {
+                        fr_command::dispatch_argv_with_meta(
+                            argv,
+                            Some(queued_meta),
+                            &mut self.server.store,
+                            now_ms,
+                        )
                     } else {
-                        Ok(RespFrame::Error(
-                            "ERR wrong number of arguments for 'unwatch' command".to_string(),
-                        ))
+                        let namespaced = self.namespace_argv_for_selected_db(argv);
+                        fr_command::dispatch_argv_with_meta(
+                            &namespaced,
+                            Some(queued_meta),
+                            &mut self.server.store,
+                            now_ms,
+                        )
                     }
                 } else {
-                    self.execute_db_scoped_command(argv, Some(queued_meta), now_ms)
+                    dispatch_ctx_synced = false;
+                    // (frankenredis-ozrro) UNWATCH queues like any other command (upstream
+                    // processCommand does not exempt it), but the replay dispatcher only knows
+                    // db-scoped commands, so replaying it answered "unknown command 'UNWATCH'".
+                    // At this point EXEC has ALREADY cleared `watched_keys` above, so the queued
+                    // UNWATCH has nothing left to do and answers +OK -- which is exactly what
+                    // vendored Redis 7.2.4 returns as that element of the EXEC array.
+                    handled_migrate = argv
+                        .first()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(b"MIGRATE"));
+                    if let Some(unix_time_us) = unix_time_us
+                        && argv
+                            .first()
+                            .is_some_and(|name| eq_ascii_token(name, b"TIME"))
+                    {
+                        Ok(Self::handle_time_command_with_unix_time_us(
+                            argv,
+                            unix_time_us,
+                        ))
+                    } else if handled_migrate {
+                        self.handle_migrate_command(argv, now_ms).map(|outcome| {
+                            migrate_deleted_keys = outcome.deleted_keys;
+                            outcome.reply
+                        })
+                    } else if argv
+                        .first()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(b"UNWATCH"))
+                    {
+                        if argv.len() == 1 {
+                            Ok(RespFrame::SimpleString("OK".to_string()))
+                        } else {
+                            Ok(RespFrame::Error(
+                                "ERR wrong number of arguments for 'unwatch' command".to_string(),
+                            ))
+                        }
+                    } else {
+                        self.execute_db_scoped_command(argv, Some(queued_meta), now_ms)
+                    }
                 }
-            };
+            });
             let elapsed_us = self.finish_chained_command(start);
             let dirty_after = self.server.store.dirty;
             let del_removed_keys = if self.server.store.has_last_del_removed()
@@ -65829,6 +66129,22 @@ replica_announced:{replica_announced}\r\n",
                             {
                                 if let Some(popped) = popped_key {
                                     self.queue_client_tracking_invalidations(&[popped.to_vec()]);
+                                } else if argv.first().is_some_and(|c| {
+                                    c.eq_ignore_ascii_case(b"DEL")
+                                        || c.eq_ignore_ascii_case(b"UNLINK")
+                                }) {
+                                    let removed_logical: Vec<Vec<u8>> = del_removed_keys
+                                        .iter()
+                                        .map(|k| {
+                                            fr_store::decode_db_key(k).map_or_else(
+                                                || k.clone(),
+                                                |(_, logical)| logical.to_vec(),
+                                            )
+                                        })
+                                        .collect();
+                                    if !removed_logical.is_empty() {
+                                        self.queue_client_tracking_invalidations(&removed_logical);
+                                    }
                                 } else {
                                     let write_keys = fr_command::command_write_keys(argv);
                                     self.queue_client_tracking_invalidations(&write_keys);
@@ -123506,5 +123822,304 @@ mod rdb_key_integrity_tests {
             RespFrame::Error(msg) if msg.contains("Failed to bind to specified addresses.")
         ));
         assert_eq!(rt.server.active_expire_budget, budget_before);
+    }
+
+    #[test]
+    fn wave32_runtime_parity_regressions() {
+        let mut rt = Runtime::default_strict();
+
+        // 1. Self-redirected RESP2 BCAST delivers invalidations and reconfig/OFF prunes pending.
+        let bcast = rt.new_session();
+        let bcast_id = bcast.client_id;
+        let caller = rt.swap_session(bcast);
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"SUBSCRIBE", b"__redis__:invalidate"]),
+                1,
+            ),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"subscribe".to_vec())),
+                RespFrame::BulkString(Some(b"__redis__:invalidate".to_vec())),
+                RespFrame::Integer(1),
+            ]))
+        );
+        let bcast_id_str = bcast_id.to_string();
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"CLIENT",
+                    b"TRACKING",
+                    b"ON",
+                    b"REDIRECT",
+                    bcast_id_str.as_bytes(),
+                    b"BCAST",
+                    b"PREFIX",
+                    b"p:",
+                ]),
+                2,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let bcast = rt.swap_session(caller);
+        rt.record_client_session(&bcast);
+        let _ = rt.drain_pubsub_outboxes();
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"p:alpha", b"1"]), 3),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let invs: Vec<_> = rt
+            .drain_pubsub_outboxes()
+            .into_iter()
+            .filter(|(id, _)| *id == bcast_id)
+            .flat_map(|(_, msgs)| msgs)
+            .collect();
+        assert!(
+            !invs.is_empty(),
+            "self-redirected RESP2 BCAST must deliver invalidation to self"
+        );
+
+        // 2. DEL only invalidates actually removed keys (even when notify-keyspace-events == "").
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEL", b"p:alpha", b"p:missing"]), 4),
+            RespFrame::Integer(1)
+        );
+        let del_invs: Vec<_> = rt
+            .drain_pubsub_outboxes()
+            .into_iter()
+            .filter(|(id, _)| *id == bcast_id)
+            .flat_map(|(_, msgs)| msgs)
+            .collect();
+        let del_inv_text = format!("{del_invs:?}");
+        assert!(
+            del_inv_text.contains(&format!("{:?}", b"p:alpha".to_vec())),
+            "expected p:alpha invalidation: {del_inv_text}"
+        );
+        assert!(
+            !del_inv_text.contains(&format!("{:?}", b"p:missing".to_vec())),
+            "missing key must not be invalidated on DEL: {del_inv_text}"
+        );
+
+        // 3. CLIENT NO-TOUCH scopes per queued EXEC command (honoring TOUCH & mid-tx toggle) and
+        //    does not leak into EVAL.
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"nt_a", b"1"]), 100),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"nt_b", b"1"]), 100),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"nt_c", b"1"]), 100),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"NO-TOUCH", b"ON"]), 100),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"MULTI"]), 5_000),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"TOUCH", b"nt_a"]), 5_000),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"NO-TOUCH", b"OFF"]), 5_000),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"GET", b"nt_b"]), 5_000),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        let _ = rt.execute_frame(command(&[b"EXEC"]), 5_000);
+        assert_eq!(
+            rt.execute_frame(command(&[b"OBJECT", b"IDLETIME", b"nt_a"]), 5_000),
+            RespFrame::Integer(0),
+            "TOUCH inside MULTI under CLIENT NO-TOUCH ON must still touch key"
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"OBJECT", b"IDLETIME", b"nt_b"]), 5_000),
+            RespFrame::Integer(0),
+            "mid-tx CLIENT NO-TOUCH OFF must take effect for following queued commands"
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"NO-TOUCH", b"ON"]), 5_000),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"EVAL", b"return redis.call('GET', KEYS[1])", b"1", b"nt_c"]),
+                10_000,
+            ),
+            RespFrame::BulkString(Some(b"1".to_vec()))
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"OBJECT", b"IDLETIME", b"nt_c"]), 10_000),
+            RespFrame::Integer(0),
+            "Lua script client does not inherit caller CLIENT NO-TOUCH"
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"NO-TOUCH", b"OFF"]), 10_000),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // 4. CLIENT KILL USER default matches unauthenticated default clients when requirepass is set.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"requirepass", b"secret"]), 10_001),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"AUTH", b"secret"]), 10_002),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let unauth = rt.new_session();
+        let unauth_id = unauth.client_id;
+        rt.record_client_session(&unauth);
+        assert!(matches!(
+            rt.execute_frame(command(&[b"CLIENT", b"KILL", b"USER", b"default"]), 10_003),
+            RespFrame::Integer(n) if n >= 1
+        ));
+        assert!(
+            rt.server.pending_client_kills.contains(&unauth_id),
+            "unauthenticated default client must match CLIENT KILL USER default"
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"requirepass", b""]), 10_004),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // 5. unixsocketperm octal validation, canonical bind dedup, and CONFIG REWRITE aclfile user stripping.
+        assert!(matches!(
+            rt.execute_startup_config_directive(b"unixsocketperm", b"999", 10_005),
+            RespFrame::Error(_)
+        ));
+        assert_eq!(
+            rt.execute_startup_config_directive(b"unixsocketperm", b"755", 10_005),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"bind", b":: 0:0:0:0:0:0:0:0"]),
+                10_006,
+            ),
+            RespFrame::Error(msg) if msg.contains("Failed to bind to specified addresses.")
+        ));
+        let dir = fixture_directory();
+        let conf = dir.join("acl_rewrite.conf");
+        let acl_path = dir.join("users.acl");
+        std::fs::write(&acl_path, "user default on nopass ~* &* +@all\n").expect("write acl");
+        std::fs::write(
+            &conf,
+            format!(
+                "aclfile {}\nuser stale on nopass ~* +@all\n",
+                acl_path.display()
+            ),
+        )
+        .expect("write conf");
+        rt.set_config_file_path(Some(conf.clone()));
+        assert_eq!(
+            rt.execute_startup_config_directive(
+                b"aclfile",
+                acl_path.to_string_lossy().as_bytes(),
+                10_007,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"REWRITE"]), 10_008),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let rewritten = std::fs::read_to_string(&conf).expect("read rewritten conf");
+        assert!(
+            !rewritten.contains("user stale"),
+            "CONFIG REWRITE must drop old user lines when aclfile is set: {rewritten}"
+        );
+
+        // 6. cluster-replica-no-failover updates CLUSTER NODES; INFO server distinguishes hz vs configured_hz.
+        rt.server.store.cluster_enabled = true;
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"cluster-replica-no-failover", b"yes"]),
+                10_009,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let RespFrame::BulkString(Some(nodes_bytes)) =
+            rt.execute_frame(command(&[b"CLUSTER", b"NODES"]), 10_010)
+        else {
+            panic!("expected CLUSTER NODES reply");
+        };
+        let nodes = String::from_utf8_lossy(&nodes_bytes);
+        assert!(
+            nodes.contains(",nofailover "),
+            "expected nofailover flag in CLUSTER NODES: {nodes}"
+        );
+        rt.server.store.cluster_enabled = false;
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"hz", b"1"]), 10_011),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"dynamic-hz", b"yes"]), 10_011),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        for _ in 0..205 {
+            let s = rt.new_session();
+            rt.record_client_session(&s);
+        }
+        let RespFrame::BulkString(Some(info_bytes)) =
+            rt.execute_frame(command(&[b"INFO", b"server"]), 10_012)
+        else {
+            panic!("expected INFO server reply");
+        };
+        let info = String::from_utf8_lossy(&info_bytes);
+        assert!(info.contains("configured_hz:1\r\n"), "{info}");
+        assert!(info.contains("\r\nhz:2\r\n"), "dynamic hz should double to 2 with >200 clients: {info}");
+
+        // 7. redis.acl_check_cmd rejects invalid subcommands; post-precheck Lua WRONGTYPE hits MONITOR.
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[
+                    b"EVAL",
+                    b"return redis.acl_check_cmd('CONFIG', 'BOGUS')",
+                    b"0",
+                ]),
+                10_013,
+            ),
+            RespFrame::Error(msg) if msg.contains("Invalid command passed to redis.acl_check_cmd()")
+        ));
+        let mon = rt.new_session();
+        let mon_id = mon.client_id;
+        let caller = rt.swap_session(mon);
+        assert_eq!(
+            rt.execute_frame(command(&[b"MONITOR"]), 10_014),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let mon = rt.swap_session(caller);
+        rt.record_client_session(&mon);
+        let _ = rt.execute_frame(command(&[b"SET", b"str_wt", b"val"]), 10_015);
+        let _ = rt.drain_monitor_output();
+        let _ = rt.execute_frame(
+            command(&[
+                b"EVAL",
+                b"return redis.pcall('LPUSH', 'str_wt', 'x')",
+                b"0",
+            ]),
+            10_016,
+        );
+        let mon_lines: Vec<String> = rt
+            .drain_monitor_output()
+            .into_iter()
+            .filter(|(id, _)| *id == mon_id)
+            .map(|(_, line)| String::from_utf8_lossy(&line).into_owned())
+            .collect();
+        assert!(
+            mon_lines
+                .iter()
+                .any(|l| l.contains("[0 lua] \"LPUSH\" \"str_wt\" \"x\"")),
+            "post-precheck WRONGTYPE in Lua must still feed MONITOR: {mon_lines:?}"
+        );
     }
 }

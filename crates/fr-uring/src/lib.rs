@@ -682,100 +682,121 @@ impl MultishotReceiver {
     const MAX_MULTISHOT_CQES_PER_DRAIN: usize = 512;
 
     /// Returns whether additional multishot receive CQEs are already sitting in
-    /// the completion queue (e.g. after a bounded `drain()` call), so an
-    /// `EPOLLET` event loop can immediately re-poll with zero timeout.
+    /// the completion queue or kernel CQ overflow list (e.g. after a bounded
+    /// `drain()` call), so an `EPOLLET` event loop can immediately re-poll with
+    /// zero timeout.
     pub fn has_pending_cqes(&mut self) -> bool {
-        let mut cq = self.ring.completion();
-        cq.sync();
-        !cq.is_empty()
+        let cq_non_empty = {
+            let mut cq = self.ring.completion();
+            cq.sync();
+            !cq.is_empty()
+        };
+        cq_non_empty || self.ring.submission().cq_overflow()
     }
 
     /// Drain up to `MAX_MULTISHOT_CQES_PER_DRAIN` available CQEs, looping
-    /// `cq.sync()` until empty or the per-call budget is reached. Callers using
-    /// an edge-triggered (`EPOLLET`) `mio::Poll` must check `has_pending_cqes()`
-    /// before blocking so remaining CQEs are drained on the next tick without
-    /// starving reply writes.
+    /// `cq.sync()` (and flushing kernel CQ overflow via `IORING_ENTER_GETEVENTS`
+    /// when `cq_overflow()` is set) until empty or the per-call budget is reached.
+    /// Callers using an edge-triggered (`EPOLLET`) `mio::Poll` must check
+    /// `has_pending_cqes()` before blocking so remaining CQEs are drained on the
+    /// next tick without starving reply writes.
     /// Provided buffers are lent to the callback and recycled immediately after
     /// it returns.
     pub fn drain(&mut self, mut apply: impl FnMut(MultishotRecvEvent<'_>)) {
         let (ring, provided, active) = (&mut self.ring, &mut self.provided, &mut self.active);
-        let mut cq = ring.completion();
         let mut drained = 0usize;
         loop {
             if drained >= Self::MAX_MULTISHOT_CQES_PER_DRAIN {
                 break;
             }
-            cq.sync();
-            if cq.is_empty() {
-                break;
-            }
-            for cqe in &mut cq {
-                drained += 1;
-                let tag = cqe.user_data();
-                if tag & CANCEL_USER_DATA_BIT != 0 {
-                    // The original receive CQE owns request retirement and any
-                    // selected buffer. The cancellation CQE is only an ack.
+            let mut got_any = false;
+            {
+                let mut cq = ring.completion();
+                cq.sync();
+                for cqe in &mut cq {
+                    got_any = true;
+                    drained += 1;
+                    let tag = cqe.user_data();
+                    if tag & CANCEL_USER_DATA_BIT != 0 {
+                        // The original receive CQE owns request retirement and any
+                        // selected buffer. The cancellation CQE is only an ack.
+                        if drained >= Self::MAX_MULTISHOT_CQES_PER_DRAIN {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let flags = cqe.flags();
+                    let request_ended = !cqueue::more(flags);
+                    if request_ended {
+                        active.remove(&tag);
+                    }
+                    let selected = cqueue::buffer_select(flags);
+                    let result = cqe.result();
+                    if result > 0 {
+                        let Some(bid) = selected else {
+                            eprintln!(
+                                "fatal: multishot receive data CQE omitted its selected buffer"
+                            );
+                            std::process::abort();
+                        };
+                        let count = result as usize;
+                        let Some(buffer) = provided.buffers.get(usize::from(bid)) else {
+                            eprintln!("fatal: multishot receive selected an unknown buffer");
+                            std::process::abort();
+                        };
+                        if count > buffer.len() {
+                            eprintln!("fatal: multishot receive exceeded its selected buffer");
+                            std::process::abort();
+                        }
+                        apply(MultishotRecvEvent {
+                            tag,
+                            outcome: MultishotRecvOutcome::Data(&buffer[..count]),
+                            request_ended,
+                        });
+                    } else {
+                        let outcome = if result == 0 {
+                            MultishotRecvOutcome::Closed
+                        } else {
+                            let errno = -result;
+                            if errno == libc::EAGAIN
+                                || errno == libc::EWOULDBLOCK
+                                || errno == libc::EINTR
+                                || errno == libc::ENOBUFS
+                            {
+                                MultishotRecvOutcome::Retry
+                            } else if errno == libc::ECANCELED {
+                                MultishotRecvOutcome::Cancelled
+                            } else {
+                                MultishotRecvOutcome::Failed(errno)
+                            }
+                        };
+                        apply(MultishotRecvEvent {
+                            tag,
+                            outcome,
+                            request_ended,
+                        });
+                    }
+                    if let Some(bid) = selected {
+                        provided.recycle(bid);
+                    }
                     if drained >= Self::MAX_MULTISHOT_CQES_PER_DRAIN {
                         break;
                     }
-                    continue;
                 }
-
-                let flags = cqe.flags();
-                let request_ended = !cqueue::more(flags);
-                if request_ended {
-                    active.remove(&tag);
-                }
-                let selected = cqueue::buffer_select(flags);
-                let result = cqe.result();
-                if result > 0 {
-                    let Some(bid) = selected else {
-                        eprintln!("fatal: multishot receive data CQE omitted its selected buffer");
-                        std::process::abort();
-                    };
-                    let count = result as usize;
-                    let Some(buffer) = provided.buffers.get(usize::from(bid)) else {
-                        eprintln!("fatal: multishot receive selected an unknown buffer");
-                        std::process::abort();
-                    };
-                    if count > buffer.len() {
-                        eprintln!("fatal: multishot receive exceeded its selected buffer");
-                        std::process::abort();
-                    }
-                    apply(MultishotRecvEvent {
-                        tag,
-                        outcome: MultishotRecvOutcome::Data(&buffer[..count]),
-                        request_ended,
-                    });
-                } else {
-                    let outcome = if result == 0 {
-                        MultishotRecvOutcome::Closed
-                    } else {
-                        let errno = -result;
-                        if errno == libc::EAGAIN
-                            || errno == libc::EWOULDBLOCK
-                            || errno == libc::EINTR
-                            || errno == libc::ENOBUFS
-                        {
-                            MultishotRecvOutcome::Retry
-                        } else if errno == libc::ECANCELED {
-                            MultishotRecvOutcome::Cancelled
-                        } else {
-                            MultishotRecvOutcome::Failed(errno)
+            }
+            if !got_any {
+                if ring.submission().cq_overflow() {
+                    // Flush overflowed kernel CQEs into the ring via IORING_ENTER_GETEVENTS.
+                    if ring.submitter().submit_and_wait(0).is_ok() {
+                        let mut cq = ring.completion();
+                        cq.sync();
+                        if !cq.is_empty() {
+                            continue;
                         }
-                    };
-                    apply(MultishotRecvEvent {
-                        tag,
-                        outcome,
-                        request_ended,
-                    });
+                    }
                 }
-                if let Some(bid) = selected {
-                    provided.recycle(bid);
-                }
-                if drained >= Self::MAX_MULTISHOT_CQES_PER_DRAIN {
-                    break;
-                }
+                break;
             }
         }
     }

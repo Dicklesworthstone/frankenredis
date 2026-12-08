@@ -22,13 +22,23 @@ pub fn evaluate_o_down(
     votes: &[ODownVote],
     now: u64,
 ) -> ODownResult {
+    evaluate_o_down_with_ask_period(master, votes, now, ASK_PERIOD_MS)
+}
+
+pub fn evaluate_o_down_with_ask_period(
+    master: &SentinelRedisInstance,
+    votes: &[ODownVote],
+    now: u64,
+    ask_period: u64,
+) -> ODownResult {
     let quorum = master.quorum;
+    let vote_ttl = ask_period.saturating_mul(5);
 
     let mut valid_votes: std::collections::HashMap<&str, &ODownVote> =
         std::collections::HashMap::new();
     for vote in votes
         .iter()
-        .filter(|v| now.saturating_sub(v.vote_time) < ASK_PERIOD_MS * 5)
+        .filter(|v| now.saturating_sub(v.vote_time) < vote_ttl)
     {
         valid_votes
             .entry(vote.sentinel_runid.as_str())
@@ -184,7 +194,10 @@ pub fn peer_asks(state: &SentinelState, master_name: &str, now: u64) -> Vec<Peer
             sentinel_key: key.clone(),
             ip: peer.addr.ip.clone(),
             port: peer.addr.port,
-            master_ip: master.addr.ip.clone(),
+            master_ip: master
+                .addr
+                .announced_host(state.announce_hostnames)
+                .to_string(),
             master_port: master.addr.port,
             current_epoch: state.current_epoch,
             runid_arg: if in_failover {

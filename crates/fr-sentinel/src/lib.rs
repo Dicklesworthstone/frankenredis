@@ -389,6 +389,7 @@ impl SentinelRedisInstance {
             }
         } else {
             self.flags.remove(InstanceFlags::S_DOWN);
+            self.flags.remove(InstanceFlags::SCRIPT_KILL_SENT);
             // Retain the last down time for topology-repair grace periods.
         }
     }
@@ -1072,8 +1073,41 @@ pub fn parse_sentinel_config(state: &mut SentinelState, config_text: &str) -> Re
             });
         }
     }
-    let now = state.previous_time;
+    // Mirror upstream sentinel.c:1780-1842 3-phase config ordering
+    // (pre_monitor_cfg -> monitor_cfg -> post_monitor_cfg) so global options
+    // such as `sentinel resolve-hostnames yes` take effect regardless of where
+    // they appear in `sentinel.conf`.
+    let mut pre_monitor = Vec::new();
+    let mut monitor_directives = Vec::new();
+    let mut post_monitor = Vec::new();
     for directive in directives {
+        if !directive.name.eq_ignore_ascii_case("sentinel") {
+            pre_monitor.push(directive);
+            continue;
+        }
+        let sub_lower = directive.args.first().map(|s| s.to_ascii_lowercase());
+        match sub_lower.as_deref() {
+            Some(
+                "resolve-hostnames"
+                | "announce-hostnames"
+                | "deny-scripts-reconfig"
+                | "announce-ip"
+                | "announce-port"
+                | "sentinel-user"
+                | "sentinel-pass"
+                | "myid"
+                | "current-epoch",
+            ) => pre_monitor.push(directive),
+            Some("monitor") => monitor_directives.push(directive),
+            _ => post_monitor.push(directive),
+        }
+    }
+    let ordered_directives = pre_monitor
+        .into_iter()
+        .chain(monitor_directives)
+        .chain(post_monitor);
+    let now = state.previous_time;
+    for directive in ordered_directives {
         if !directive.name.eq_ignore_ascii_case("sentinel") {
             if directive.name.eq_ignore_ascii_case("loglevel") && directive.args.len() == 1 {
                 state.loglevel = directive.args[0].to_ascii_lowercase();
@@ -1107,14 +1141,17 @@ pub fn parse_sentinel_config(state: &mut SentinelState, config_text: &str) -> Re
                         directive.line_number, args[4]
                     )
                 })?;
-                let Some(resolved_ip) =
-                    crate::commands::resolve_sentinel_ip(&args[2], state.resolve_hostnames)
-                else {
-                    return Err(format!(
-                        "line {}: invalid IP address or hostname '{}' in sentinel monitor",
-                        directive.line_number, args[2]
-                    ));
-                };
+                let resolved_ip =
+                    match crate::commands::resolve_sentinel_ip(&args[2], state.resolve_hostnames) {
+                        Some(ip) => ip,
+                        None if state.resolve_hostnames && !args[2].is_empty() => String::new(),
+                        None => {
+                            return Err(format!(
+                                "line {}: invalid IP address or hostname '{}' in sentinel monitor",
+                                directive.line_number, args[2]
+                            ));
+                        }
+                    };
                 let addr = SentinelAddr::new_with_ip(&args[2], resolved_ip, port);
                 state
                     .monitor_addr(&args[1], addr, quorum)
@@ -1319,14 +1356,17 @@ pub fn parse_sentinel_config(state: &mut SentinelState, config_text: &str) -> Re
                         directive.line_number, args[3]
                     )
                 })?;
-                let Some(resolved_ip) =
-                    crate::commands::resolve_sentinel_ip(&args[2], state.resolve_hostnames)
-                else {
-                    return Err(format!(
-                        "line {}: invalid replica IP address or hostname '{}'",
-                        directive.line_number, args[2]
-                    ));
-                };
+                let resolved_ip =
+                    match crate::commands::resolve_sentinel_ip(&args[2], state.resolve_hostnames) {
+                        Some(ip) => ip,
+                        None if state.resolve_hostnames && !args[2].is_empty() => String::new(),
+                        None => {
+                            return Err(format!(
+                                "line {}: invalid replica IP address or hostname '{}'",
+                                directive.line_number, args[2]
+                            ));
+                        }
+                    };
                 let master = state.get_master_mut(&args[1]).ok_or_else(|| {
                     format!(
                         "line {}: No such master '{}'",
@@ -1357,14 +1397,17 @@ pub fn parse_sentinel_config(state: &mut SentinelState, config_text: &str) -> Re
                         directive.line_number, args[3]
                     )
                 })?;
-                let Some(resolved_ip) =
-                    crate::commands::resolve_sentinel_ip(&args[2], state.resolve_hostnames)
-                else {
-                    return Err(format!(
-                        "line {}: invalid sentinel IP address or hostname '{}'",
-                        directive.line_number, args[2]
-                    ));
-                };
+                let resolved_ip =
+                    match crate::commands::resolve_sentinel_ip(&args[2], state.resolve_hostnames) {
+                        Some(ip) => ip,
+                        None if state.resolve_hostnames && !args[2].is_empty() => String::new(),
+                        None => {
+                            return Err(format!(
+                                "line {}: invalid sentinel IP address or hostname '{}'",
+                                directive.line_number, args[2]
+                            ));
+                        }
+                    };
                 let master = state.get_master_mut(&args[1]).ok_or_else(|| {
                     format!(
                         "line {}: No such master '{}'",
@@ -1372,7 +1415,12 @@ pub fn parse_sentinel_config(state: &mut SentinelState, config_text: &str) -> Re
                     )
                 })?;
                 let addr = SentinelAddr::new_with_ip(&args[2], resolved_ip, port);
-                let sentinel_key = format!("{}:{}", addr.ip, addr.port);
+                let host = if addr.ip.is_empty() {
+                    addr.hostname.as_str()
+                } else {
+                    addr.ip.as_str()
+                };
+                let sentinel_key = format!("{host}:{}", addr.port);
                 let mut sentinel = SentinelRedisInstance::new_master(&sentinel_key, addr, 0);
                 sentinel.flags = InstanceFlags::SENTINEL;
                 sentinel.down_after_period = master.down_after_period;

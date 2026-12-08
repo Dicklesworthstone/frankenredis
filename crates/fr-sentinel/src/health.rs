@@ -66,7 +66,10 @@ pub fn evaluate_instance_health(instance: &SentinelRedisInstance, now: u64) -> H
         return result;
     }
 
-    if instance.is_s_down() && elapsed_since_pong < instance.down_after_period / 2 {
+    // Upstream sentinel.c:4582-4602 clears SRI_S_DOWN as soon as the instance
+    // is within `down_after_period` (avoiding integer-division `1 / 2 == 0`
+    // getting stuck permanently in S_DOWN when `down-after-milliseconds 1`).
+    if instance.is_s_down() {
         result.should_clear_s_down = true;
         result.reason = Some("recent valid PONG received");
     }

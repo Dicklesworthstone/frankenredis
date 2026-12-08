@@ -14,6 +14,7 @@ pub use fr_sentinel::consensus::{PeerAsk as SentinelPeerAsk, PeerReply as Sentin
 /// failover machine asks fr-server to perform; re-exported so fr-runtime and
 /// fr-server can name the type without depending on fr-sentinel directly.
 pub use fr_sentinel::failover::FailoverIo as SentinelFailoverIo;
+pub use fr_sentinel::quote_sentinel_config_arg;
 use keyspace_dict::{KeyDict, KeyLookup};
 pub use packed_set::GenericSetIter;
 #[cfg(any(test, feature = "bench-reference"))]
@@ -8507,6 +8508,7 @@ pub struct Store {
     pub cluster_announce_port: Option<u16>,
     pub cluster_bus_port: Option<u16>,
     pub cluster_allow_replica_migration: bool,
+    pub cluster_replica_no_failover: bool,
     pub cluster_preferred_endpoint_type: String,
     /// Whether missing slots make the configured cluster unavailable.
     pub cluster_require_full_coverage: bool,
@@ -8807,6 +8809,11 @@ pub struct Store {
     /// Keyspace notification flags (parsed from notify-keyspace-events config).
     pub notify_keyspace_events: u32,
 
+    /// Set by runtime when client tracking (keyed or BCAST) is active so
+    /// `del_inner` records actually removed keys in `last_del_removed` even
+    /// when `notify_keyspace_events == 0`.
+    pub track_del_removed: bool,
+
     /// Keys actually removed by the most recent `del()` call, so the command
     /// layer fires a "del"/"unlink" keyspace event per real removal only.
     last_del_removed: Vec<Vec<u8>>,
@@ -8993,8 +9000,10 @@ pub struct Store {
     /// from COMMAND/ACL introspection). Boot-only by design: the COMMAND/ACL
     /// introspection surfaces are static tables and must not flap at runtime.
     pub forward_hash_field_ttl_enabled: bool,
-    /// Server hz (event loop frequency), synced from runtime.
+    /// Configured server hz (`configured_hz` in INFO server), synced from runtime.
     pub server_hz: u64,
+    /// Dynamic effective server hz (`hz` in INFO server), synced from runtime.
+    pub effective_server_hz: u64,
     /// Replication backlog size, synced from runtime.
     pub server_repl_backlog_size: u64,
     /// Maximum number of clients, synced from runtime.
@@ -9342,6 +9351,7 @@ impl Default for Store {
             cluster_announce_port: None,
             cluster_bus_port: None,
             cluster_allow_replica_migration: true,
+            cluster_replica_no_failover: false,
             cluster_preferred_endpoint_type: "ip".to_string(),
             cluster_require_full_coverage: true,
             cluster_command_slot: None,
@@ -9441,6 +9451,7 @@ impl Default for Store {
             cached_memory_usage_dirty: std::cell::Cell::new(0),
             avg_ttl_deadline_sum_cache: std::cell::RefCell::new(Vec::new()),
             notify_keyspace_events: 0,
+            track_del_removed: false,
             last_del_removed: Vec::new(),
             restore_discard_deletions: Vec::new(),
             restore_lzf_scratch: Vec::new(),
@@ -9504,6 +9515,7 @@ impl Default for Store {
             sentinel_mode: false,
             forward_hash_field_ttl_enabled: false,
             server_hz: 10,
+            effective_server_hz: 10,
             server_repl_backlog_size: 1_048_576,
             server_maxclients: 10000,
             maxmemory_bytes_live: 0,
@@ -10044,6 +10056,40 @@ impl Store {
             .unwrap_or_else(|| cmd.to_string())
     }
 
+    #[must_use]
+    pub fn sentinel_target_allows_script_kill(
+        &self,
+        master_name: &str,
+        replica_key: Option<&str>,
+    ) -> bool {
+        self.sentinel_state
+            .masters
+            .get(master_name)
+            .and_then(|master| match replica_key {
+                Some(rk) => master.slaves.get(rk),
+                None => Some(master),
+            })
+            .is_some_and(|inst| {
+                inst.is_s_down()
+                    && !inst
+                        .flags
+                        .contains(fr_sentinel::InstanceFlags::SCRIPT_KILL_SENT)
+            })
+    }
+
+    pub fn mark_sentinel_script_kill_sent(&mut self, master_name: &str, replica_key: Option<&str>) {
+        if let Some(master) = self.sentinel_state.masters.get_mut(master_name) {
+            let target = match replica_key {
+                Some(rk) => master.slaves.get_mut(rk),
+                None => Some(master),
+            };
+            if let Some(inst) = target {
+                inst.flags
+                    .insert(fr_sentinel::InstanceFlags::SCRIPT_KILL_SENT);
+            }
+        }
+    }
+
     /// (frankenredis-pkdgs) Fold one master's probe outcome into the sentinel
     /// state: `Some(info)` = the master answered PING + INFO (refresh link
     /// liveness, runid/role via INFO, and discovered replicas); `None` = the
@@ -10092,8 +10138,11 @@ impl Store {
             // (frankenredis-rc-sentinel-peer-votes) The peers' latest
             // is-master-down-by-addr answers count alongside this sentinel's own
             // view, so a quorum above 1 can be reached.
+            let ask_period = self.sentinel_state.debug_config.ask_period;
             let votes = fr_sentinel::consensus::peer_o_down_votes(master);
-            let odown = fr_sentinel::consensus::evaluate_o_down(master, &votes, now_ms);
+            let odown = fr_sentinel::consensus::evaluate_o_down_with_ask_period(
+                master, &votes, now_ms, ask_period,
+            );
             fr_sentinel::consensus::apply_o_down_result(master, &odown, now_ms);
             (
                 health,
@@ -13681,7 +13730,7 @@ impl Store {
         // dropped untouched. Skip the clone when no notification could fire. Byte-identical: the
         // consumer is gated on the SAME flag, so an empty buffer and a populated-then-dropped one
         // are indistinguishable to every observer.
-        let record_removed = self.notify_keyspace_events != 0;
+        let record_removed = self.notify_keyspace_events != 0 || self.track_del_removed;
         for key in keys {
             // (perf) DEL's per-key work is purely keyspace lookups. When no key in the DB
             // carries a TTL (`expires_count == 0`), `drop_if_expired` degrades to a discarded
@@ -42445,6 +42494,16 @@ impl Store {
         let expiry_bytes = expiry_ms.unwrap_or(0).to_le_bytes();
         hash = fnv1a_update(hash, &expiry_bytes);
         hash
+    }
+
+    /// Return the raw modification counter for a key without checking passive
+    /// expiry (None if the key is not currently present in the map). Used for
+    /// O(1) `CLIENT INFO`/`CLIENT LIST` `'d'` flag checks matching upstream's
+    /// `CLIENT_DIRTY_CAS` (which triggers on real mutations/reaps, not passive
+    /// TTL passage, and never hashes/sorts watched collection values).
+    #[must_use]
+    pub fn key_modification_count_raw(&self, key: &[u8]) -> Option<u64> {
+        self.entries.get(key).map(|entry| entry.modification_count)
     }
 
     /// Return the modification counter for a key (0 if key doesn't exist or is expired).

@@ -13388,12 +13388,15 @@ fn cluster_node_description(store: &Store, node: &ClusterNodeView<'_>) -> String
     if let Some(hostname) = node.hostname.filter(|value| !value.is_empty()) {
         let _ = write!(description, ",{hostname}");
     }
-    let flags = match (node.local, node.replica_of.is_some()) {
-        (true, true) => "myself,slave",
-        (true, false) => "myself,master",
-        (false, true) => "slave",
-        (false, false) => "master",
+    let mut flags = match (node.local, node.replica_of.is_some()) {
+        (true, true) => String::from("myself,slave"),
+        (true, false) => String::from("myself,master"),
+        (false, true) => String::from("slave"),
+        (false, false) => String::from("master"),
     };
+    if node.local && store.cluster_replica_no_failover {
+        flags.push_str(",nofailover");
+    }
     // A configured peer and even an established replication socket do not
     // constitute a cluster-bus link. Only the local node is connected here.
     let link = if node.local {
@@ -19221,7 +19224,7 @@ fn info(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, C
         let uptime_s = now_ms.saturating_sub(store.server_start_ms) / 1000;
         let _ = write!(info, "uptime_in_seconds:{uptime_s}\r\n");
         let _ = write!(info, "uptime_in_days:{}\r\n", uptime_s / 86400);
-        let _ = write!(info, "hz:{}\r\n", store.server_hz);
+        let _ = write!(info, "hz:{}\r\n", store.effective_server_hz);
         let _ = write!(info, "configured_hz:{}\r\n", store.server_hz);
         // (frankenredis-debugobjlru) Upstream evict.c::getLRUClock:
         //   return (mstime() / LRU_CLOCK_RESOLUTION) & LRU_CLOCK_MAX

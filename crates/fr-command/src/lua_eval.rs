@@ -10962,11 +10962,10 @@ impl<'a> LuaState<'a> {
                         );
                     }
                 };
-                if !crate::is_known_command(&cmd_bytes) {
-                    return Err("ERR Invalid command passed to redis.acl_check_cmd()".to_string());
-                }
-                // The remaining arguments coerce like the command name; the
-                // check covers the command, its subcommand and its keys.
+                // The remaining arguments coerce like the command name; validate
+                // full command + subcommand lookup (matching upstream
+                // script_lua.c:1137 lookupCommand(argv, argc) == NULL) and
+                // command-table visibility before checking ACL permissions.
                 let mut argv = Vec::with_capacity(args.len());
                 argv.push(cmd_bytes);
                 for arg in &args[1..] {
@@ -10986,6 +10985,12 @@ impl<'a> LuaState<'a> {
                             );
                         }
                     });
+                }
+                let Some(canonical) = crate::canonical_command_name(&argv) else {
+                    return Err("ERR Invalid command passed to redis.acl_check_cmd()".to_string());
+                };
+                if !crate::command_table_row_is_visible(canonical, self.store) {
+                    return Err("ERR Invalid command passed to redis.acl_check_cmd()".to_string());
                 }
                 Ok(vec![LuaValue::Bool(crate::dispatch_acl_allows_argv(
                     &argv, self.store,
@@ -14656,6 +14661,17 @@ impl<'a> LuaState<'a> {
                 ))
             }
             Err(err_msg) => {
+                // Post-precheck runtime failures (e.g. WRONGTYPE, syntax/range
+                // errors inside the command handler) still ran `call()` in
+                // upstream Redis, so they feed MONITOR and latch
+                // SCRIPT_WRITE_DIRTY (`script.c:550-553`, `server.c:3580-3585`).
+                if arity_ok && !is_script_precheck_rejection(&err_msg) {
+                    self.store
+                        .record_script_monitor(self.store.dispatch_client_ctx.db_index, argv);
+                    if self.store.dirty > dirty_before || resolved_meta.is_write_in_script() {
+                        self.script_wrote = true;
+                    }
+                }
                 // Upstream server.c:3654-3666 tracks keys of READONLY commands
                 // even when they fail with WRONGTYPE inside Lua scripts.
                 if err_msg.starts_with("WRONGTYPE ") {
