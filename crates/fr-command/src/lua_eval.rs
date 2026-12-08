@@ -14471,7 +14471,8 @@ impl<'a> LuaState<'a> {
                 // post-exec point, matching redis) and drained by the runtime
                 // after the EVAL command's own monitor line; no-op when no
                 // MONITOR clients are attached.
-                self.store.record_script_monitor(db_before, argv);
+                self.store
+                    .record_script_monitor(self.store.dispatch_client_ctx.db_index, argv);
                 let dirty_after = self.store.dirty;
                 // (frankenredis-oo3aw) First write in this script's context: from here the OOM
                 // gate stops firing, because upstream will not stop a script mid-way.

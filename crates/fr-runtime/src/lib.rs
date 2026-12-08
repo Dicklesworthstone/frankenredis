@@ -5400,6 +5400,8 @@ pub struct ServerState {
     >,
     /// Client IDs with CLIENT TRACKING enabled in BCAST mode.
     client_tracking_bcast_clients: BTreeSet<u64>,
+    /// Client IDs whose tracking redirection target disconnected while tracking was active.
+    client_tracking_broken_redirects: HashSet<u64>,
     /// Inverse mapping: client_id → set of channels they are subscribed to.
     pubsub_client_channels: HashMap<u64, HashSet<Vec<u8>>>,
     /// Inverse mapping: client_id → set of patterns they are subscribed to.
@@ -5603,6 +5605,7 @@ impl Default for ServerState {
             tracking_bcast_pending: BTreeMap::new(),
             client_tracking_observed_keys: HashMap::default(),
             client_tracking_bcast_clients: BTreeSet::new(),
+            client_tracking_broken_redirects: HashSet::new(),
             pubsub_client_channels: HashMap::new(),
             pubsub_client_patterns: HashMap::new(),
             pubsub_client_shard_channels: HashMap::new(),
@@ -6281,16 +6284,13 @@ impl ServerState {
         &mut self,
         owner_id: u64,
         target_id: u64,
-        active_session: Option<&mut ClientSession>,
+        active_session: Option<&ClientSession>,
     ) {
-        let mut owner_resp3 = false;
-        if let Some(s) = active_session.filter(|s| s.client_id == owner_id) {
-            s.client_tracking_broken_redirect = true;
-            owner_resp3 = s.resp_protocol_version == 3;
-        } else if let Some(s) = self.client_sessions.get_mut(&owner_id) {
-            s.client_tracking_broken_redirect = true;
-            owner_resp3 = s.resp_protocol_version == 3;
-        }
+        self.client_tracking_broken_redirects.insert(owner_id);
+        let owner_resp3 = active_session
+            .filter(|s| s.client_id == owner_id)
+            .or_else(|| self.client_sessions.get(&owner_id))
+            .is_some_and(|s| s.resp_protocol_version == 3);
         if owner_resp3 {
             self.pubsub_outbox
                 .entry(owner_id)
@@ -7255,9 +7255,6 @@ pub struct ClientSession {
     client_no_touch: bool,
     /// Client-side caching / tracking configuration.
     client_tracking: ClientTrackingState,
-    /// Upstream `CLIENT_TRACKING_BROKEN_REDIR`: set when a redirected tracking
-    /// target disconnects before invalidation delivery (`tracking.c:276`).
-    client_tracking_broken_redirect: bool,
     /// Per-client direct reply suppression state for CLIENT REPLY.
     client_reply: ClientReplyState,
     /// Client peer address (set on connection accept).
@@ -7337,7 +7334,6 @@ impl Clone for ClientSession {
             client_no_evict: self.client_no_evict,
             client_no_touch: self.client_no_touch,
             client_tracking: self.client_tracking.clone(),
-            client_tracking_broken_redirect: self.client_tracking_broken_redirect,
             client_reply: self.client_reply.clone(),
             peer_addr: self.peer_addr,
             local_addr: self.local_addr,
@@ -7670,7 +7666,6 @@ impl Default for ClientSession {
             client_no_evict: false,
             client_no_touch: false,
             client_tracking: ClientTrackingState::default(),
-            client_tracking_broken_redirect: false,
             client_reply: ClientReplyState::default(),
             peer_addr: None,
             local_addr: None,
@@ -8933,10 +8928,10 @@ impl Runtime {
         // space-separated and optionally `-`-prefixed, exactly like CONFIG SET
         // bind accepts. Storing the whole spec as one element left `bind_addrs`
         // holding a single bogus entry such as "127.0.0.1 -::1".
-        self.server.bind_addrs = addr
-            .split_whitespace()
-            .map(|a| a.strip_prefix('-').unwrap_or(a).to_string())
-            .collect();
+        // Keep optional `-` prefixes intact so subsequent `CONFIG SET port` /
+        // `CONFIG SET bind` test-binding knows which addresses were optional
+        // (and might not be bound) versus required, matching `CONFIG SET bind`.
+        self.server.bind_addrs = addr.split_whitespace().map(str::to_string).collect();
         // CONFIG GET bind reads `config_overrides`, which only CONFIG SET bind
         // used to populate -- so a server configured at STARTUP reported the
         // compiled default ("127.0.0.1") no matter what it was actually bound to.
@@ -11536,6 +11531,9 @@ impl Runtime {
             .pending_client_memory_evictions
             .remove(&client_id);
         self.server.client_tracking_bcast_clients.remove(&client_id);
+        self.server
+            .client_tracking_broken_redirects
+            .remove(&client_id);
         self.remove_client_tracking_observer(client_id);
         // (frankenredis-zfu61 perf) The dropped client's contribution is picked
         // up by the lazy refresh at the next MEMORY STATS / INFO memory read
@@ -12035,6 +12033,9 @@ impl Runtime {
     pub fn cleanup_disconnected_client(&mut self, client_id: u64) {
         self.disable_monitor(client_id);
         self.server.client_tracking_bcast_clients.remove(&client_id);
+        self.server
+            .client_tracking_broken_redirects
+            .remove(&client_id);
         self.remove_client_tracking_observer(client_id);
         self.server
             .replication_runtime_state
@@ -12764,7 +12765,7 @@ impl Runtime {
         }
         for (owner_id, target_id) in broken_redirects {
             self.server
-                .record_broken_tracking_redirect(owner_id, target_id, Some(&mut self.session));
+                .record_broken_tracking_redirect(owner_id, target_id, Some(&self.session));
         }
     }
 
@@ -12806,7 +12807,7 @@ impl Runtime {
         }
         for (owner_id, target_id) in broken_redirects {
             self.server
-                .record_broken_tracking_redirect(owner_id, target_id, Some(&mut self.session));
+                .record_broken_tracking_redirect(owner_id, target_id, Some(&self.session));
         }
         for target_id in targets {
             self.server
@@ -12910,7 +12911,7 @@ impl Runtime {
                 self.server.record_broken_tracking_redirect(
                     owner_id,
                     target_id,
-                    Some(&mut self.session),
+                    Some(&self.session),
                 );
             }
             targets.sort_unstable();
@@ -59770,14 +59771,18 @@ impl Runtime {
                 for addr in target_addrs {
                     let (optional, mapped) = normalize_bind_host(addr);
                     if !port_changed
-                        && self
-                            .server
-                            .bind_addrs
-                            .iter()
-                            .any(|cur| normalize_bind_host(cur).1 == mapped)
+                        && self.server.bind_addrs.iter().any(|cur| {
+                            let (cur_opt, cur_mapped) = normalize_bind_host(cur);
+                            !cur_opt && cur_mapped == mapped
+                        })
                     {
                         continue;
                     }
+                    let cur_optional_same = !port_changed
+                        && self.server.bind_addrs.iter().any(|cur| {
+                            let (cur_opt, cur_mapped) = normalize_bind_host(cur);
+                            cur_opt && cur_mapped == mapped
+                        });
                     if let Err(err) = std::net::TcpListener::bind((mapped, target_port)) {
                         let raw_errno = err.raw_os_error();
                         let skippable_optional = optional
@@ -59785,12 +59790,13 @@ impl Runtime {
                                 || (cfg!(target_os = "linux") && raw_errno == Some(99)));
                         let skippable_family = cfg!(target_os = "linux")
                             && matches!(raw_errno, Some(92 | 93 | 94 | 96 | 97));
-                        let skippable_own_wildcard = !port_changed
+                        let skippable_own_listener = !port_changed
                             && err.kind() == std::io::ErrorKind::AddrInUse
-                            && (cur_has_wildcard
+                            && (cur_optional_same
+                                || cur_has_wildcard
                                 || ((mapped == "0.0.0.0" || mapped == "::")
                                     && !self.server.bind_addrs.is_empty()));
-                        if skippable_optional || skippable_family || skippable_own_wildcard {
+                        if skippable_optional || skippable_family || skippable_own_listener {
                             continue;
                         }
                         if next_bind_addrs.is_some()
@@ -60669,7 +60675,9 @@ impl Runtime {
             }
             self.refresh_client_tracking_bcast_membership(self.session.client_id, &tracking);
             self.session.client_tracking = tracking;
-            self.session.client_tracking_broken_redirect = false;
+            self.server
+                .client_tracking_broken_redirects
+                .remove(&self.session.client_id);
             RespFrame::SimpleString("OK".to_string())
         } else if sub.eq_ignore_ascii_case("CACHING") {
             // CLIENT CACHING YES|NO — valid only in OPTIN / OPTOUT tracking modes.
@@ -60697,10 +60705,14 @@ impl Runtime {
             if argv.len() != 2 {
                 return client_wrong_subcommand_arity(sub);
             }
+            let broken_redirect = self
+                .server
+                .client_tracking_broken_redirects
+                .contains(&self.session.client_id);
             client_trackinginfo_frame_with_broken_redirect(
                 &self.session.client_tracking,
                 self.session.resp_protocol_version,
-                self.session.client_tracking_broken_redirect,
+                broken_redirect,
             )
         } else if sub.eq_ignore_ascii_case("UNBLOCK") {
             // CLIENT UNBLOCK client-id [TIMEOUT|ERROR]
@@ -60880,6 +60892,9 @@ impl Runtime {
         self.server.monitor_clients.remove(&self.session.client_id);
         self.server
             .client_tracking_bcast_clients
+            .remove(&self.session.client_id);
+        self.server
+            .client_tracking_broken_redirects
             .remove(&self.session.client_id);
         self.remove_client_tracking_observer(self.session.client_id);
         self.session.reset_connection_state(&self.server.auth_state);
@@ -63988,10 +64003,9 @@ replica_announced:{replica_announced}\r\n",
         };
         let required_replicas = match parse_i64_arg(&argv[2]) {
             Ok(value) if value >= 0 => usize::try_from(value).unwrap_or(usize::MAX),
-            Ok(_) => {
+            _ => {
                 return RespFrame::Error("ERR value is out of range, must be positive".to_string());
             }
-            Err(_) => return CommandError::InvalidInteger.to_resp(),
         };
         match parse_i64_arg(&argv[3]) {
             Ok(value) if value < 0 => {
@@ -122587,10 +122601,10 @@ mod rdb_key_integrity_tests {
     fn wave30_runtime_parity_regressions() {
         let mut rt = Runtime::default_strict();
 
-        // 1. WAITAOF non-integer numreplicas returns integer parse error.
+        // 1. WAITAOF non-integer numreplicas matches upstream getPositiveLongFromObjectOrReply.
         assert_eq!(
             rt.execute_frame(command(&[b"WAITAOF", b"0", b"abc", b"0"]), 1),
-            RespFrame::Error("ERR value is not an integer or out of range".to_string())
+            RespFrame::Error("ERR value is out of range, must be positive".to_string())
         );
 
         // 2. SCRIPT LOAD rejects invalid shebangs at load time.
