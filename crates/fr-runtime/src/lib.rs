@@ -5034,6 +5034,8 @@ struct BackgroundAofRewrite {
     target: std::path::PathBuf,
 }
 
+type TrackingBcastPending = BTreeMap<(u64, u64), BTreeMap<Vec<u8>, Vec<Vec<u8>>>>;
+
 #[derive(Debug)]
 pub struct ServerState {
     store: Store,
@@ -5391,7 +5393,7 @@ pub struct ServerState {
     /// Keying by `(owner_id, target_id)` preserves the owner so if a redirected target
     /// disconnects before `flush_tracking_bcast_pending` runs, the owner still receives
     /// `broken_redirect` + `tracking-redir-broken` (`tracking.c:598-644`).
-    tracking_bcast_pending: BTreeMap<(u64, u64), BTreeMap<Vec<u8>, Vec<Vec<u8>>>>,
+    tracking_bcast_pending: TrackingBcastPending,
     /// Key → client IDs that should receive client-tracking invalidations.
     client_tracking_observed_keys: HashMap<
         Vec<u8>,
@@ -5631,7 +5633,7 @@ impl ServerState {
     /// Queue a BCAST invalidation of `key` for `(owner_id, target_id)` under each of the owner's
     /// `prefixes` it matches, or under the empty prefix when the owner tracks every key.
     fn queue_tracking_bcast_key(
-        pending: &mut BTreeMap<(u64, u64), BTreeMap<Vec<u8>, Vec<Vec<u8>>>>,
+        pending: &mut TrackingBcastPending,
         owner_id: u64,
         target_id: u64,
         prefixes: &BTreeSet<Vec<u8>>,
@@ -12805,8 +12807,7 @@ impl Runtime {
         // BCAST clients: upstream batches every matching key modified by the
         // command into a SINGLE invalidate message per target (one flush per
         // command via trackingHandlePendingKeyInvalidations).
-        let mut bcast_invalidations: BTreeMap<(u64, u64), BTreeMap<Vec<u8>, Vec<Vec<u8>>>> =
-            BTreeMap::new();
+        let mut bcast_invalidations: TrackingBcastPending = BTreeMap::new();
         let mut broken_redirects: Vec<(u64, u64)> = Vec::new();
         if !self.server.client_tracking_bcast_clients.is_empty() {
             let bcast_owner_ids: Vec<u64> = self
@@ -54789,7 +54790,7 @@ impl Runtime {
                 || !self.server.client_tracking_bcast_clients.is_empty()
             {
                 if let Some(popped) = record.popped_key.as_ref() {
-                    self.queue_client_tracking_invalidations(&[popped.clone()]);
+                    self.queue_client_tracking_invalidations(std::slice::from_ref(popped));
                 } else {
                     let write_keys = fr_command::command_write_keys(&record.argv);
                     self.queue_client_tracking_invalidations(&write_keys);
@@ -55103,6 +55104,49 @@ impl Runtime {
         }
     }
 
+    /// Record a RESP2 Pub/Sub context rejection made by `fr-server` before full
+    /// dispatch so `INFO commandstats` (`rejected_calls`), `MULTI` `exec_abort`,
+    /// and `CLIENT REPLY OFF|SKIP` match the runtime rejection path and upstream
+    /// `server.c::processCommand`.
+    pub fn record_pubsub_gate_rejection(&mut self, argv: &[Vec<u8>]) {
+        self.server.record_command_rejected(argv, None);
+        if self.session.transaction_state.in_transaction {
+            self.session.transaction_state.exec_abort = true;
+            self.session.transaction_state.mark_active();
+        }
+        self.apply_existing_client_reply_suppression_to_undispatched_reply();
+    }
+
+    fn session_watch_is_dirty(&self, session: &ClientSession, now_ms: u64) -> bool {
+        if session.transaction_state.watch_dirty {
+            return true;
+        }
+        for watched in &session.transaction_state.watched_keys {
+            if watched.lifecycle.changed() {
+                return true;
+            }
+            let physical = self
+                .server
+                .store
+                .encode_logical_db_key_cow(watched.logical_db, &watched.logical_key);
+            let current_fp = self.server.store.key_fingerprint(physical.as_ref(), now_ms);
+            let current_dirty = self
+                .server
+                .store
+                .key_modification_count(physical.as_ref(), now_ms);
+            let swapped_with_present_key = self.server.store.db_swap_epoch(watched.logical_db)
+                != watched.swap_epoch
+                && (watched.fingerprint != 0 || current_fp != 0);
+            if current_fp != watched.fingerprint
+                || current_dirty != watched.modification_count
+                || swapped_with_present_key
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn client_info_line_for_session(&self, session: &ClientSession, now_ms: u64) -> String {
         let name = session
             .client_name
@@ -55176,7 +55220,7 @@ impl Runtime {
                 flag_chars.push('B');
             }
         }
-        if session.transaction_state.watch_dirty {
+        if self.session_watch_is_dirty(session, now_ms) {
             flag_chars.push('d');
         }
         if session.unix_path.is_some() {
@@ -65448,35 +65492,7 @@ replica_announced:{replica_announced}\r\n",
         }
 
         // Check watched keys: if any were modified or swapped across databases, abort EXEC
-        let watch_failed = self.session.transaction_state.watch_dirty || {
-            let mut dirty = false;
-            for watched in &self.session.transaction_state.watched_keys {
-                if watched.lifecycle.changed() {
-                    dirty = true;
-                    break;
-                }
-                let physical = self
-                    .server
-                    .store
-                    .encode_logical_db_key_cow(watched.logical_db, &watched.logical_key);
-                let current_fp = self.server.store.key_fingerprint(physical.as_ref(), now_ms);
-                let current_dirty = self
-                    .server
-                    .store
-                    .key_modification_count(physical.as_ref(), now_ms);
-                let swapped_with_present_key = self.server.store.db_swap_epoch(watched.logical_db)
-                    != watched.swap_epoch
-                    && (watched.fingerprint != 0 || current_fp != 0);
-                if current_fp != watched.fingerprint
-                    || current_dirty != watched.modification_count
-                    || swapped_with_present_key
-                {
-                    dirty = true;
-                    break;
-                }
-            }
-            dirty
-        };
+        let watch_failed = self.session_watch_is_dirty(&self.session, now_ms);
         self.session.transaction_state.watched_keys.clear();
         self.session.transaction_state.watch_dirty = false;
 
@@ -123355,12 +123371,23 @@ mod rdb_key_integrity_tests {
         );
         rt.server.store.cluster_enabled = false;
 
-        // 6. CLIENT INFO reports 'U' (Unix socket), 'd' (dirty WATCH), and 'R' (broken redirect).
+        // 6. CLIENT INFO reports 'U' (Unix socket), 'd' (live dirty WATCH), and 'R' (broken redirect).
+        let _ = rt.execute_frame(command(&[b"SET", b"watch_k", b"1"]), 18);
         let mut peer = rt.new_session();
+        let peer_id = peer.client_id;
         peer.unix_path = Some(std::sync::Arc::from("/tmp/wave31.sock"));
-        peer.watch_dirty = true;
-        peer.tracking.enabled = true;
-        peer.tracking.broken_redirect = true;
+        peer.client_tracking.enabled = true;
+        rt.server.client_tracking_broken_redirects.insert(peer_id);
+        let saved = rt.swap_session(peer);
+        assert_eq!(
+            rt.execute_frame(command(&[b"WATCH", b"watch_k"]), 18),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let peer = rt.swap_session(saved);
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"watch_k", b"2"]), 18),
+            RespFrame::SimpleString("OK".to_string())
+        );
         let saved = rt.swap_session(peer);
         let RespFrame::BulkString(Some(info_bytes)) =
             rt.execute_frame(command(&[b"CLIENT", b"INFO"]), 18)
@@ -123403,10 +123430,10 @@ mod rdb_key_integrity_tests {
             RespFrame::Array(Some(vec![RespFrame::SimpleString("OK".to_string())]))
         );
         let mon_lines: Vec<String> = rt
-            .drain_monitor_outboxes()
+            .drain_monitor_output()
             .into_iter()
             .filter(|(id, _)| *id == mon_id)
-            .flat_map(|(_, lines)| lines)
+            .map(|(_, line)| String::from_utf8_lossy(&line).into_owned())
             .collect();
         assert!(
             mon_lines.iter().any(|l| l.contains("\"EVAL\"")),
@@ -123419,8 +123446,7 @@ mod rdb_key_integrity_tests {
         assert!(rt.server.store.script_monitor_records.is_empty());
 
         // 8. CONFIG REWRITE preserves comments/include/rename-command and follows symlinks.
-        let dir = unique_temp_path("fr_runtime_wave31_rewrite", "dir");
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = fixture_directory();
         let real_conf = dir.join("real.conf");
         std::fs::write(
             &real_conf,

@@ -33,6 +33,14 @@ pub fn should_try_inline_parsing(first_byte: u8) -> bool {
 /// must not grow the query buffer without bound.
 const PROTO_INLINE_MAX_SIZE: usize = 64 * 1024;
 
+/// Upstream `server.h::PROTO_IOBUF_LEN` — single-read chunk size in Redis's
+/// `readQueryFromClient`. Because upstream only checks `PROTO_INLINE_MAX_SIZE`
+/// when `newline == NULL`, a `\n` arriving on the next 16 KiB read past 64 KiB
+/// (such as a 70 KiB inline burst) is accepted, while any inline line reaching
+/// `PROTO_INLINE_MAX_SIZE + PROTO_IOBUF_LEN` (80 KiB) without `\n` is always
+/// rejected with `too big inline request`.
+const PROTO_IOBUF_LEN: usize = 16 * 1024;
+
 /// Try to parse an inline command (non-RESP). Inline commands are
 /// space-separated tokens terminated by \r\n or \n.
 /// Returns the parse result on success, or Incomplete if more data is needed.
@@ -51,9 +59,11 @@ pub fn try_parse_inline(buf: &[u8]) -> Result<InlineParseResult, fr_protocol::Re
         }
         return Err(fr_protocol::RespParseError::Incomplete);
     };
-    // Upstream enforces PROTO_INLINE_MAX_SIZE even when `\n` arrived in the
-    // same socket read burst (`fr-server` drains until WouldBlock).
-    if nl > PROTO_INLINE_MAX_SIZE {
+    // Because `fr-server` drains the socket until `WouldBlock` before parsing,
+    // bound single-burst inline lines at upstream's maximum reachable threshold
+    // (`PROTO_INLINE_MAX_SIZE + PROTO_IOBUF_LEN` = 80 KiB) so 70 KiB bursts
+    // still match Redis 7.2.4 while multi-hundred-KiB bursts cannot bypass the cap.
+    if nl >= PROTO_INLINE_MAX_SIZE + PROTO_IOBUF_LEN {
         return Err(fr_protocol::RespParseError::InlineRequestTooBig);
     }
     let consumed = nl + 1;

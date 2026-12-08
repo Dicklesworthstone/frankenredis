@@ -3396,7 +3396,7 @@ fn run_shared_nothing_worker(
             }) || uring
                 .receiver
                 .as_mut()
-                .is_some_and(MultishotReceiver::has_pending_cqes))
+                .is_some_and(fr_uring::MultishotReceiver::has_pending_cqes))
             .then_some(Duration::ZERO);
         #[cfg(not(feature = "io-uring-writes"))]
         let poll_timeout = None;
@@ -40965,10 +40965,13 @@ fn process_argv_frame(
         && fr_command::check_full_command_arity(argv).is_ok()
         && let Some(reject) = check_subscription_mode_gate(argv, true)
     {
+        runtime.record_pubsub_gate_rejection(argv);
         if !runtime.client_session().in_transaction() && !argv[0].eq_ignore_ascii_case(b"ASKING") {
             runtime.client_session_mut().set_cluster_asking(false);
         }
-        reject.encode_into(&mut conn.write_buf);
+        if !suppress_client_network_reply(runtime, argv, &reject) {
+            reject.encode_into(&mut conn.write_buf);
+        }
         return ProcessArgvAction::Continue;
     }
     // A client parked by CLIENT PAUSE counts as blocked, like upstream's
