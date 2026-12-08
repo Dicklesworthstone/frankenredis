@@ -8504,6 +8504,7 @@ pub struct Store {
     pub cluster_node_ip: String,
     pub cluster_node_hostname: Option<String>,
     pub cluster_node_auxiliary: BTreeMap<String, String>,
+    pub cluster_announce_port: Option<u16>,
     pub cluster_bus_port: Option<u16>,
     pub cluster_allow_replica_migration: bool,
     pub cluster_preferred_endpoint_type: String,
@@ -9338,6 +9339,7 @@ impl Default for Store {
             cluster_node_ip: String::new(),
             cluster_node_hostname: None,
             cluster_node_auxiliary: BTreeMap::new(),
+            cluster_announce_port: None,
             cluster_bus_port: None,
             cluster_allow_replica_migration: true,
             cluster_preferred_endpoint_type: "ip".to_string(),
@@ -10187,11 +10189,7 @@ impl Store {
         now_ms: u64,
         info: Option<&str>,
     ) {
-        // Upstream sentinel.c:2666 (`sentinelRefreshInstanceInfo`): during TILT
-        // mode, ignore replica role/promotion/reconf transitions completely.
-        if self.sentinel_state.tilt {
-            return;
-        }
+        let in_tilt = self.sentinel_state.tilt;
         let announce_hostnames = self.sentinel_state.announce_hostnames;
         let mut sdown_transition: Option<(&'static str, String)> = None;
         let mut failover_events: Vec<(&'static str, String)> = Vec::new();
@@ -10210,7 +10208,16 @@ impl Store {
                 .slaves
                 .get(replica_key)
                 .is_some_and(|s| s.flags.contains(fr_sentinel::InstanceFlags::RECONF_DONE));
-            fr_sentinel::failover::apply_replica_probe(m, replica_key, now_ms, info);
+            fr_sentinel::failover::apply_replica_probe_with_tilt(
+                m,
+                replica_key,
+                now_ms,
+                info,
+                in_tilt,
+            );
+            if in_tilt {
+                return;
+            }
             if was_wait_promotion
                 && m.failover_state == fr_sentinel::FailoverState::ReconfSlaves
                 && let Some(promoted) = m.promoted_slave.as_ref()
@@ -31033,10 +31040,12 @@ impl Store {
                 ))
             }
         });
-        self.internal_entries_remove(dest);
+        let removed = self.internal_entries_remove(dest).is_some();
         self.drop_stream_side_metadata(dest);
         let Some(zs) = built else {
-            self.dirty = self.dirty.saturating_add(1);
+            if removed {
+                self.dirty = self.dirty.saturating_add(1);
+            }
             return 0;
         };
         let count = zs.len();
@@ -42470,11 +42479,13 @@ impl Store {
     }
 
     pub fn store_sorted_set(&mut self, dest: &[u8], members: HashMap<Vec<u8>, f64>, now_ms: u64) {
-        self.internal_entries_remove(dest);
+        let removed = self.internal_entries_remove(dest).is_some();
         self.drop_stream_side_metadata(dest);
 
         if members.is_empty() {
-            self.dirty = self.dirty.saturating_add(1);
+            if removed {
+                self.dirty = self.dirty.saturating_add(1);
+            }
             return;
         }
 
@@ -42495,11 +42506,13 @@ impl Store {
         members: Vec<(Vec<u8>, f64)>,
         now_ms: u64,
     ) {
-        self.internal_entries_remove(dest);
+        let removed = self.internal_entries_remove(dest).is_some();
         self.drop_stream_side_metadata(dest);
 
         if members.is_empty() {
-            self.dirty = self.dirty.saturating_add(1);
+            if removed {
+                self.dirty = self.dirty.saturating_add(1);
+            }
             return;
         }
 

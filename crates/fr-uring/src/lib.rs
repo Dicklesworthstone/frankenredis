@@ -675,24 +675,49 @@ impl MultishotReceiver {
         self.submit_one(entry, "multishot receive cancellation")
     }
 
-    /// Drain every currently available CQE, looping `cq.sync()` until empty so
-    /// CQEs published by the kernel while the callback dispatches commands are
-    /// reaped before returning to an edge-triggered (`EPOLLET`) `mio::Poll`.
+    /// Maximum number of multishot receive CQEs drained in a single `drain()` call.
+    /// Bounding each drain prevents continuous client streaming from starving reply
+    /// writes, connection installs, and receive re-arms; callers check
+    /// `has_pending_cqes()` to schedule an immediate follow-up tick (`Duration::ZERO`).
+    const MAX_MULTISHOT_CQES_PER_DRAIN: usize = 512;
+
+    /// Returns whether additional multishot receive CQEs are already sitting in
+    /// the completion queue (e.g. after a bounded `drain()` call), so an
+    /// `EPOLLET` event loop can immediately re-poll with zero timeout.
+    pub fn has_pending_cqes(&mut self) -> bool {
+        let mut cq = self.ring.completion();
+        cq.sync();
+        !cq.is_empty()
+    }
+
+    /// Drain up to `MAX_MULTISHOT_CQES_PER_DRAIN` available CQEs, looping
+    /// `cq.sync()` until empty or the per-call budget is reached. Callers using
+    /// an edge-triggered (`EPOLLET`) `mio::Poll` must check `has_pending_cqes()`
+    /// before blocking so remaining CQEs are drained on the next tick without
+    /// starving reply writes.
     /// Provided buffers are lent to the callback and recycled immediately after
     /// it returns.
     pub fn drain(&mut self, mut apply: impl FnMut(MultishotRecvEvent<'_>)) {
         let (ring, provided, active) = (&mut self.ring, &mut self.provided, &mut self.active);
         let mut cq = ring.completion();
+        let mut drained = 0usize;
         loop {
+            if drained >= Self::MAX_MULTISHOT_CQES_PER_DRAIN {
+                break;
+            }
             cq.sync();
             if cq.is_empty() {
                 break;
             }
             for cqe in &mut cq {
+                drained += 1;
                 let tag = cqe.user_data();
                 if tag & CANCEL_USER_DATA_BIT != 0 {
                     // The original receive CQE owns request retirement and any
                     // selected buffer. The cancellation CQE is only an ack.
+                    if drained >= Self::MAX_MULTISHOT_CQES_PER_DRAIN {
+                        break;
+                    }
                     continue;
                 }
 
@@ -747,6 +772,9 @@ impl MultishotReceiver {
                 }
                 if let Some(bid) = selected {
                     provided.recycle(bid);
+                }
+                if drained >= Self::MAX_MULTISHOT_CQES_PER_DRAIN {
+                    break;
                 }
             }
         }

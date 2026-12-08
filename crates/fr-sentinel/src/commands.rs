@@ -346,7 +346,7 @@ fn resolve_monitor_addr(
     Ok(crate::SentinelAddr::new_with_ip(hostname, ip, port))
 }
 
-fn resolve_sentinel_ip(value: &str, allow_hostnames: bool) -> Option<String> {
+pub(crate) fn resolve_sentinel_ip(value: &str, allow_hostnames: bool) -> Option<String> {
     if let Ok(ip) = value.parse::<IpAddr>() {
         return Some(ip.to_string());
     }

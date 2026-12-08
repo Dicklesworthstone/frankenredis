@@ -51,6 +51,11 @@ pub fn try_parse_inline(buf: &[u8]) -> Result<InlineParseResult, fr_protocol::Re
         }
         return Err(fr_protocol::RespParseError::Incomplete);
     };
+    // Upstream enforces PROTO_INLINE_MAX_SIZE even when `\n` arrived in the
+    // same socket read burst (`fr-server` drains until WouldBlock).
+    if nl > PROTO_INLINE_MAX_SIZE {
+        return Err(fr_protocol::RespParseError::InlineRequestTooBig);
+    }
     let consumed = nl + 1;
     let line_end = if nl > 0 && buf[nl - 1] == b'\r' {
         nl - 1

@@ -1063,6 +1063,16 @@ pub fn apply_replica_probe(
     now: u64,
     info: Option<&str>,
 ) {
+    apply_replica_probe_with_tilt(master, replica_key, now, info, false);
+}
+
+pub fn apply_replica_probe_with_tilt(
+    master: &mut SentinelRedisInstance,
+    replica_key: &str,
+    now: u64,
+    info: Option<&str>,
+    in_tilt: bool,
+) {
     let failover_state = master.failover_state;
     let master_addr = master.addr.clone();
     let promoted_addr = master.promoted_slave.as_ref().map(|p| p.addr.clone());
@@ -1071,9 +1081,10 @@ pub fn apply_replica_probe(
         let Some(slave) = master.slaves.get_mut(replica_key) else {
             return;
         };
-        let confirming = failover_state == FailoverState::WaitPromotion
-            || slave.flags.contains(InstanceFlags::RECONF_SENT)
-            || slave.flags.contains(InstanceFlags::RECONF_INPROG);
+        let confirming = !in_tilt
+            && (failover_state == FailoverState::WaitPromotion
+                || slave.flags.contains(InstanceFlags::RECONF_SENT)
+                || slave.flags.contains(InstanceFlags::RECONF_INPROG));
         let observed = info
             .filter(|_| confirming)
             .map(crate::health::parse_info_response);
@@ -1085,6 +1096,12 @@ pub fn apply_replica_probe(
                 crate::health::record_info_response(slave, info, now);
             }
             None => crate::health::record_disconnect(&mut slave.link),
+        }
+        // Upstream sentinel.c:2666, 5457: during TILT mode we still collect
+        // link/INFO telemetry so healthy replicas don't go stale and falsely
+        // trip +sdown when TILT ends, but we do not act on health/failover.
+        if in_tilt {
+            return;
         }
         let health = crate::health::evaluate_instance_health(slave, now);
         crate::health::apply_health_result(slave, &health, now);

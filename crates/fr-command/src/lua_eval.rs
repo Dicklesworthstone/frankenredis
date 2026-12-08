@@ -14474,9 +14474,11 @@ impl<'a> LuaState<'a> {
                 self.store
                     .record_script_monitor(self.store.dispatch_client_ctx.db_index, argv);
                 let dirty_after = self.store.dirty;
-                // (frankenredis-oo3aw) First write in this script's context: from here the OOM
-                // gate stops firing, because upstream will not stop a script mid-way.
-                if dirty_after > dirty_before {
+                // (frankenredis-oo3aw) Upstream script.c:550-553 sets
+                // SCRIPT_WRITE_DIRTY once any CMD_WRITE command passes OOM
+                // (even e.g. `DEL nonexistent` where `dirty` did not bump), so
+                // later writes in the same script will not abort mid-way.
+                if dirty_after > dirty_before || resolved_meta.is_write_in_script() {
                     self.script_wrote = true;
                 }
                 if (dirty_after > dirty_before || command_may_propagate_from_script(argv))
@@ -14528,11 +14530,13 @@ impl<'a> LuaState<'a> {
                 // runtime (keyspace notifications using the ORIGINAL pre-rewrite
                 // command, tracking reads/invalidations in exact order, per-command
                 // DEL/UNLINK removed keys and post-command key presence, SWAPDB/FLUSH).
-                let is_flush_or_swap = argv.first().is_some_and(|cmd| {
-                    crate::eq_ascii_command(cmd, b"FLUSHDB")
-                        || crate::eq_ascii_command(cmd, b"FLUSHALL")
-                        || crate::eq_ascii_command(cmd, b"SWAPDB")
-                });
+                let is_flush_or_swap = !matches!(&frame, RespFrame::Error(_))
+                    && argv.first().is_some_and(|cmd| {
+                        crate::eq_ascii_command(cmd, b"FLUSHDB")
+                            || crate::eq_ascii_command(cmd, b"FLUSHALL")
+                            || (crate::eq_ascii_command(cmd, b"SWAPDB")
+                                && argv.get(1) != argv.get(2))
+                    });
                 let is_del_or_unlink = argv.first().is_some_and(|cmd| {
                     crate::eq_ascii_command(cmd, b"DEL") || crate::eq_ascii_command(cmd, b"UNLINK")
                 });
@@ -14709,6 +14713,7 @@ fn is_script_precheck_rejection(err_msg: &str) -> bool {
         || err_msg.starts_with("NOPERM ")
         || err_msg.starts_with("ERR ACL failure in script:")
         || err_msg.starts_with("MASTERDOWN ")
+        || err_msg == crate::SCRIPT_STALE_REPLICA_ERROR
         || err_msg.starts_with("MISCONF ")
         || err_msg.starts_with("NOREPLICAS ")
         || err_msg.starts_with("OOM ")

@@ -3361,21 +3361,13 @@ pub fn is_write_command(cmd: &[u8]) -> bool {
     )
 }
 
-/// Subcommand-aware write check: excludes read-only subcommands like `XGROUP HELP`
-/// whose parent (`XGROUP`) is in the coarse `is_write_command` set.
+/// Table-driven, subcommand-aware write check matching upstream `CMD_WRITE`
+/// across `COMMAND_TABLE` and `SUBCOMMAND_TABLE` (covers `RESTORE-ASKING`,
+/// `FUNCTION LOAD|DELETE|FLUSH|RESTORE`, `XGROUP CREATE|SETID|DESTROY|...`
+/// while excluding `XGROUP HELP` and bare/unknown container subcommands).
 #[must_use]
 pub fn is_write_argv(argv: &[Vec<u8>]) -> bool {
-    let Some(cmd) = argv.first() else {
-        return false;
-    };
-    if cmd.eq_ignore_ascii_case(b"XGROUP")
-        && argv
-            .get(1)
-            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"HELP"))
-    {
-        return false;
-    }
-    is_write_command(cmd)
+    resolve_command_meta(argv).is_write_in_script()
 }
 
 /// Returns true for commands that carry CMD_NO_MULTI in upstream Redis 7.2.4
@@ -13288,16 +13280,21 @@ struct ClusterNodeView<'a> {
 }
 
 fn cluster_node_views(store: &Store) -> impl Iterator<Item = ClusterNodeView<'_>> {
+    let announced_port = store
+        .cluster_announce_port
+        .filter(|&port| port != 0)
+        .unwrap_or(store.server_port);
     let local = ClusterNodeView {
         node_id: &store.cluster_node_id,
         replica_of: store.cluster_replica_of.as_deref(),
         replication_offset: store.cluster_replication_offset,
         ip: &store.cluster_node_ip,
-        port: store.server_port,
+        port: announced_port,
         bus_port: store
             .cluster_bus_port
+            .filter(|&port| port != 0)
             .map(u32::from)
-            .unwrap_or_else(|| u32::from(store.server_port) + 10_000),
+            .unwrap_or_else(|| u32::from(announced_port) + 10_000),
         hostname: store.cluster_node_hostname.as_deref(),
         auxiliary: &store.cluster_node_auxiliary,
         config_epoch: store.cluster_my_config_epoch,
@@ -15459,6 +15456,7 @@ fn fcall_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         store.script_allow_oom = previous_allow_oom;
         return Ok(refusal);
     }
+    let previous_db_index = store.dispatch_client_ctx.db_index;
     let previous_cluster = begin_script_cluster_context(store, keys, flags.allow_cross_slot_keys);
     store.script_nesting_level += 1;
     let call_outcome = match resolved_direct {
@@ -15510,6 +15508,7 @@ fn fcall_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         }
     };
     store.script_nesting_level -= 1;
+    store.dispatch_client_ctx.db_index = previous_db_index;
     store.script_read_only = previous_read_only;
     store.script_allow_oom = previous_allow_oom;
     (store.script_cluster_slot, store.script_allow_cross_slot) = previous_cluster;
@@ -28961,6 +28960,7 @@ fn eval_cmd(
     }
     let allow_cross_slot = store.cluster_enabled
         && (!has_shebang || (shebang_flags & SCRIPT_SHEBANG_FLAG_ALLOW_CROSS_SLOT) != 0);
+    let previous_db_index = store.dispatch_client_ctx.db_index;
     let previous_cluster = begin_script_cluster_context(store, keys, allow_cross_slot);
     store.script_nesting_level += 1;
     let result = match lua_eval::eval_compiled_script(compiled, keys, args, store, now_ms) {
@@ -28968,6 +28968,7 @@ fn eval_cmd(
         Err(e) => Ok(eval_script_error_reply(script, e, store.lua_error_line)),
     };
     store.script_nesting_level -= 1;
+    store.dispatch_client_ctx.db_index = previous_db_index;
     store.script_read_only = previous_read_only;
     store.script_allow_oom = previous_allow_oom;
     (store.script_cluster_slot, store.script_allow_cross_slot) = previous_cluster;
@@ -29054,7 +29055,9 @@ fn evalsha_cmd(
     store.script_allow_oom = allow_oom;
     let prepare_refusal = if has_shebang {
         let no_cluster = (shebang_flags & SCRIPT_SHEBANG_FLAG_NO_CLUSTER) != 0;
+        let allow_stale = (shebang_flags & SCRIPT_SHEBANG_FLAG_ALLOW_STALE) != 0;
         script_prepare_no_cluster_refusal(store, no_cluster)
+            .or_else(|| script_prepare_stale_refusal(store, allow_stale))
             .or_else(|| script_prepare_readonly_replica_refusal(store, no_writes))
             .or_else(|| script_prepare_disk_error_refusal(store, no_writes))
             .or_else(|| script_prepare_ro_command_refusal(read_only_script, no_writes))
@@ -29070,6 +29073,7 @@ fn evalsha_cmd(
     }
     let allow_cross_slot = store.cluster_enabled
         && (!has_shebang || (shebang_flags & SCRIPT_SHEBANG_FLAG_ALLOW_CROSS_SLOT) != 0);
+    let previous_db_index = store.dispatch_client_ctx.db_index;
     let previous_cluster = begin_script_cluster_context(store, keys, allow_cross_slot);
     store.script_nesting_level += 1;
     let result = match lua_eval::eval_compiled_script(compiled, keys, args, store, now_ms) {
@@ -29085,6 +29089,7 @@ fn evalsha_cmd(
         }
     };
     store.script_nesting_level -= 1;
+    store.dispatch_client_ctx.db_index = previous_db_index;
     store.script_read_only = previous_read_only;
     store.script_allow_oom = previous_allow_oom;
     (store.script_cluster_slot, store.script_allow_cross_slot) = previous_cluster;

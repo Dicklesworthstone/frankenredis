@@ -2258,7 +2258,8 @@ pub fn parse_command_frame(
                 return Err(RespParseError::ExpectedBulk(other));
             }
         }
-        let (item, consumed) = parse_bulk(input, cursor + 1, config, false)?;
+        let (item, consumed) = parse_bulk(input, cursor + 1, config, false)
+            .map_err(|e| line_too_long_as(e, RespParseError::TooBigBulkCount))?;
         // A `$-1` null bulk is a valid *reply* but never a command argument.
         if matches!(item, RespFrame::BulkString(None)) {
             return Err(RespParseError::InvalidBulkLength);

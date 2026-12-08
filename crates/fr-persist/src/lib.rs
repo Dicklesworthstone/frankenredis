@@ -7946,7 +7946,9 @@ pub fn bench_decode_rdb_prefix_reference(data: &[u8]) -> Result<RdbDecodeResult,
 fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
     data: &[u8],
 ) -> Result<RdbDecodeResult, PersistError> {
-    if data.len() < 9 + RDB_CHECKSUM_LEN || &data[..5] != b"REDIS" {
+    // Minimum valid RDB (v1..v4) is 9-byte header ("REDIS000X") + 1-byte 0xFF EOF
+    // (no 8-byte checksum trailer before RDB v5; v5+ checks trailing 8 bytes below).
+    if data.len() < 10 || &data[..5] != b"REDIS" {
         return Err(PersistError::InvalidFrame);
     }
 
