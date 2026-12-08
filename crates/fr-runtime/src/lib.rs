@@ -5438,15 +5438,9 @@ pub struct ServerState {
     /// Pending CONFIG SET port change for the standalone server event loop to
     /// rebind the listening socket to. (frankenredis-zyx9q)
     pending_port_change: Option<u16>,
-    /// Listen bind address, set by the standalone server at startup so the
-    /// CONFIG SET port handler can test-bind the new port (mirroring upstream
-    /// config.c::updatePort -> changeListener). Empty in library/test contexts
-    /// (no event loop), where CONFIG SET port validates + stores without any
-    /// socket side-effect. (frankenredis-zyx9q)
-    bind_addr: String,
     /// True once a standalone server initializes TCP listener management via
     /// `set_bind_addr` (even if `--bind ""`), distinguishing standalone servers
-    /// from embedded/library `Runtime` instances.
+    /// from embedded/library `Runtime` instances. (frankenredis-zyx9q)
     listener_rebind_enabled: bool,
     /// Current listen bind address list (mirrors redis server.bindaddr[]). Set
     /// by the standalone server at startup and updated by CONFIG SET bind; used
@@ -5626,7 +5620,6 @@ impl Default for ServerState {
             pending_client_memory_evictions: HashSet::new(),
             replica_reconfigure_requested: false,
             pending_port_change: None,
-            bind_addr: String::new(),
             listener_rebind_enabled: false,
             bind_addrs: Vec::new(),
             pending_bind_change: None,
@@ -8773,7 +8766,14 @@ impl Runtime {
         });
         file.publish(state.encode(port, bus_port).as_bytes())?;
         state.apply(&mut self.server.store);
-        self.server.store.cluster_bus_port = Some(bus_port);
+        if self.apply_startup_cluster_announce_overrides() {
+            let updated = cluster_config::ClusterConfig::from_store(
+                &self.server.store,
+                state.last_vote_epoch,
+            );
+            file.publish(updated.encode(port, bus_port).as_bytes())?;
+        }
+        self.server.store.cluster_bus_port = self.effective_cluster_bus_port_override();
         self.server.cluster_last_vote_epoch = state.last_vote_epoch;
         self.server.cluster_config = Some(file);
         self.sync_cluster_replication_role();
@@ -8862,8 +8862,98 @@ impl Runtime {
         }
     }
 
+    fn effective_cluster_bus_port_override(&self) -> Option<u16> {
+        if let Some(port) = self
+            .server
+            .config_overrides
+            .get("cluster-announce-bus-port")
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|&port| port != 0)
+        {
+            return Some(port);
+        }
+        self.server
+            .config_overrides
+            .get("cluster-port")
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|&port| port != 0)
+    }
+
+    fn apply_startup_cluster_announce_overrides(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(ip) = self
+            .server
+            .config_overrides
+            .get("cluster-announce-ip")
+            .filter(|ip| !ip.is_empty())
+            && self.server.store.cluster_node_ip != *ip
+        {
+            self.server.store.cluster_node_ip.clone_from(ip);
+            changed = true;
+        }
+        if let Some(hostname) = self
+            .server
+            .config_overrides
+            .get("cluster-announce-hostname")
+            .filter(|hostname| !hostname.is_empty())
+            && self.server.store.cluster_node_hostname.as_deref() != Some(hostname.as_str())
+        {
+            self.server.store.cluster_node_hostname = Some(hostname.clone());
+            changed = true;
+        }
+        if let Some(nodename) = self
+            .server
+            .config_overrides
+            .get("cluster-announce-human-nodename")
+            .filter(|name| !name.is_empty())
+            && self
+                .server
+                .store
+                .cluster_node_auxiliary
+                .get("nodename")
+                .map(String::as_str)
+                != Some(nodename.as_str())
+        {
+            self.server
+                .store
+                .cluster_node_auxiliary
+                .insert("nodename".to_string(), nodename.clone());
+            changed = true;
+        }
+        if let Some(tls_port) = self
+            .server
+            .config_overrides
+            .get("cluster-announce-tls-port")
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|&port| port != 0)
+        {
+            let formatted = tls_port.to_string();
+            if self
+                .server
+                .store
+                .cluster_node_auxiliary
+                .get("tls-port")
+                .map(String::as_str)
+                != Some(formatted.as_str())
+            {
+                self.server
+                    .store
+                    .cluster_node_auxiliary
+                    .insert("tls-port".to_string(), formatted);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn cluster_config_ports(&self) -> std::io::Result<(u16, u16)> {
-        let port = self.server.store.server_port;
+        let listen_port = self.server.store.server_port;
+        let port = self
+            .server
+            .store
+            .cluster_announce_port
+            .filter(|&port| port != 0)
+            .unwrap_or(listen_port);
         let configured = self
             .server
             .config_overrides
@@ -8874,15 +8964,23 @@ impl Runtime {
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid cluster-port")
             })?;
-        let bus_port = if configured == 0 {
-            port.checked_add(10_000).ok_or_else(|| {
+        let announced_bus = self
+            .server
+            .config_overrides
+            .get("cluster-announce-bus-port")
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|&port| port != 0);
+        let bus_port = if let Some(bus) = announced_bus {
+            bus
+        } else if configured != 0 {
+            configured
+        } else {
+            listen_port.checked_add(10_000).ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "port exceeds 55535; set cluster-port explicitly",
                 )
             })?
-        } else {
-            configured
         };
         Ok((port, bus_port))
     }
@@ -8948,7 +9046,6 @@ impl Runtime {
     /// empty (no event loop) and CONFIG SET port then only validates + stores.
     /// (frankenredis-zyx9q)
     pub fn set_bind_addr(&mut self, addr: String) {
-        self.server.bind_addr = addr.clone();
         self.server.listener_rebind_enabled = true;
         // (frankenredis-jd75g) The standalone server binds a single address at
         // startup; seed the bind list so CONFIG SET port/bind can test-bind it.
@@ -56796,7 +56893,43 @@ impl Runtime {
     }
 
     fn rewrite_config_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let mut lines = Vec::new();
+        fn canonical_rewrite_directive_name(lower: &str) -> &str {
+            match lower {
+                "slaveof" => "replicaof",
+                "slave-announce-ip" => "replica-announce-ip",
+                "slave-announce-port" => "replica-announce-port",
+                "slave-ignore-maxmemory" => "replica-ignore-maxmemory",
+                "slave-lazy-flush" => "replica-lazy-flush",
+                "slave-priority" => "replica-priority",
+                "slave-read-only" => "replica-read-only",
+                "slave-serve-stale-data" => "replica-serve-stale-data",
+                "cluster-slave-no-failover" => "cluster-replica-no-failover",
+                "cluster-slave-validity-factor" => "cluster-replica-validity-factor",
+                "repl-ping-slave-period" => "repl-ping-replica-period",
+                "min-slaves-to-write" => "min-replicas-to-write",
+                "min-slaves-max-lag" => "min-replicas-max-lag",
+                "hash-max-ziplist-entries" => "hash-max-listpack-entries",
+                "hash-max-ziplist-value" => "hash-max-listpack-value",
+                "list-max-ziplist-size" => "list-max-listpack-size",
+                "lua-time-limit" => "busy-reply-threshold",
+                "zset-max-ziplist-entries" => "zset-max-listpack-entries",
+                "zset-max-ziplist-value" => "zset-max-listpack-value",
+                other => other,
+            }
+        }
+
+        // Resolve symlinks so CONFIG REWRITE updates the target in place rather
+        // than unlinking a symlinked config file (matching upstream config.c).
+        let target_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let existing_perms = std::fs::metadata(&target_path)
+            .ok()
+            .map(|meta| meta.permissions());
+        let existing_content = match std::fs::read(&target_path) {
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+
         // First, get all current values via CONFIG GET *
         let current_config =
             self.handle_config_get(&[b"CONFIG".to_vec(), b"GET".to_vec(), b"*".to_vec()]);
@@ -56806,10 +56939,21 @@ impl Runtime {
         // matched only Array, so a CONFIG REWRITE issued from a
         // RESP3 session silently truncated the config file to a
         // single blank line because the if-let didn't match.
+        let mut desired_order: Vec<String> = Vec::new();
+        let mut desired_lines: HashMap<String, Vec<String>> = HashMap::new();
         let mut record = |k: &RespFrame, v: &RespFrame| {
             if let (RespFrame::BulkString(Some(key)), RespFrame::BulkString(Some(val))) = (k, v) {
                 let key = String::from_utf8_lossy(key);
-                append_config_rewrite_lines(&mut lines, &key, val);
+                let canonical = canonical_rewrite_directive_name(&key);
+                if canonical != key.as_ref() {
+                    return;
+                }
+                let mut rendered = Vec::new();
+                append_config_rewrite_lines(&mut rendered, canonical, val);
+                if !desired_lines.contains_key(canonical) {
+                    desired_order.push(canonical.to_string());
+                }
+                desired_lines.insert(canonical.to_string(), rendered);
             }
         };
         match &current_config {
@@ -56827,33 +56971,114 @@ impl Runtime {
             }
             _ => {}
         }
+
+        let mut acl_lines = Vec::new();
         if self.server.acl_file_path.is_none() && self.server.auth_state.has_non_default_acl_users()
         {
             for user_line in self.server.auth_state.serialize_acl_rules().lines() {
                 if !user_line.is_empty() {
-                    lines.push(user_line.to_string());
+                    acl_lines.push(user_line.to_string());
                 }
             }
         }
 
+        const GENERATED_HEADER: &str = "# Generated by CONFIG REWRITE";
+        let mut lines = Vec::new();
+        let mut emitted_keys: HashSet<String> = HashSet::with_capacity(desired_lines.len());
+        let mut emitted_users = false;
+        let mut has_generated_header = false;
+        let mut preserved_existing = false;
+
+        if let Some(existing) = existing_content {
+            for raw_line in existing.lines() {
+                preserved_existing = true;
+                let trimmed = raw_line.trim_start();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    if trimmed.trim_end() == GENERATED_HEADER {
+                        has_generated_header = true;
+                    }
+                    lines.push(raw_line.to_string());
+                    continue;
+                }
+                let first_token = trimmed
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let canonical = canonical_rewrite_directive_name(&first_token);
+                if canonical == "user" && self.server.acl_file_path.is_none() {
+                    if !emitted_users {
+                        lines.extend(acl_lines.iter().cloned());
+                        emitted_users = true;
+                    }
+                    continue;
+                }
+                if let Some(replacement_lines) = desired_lines.get(canonical) {
+                    if emitted_keys.insert(canonical.to_string()) {
+                        lines.extend(replacement_lines.iter().cloned());
+                    }
+                    continue;
+                }
+                // Preserve include, rename-command, sentinel, loadmodule, and any
+                // custom directives verbatim in place.
+                lines.push(raw_line.to_string());
+            }
+        }
+
+        let mut appended = Vec::new();
+        for key in &desired_order {
+            if !emitted_keys.contains(key)
+                && let Some(rendered) = desired_lines.get(key)
+                && !rendered.is_empty()
+            {
+                appended.extend(rendered.iter().cloned());
+            }
+        }
+        if !emitted_users && !acl_lines.is_empty() {
+            appended.extend(acl_lines);
+        }
+        if !appended.is_empty() {
+            if preserved_existing && !has_generated_header {
+                lines.push(GENERATED_HEADER.to_string());
+            }
+            lines.extend(appended);
+        }
+
         let content = lines.join("\n") + "\n";
         let tmp_path = {
-            let mut name = path
+            let mut name = target_path
                 .file_name()
                 .map(std::ffi::OsString::from)
                 .unwrap_or_else(|| std::ffi::OsString::from("redis.conf"));
             name.push(".fr-rewrite.tmp");
-            path.with_file_name(name)
+            target_path.with_file_name(name)
         };
         let mut created_tmp = false;
         let res = (|| -> std::io::Result<()> {
             use std::io::Write;
-            let mut file = std::fs::File::create(&tmp_path)?;
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let mut file = open_opts.open(&tmp_path)?;
             created_tmp = true;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
+            if let Some(perms) = existing_perms {
+                let _ = file.set_permissions(perms);
+            }
             drop(file);
-            std::fs::rename(&tmp_path, path)?;
+            std::fs::rename(&tmp_path, &target_path)?;
+            if let Some(parent) = target_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
             Ok(())
         })();
         if res.is_err() && created_tmp {
@@ -59622,7 +59847,6 @@ impl Runtime {
                         | "tls-prefer-server-ciphers"
                         | "tls-replication"
                         | "tls-session-caching"
-                        | "tracking-bcast-on"
                         | "use-exit-on-panic"
                 ) {
                     match std::str::from_utf8(value_bytes) {
@@ -59857,28 +60081,11 @@ impl Runtime {
             ));
         }
 
-        if let Some(count) = next_database_count
-            && let Err(reason) = self.server.store.configure_database_count(count)
-        {
-            return config_set_failed("databases", reason);
-        }
-        if let Some(locale) = next_locale_collate
-            && fr_command::set_sort_alpha_locale(&locale).is_err()
-        {
-            return config_set_failed("locale-collate", "Invalid locale name");
-        }
-        // Listener changes and the process-global encoder setting must obey
-        // the same all-or-nothing validation as the other CONFIG SET pairs.
-        // A rejected batch must not queue a rebind for the next event-loop tick.
-        if let Some(effort) = next_active_expire_effort {
-            let defaults = ActiveExpireCycleBudget::default();
-            self.server.active_expire_budget = ActiveExpireCycleBudget {
-                slow_cycle_sample_limit: defaults.slow_cycle_sample_limit.saturating_mul(effort),
-                fast_cycle_sample_limit: defaults.fast_cycle_sample_limit.saturating_mul(effort),
-            };
-        }
+        // Listener validation must run BEFORE any state mutation (databases,
+        // locale, active_expire_budget, etc.) so a rejected port/bind batch
+        // obeys all-or-nothing CONFIG SET atomicity.
         if (next_server_port.is_some() || next_bind_addrs.is_some())
-            && !self.server.bind_addr.is_empty()
+            && self.server.listener_rebind_enabled
         {
             let current_port = self.server_port();
             let target_port = next_server_port.unwrap_or(current_port);
@@ -59890,7 +60097,11 @@ impl Runtime {
                         Some(stripped) => (true, stripped),
                         None => (false, addr),
                     };
-                    let mapped = match raw {
+                    let unbracketed = raw
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(raw);
+                    let mapped = match unbracketed {
                         "*" => "0.0.0.0",
                         "::*" => "::",
                         other => other,
@@ -59901,8 +60112,40 @@ impl Runtime {
                     let (_, mapped) = normalize_bind_host(cur);
                     mapped == "0.0.0.0" || mapped == "::"
                 });
+                let mut seen_normalized: HashSet<&str> = HashSet::with_capacity(target_addrs.len());
+                let mut target_has_v4_wildcard = false;
+                let mut target_has_v4_specific = false;
+                let mut target_has_v6_wildcard = false;
+                let mut target_has_v6_specific = false;
+                let mut test_listeners: Vec<std::net::TcpListener> =
+                    Vec::with_capacity(target_addrs.len());
                 for addr in target_addrs {
                     let (optional, mapped) = normalize_bind_host(addr);
+                    if !seen_normalized.insert(mapped) {
+                        return config_set_failed("bind", "Failed to bind to specified addresses.");
+                    }
+                    if let Ok(ip) = mapped.parse::<std::net::IpAddr>() {
+                        match ip {
+                            std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+                                target_has_v4_wildcard = true;
+                            }
+                            std::net::IpAddr::V4(_) if !optional => {
+                                target_has_v4_specific = true;
+                            }
+                            std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+                                target_has_v6_wildcard = true;
+                            }
+                            std::net::IpAddr::V6(_) if !optional => {
+                                target_has_v6_specific = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if (target_has_v4_wildcard && target_has_v4_specific)
+                        || (target_has_v6_wildcard && target_has_v6_specific)
+                    {
+                        return config_set_failed("bind", "Failed to bind to specified addresses.");
+                    }
                     if !port_changed
                         && self.server.bind_addrs.iter().any(|cur| {
                             let (cur_opt, cur_mapped) = normalize_bind_host(cur);
@@ -59916,46 +60159,67 @@ impl Runtime {
                             let (cur_opt, cur_mapped) = normalize_bind_host(cur);
                             cur_opt && cur_mapped == mapped
                         });
-                    if let Err(err) = std::net::TcpListener::bind((mapped, target_port)) {
-                        let raw_errno = err.raw_os_error();
-                        let skippable_optional = optional
-                            && (err.kind() == std::io::ErrorKind::AddrNotAvailable
-                                || (cfg!(target_os = "linux") && raw_errno == Some(99)));
-                        let skippable_family = cfg!(target_os = "linux")
-                            && matches!(raw_errno, Some(92 | 93 | 94 | 96 | 97));
-                        let skippable_own_listener = !port_changed
-                            && err.kind() == std::io::ErrorKind::AddrInUse
-                            && (cur_optional_same
-                                || cur_has_wildcard
-                                || ((mapped == "0.0.0.0" || mapped == "::")
-                                    && !self.server.bind_addrs.is_empty()));
-                        if skippable_optional || skippable_family || skippable_own_listener {
-                            continue;
-                        }
-                        if next_bind_addrs.is_some()
-                            && (!port_changed || err.kind() != std::io::ErrorKind::AddrInUse)
-                        {
+                    match std::net::TcpListener::bind((mapped, target_port)) {
+                        Ok(listener) => test_listeners.push(listener),
+                        Err(err) => {
+                            let raw_errno = err.raw_os_error();
+                            let skippable_optional = optional
+                                && (err.kind() == std::io::ErrorKind::AddrNotAvailable
+                                    || (cfg!(target_os = "linux") && raw_errno == Some(99)));
+                            let skippable_family = cfg!(target_os = "linux")
+                                && matches!(raw_errno, Some(92 | 93 | 94 | 96 | 97));
+                            let skippable_own_listener = !port_changed
+                                && err.kind() == std::io::ErrorKind::AddrInUse
+                                && (cur_optional_same
+                                    || cur_has_wildcard
+                                    || ((mapped == "0.0.0.0" || mapped == "::")
+                                        && !self.server.bind_addrs.is_empty()));
+                            if skippable_optional || skippable_family || skippable_own_listener {
+                                continue;
+                            }
+                            if next_bind_addrs.is_some()
+                                && (!port_changed || err.kind() != std::io::ErrorKind::AddrInUse)
+                            {
+                                return config_set_failed(
+                                    "bind",
+                                    "Failed to bind to specified addresses.",
+                                );
+                            }
                             return config_set_failed(
-                                "bind",
-                                "Failed to bind to specified addresses.",
+                                "port",
+                                "Unable to listen on this port. Check server logs.",
                             );
                         }
-                        return config_set_failed(
-                            "port",
-                            "Unable to listen on this port. Check server logs.",
-                        );
                     }
                 }
+                drop(test_listeners);
             }
         }
+        if let Some(count) = next_database_count
+            && let Err(reason) = self.server.store.configure_database_count(count)
+        {
+            return config_set_failed("databases", reason);
+        }
+        if let Some(locale) = next_locale_collate
+            && fr_command::set_sort_alpha_locale(&locale).is_err()
+        {
+            return config_set_failed("locale-collate", "Invalid locale name");
+        }
+        if let Some(effort) = next_active_expire_effort {
+            let defaults = ActiveExpireCycleBudget::default();
+            self.server.active_expire_budget = ActiveExpireCycleBudget {
+                slow_cycle_sample_limit: defaults.slow_cycle_sample_limit.saturating_mul(effort),
+                fast_cycle_sample_limit: defaults.fast_cycle_sample_limit.saturating_mul(effort),
+            };
+        }
         if let Some(port) = next_server_port {
-            if !self.server.bind_addr.is_empty() && port != self.server_port() {
+            if self.server.listener_rebind_enabled && port != self.server_port() {
                 self.server.pending_port_change = Some(port);
             }
             self.set_server_port(port);
         }
         if let Some(addrs) = next_bind_addrs {
-            if !self.server.bind_addr.is_empty() {
+            if self.server.listener_rebind_enabled {
                 self.server.pending_bind_change = Some(addrs.clone());
             }
             self.server.bind_addrs = addrs;
@@ -60215,6 +60479,7 @@ impl Runtime {
                 .insert(param.to_string(), value.to_string());
         }
         let mut tracking_table_max_keys_updated = false;
+        let mut cluster_announce_updated = false;
         for (param, value) in static_override_updates {
             if param == "cluster-require-full-coverage" {
                 let require_full_coverage = value.eq_ignore_ascii_case("yes");
@@ -60230,6 +60495,40 @@ impl Runtime {
                     .store
                     .cluster_preferred_endpoint_type
                     .clone_from(&value);
+            } else if param == "cluster-announce-ip" {
+                self.server.store.cluster_node_ip.clone_from(&value);
+                cluster_announce_updated = true;
+            } else if param == "cluster-announce-port" {
+                let port = value.parse::<u16>().unwrap_or(0);
+                self.server.store.cluster_announce_port = (port != 0).then_some(port);
+                cluster_announce_updated = true;
+            } else if param == "cluster-announce-bus-port" {
+                cluster_announce_updated = true;
+            } else if param == "cluster-announce-tls-port" {
+                let port = value.parse::<u16>().unwrap_or(0);
+                if port == 0 {
+                    self.server.store.cluster_node_auxiliary.remove("tls-port");
+                } else {
+                    self.server
+                        .store
+                        .cluster_node_auxiliary
+                        .insert("tls-port".to_string(), port.to_string());
+                }
+                cluster_announce_updated = true;
+            } else if param == "cluster-announce-hostname" {
+                self.server.store.cluster_node_hostname =
+                    (!value.is_empty()).then(|| value.clone());
+                cluster_announce_updated = true;
+            } else if param == "cluster-announce-human-nodename" {
+                if value.is_empty() {
+                    self.server.store.cluster_node_auxiliary.remove("nodename");
+                } else {
+                    self.server
+                        .store
+                        .cluster_node_auxiliary
+                        .insert("nodename".to_string(), value.clone());
+                }
+                cluster_announce_updated = true;
             } else if param == "tracking-table-max-keys" {
                 tracking_table_max_keys_updated = true;
             }
@@ -60239,6 +60538,12 @@ impl Runtime {
                     .insert(alias.to_string(), value.clone());
             }
             self.server.config_overrides.insert(param, value);
+        }
+        if cluster_announce_updated {
+            self.server.store.cluster_bus_port = self.effective_cluster_bus_port_override();
+            if self.server.cluster_config.is_some() {
+                let _ = self.save_cluster_config();
+            }
         }
         if tracking_table_max_keys_updated {
             self.enforce_tracking_table_max_keys();
@@ -61939,18 +62244,17 @@ impl Runtime {
         // honest until the deferred fsync completes.
         let suppress_fsync_for_rewrite = self.server.no_appendfsync_on_rewrite_enabled()
             && (self.server.rdb_bgsave_pid.is_some() || self.server.aof_rewrite_pid.is_some());
+        let has_pending_aof = self.server.aof_record_targets[flushed..]
+            .iter()
+            .any(|targets| targets.contains(PropagationTargets::AOF));
         let want_fsync = if suppress_fsync_for_rewrite {
             false
         } else {
             match self.server.appendfsync_mode {
-                AppendFsyncMode::Always => {
-                    self.server.aof_fsync_pending
-                        || self.server.aof_record_targets[flushed..]
-                            .iter()
-                            .any(|targets| targets.contains(PropagationTargets::AOF))
-                }
+                AppendFsyncMode::Always => self.server.aof_fsync_pending || has_pending_aof,
                 AppendFsyncMode::Everysec => {
-                    now_ms.saturating_sub(self.server.aof_last_fsync_ms) >= 1000
+                    (self.server.aof_fsync_pending || has_pending_aof)
+                        && now_ms.saturating_sub(self.server.aof_last_fsync_ms) >= 1000
                 }
                 AppendFsyncMode::No => false,
             }
@@ -65569,7 +65873,6 @@ replica_announced:{replica_announced}\r\n",
                                 }
                                 if need_notify {
                                     let db = self.session.selected_db;
-                                    let popped_key = Self::multi_key_pop_key(argv, &reply);
                                     self.emit_write_keyspace_notifications(
                                         argv,
                                         &cmd_keys,
@@ -122756,6 +123059,13 @@ mod rdb_key_integrity_tests {
         // 2. SCRIPT LOAD rejects invalid shebangs at load time.
         assert!(matches!(
             rt.execute_frame(command(&[b"SCRIPT", b"LOAD", b"#!python\nreturn 1"]), 2),
+            RespFrame::Error(msg) if msg.contains("Unexpected engine in script shebang")
+        ));
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[b"SCRIPT", b"LOAD", b"#!lua flags=bogus\nreturn 1"]),
+                2
+            ),
             RespFrame::Error(msg) if msg.contains("Unknown lua shebang")
         ));
 
@@ -122883,5 +123193,292 @@ mod rdb_key_integrity_tests {
             info_str.contains("broken_redirect"),
             "expected broken_redirect flag in CLIENT TRACKINGINFO: {info_str}"
         );
+    }
+
+    #[test]
+    fn wave31_runtime_parity_regressions() {
+        let mut rt = Runtime::default_strict();
+
+        // 1. Table-driven write detection covers RESTORE-ASKING, FUNCTION LOAD, XGROUP CREATE,
+        //    while leaving read-only subcommands (XGROUP HELP) and bare XGROUP unpaused.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"PAUSE", b"5000", b"WRITE"]), 1),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(rt.is_command_paused(&[b"RESTORE-ASKING".to_vec(), b"k".to_vec()], 1));
+        assert!(rt.is_command_paused(&[b"FUNCTION".to_vec(), b"LOAD".to_vec(), b"src".to_vec()], 1));
+        assert!(rt.is_command_paused(
+            &[b"XGROUP".to_vec(), b"CREATE".to_vec(), b"s".to_vec(), b"g".to_vec(), b"$".to_vec()],
+            1
+        ));
+        assert!(!rt.is_command_paused(&[b"XGROUP".to_vec(), b"HELP".to_vec()], 1));
+        assert!(!rt.is_command_paused(&[b"XGROUP".to_vec()], 1));
+        assert_eq!(
+            rt.execute_frame(command(&[b"CLIENT", b"UNPAUSE"]), 2),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // 2. EVALSHA enforces stale-replica shebang gate identically to EVAL.
+        let RespFrame::BulkString(Some(plain_sha)) =
+            rt.execute_frame(command(&[b"SCRIPT", b"LOAD", b"#!lua\nreturn 1"]), 3)
+        else {
+            panic!("expected SHA1 for plain lua script");
+        };
+        let RespFrame::BulkString(Some(stale_sha)) = rt.execute_frame(
+            command(&[b"SCRIPT", b"LOAD", b"#!lua flags=allow-stale\nreturn 1"]),
+            4,
+        ) else {
+            panic!("expected SHA1 for allow-stale lua script");
+        };
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"replica-serve-stale-data", b"no"]),
+                5
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLICAOF", b"127.0.0.1", b"6399"]), 6),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(matches!(
+            rt.execute_frame(command(&[b"EVALSHA", &plain_sha, b"0"]), 7),
+            RespFrame::Error(msg) if msg.starts_with("MASTERDOWN ")
+        ));
+        assert_eq!(
+            rt.execute_frame(command(&[b"EVALSHA", &stale_sha, b"0"]), 8),
+            RespFrame::Integer(1)
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"REPLICAOF", b"NO", b"ONE"]), 9),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // 3. ZDIFFSTORE / ZRANGESTORE empty result on missing dest does NOT bump dirty.
+        let dirty_before = rt.server.store.dirty;
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"ZDIFFSTORE", b"missing_dst", b"2", b"e1", b"e2"]),
+                10
+            ),
+            RespFrame::Integer(0)
+        );
+        assert_eq!(rt.server.store.dirty, dirty_before);
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"ZRANGESTORE", b"missing_dst", b"e1", b"0", b"-1"]),
+                11
+            ),
+            RespFrame::Integer(0)
+        );
+        assert_eq!(rt.server.store.dirty, dirty_before);
+
+        // 4. SORT ... STORE emits `sortstore` under NOTIFY_LIST (`El`), not generic (`Eg`).
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"notify-keyspace-events", b"El"]),
+                12
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let sub_session = rt.new_session();
+        let sub_id = sub_session.client_id;
+        let caller = rt.swap_session(sub_session);
+        let _ = rt.execute_frame(
+            command(&[b"SUBSCRIBE", b"__keyevent@0__:sortstore"]),
+            13,
+        );
+        let sub_session = rt.swap_session(caller);
+        rt.record_client_session(&sub_session);
+        let _ = rt.execute_frame(command(&[b"RPUSH", b"sort_src", b"2", b"1"]), 14);
+        let _ = rt.drain_pubsub_outboxes();
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"SORT", b"sort_src", b"STORE", b"sort_dst"]),
+                15
+            ),
+            RespFrame::Integer(2)
+        );
+        let notifies: Vec<_> = rt
+            .drain_pubsub_outboxes()
+            .into_iter()
+            .filter(|(id, _)| *id == sub_id)
+            .flat_map(|(_, msgs)| msgs)
+            .collect();
+        assert!(
+            !notifies.is_empty(),
+            "SORT ... STORE must emit sortstore under El"
+        );
+
+        // 5. cluster-announce-* config updates flow into Store and CLUSTER NODES / SHARDS.
+        rt.server.store.cluster_enabled = true;
+        rt.set_server_port(7000);
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"CONFIG",
+                    b"SET",
+                    b"cluster-announce-ip",
+                    b"10.20.30.40",
+                    b"cluster-announce-port",
+                    b"7100",
+                    b"cluster-announce-bus-port",
+                    b"17100",
+                    b"cluster-announce-hostname",
+                    b"node1.example",
+                    b"cluster-announce-human-nodename",
+                    b"shard-a",
+                    b"cluster-announce-tls-port",
+                    b"7443",
+                ]),
+                16
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let RespFrame::BulkString(Some(nodes_bytes)) =
+            rt.execute_frame(command(&[b"CLUSTER", b"NODES"]), 17)
+        else {
+            panic!("expected CLUSTER NODES bulk reply");
+        };
+        let nodes = String::from_utf8_lossy(&nodes_bytes);
+        assert!(
+            nodes.contains("10.20.30.40:7100@17100,node1.example"),
+            "unexpected CLUSTER NODES output: {nodes}"
+        );
+        assert_eq!(
+            rt.server.store.cluster_node_auxiliary.get("nodename").map(String::as_str),
+            Some("shard-a")
+        );
+        assert_eq!(
+            rt.server.store.cluster_node_auxiliary.get("tls-port").map(String::as_str),
+            Some("7443")
+        );
+        rt.server.store.cluster_enabled = false;
+
+        // 6. CLIENT INFO reports 'U' (Unix socket), 'd' (dirty WATCH), and 'R' (broken redirect).
+        let mut peer = rt.new_session();
+        peer.unix_path = Some(std::sync::Arc::from("/tmp/wave31.sock"));
+        peer.watch_dirty = true;
+        peer.tracking.enabled = true;
+        peer.tracking.broken_redirect = true;
+        let saved = rt.swap_session(peer);
+        let RespFrame::BulkString(Some(info_bytes)) =
+            rt.execute_frame(command(&[b"CLIENT", b"INFO"]), 18)
+        else {
+            panic!("expected CLIENT INFO bulk reply");
+        };
+        let info = String::from_utf8_lossy(&info_bytes);
+        let flags_tok = info
+            .split_ascii_whitespace()
+            .find_map(|tok| tok.strip_prefix("flags="))
+            .expect("flags= token in CLIENT INFO");
+        assert!(flags_tok.contains('U'), "missing 'U' flag: {flags_tok}");
+        assert!(flags_tok.contains('d'), "missing 'd' flag: {flags_tok}");
+        assert!(flags_tok.contains('R'), "missing 'R' flag: {flags_tok}");
+        let _ = rt.swap_session(saved);
+
+        // 7. EXEC + EVAL feeds both EVAL and inner lua command to MONITOR without leaking.
+        let mon = rt.new_session();
+        let mon_id = mon.client_id;
+        let caller = rt.swap_session(mon);
+        assert_eq!(
+            rt.execute_frame(command(&[b"MONITOR"]), 19),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let mon = rt.swap_session(caller);
+        rt.record_client_session(&mon);
+        assert_eq!(
+            rt.execute_frame(command(&[b"MULTI"]), 20),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"EVAL", b"return redis.call('SET','m_k','m_v')", b"0"]),
+                21
+            ),
+            RespFrame::SimpleString("QUEUED".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 22),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("OK".to_string())]))
+        );
+        let mon_lines: Vec<String> = rt
+            .drain_monitor_outboxes()
+            .into_iter()
+            .filter(|(id, _)| *id == mon_id)
+            .flat_map(|(_, lines)| lines)
+            .collect();
+        assert!(
+            mon_lines.iter().any(|l| l.contains("\"EVAL\"")),
+            "expected EVAL in MONITOR: {mon_lines:?}"
+        );
+        assert!(
+            mon_lines.iter().any(|l| l.contains("[0 lua] \"SET\" \"m_k\" \"m_v\"")),
+            "expected inner lua SET in MONITOR: {mon_lines:?}"
+        );
+        assert!(rt.server.store.script_monitor_records.is_empty());
+
+        // 8. CONFIG REWRITE preserves comments/include/rename-command and follows symlinks.
+        let dir = unique_temp_path("fr_runtime_wave31_rewrite", "dir");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let real_conf = dir.join("real.conf");
+        std::fs::write(
+            &real_conf,
+            "# keep my header\ninclude extra.conf\nrename-command FLUSHALL \"\"\nmaxmemory 1048576\n",
+        )
+        .expect("write initial conf");
+        #[cfg(unix)]
+        let conf_path = {
+            let link = dir.join("link.conf");
+            std::os::unix::fs::symlink(&real_conf, &link).expect("symlink");
+            link
+        };
+        #[cfg(not(unix))]
+        let conf_path = real_conf.clone();
+        rt.set_config_file_path(Some(conf_path.clone()));
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"maxmemory", b"2097152"]), 23),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"REWRITE"]), 24),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&conf_path)
+                .expect("lstat link")
+                .file_type()
+                .is_symlink(),
+            "CONFIG REWRITE must preserve symlink instead of replacing it"
+        );
+        let rewritten = std::fs::read_to_string(&real_conf).expect("read rewritten real conf");
+        assert!(rewritten.contains("# keep my header"), "{rewritten}");
+        assert!(rewritten.contains("include extra.conf"), "{rewritten}");
+        assert!(
+            rewritten.contains("rename-command FLUSHALL \"\""),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("maxmemory 2097152"), "{rewritten}");
+        assert!(!rewritten.contains("maxmemory 1048576"), "{rewritten}");
+
+        // 9. CONFIG SET atomicity: rejected duplicate bind must not mutate active_expire_budget.
+        rt.set_bind_addr("127.0.0.1".to_string());
+        let budget_before = rt.server.active_expire_budget;
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[
+                    b"CONFIG",
+                    b"SET",
+                    b"active-expire-effort",
+                    b"9",
+                    b"bind",
+                    b"127.0.0.1 127.0.0.1",
+                ]),
+                25
+            ),
+            RespFrame::Error(msg) if msg.contains("Failed to bind to specified addresses.")
+        ));
+        assert_eq!(rt.server.active_expire_budget, budget_before);
     }
 }
