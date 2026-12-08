@@ -5387,11 +5387,11 @@ pub struct ServerState {
     pubsub_shard_subs: HashMap<Vec<u8>, HashSet<u64>>,
     /// Per-client outbox: client_id → pending messages for delivery.
     pubsub_outbox: HashMap<u64, Vec<fr_store::PubSubMessage>, foldhash::quality::RandomState>,
-    /// Pending BCAST tracking invalidations: target client -> prefix -> keys. Upstream keeps
-    /// a per-prefix key table and sends each subscribed client ONE message per prefix when it
-    /// flushes (trackingBroadcastInvalidationMessages), so keys under two prefixes arrive as
-    /// two messages. Moved into `pubsub_outbox` by `flush_tracking_bcast_pending` at drain time.
-    tracking_bcast_pending: BTreeMap<u64, BTreeMap<Vec<u8>, Vec<Vec<u8>>>>,
+    /// Pending BCAST tracking invalidations: (owner_id, target_id) -> prefix -> keys.
+    /// Keying by `(owner_id, target_id)` preserves the owner so if a redirected target
+    /// disconnects before `flush_tracking_bcast_pending` runs, the owner still receives
+    /// `broken_redirect` + `tracking-redir-broken` (`tracking.c:598-644`).
+    tracking_bcast_pending: BTreeMap<(u64, u64), BTreeMap<Vec<u8>, Vec<Vec<u8>>>>,
     /// Key → client IDs that should receive client-tracking invalidations.
     client_tracking_observed_keys: HashMap<
         Vec<u8>,
@@ -5444,6 +5444,10 @@ pub struct ServerState {
     /// (no event loop), where CONFIG SET port validates + stores without any
     /// socket side-effect. (frankenredis-zyx9q)
     bind_addr: String,
+    /// True once a standalone server initializes TCP listener management via
+    /// `set_bind_addr` (even if `--bind ""`), distinguishing standalone servers
+    /// from embedded/library `Runtime` instances.
+    listener_rebind_enabled: bool,
     /// Current listen bind address list (mirrors redis server.bindaddr[]). Set
     /// by the standalone server at startup and updated by CONFIG SET bind; used
     /// by the CONFIG SET port/bind handlers to test-bind every address.
@@ -5623,6 +5627,7 @@ impl Default for ServerState {
             replica_reconfigure_requested: false,
             pending_port_change: None,
             bind_addr: String::new(),
+            listener_rebind_enabled: false,
             bind_addrs: Vec::new(),
             pending_bind_change: None,
         }
@@ -5630,17 +5635,19 @@ impl Default for ServerState {
 }
 
 impl ServerState {
-    /// Queue a BCAST invalidation of `key` for `target_id` under each of the owner's
+    /// Queue a BCAST invalidation of `key` for `(owner_id, target_id)` under each of the owner's
     /// `prefixes` it matches, or under the empty prefix when the owner tracks every key.
     fn queue_tracking_bcast_key(
-        pending: &mut BTreeMap<u64, BTreeMap<Vec<u8>, Vec<Vec<u8>>>>,
+        pending: &mut BTreeMap<(u64, u64), BTreeMap<Vec<u8>, Vec<Vec<u8>>>>,
+        owner_id: u64,
         target_id: u64,
         prefixes: &BTreeSet<Vec<u8>>,
         key: &[u8],
     ) {
+        let pair = (owner_id, target_id);
         if prefixes.is_empty() {
             pending
-                .entry(target_id)
+                .entry(pair)
                 .or_default()
                 .entry(Vec::new())
                 .or_default()
@@ -5650,7 +5657,7 @@ impl ServerState {
         for prefix in prefixes {
             if key.starts_with(prefix) {
                 pending
-                    .entry(target_id)
+                    .entry(pair)
                     .or_default()
                     .entry(prefix.clone())
                     .or_default()
@@ -5661,20 +5668,37 @@ impl ServerState {
 
     /// Move pending BCAST invalidations into the pub/sub outbox: one message per (target,
     /// prefix), prefixes in lexicographic order like upstream's prefix rax walk.
-    fn flush_tracking_bcast_pending(&mut self) {
+    /// Re-verifies target liveness at flush time so a target that disconnected between
+    /// queueing and flushing marks `owner_id` with `broken_redirect` (`tracking.c:598-644`).
+    fn flush_tracking_bcast_pending(&mut self, active_session: Option<&ClientSession>) {
         if self.tracking_bcast_pending.is_empty() {
             return;
         }
-        for (target_id, by_prefix) in std::mem::take(&mut self.tracking_bcast_pending) {
-            for (_prefix, keys) in by_prefix {
-                let keys = dedup_keys_preserve_order(keys);
-                if !keys.is_empty() {
-                    self.pubsub_outbox
-                        .entry(target_id)
-                        .or_default()
-                        .push(fr_store::PubSubMessage::Invalidate { keys });
+        let mut broken_redirects: Vec<(u64, u64)> = Vec::new();
+        for ((owner_id, target_id), by_prefix) in std::mem::take(&mut self.tracking_bcast_pending) {
+            let using_redirection = owner_id != target_id;
+            match self.tracking_delivery_status(target_id, using_redirection, active_session) {
+                TrackingDeliveryStatus::Deliver => {
+                    for (_prefix, keys) in by_prefix {
+                        let keys = dedup_keys_preserve_order(keys);
+                        if !keys.is_empty() {
+                            self.pubsub_outbox
+                                .entry(target_id)
+                                .or_default()
+                                .push(fr_store::PubSubMessage::Invalidate { keys });
+                        }
+                    }
                 }
+                TrackingDeliveryStatus::BrokenRedirect(missing_id) => {
+                    if by_prefix.values().any(|keys| !keys.is_empty()) {
+                        broken_redirects.push((owner_id, missing_id));
+                    }
+                }
+                TrackingDeliveryStatus::Skip => {}
             }
+        }
+        for (owner_id, target_id) in broken_redirects {
+            self.record_broken_tracking_redirect(owner_id, target_id, active_session);
         }
     }
 
@@ -6343,10 +6367,11 @@ impl ServerState {
                     TrackingDeliveryStatus::Deliver => {}
                     TrackingDeliveryStatus::BrokenRedirect(missing_id) => {
                         if keys.iter().any(|k| {
-                            tracking
-                                .prefixes
-                                .iter()
-                                .any(|p| k.starts_with(p.as_slice()))
+                            tracking.prefixes.is_empty()
+                                || tracking
+                                    .prefixes
+                                    .iter()
+                                    .any(|p| k.starts_with(p.as_slice()))
                         }) {
                             broken_redirects.push((owner_id, missing_id));
                         }
@@ -6357,6 +6382,7 @@ impl ServerState {
                 for key in keys {
                     Self::queue_tracking_bcast_key(
                         &mut self.tracking_bcast_pending,
+                        owner_id,
                         target_id,
                         &tracking.prefixes,
                         key,
@@ -6401,7 +6427,7 @@ impl ServerState {
             }
         }
         for (owner_id, target_id) in broken_redirects {
-            self.record_broken_tracking_redirect(owner_id, target_id, None);
+            self.record_broken_tracking_redirect(owner_id, target_id, active_session);
         }
     }
 
@@ -8325,6 +8351,7 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement
         .cluster_node_auxiliary
         .clone_from(&original.cluster_node_auxiliary);
+    replacement.cluster_announce_port = original.cluster_announce_port;
     replacement.cluster_bus_port = original.cluster_bus_port;
     replacement.cluster_allow_replica_migration = original.cluster_allow_replica_migration;
     replacement
@@ -8922,6 +8949,7 @@ impl Runtime {
     /// (frankenredis-zyx9q)
     pub fn set_bind_addr(&mut self, addr: String) {
         self.server.bind_addr = addr.clone();
+        self.server.listener_rebind_enabled = true;
         // (frankenredis-jd75g) The standalone server binds a single address at
         // startup; seed the bind list so CONFIG SET port/bind can test-bind it.
         // (frankenredis-5rru3) A startup `bind` spec can name SEVERAL addresses,
@@ -8939,13 +8967,19 @@ impl Runtime {
         // the configured spec and fr echoed the default, so an operator checking
         // their own configuration got confirmation of something untrue. Record
         // the spec verbatim (prefixes included) the way getConfigBindOption does.
-        if addr.is_empty() {
-            self.server.config_overrides.remove("bind");
-        } else {
-            self.server
-                .config_overrides
-                .insert("bind".to_string(), addr);
-        }
+        self.server
+            .config_overrides
+            .insert("bind".to_string(), addr);
+    }
+
+    /// Synchronize runtime port/bind state back to the actual live listener set
+    /// if `fr-server::rebind_listeners` had to roll back after a TOCTOU failure.
+    pub fn restore_listener_config(&mut self, port: u16, addrs: &[String]) {
+        self.set_server_port(port);
+        self.server.bind_addrs = addrs.to_vec();
+        self.server
+            .config_overrides
+            .insert("bind".to_string(), addrs.join(" "));
     }
 
     /// Take a pending CONFIG SET port change for the standalone event loop to
@@ -9027,9 +9061,28 @@ impl Runtime {
         self.server.store.sentinel_min_probe_interval_ms()
     }
 
+    /// Effective server cron frequency, honoring upstream `dynamic-hz` scaling
+    /// (`server.c:1273-1283`: double `hz` up to 500 while `clients / hz > 200`).
     #[must_use]
     pub fn server_hz(&self) -> u64 {
-        self.server.hz
+        let base = self.server.hz.clamp(1, 500);
+        let dynamic_hz = self
+            .server
+            .config_overrides
+            .get("dynamic-hz")
+            .is_none_or(|v| v.eq_ignore_ascii_case("yes"));
+        if !dynamic_hz {
+            return base;
+        }
+        let clients = self.server.store.stat_connected_clients;
+        let mut hz = base;
+        while clients / hz > 200 {
+            hz = hz.saturating_mul(2).min(500);
+            if hz >= 500 {
+                break;
+            }
+        }
+        hz
     }
 
     /// Map a command name through a monitored master's `sentinel rename-command`
@@ -12068,7 +12121,8 @@ impl Runtime {
     }
 
     pub fn drain_pending_pubsub(&mut self) -> Vec<fr_store::PubSubMessage> {
-        self.server.flush_tracking_bcast_pending();
+        self.server
+            .flush_tracking_bcast_pending(Some(&self.session));
         // First drain any messages from the per-client Store (legacy path for
         // single-session tests), then drain from the global outbox.
         let mut msgs = self.server.store.drain_pending_pubsub();
@@ -12092,7 +12146,8 @@ impl Runtime {
     /// Drain pending pub/sub messages for a specific client by ID.
     /// Used by the server event loop to deliver messages to non-active clients.
     pub fn drain_pubsub_for_client(&mut self, client_id: u64) -> Vec<fr_store::PubSubMessage> {
-        self.server.flush_tracking_bcast_pending();
+        self.server
+            .flush_tracking_bcast_pending(Some(&self.session));
         self.server
             .pubsub_outbox
             .remove(&client_id)
@@ -12116,7 +12171,8 @@ impl Runtime {
         // no items and has nothing to clear, so both the return value and the map's
         // state are the same either way. `drain_pubsub_outboxes_unguarded_reference`
         // keeps that claim honest.
-        self.server.flush_tracking_bcast_pending();
+        self.server
+            .flush_tracking_bcast_pending(Some(&self.session));
         if self.server.pubsub_outbox.is_empty() {
             return Vec::new();
         }
@@ -12652,7 +12708,7 @@ impl Runtime {
         // BCAST clients: upstream batches every matching key modified by the
         // command into a SINGLE invalidate message per target (one flush per
         // command via trackingHandlePendingKeyInvalidations).
-        let mut bcast_invalidations: BTreeMap<u64, BTreeMap<Vec<u8>, Vec<Vec<u8>>>> =
+        let mut bcast_invalidations: BTreeMap<(u64, u64), BTreeMap<Vec<u8>, Vec<Vec<u8>>>> =
             BTreeMap::new();
         let mut broken_redirects: Vec<(u64, u64)> = Vec::new();
         if !self.server.client_tracking_bcast_clients.is_empty() {
@@ -12685,10 +12741,11 @@ impl Runtime {
                     TrackingDeliveryStatus::Deliver => {}
                     TrackingDeliveryStatus::BrokenRedirect(missing_id) => {
                         if keys.iter().any(|k| {
-                            tracking
-                                .prefixes
-                                .iter()
-                                .any(|p| k.starts_with(p.as_slice()))
+                            tracking.prefixes.is_empty()
+                                || tracking
+                                    .prefixes
+                                    .iter()
+                                    .any(|p| k.starts_with(p.as_slice()))
                         }) {
                             broken_redirects.push((owner_id, missing_id));
                         }
@@ -12700,6 +12757,7 @@ impl Runtime {
                 for key in keys {
                     ServerState::queue_tracking_bcast_key(
                         &mut bcast_invalidations,
+                        owner_id,
                         target_id,
                         &tracking.prefixes,
                         key,
@@ -12707,11 +12765,11 @@ impl Runtime {
                 }
             }
         }
-        for (target_id, by_prefix) in bcast_invalidations {
+        for (pair, by_prefix) in bcast_invalidations {
             let pending = self
                 .server
                 .tracking_bcast_pending
-                .entry(target_id)
+                .entry(pair)
                 .or_default();
             for (prefix, keys) in by_prefix {
                 pending.entry(prefix).or_default().extend(keys);
@@ -51873,10 +51931,16 @@ impl Runtime {
 
     fn cluster_redirect_reply(&self, slot: u16, node_id: &str, kind: &str) -> Option<RespFrame> {
         let (ip, hostname, port) = if node_id == self.server.store.cluster_node_id {
+            let announced_port = self
+                .server
+                .store
+                .cluster_announce_port
+                .filter(|&p| p != 0)
+                .unwrap_or(self.server.store.server_port);
             (
                 self.server.store.cluster_node_ip.as_str(),
                 self.server.store.cluster_node_hostname.as_deref(),
-                self.server.store.server_port,
+                announced_port,
             )
         } else {
             let peer = self.server.store.cluster_peers.get(node_id)?;
@@ -52360,6 +52424,8 @@ impl Runtime {
             // ("Can't execute '%s': only (P|S)SUBSCRIBE / ... allowed in this context"), which
             // flags the transaction. reject_and_flag_transaction also performs the reply
             // suppression this site did inline.
+            self.server
+                .record_command_rejected(argv, resolved_canonical);
             return self.reject_and_flag_transaction(
                 special_command,
                 Self::pubsub_context_error(&Self::pubsub_blocked_command_name(argv)),
@@ -52389,6 +52455,11 @@ impl Runtime {
                 Some(m) => m.clone(),
                 None => Vec::new(),
             };
+            self.record_slowlog(argv, 0, now_ms);
+            self.server.record_latency_sample(argv, 0, now_ms);
+            self.server
+                .record_command_histogram_outcome(argv, resolved_canonical, 0, false);
+            self.feed_monitors(argv, now_ms, self.session.selected_db);
             self.apply_existing_client_reply_suppression_to_undispatched_reply();
             return RespFrame::Array(Some(vec![
                 RespFrame::BulkString(Some(b"pong".to_vec())),
@@ -52398,6 +52469,13 @@ impl Runtime {
         if command_arity_ok
             && let Some(reply) = self.reject_exec_over_maxmemory(special_command, now_ms)
         {
+            if self.server.store.notify_keyspace_events != 0
+                && !self.server.store.keyspace_notifications.is_empty()
+            {
+                self.deliver_keyspace_notifications();
+            }
+            self.server
+                .record_command_rejected(argv, resolved_canonical);
             return self.reject_and_flag_transaction(special_command, reply);
         }
         if command_arity_ok
@@ -52409,6 +52487,8 @@ impl Runtime {
                 packet_id,
             )
         {
+            self.server
+                .record_command_rejected(argv, resolved_canonical);
             return self.reject_and_flag_transaction(special_command, reply);
         }
         if command_arity_ok
@@ -52419,6 +52499,8 @@ impl Runtime {
                 now_ms,
             )
         {
+            self.server
+                .record_command_rejected(argv, resolved_canonical);
             return self.reject_and_flag_transaction(special_command, reply);
         }
 
@@ -52426,6 +52508,8 @@ impl Runtime {
             && let Some(reply) =
                 self.reject_write_on_readonly_replica(argv, special_command, resolved_meta)
         {
+            self.server
+                .record_command_rejected(argv, resolved_canonical);
             return self.reject_and_flag_transaction(special_command, reply);
         }
 
@@ -52433,6 +52517,8 @@ impl Runtime {
         // That order is observable for a stale read-only replica: a flagless FCALL is READONLY,
         // while a no-writes FCALL has WRITE cleared and therefore reaches MASTERDOWN instead.
         if let Some(reply) = self.reject_stale_replica_read_request(argv, resolved_meta) {
+            self.server
+                .record_command_rejected(argv, resolved_canonical);
             return self.reject_and_flag_transaction(special_command, reply);
         }
 
@@ -52515,6 +52601,8 @@ impl Runtime {
                     && let Err(cmd_name) = fr_command::check_command_arity(cmd_bytes, argv.len())
                 {
                     self.session.transaction_state.exec_abort = true;
+                    self.server
+                        .record_command_rejected(argv, queued_meta.canonical);
                     self.apply_existing_client_reply_suppression_to_undispatched_reply();
                     return RespFrame::Error(format!(
                         "ERR wrong number of arguments for '{}' command",
@@ -52527,6 +52615,8 @@ impl Runtime {
                 // SAVE / SHUTDOWN / PSYNC / SYNC. (frankenredis-exv69)
                 if fr_command::is_no_multi_command(cmd_bytes) {
                     self.session.transaction_state.exec_abort = true;
+                    self.server
+                        .record_command_rejected(argv, queued_meta.canonical);
                     self.apply_existing_client_reply_suppression_to_undispatched_reply();
                     return RespFrame::Error(
                         "ERR Command not allowed inside a transaction".to_string(),
@@ -52563,7 +52653,14 @@ impl Runtime {
                     && !is_multi_oom_exempt(cmd_bytes)
                     && self.refresh_over_maxmemory(now_ms).status != EvictionLoopStatus::Ok
                 {
+                    if self.server.store.notify_keyspace_events != 0
+                        && !self.server.store.keyspace_notifications.is_empty()
+                    {
+                        self.deliver_keyspace_notifications();
+                    }
                     self.session.transaction_state.exec_abort = true;
+                    self.server
+                        .record_command_rejected(argv, queued_meta.canonical);
                     self.apply_existing_client_reply_suppression_to_undispatched_reply();
                     return RespFrame::Error(
                         "OOM command not allowed when used memory > 'maxmemory'.".to_string(),
@@ -52583,6 +52680,12 @@ impl Runtime {
                 .first()
                 .is_some_and(|command| eq_ascii_token(command, b"TIME"))
         {
+            if argv.len() != 1 {
+                self.server
+                    .record_command_rejected(argv, resolved_canonical);
+                self.apply_existing_client_reply_suppression_to_undispatched_reply();
+                return CommandError::WrongArity("TIME").to_resp();
+            }
             let start = Instant::now();
             let reply = Self::handle_time_command_with_unix_time_us(argv, unix_time_us);
             let elapsed_us = start.elapsed().as_micros() as u64;
@@ -52590,6 +52693,7 @@ impl Runtime {
             self.server.record_latency_sample(argv, elapsed_us, now_ms);
             self.server
                 .record_command_histogram(argv, resolved_canonical, elapsed_us, &reply);
+            self.feed_monitors(argv, now_ms, self.session.selected_db);
             self.apply_existing_client_reply_suppression_to_undispatched_reply();
             return reply;
         }
@@ -52751,6 +52855,13 @@ impl Runtime {
         if let Some(reply) =
             self.enforce_maxmemory_before_dispatch(argv, resolved_meta, now_ms, packet_id)
         {
+            if self.server.store.notify_keyspace_events != 0
+                && !self.server.store.keyspace_notifications.is_empty()
+            {
+                self.deliver_keyspace_notifications();
+            }
+            self.server
+                .record_command_rejected(argv, resolved_canonical);
             self.apply_existing_client_reply_suppression_to_undispatched_reply();
             return reply;
         }
@@ -52996,21 +53107,25 @@ impl Runtime {
                                 self.server.ready_keys.insert(key.clone());
                             }
                         }
+                        let popped_key = Self::multi_key_pop_key(argv, &reply);
                         // Invalidate only the keys the command actually WROTE —
                         // upstream signalModifiedKey fires per modified key, so a
                         // command's read-only source keys (COPY source, *STORE
-                        // source sets, etc.) must not invalidate even though they
-                        // are in cmd_keys.
+                        // source sets, etc.) and unpopped multi-key pop args must
+                        // not invalidate.
                         if !self.server.client_tracking_observed_keys.is_empty()
                             || !self.server.client_tracking_bcast_clients.is_empty()
                         {
-                            let write_keys = fr_command::command_write_keys(argv);
-                            self.queue_client_tracking_invalidations(&write_keys);
+                            if let Some(popped) = popped_key {
+                                self.queue_client_tracking_invalidations(&[popped.to_vec()]);
+                            } else {
+                                let write_keys = fr_command::command_write_keys(argv);
+                                self.queue_client_tracking_invalidations(&write_keys);
+                            }
                         }
                         // Keyspace notifications: publish events for modified keys.
                         if self.server.store.notify_keyspace_events != 0 {
                             let db = self.session.selected_db;
-                            let popped_key = Self::multi_key_pop_key(argv, &reply);
                             self.emit_write_keyspace_notifications(
                                 argv,
                                 &cmd_keys,
@@ -53504,6 +53619,7 @@ impl Runtime {
             || cmd.eq_ignore_ascii_case(b"BRPOP")
             || cmd.eq_ignore_ascii_case(b"LMPOP")
             || cmd.eq_ignore_ascii_case(b"BLMPOP")
+            || cmd.eq_ignore_ascii_case(b"SORT")
         {
             fr_store::NOTIFY_LIST
         } else if cmd.eq_ignore_ascii_case(b"SADD")
@@ -54575,8 +54691,12 @@ impl Runtime {
             if !self.server.client_tracking_observed_keys.is_empty()
                 || !self.server.client_tracking_bcast_clients.is_empty()
             {
-                let write_keys = fr_command::command_write_keys(&record.argv);
-                self.queue_client_tracking_invalidations(&write_keys);
+                if let Some(popped) = record.popped_key.as_ref() {
+                    self.queue_client_tracking_invalidations(&[popped.clone()]);
+                } else {
+                    let write_keys = fr_command::command_write_keys(&record.argv);
+                    self.queue_client_tracking_invalidations(&write_keys);
+                }
             }
             if need_notify && !record.skip_keyspace_notify {
                 self.emit_write_keyspace_notifications(
@@ -54948,9 +55068,22 @@ impl Runtime {
         }
         if session.client_tracking.enabled {
             flag_chars.push('t');
+            if self
+                .server
+                .client_tracking_broken_redirects
+                .contains(&session.client_id)
+            {
+                flag_chars.push('R');
+            }
             if session.client_tracking.bcast {
                 flag_chars.push('B');
             }
+        }
+        if session.transaction_state.watch_dirty {
+            flag_chars.push('d');
+        }
+        if session.unix_path.is_some() {
+            flag_chars.push('U');
         }
         if session.cluster_state.mode == ClusterClientMode::ReadOnly {
             flag_chars.push('r');
@@ -65267,11 +65400,15 @@ replica_announced:{replica_announced}\r\n",
             // (frankenredis-e6c9t) Emptiness test first, same reasoning as the
             // post-dispatch feed: this runs once per QUEUED command inside EXEC.
             let is_lua_script = !fast_store_cmd && Self::command_is_script_entrypoint(argv);
-            if !self.server.monitor_clients.is_empty() && queued_meta.should_feed_monitors() {
-                self.feed_monitors(argv, now_ms, self.session.selected_db);
+            if !self.server.monitor_clients.is_empty() {
+                if queued_meta.should_feed_monitors() || is_lua_script {
+                    self.feed_monitors(argv, now_ms, self.session.selected_db);
+                }
                 if is_lua_script && !self.server.store.script_monitor_records.is_empty() {
                     self.feed_script_monitor_commands(now_ms);
                 }
+            } else if is_lua_script && !self.server.store.script_monitor_records.is_empty() {
+                self.server.store.script_monitor_records.clear();
             }
 
             // (frankenredis-wzs7l) Emit any lazy-expiry deletions this queued
@@ -65358,15 +65495,24 @@ replica_announced:{replica_announced}\r\n",
             match result {
                 Ok(reply) => {
                     if !handled_migrate && dirty_after.saturating_sub(dirty_before) > lazy_count {
+                        let popped_key = if !is_lua_script {
+                            Self::multi_key_pop_key(argv, &reply)
+                        } else {
+                            None
+                        };
                         if !is_lua_script {
                             // Upstream signalModifiedKey fires for every key a queued
                             // command writes, so client tracking invalidates inside
-                            // MULTI/EXEC too.
+                            // MULTI/EXEC too (restricting multi-key pops to the popped key).
                             if !self.server.client_tracking_observed_keys.is_empty()
                                 || !self.server.client_tracking_bcast_clients.is_empty()
                             {
-                                let write_keys = fr_command::command_write_keys(argv);
-                                self.queue_client_tracking_invalidations(&write_keys);
+                                if let Some(popped) = popped_key {
+                                    self.queue_client_tracking_invalidations(&[popped.to_vec()]);
+                                } else {
+                                    let write_keys = fr_command::command_write_keys(argv);
+                                    self.queue_client_tracking_invalidations(&write_keys);
+                                }
                             }
                         }
                         if !handled_script
