@@ -13294,7 +13294,7 @@ fn cluster_node_views(store: &Store) -> impl Iterator<Item = ClusterNodeView<'_>
             .cluster_bus_port
             .filter(|&port| port != 0)
             .map(u32::from)
-            .unwrap_or_else(|| u32::from(announced_port) + 10_000),
+            .unwrap_or_else(|| u32::from(store.server_port) + 10_000),
         hostname: store.cluster_node_hostname.as_deref(),
         auxiliary: &store.cluster_node_auxiliary,
         config_epoch: store.cluster_my_config_epoch,
