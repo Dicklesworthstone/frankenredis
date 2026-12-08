@@ -82,7 +82,7 @@ const DEFAULT_MODE: &str = "strict";
 /// is not RSS.
 const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-const MAX_LISTENERS: usize = 16;
+const MAX_LISTENERS: usize = 17;
 
 /// (frankenredis-w1djx) Token of the Unix domain socket listener, taken from the LAST slot of the
 /// listener range.
@@ -3390,11 +3390,15 @@ fn run_shared_nothing_worker(
         // WRITABLE disarmed, poll with zero timeout so we submit them immediately
         // instead of sleeping forever in epoll_wait.
         #[cfg(feature = "io-uring-writes")]
-        let poll_timeout = uring
+        let poll_timeout = (uring
             .writer
             .as_ref()
             .is_some_and(|writer| has_submittable_uring_writes(&clients, &write_tokens, writer))
-            .then_some(Duration::ZERO);
+            || uring
+                .receiver
+                .as_mut()
+                .is_some_and(MultishotReceiver::has_pending_cqes))
+        .then_some(Duration::ZERO);
         #[cfg(not(feature = "io-uring-writes"))]
         let poll_timeout = None;
 
@@ -5503,6 +5507,7 @@ fn resolve_config_include_paths(pattern: &str) -> Result<Vec<std::path::PathBuf>
                         for entry in entries.flatten() {
                             let name = entry.file_name();
                             if let Some(name_str) = name.to_str()
+                                && !(name_str.starts_with('.') && !seg_str.starts_with('.'))
                                 && fr_store::glob_match(seg_str.as_bytes(), name_str.as_bytes())
                             {
                                 let path = if cur.as_os_str().is_empty() {
@@ -5536,21 +5541,31 @@ fn format_sentinel_directive_line(directive: &fr_config::ParsedConfigDirective) 
     for arg in &directive.args {
         line.push(' ');
         let token = String::from_utf8_lossy(arg);
-        if token.is_empty()
-            || token
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\\')
+        if !token.is_empty()
+            && token.chars().all(|c| {
+                !c.is_ascii_whitespace()
+                    && !c.is_ascii_control()
+                    && !matches!(c, '"' | '\'' | '\\' | '#')
+            })
         {
+            line.push_str(&token);
+        } else {
             line.push('"');
             for ch in token.chars() {
-                if ch == '"' || ch == '\\' {
-                    line.push('\\');
+                match ch {
+                    '"' => line.push_str("\\\""),
+                    '\\' => line.push_str("\\\\"),
+                    '\n' => line.push_str("\\n"),
+                    '\r' => line.push_str("\\r"),
+                    '\t' => line.push_str("\\t"),
+                    c if c.is_ascii_control() => {
+                        use std::fmt::Write as _;
+                        let _ = write!(line, "\\x{:02x}", u32::from(c));
+                    }
+                    c => line.push(c),
                 }
-                line.push(ch);
             }
             line.push('"');
-        } else {
-            line.push_str(&token);
         }
     }
     line
@@ -5878,6 +5893,7 @@ fn main() -> ExitCode {
     // from the config file's so it can be applied LAST and win, matching how the
     // named flags above already override their config-file counterparts.
     let mut cli_passthrough: Vec<(String, String)> = Vec::new();
+    let mut cli_save_cleared = false;
     let mut cli_includes: Vec<String> = Vec::new();
     let mut file_passthrough: Vec<(String, String)> = Vec::new();
     let mut sharded_set_get_workers: Option<usize> = None;
@@ -6128,18 +6144,24 @@ fn main() -> ExitCode {
                 }
                 let name = other[2..].to_string();
                 let joined = tokens.join(" ");
-                if name.eq_ignore_ascii_case("save")
-                    && let Some((_, prev)) = cli_passthrough
+                if name.eq_ignore_ascii_case("save") {
+                    if joined.is_empty() {
+                        cli_save_cleared = true;
+                    }
+                    if let Some((_, prev)) = cli_passthrough
                         .iter_mut()
                         .rfind(|(k, _)| k.eq_ignore_ascii_case("save"))
-                {
-                    if joined.is_empty() {
-                        prev.clear();
-                    } else if prev.is_empty() {
-                        *prev = joined;
+                    {
+                        if joined.is_empty() {
+                            prev.clear();
+                        } else if prev.is_empty() {
+                            *prev = joined;
+                        } else {
+                            prev.push(' ');
+                            prev.push_str(&joined);
+                        }
                     } else {
-                        prev.push(' ');
-                        prev.push_str(&joined);
+                        cli_passthrough.push((name, joined));
                     }
                 } else {
                     cli_passthrough.push((name, joined));
@@ -6327,10 +6349,11 @@ fn main() -> ExitCode {
     //   A warning still fixes the original defect: the operator learns the
     //   directive did not take effect, where before there was nothing at all.
     // Upstream loadServerConfig appends CLI `--save <sec> <changes>` to any
-    // `save` rules from the config file (while `--save ""` clears them).
-    if let Some((_, file_save)) = file_passthrough
-        .iter()
-        .rfind(|(k, _)| k.eq_ignore_ascii_case("save"))
+    // `save` rules from the config file, unless `--save ""` cleared prior rules.
+    if !cli_save_cleared
+        && let Some((_, file_save)) = file_passthrough
+            .iter()
+            .rfind(|(k, _)| k.eq_ignore_ascii_case("save"))
         && !file_save.is_empty()
         && let Some((_, cli_save)) = cli_passthrough
             .iter_mut()
@@ -6387,7 +6410,20 @@ fn main() -> ExitCode {
         if let Some(cfg) = loaded_startup_config.as_ref()
             && !cfg.sentinel_lines.is_empty()
         {
-            let text = cfg.sentinel_lines.join("\n");
+            let mut sentinel_lines = Vec::with_capacity(cfg.sentinel_lines.len() + 1);
+            if let Some((_, loglevel)) = cli_passthrough
+                .iter()
+                .rfind(|(k, _)| k.eq_ignore_ascii_case("loglevel"))
+                .or_else(|| {
+                    file_passthrough
+                        .iter()
+                        .rfind(|(k, _)| k.eq_ignore_ascii_case("loglevel"))
+                })
+            {
+                sentinel_lines.push(format!("loglevel {loglevel}"));
+            }
+            sentinel_lines.extend(cfg.sentinel_lines.iter().cloned());
+            let text = sentinel_lines.join("\n");
             if let Err(err) = runtime.load_sentinel_config_text(&text) {
                 let label = config_path.as_deref().unwrap_or("--include");
                 eprintln!("error: sentinel config '{label}': {err}");
@@ -6806,6 +6842,7 @@ fn main() -> ExitCode {
     let mut write_tokens: TokenSet = TokenSet::default();
     let mut paused_tokens = PausedClients::default();
     let mut deferred_tokens: TokenSet = TokenSet::default();
+    let mut deferred_accept_listeners: TokenSet = TokenSet::default();
     let mut sharded_deferred_tokens: TokenSet = TokenSet::default();
     // Per-tick shard staging. Sized from the pool so `push` can index by shard
     // without a bounds decision; a single dummy buffer when sharding is off, in
@@ -6897,6 +6934,7 @@ fn main() -> ExitCode {
         let cron_interval_ms = (1000u64 / runtime.server_hz().max(1)).max(1);
         let poll_timeout = if tick_plan.poll_timeout_ms == 0
             || has_deferred
+            || !deferred_accept_listeners.is_empty()
             || has_ready_blocked
             || has_deferred_replication
             || has_uring_ready_writes
@@ -7026,6 +7064,40 @@ fn main() -> ExitCode {
             &mut sharded_staging,
         );
 
+        if !deferred_accept_listeners.is_empty() {
+            let pending_listeners: Vec<Token> = deferred_accept_listeners.drain().collect();
+            for tok in pending_listeners {
+                if tok.0 == UNIX_LISTENER_TOKEN {
+                    if let (Some(listener), Some(path)) =
+                        (unix_listener.as_ref(), unix_socket_path.as_deref())
+                        && accept_unix_connections(
+                            listener,
+                            path,
+                            &mut poll,
+                            &mut clients,
+                            &mut client_id_to_token,
+                            &mut next_handle,
+                            &mut runtime,
+                        )
+                    {
+                        deferred_accept_listeners.insert(tok);
+                    }
+                } else if tok.0 < listeners.len()
+                    && accept_connections(
+                        &listeners[tok.0],
+                        &mut poll,
+                        &mut clients,
+                        &mut client_id_to_token,
+                        &mut next_handle,
+                        &mut runtime,
+                        writer_pool.is_some(),
+                    )
+                {
+                    deferred_accept_listeners.insert(tok);
+                }
+            }
+        }
+
         for event in events.iter() {
             match event.token() {
                 // (frankenredis-jd75g) Tokens 0..listeners.len() are listening
@@ -7037,8 +7109,7 @@ fn main() -> ExitCode {
                 tok if tok.0 == UNIX_LISTENER_TOKEN => {
                     if let (Some(listener), Some(path)) =
                         (unix_listener.as_ref(), unix_socket_path.as_deref())
-                    {
-                        accept_unix_connections(
+                        && accept_unix_connections(
                             listener,
                             path,
                             &mut poll,
@@ -7046,11 +7117,13 @@ fn main() -> ExitCode {
                             &mut client_id_to_token,
                             &mut next_handle,
                             &mut runtime,
-                        );
+                        )
+                    {
+                        deferred_accept_listeners.insert(tok);
                     }
                 }
                 listener_tok if listener_tok.0 < listeners.len() => {
-                    accept_connections(
+                    if accept_connections(
                         &listeners[listener_tok.0],
                         &mut poll,
                         &mut clients,
@@ -7058,7 +7131,9 @@ fn main() -> ExitCode {
                         &mut next_handle,
                         &mut runtime,
                         writer_pool.is_some(),
-                    );
+                    ) {
+                        deferred_accept_listeners.insert(listener_tok);
+                    }
                 }
                 token if token == URING_WRITER_WAKE_TOKEN => {
                     // Ready io_uring write CQEs were drained right after poll() returned.
@@ -7207,9 +7282,11 @@ fn main() -> ExitCode {
         // Evict after a maxmemory change without waiting for a write.
         runtime.run_background_eviction(ts);
 
-        // Sample instantaneous ops/sec and throughput at configured `hz` cadence.
+        // Sample instantaneous ops/sec and throughput on upstream's fixed 100ms
+        // `run_with_period(100)` window (`server.c:1290-1305`) regardless of `hz`,
+        // keeping the 16-slot rolling average at 1.6s instead of shrinking at high hz.
         let elapsed = ts.saturating_sub(last_ops_sample_ms);
-        if elapsed >= cron_interval_ms {
+        if elapsed >= 100 {
             runtime.record_ops_sec_sample(elapsed);
             last_ops_sample_ms = ts;
         }
@@ -7450,10 +7527,11 @@ fn main() -> ExitCode {
         }
 
         // Disconnect clients that have exceeded the configured idle timeout.
-        // Throttled to configured `hz` cadence (redis clientsCron): the sweep is
-        // O(connected clients), so running it every wakeup wastes O(N) work.
+        // Floor the full-table scan at 100ms so high `hz` (up to 500) does not
+        // multiply full O(N) client scans by 50x while `hz < 10` still tracks cron.
+        let client_scan_interval_ms = cron_interval_ms.max(100);
         let client_timeout_sec = runtime.server.client_timeout_sec;
-        if client_timeout_sec > 0 && ts.saturating_sub(last_idle_scan_ms) >= cron_interval_ms {
+        if client_timeout_sec > 0 && ts.saturating_sub(last_idle_scan_ms) >= client_scan_interval_ms {
             last_idle_scan_ms = ts;
             let timeout_ms = client_timeout_sec * 1000;
             for (&token, conn) in clients.iter_mut() {
@@ -7497,7 +7575,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        if ts.saturating_sub(last_soft_limit_scan_ms) >= cron_interval_ms {
+        if ts.saturating_sub(last_soft_limit_scan_ms) >= client_scan_interval_ms {
             last_soft_limit_scan_ms = ts;
             enforce_output_soft_limits(&mut clients, &runtime, &mut closing_tokens, ts);
         }
@@ -7513,6 +7591,7 @@ fn main() -> ExitCode {
         if pending_port.is_some() || pending_binds.is_some() {
             let target_port = pending_port.unwrap_or(cur_listen_port);
             let target_binds = pending_binds.unwrap_or_else(|| cur_binds.clone());
+            deferred_accept_listeners.clear();
             if rebind_listeners(
                 &mut poll,
                 &mut listeners,
@@ -7526,6 +7605,9 @@ fn main() -> ExitCode {
                 if sentinel_mode {
                     runtime.set_sentinel_listening_port(cur_listen_port);
                 }
+            } else {
+                // Keep runtime CONFIG GET port/bind in sync with the restored live sockets.
+                runtime.restore_listener_config(cur_listen_port, &cur_binds);
             }
         }
 
@@ -7874,6 +7956,8 @@ fn admit_client(
 ///
 /// The tail is `admit_client`, shared with the TCP path, so the two families cannot drift in what
 /// they record about a client.
+/// Returns `true` if `MAX_ACCEPTS_PER_CALL` was reached before `WouldBlock`,
+/// signaling the `EPOLLET` event loop to re-drain this listener on the next tick.
 #[cfg(unix)]
 fn accept_unix_connections(
     listener: &mio::net::UnixListener,
@@ -7883,30 +7967,35 @@ fn accept_unix_connections(
     client_id_to_token: &mut HashMap<u64, Token>,
     next_handle: &mut usize,
     runtime: &mut Runtime,
-) {
-    loop {
+) -> bool {
+    const MAX_ACCEPTS_PER_CALL: usize = 1000;
+    for _ in 0..MAX_ACCEPTS_PER_CALL {
         // Same maxclients gate and same reply as the TCP path: upstream's
         // networking.c::acceptCommonHandler answers before closing so the client learns why.
         if let Err(e) = validate_accept_path(clients.len(), runtime.server.max_clients, true) {
-            const MAX_ACCEPTS_PER_CALL: usize = 1000;
-            for _ in 0..MAX_ACCEPTS_PER_CALL {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                eprintln!(
-                    "warn: rejecting new unix connection: {} ({})",
-                    e.reason_code(),
-                    clients.len()
-                );
-                let mut scratch = [0u8; 256];
-                let _ = stream.read(&mut scratch);
-                let _ = stream.write_all(b"-ERR max number of clients reached\r\n");
-                let _ = stream.flush();
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                runtime.track_rejected_connection();
-                drop(stream);
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    eprintln!(
+                        "warn: rejecting new unix connection: {} ({})",
+                        e.reason_code(),
+                        clients.len()
+                    );
+                    let mut scratch = [0u8; 256];
+                    let _ = stream.read(&mut scratch);
+                    let _ = stream.write_all(b"-ERR max number of clients reached\r\n");
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    runtime.track_rejected_connection();
+                    drop(stream);
+                    continue;
+                }
+                Err(ref err) if err.kind() == ErrorKind::WouldBlock => return false,
+                Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    eprintln!("warn: unix accept error while at maxclients: {err}");
+                    return false;
+                }
             }
-            break;
         }
 
         match listener.accept() {
@@ -7946,16 +8035,19 @@ fn accept_unix_connections(
                 let conn = ClientConnection::new_unix(stream, session, now_ms());
                 admit_client(conn, conn_handle, clients, client_id_to_token, runtime);
             }
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => return false,
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
                 eprintln!("warn: unix accept error: {e}");
-                break;
+                return false;
             }
         }
     }
+    true
 }
 
+/// Returns `true` if `MAX_ACCEPTS_PER_CALL` was reached before `WouldBlock`,
+/// signaling the `EPOLLET` event loop to re-drain this listener on the next tick.
 fn accept_connections(
     listener: &TcpListener,
     poll: &mut Poll,
@@ -7964,31 +8056,37 @@ fn accept_connections(
     next_handle: &mut usize,
     runtime: &mut Runtime,
     writer_handoff_enabled: bool,
-) {
-    loop {
+) -> bool {
+    // Mirror upstream socket.c:311 (MAX_ACCEPTS_PER_CALL = 1000) across ALL
+    // accept outcomes (admits, protected-mode rejections, and maxclients) so a
+    // connection burst cannot starve existing clients or hang under EPOLLET.
+    const MAX_ACCEPTS_PER_CALL: usize = 1000;
+    for _ in 0..MAX_ACCEPTS_PER_CALL {
         // Check maxclients gate via fr-eventloop before accepting.
         if let Err(e) = validate_accept_path(clients.len(), runtime.server.max_clients, true) {
-            // Mirror upstream networking.c:1232 (MAX_ACCEPTS_PER_CALL = 1000)
-            // and never loop unboundedly reading client input on rejected sockets.
-            const MAX_ACCEPTS_PER_CALL: usize = 1000;
-            for _ in 0..MAX_ACCEPTS_PER_CALL {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                eprintln!(
-                    "warn: rejecting new connection: {} ({})",
-                    e.reason_code(),
-                    clients.len()
-                );
-                let mut scratch = [0u8; 256];
-                let _ = stream.read(&mut scratch);
-                let _ = stream.write_all(b"-ERR max number of clients reached\r\n");
-                let _ = stream.flush();
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                runtime.track_rejected_connection();
-                drop(stream);
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    eprintln!(
+                        "warn: rejecting new connection: {} ({})",
+                        e.reason_code(),
+                        clients.len()
+                    );
+                    let mut scratch = [0u8; 256];
+                    let _ = stream.read(&mut scratch);
+                    let _ = stream.write_all(b"-ERR max number of clients reached\r\n");
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    runtime.track_rejected_connection();
+                    drop(stream);
+                    continue;
+                }
+                Err(ref err) if err.kind() == ErrorKind::WouldBlock => return false,
+                Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    eprintln!("warn: accept error while at maxclients: {err}");
+                    return false;
+                }
             }
-            break;
         }
 
         match listener.accept() {
@@ -8096,14 +8194,15 @@ fn accept_connections(
                     ClientConnection::new_with_writer(stream, writer_stream, session, now_ms());
                 admit_client(conn, conn_handle, clients, client_id_to_token, runtime);
             }
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => return false,
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
                 eprintln!("warn: accept error: {e}");
-                break;
+                return false;
             }
         }
     }
+    true
 }
 
 /// Re-drive command processing for clients whose commands were deferred by
@@ -41419,8 +41518,16 @@ impl SentinelProbe {
         let info_index = if self.publishes_hello { 2 } else { 1 };
         for frame in self.link.advance(parser, limit, now_ms)? {
             if self.reply_index == 0 {
-                if !matches!(frame, RespFrame::SimpleString(ref reply) if reply.eq_ignore_ascii_case("PONG"))
-                {
+                // Upstream sentinel.c:2806-2811 (`sentinelPingReplyCallback`):
+                // +PONG, -LOADING, and -MASTERDOWN all prove the target is alive.
+                let ping_alive = match &frame {
+                    RespFrame::SimpleString(reply) => reply.eq_ignore_ascii_case("PONG"),
+                    RespFrame::Error(msg) => {
+                        msg.starts_with("LOADING") || msg.starts_with("MASTERDOWN")
+                    }
+                    _ => false,
+                };
+                if !ping_alive {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "Sentinel target did not PONG",
@@ -44933,12 +45040,20 @@ fn drain_uring_completions(
 
 #[cfg(feature = "io-uring-writes")]
 fn restore_uring_unsent_bytes(conn: &mut ClientConnection, mut prior: Vec<u8>, start: usize) {
-    if start > 0 {
+    // Amortized O(1) compaction: avoid O(N^2) memmove on every partial write of
+    // a large reply while still reclaiming dead prefixes once half-consumed or
+    // when appending fresh output past 64 KiB.
+    let compact = start >= prior.len() / 2 || (start >= 65_536 && !conn.write_buf.is_empty());
+    if compact && start > 0 {
         prior.drain(..start);
+        prior.append(&mut conn.write_buf);
+        conn.write_buf = prior;
+        conn.write_pos = 0;
+    } else {
+        prior.append(&mut conn.write_buf);
+        conn.write_buf = prior;
+        conn.write_pos = start;
     }
-    prior.append(&mut conn.write_buf);
-    conn.write_buf = prior;
-    conn.write_pos = 0;
 }
 
 struct OutputDriveContext<'a> {
