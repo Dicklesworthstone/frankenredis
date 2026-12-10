@@ -118,6 +118,43 @@ pub fn has_pending_shutdown_signal() -> bool {
     PENDING_SHUTDOWN_SIGNAL.load(Ordering::Acquire) != 0
 }
 
+/// Parse the Linux `/proc/self/status` `Threads:` count.
+/// Returns `None` on non-Linux systems or if the status file cannot be read/parsed.
+#[must_use]
+pub fn current_process_thread_count() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        parse_proc_status_threads(&status)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn parse_proc_status_threads(status: &str) -> Option<usize> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Threads:") {
+            return rest.trim().parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+/// Verify that the current process is single-threaded before invoking `libc::fork()`.
+///
+/// Calling `fork()` without `exec()` in a multi-threaded process that allocates inside
+/// the child (especially under `mimalloc`) is undefined behavior and can deadlock on
+/// locks held by sibling threads. Returns `Ok(())` when `Threads == 1` (or on platforms
+/// without `/proc/self/status`), and `Err(thread_count)` when multiple threads are live.
+pub fn verify_single_threaded_for_fork() -> Result<(), usize> {
+    match current_process_thread_count() {
+        Some(count) if count > 1 => Err(count),
+        _ => Ok(()),
+    }
+}
+
 /// Restore default `SIGTERM`/`SIGINT` handlers inside a freshly forked RDB/AOF
 /// child so terminating the child kills it cleanly instead of setting the
 /// parent's shutdown flag (`bio`/child parity with upstream `server.c`).
@@ -5294,6 +5331,13 @@ pub struct ServerState {
     aof_always_write_error: Option<String>,
     /// Child PID for BGSAVE
     pub rdb_bgsave_pid: Option<i32>,
+    /// When enabled (always true in `fr-server`), refuse `libc::fork()` unless
+    /// `/proc/self/status` reports `Threads == 1`, falling back to synchronous
+    /// persistence so multi-threaded allocator locks can never deadlock a child.
+    pub require_single_threaded_fork: bool,
+    /// Number of times the pre-fork single-thread guard prevented an unsafe
+    /// multi-threaded `libc::fork()` and persisted synchronously instead.
+    pub fork_guard_fallbacks: u64,
     /// Unix timestamp (seconds) when current BGSAVE started. Used to compute
     /// INFO persistence's `rdb_current_bgsave_time_sec` elapsed duration.
     pub rdb_bgsave_start_time_sec: Option<u64>,
@@ -5578,6 +5622,8 @@ impl Default for ServerState {
             appendfsync_mode: AppendFsyncMode::Everysec,
             aof_always_write_error: None,
             rdb_bgsave_pid: None,
+            require_single_threaded_fork: false,
+            fork_guard_fallbacks: 0,
             rdb_bgsave_start_time_sec: None,
             rdb_last_bgsave_try_sec: None,
             rdb_bgsave_dirty_at_start: None,
@@ -62011,6 +62057,38 @@ impl Runtime {
         self.spawn_rdb_bgsave(now_ms)
     }
 
+    /// Enforce single-threaded `libc::fork()` safety on BGSAVE and BGREWRITEAOF.
+    pub fn set_require_single_threaded_fork(&mut self, require: bool) {
+        self.server.require_single_threaded_fork = require;
+    }
+
+    #[must_use]
+    pub fn require_single_threaded_fork(&self) -> bool {
+        self.server.require_single_threaded_fork
+    }
+
+    #[must_use]
+    pub fn fork_guard_fallbacks(&self) -> u64 {
+        self.server.fork_guard_fallbacks
+    }
+
+    fn persist_rdb_synchronously_for_bgsave(
+        &mut self,
+        now_ms: u64,
+        snapshot_dirty: u64,
+    ) -> RespFrame {
+        if let Err(reply) = self.persist_snapshot_to_disk(now_ms, true, false) {
+            self.server.store.record_bgsave_status(false);
+            return reply;
+        }
+        self.server.store.mark_saved_at(now_ms);
+        self.server.store.dirty_at_last_save = snapshot_dirty;
+        self.server.store.stat_rdb_last_bgsave_time_sec = Some(0);
+        self.server.store.record_bgsave_status(true);
+        self.server.last_save_time_sec = self.server.store.last_save_time_sec;
+        RespFrame::SimpleString("Background saving started".to_string())
+    }
+
     /// Fork the RDB child and record the resulting state.
     ///
     /// (frankenredis-eh2ct) Split out of `handle_bgsave_command` so a SCHEDULED save can be
@@ -62024,46 +62102,55 @@ impl Runtime {
         self.server.store.stat_rdb_saves = self.server.store.stat_rdb_saves.saturating_add(1);
         let snapshot_dirty = self.server.store.dirty;
         #[cfg(unix)]
-        unsafe {
-            match libc::fork() {
-                -1 => {
-                    self.server.store.record_bgsave_status(false);
-                    RespFrame::Error("ERR Can't bgsave: fork error".to_string())
-                }
-                0 => {
-                    reset_child_signal_handlers();
-                    // Forked child: RDB only — see persist_snapshot_to_disk's
-                    // write_aof note (frankenredis-ol9tz).
-                    let result = self.persist_snapshot_to_disk(now_ms, true, false);
-                    // Exit via _exit, NOT std::process::exit: the child must not
-                    // run the parent's atexit handlers or flush the inherited
-                    // Rust/C stdio buffers (which would duplicate any buffered
-                    // parent log output). The RDB is already fully written +
-                    // flushed inside persist_snapshot_to_disk (its File drops
-                    // before return), so an immediate _exit is safe. Mirrors
-                    // upstream redis server.c::exitFromChild. (frankenredis-bgforkexit)
-                    libc::_exit(if result.is_ok() { 0 } else { 1 });
-                }
-                pid => {
-                    self.server.rdb_bgsave_pid = Some(pid);
-                    self.server.rdb_bgsave_start_time_sec = Some(now_ms / 1000);
-                    self.server.rdb_bgsave_dirty_at_start = Some(snapshot_dirty);
-                    RespFrame::SimpleString("Background saving started".to_string())
+        {
+            if self.server.require_single_threaded_fork
+                && let Err(threads) = verify_single_threaded_for_fork()
+            {
+                self.server.fork_guard_fallbacks =
+                    self.server.fork_guard_fallbacks.saturating_add(1);
+                eprintln!(
+                    "warn: refusing multi-threaded libc::fork() for BGSAVE (threads={threads}); \
+                     completing RDB snapshot synchronously to prevent allocator deadlock"
+                );
+                return self.persist_rdb_synchronously_for_bgsave(now_ms, snapshot_dirty);
+            }
+            // SAFETY: when `require_single_threaded_fork` is enabled (always true in
+            // `fr-server`), `verify_single_threaded_for_fork()` just verified
+            // `Threads == 1` in `/proc/self/status` immediately prior to `fork()`.
+            // The child writes only its copy-on-write snapshot and terminates via
+            // `libc::_exit` without running parent destructors or stdio flushes.
+            unsafe {
+                match libc::fork() {
+                    -1 => {
+                        self.server.store.record_bgsave_status(false);
+                        RespFrame::Error("ERR Can't bgsave: fork error".to_string())
+                    }
+                    0 => {
+                        reset_child_signal_handlers();
+                        // Forked child: RDB only — see persist_snapshot_to_disk's
+                        // write_aof note (frankenredis-ol9tz).
+                        let result = self.persist_snapshot_to_disk(now_ms, true, false);
+                        // Exit via _exit, NOT std::process::exit: the child must not
+                        // run the parent's atexit handlers or flush the inherited
+                        // Rust/C stdio buffers (which would duplicate any buffered
+                        // parent log output). The RDB is already fully written +
+                        // flushed inside persist_snapshot_to_disk (its File drops
+                        // before return), so an immediate _exit is safe. Mirrors
+                        // upstream redis server.c::exitFromChild. (frankenredis-bgforkexit)
+                        libc::_exit(if result.is_ok() { 0 } else { 1 });
+                    }
+                    pid => {
+                        self.server.rdb_bgsave_pid = Some(pid);
+                        self.server.rdb_bgsave_start_time_sec = Some(now_ms / 1000);
+                        self.server.rdb_bgsave_dirty_at_start = Some(snapshot_dirty);
+                        RespFrame::SimpleString("Background saving started".to_string())
+                    }
                 }
             }
         }
         #[cfg(not(unix))]
         {
-            if let Err(reply) = self.persist_snapshot_to_disk(now_ms, true, false) {
-                self.server.store.record_bgsave_status(false);
-                return reply;
-            }
-            self.server.store.mark_saved_at(now_ms);
-            self.server.store.dirty_at_last_save = snapshot_dirty;
-            self.server.store.stat_rdb_last_bgsave_time_sec = Some(0);
-            self.server.store.record_bgsave_status(true);
-            self.server.last_save_time_sec = self.server.store.last_save_time_sec;
-            RespFrame::SimpleString("Background saving started".to_string())
+            self.persist_rdb_synchronously_for_bgsave(now_ms, snapshot_dirty)
         }
     }
 
@@ -62765,6 +62852,19 @@ impl Runtime {
     #[cfg(unix)]
     #[allow(unsafe_code)]
     fn spawn_aof_rewrite(&mut self, now_ms: u64) -> Result<(), PersistError> {
+        if self.server.require_single_threaded_fork
+            && let Err(threads) = verify_single_threaded_for_fork()
+        {
+            self.server.fork_guard_fallbacks = self.server.fork_guard_fallbacks.saturating_add(1);
+            eprintln!(
+                "warn: refusing multi-threaded libc::fork() for BGREWRITEAOF (threads={threads}); \
+                 completing AOF rewrite synchronously to prevent allocator deadlock"
+            );
+            self.rewrite_aof_manifest(now_ms)?;
+            self.server.store.record_aof_rewrite(0);
+            self.server.record_aof_rewrite_result(true);
+            return Ok(());
+        }
         self.flush_aof_for_stop(now_ms)?;
         let target = self
             .server
@@ -124120,6 +124220,82 @@ mod rdb_key_integrity_tests {
                 .iter()
                 .any(|l| l.contains("[0 lua] \"LPUSH\" \"str_wt\" \"x\"")),
             "post-precheck WRONGTYPE in Lua must still feed MONITOR: {mon_lines:?}"
+        );
+    }
+
+    #[test]
+    fn parse_proc_status_threads_extracts_exact_count() {
+        let sample = "Name:\tfrankenredis\nState:\tR (running)\nTgid:\t1234\nThreads:\t1\nSigQ:\t0/100\n";
+        assert_eq!(parse_proc_status_threads(sample), Some(1));
+        let multi = "Name:\tfrankenredis\nThreads:\t3\n";
+        assert_eq!(parse_proc_status_threads(multi), Some(3));
+        assert_eq!(parse_proc_status_threads("Name:\tfoo\n"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fork_guard_refuses_multithreaded_fork_and_falls_back_synchronously() {
+        use std::sync::{Arc, Barrier};
+
+        let barrier = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let b2 = Arc::clone(&barrier);
+        let r2 = Arc::clone(&release);
+        let helper = std::thread::spawn(move || {
+            b2.wait();
+            r2.wait();
+        });
+        barrier.wait();
+
+        let thread_err = verify_single_threaded_for_fork()
+            .expect_err("live sibling thread must fail single-threaded fork check");
+        assert!(thread_err >= 2, "expected >=2 threads, got {thread_err}");
+
+        let dir = unique_temp_path("fr_runtime_fork_guard_fallback", "dir");
+        std::fs::create_dir_all(&dir).expect("create fork guard test dir");
+        let rdb_path = dir.join("dump.rdb");
+        let aof_path = dir.join("appendonly.aof");
+
+        let mut rt = Runtime::default_strict();
+        rt.set_require_single_threaded_fork(true);
+        rt.set_rdb_path(rdb_path.clone());
+        rt.set_aof_path(aof_path.clone());
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"guard_k", b"guard_v"]), 10),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"BGSAVE"]), 20),
+            RespFrame::SimpleString("Background saving started".to_string())
+        );
+        assert!(rt.server.rdb_bgsave_pid.is_none());
+        assert_eq!(rt.fork_guard_fallbacks(), 1);
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"BGREWRITEAOF"]), 30),
+            RespFrame::SimpleString("Background append only file rewriting started".to_string())
+        );
+        assert!(rt.server.aof_rewrite_pid.is_none());
+        assert_eq!(rt.fork_guard_fallbacks(), 2);
+
+        release.wait();
+        helper.join().expect("join helper thread");
+
+        let mut reload_rdb = Runtime::default_strict();
+        reload_rdb.set_rdb_path(rdb_path);
+        assert_eq!(reload_rdb.load_rdb(40), Ok(1));
+        assert_eq!(
+            reload_rdb.execute_frame(command(&[b"GET", b"guard_k"]), 41),
+            RespFrame::BulkString(Some(b"guard_v".to_vec()))
+        );
+
+        let mut reload_aof = Runtime::default_strict();
+        reload_aof.set_aof_path(aof_path);
+        assert!(reload_aof.load_aof(50).is_ok());
+        assert_eq!(
+            reload_aof.execute_frame(command(&[b"GET", b"guard_k"]), 51),
+            RespFrame::BulkString(Some(b"guard_v".to_vec()))
         );
     }
 }

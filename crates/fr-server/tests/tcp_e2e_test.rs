@@ -12349,3 +12349,217 @@ fn config_rewrite_output_restarts_cleanly_with_mutated_config_acl_and_aof() {
         let _ = client.read(&mut eof);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_cycles() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    fn proc_thread_count(pid: u32) -> usize {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .expect("read /proc/<pid>/status");
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Threads:").and_then(|v| v.trim().parse().ok()))
+            .expect("parse Threads from /proc/<pid>/status")
+    }
+
+    fn wait_no_background_child(client: &mut TcpStream, deadline: Instant) {
+        while Instant::now() < deadline {
+            if let RespFrame::BulkString(Some(bytes)) =
+                send_command(client, &[b"INFO", b"persistence"])
+            {
+                let info = String::from_utf8_lossy(&bytes);
+                if info.contains("rdb_bgsave_in_progress:0\r\n")
+                    && info.contains("aof_rewrite_in_progress:0\r\n")
+                {
+                    assert!(
+                        info.contains("rdb_last_bgsave_status:ok\r\n"),
+                        "bgsave child failed: {info}"
+                    );
+                    assert!(
+                        info.contains("aof_last_bgrewrite_status:ok\r\n"),
+                        "aof rewrite child failed: {info}"
+                    );
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for background BGSAVE/BGREWRITEAOF child to complete (possible fork deadlock)");
+    }
+
+    let dir = unique_temp_dir("fr-e2e-fork-safety-50c-20cyc");
+    let log_path = dir.join("stderr.log");
+    let log_file = std::fs::File::create(&log_path).expect("create fork safety stderr log");
+    let conf = dir.join("redis.conf");
+    std::fs::write(
+        &conf,
+        format!("dir {}\nsave \"\"\nappendonly yes\nappendfsync everysec\n", dir.display()),
+    )
+    .expect("write redis.conf");
+
+    let port = reserve_port();
+    let payload_64k = vec![b'F'; 64 * 1024];
+    {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+        cmd.arg("--bind")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--mode")
+            .arg("strict")
+            .arg("--config")
+            .arg(&conf)
+            .current_dir(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+        let server = ManagedChild::spawn_ready(cmd, Some(log_path.clone()), port);
+        let pid = server.child.id();
+
+        assert_eq!(
+            proc_thread_count(pid),
+            1,
+            "default frankenredis server must run strictly single-threaded (Threads == 1) for fork() safety"
+        );
+
+        let mut driver = connect_client(port);
+        assert_eq!(
+            send_command(&mut driver, &[b"SET", b"big:payload", &payload_64k]),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let completed_ops = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::with_capacity(50);
+
+        for worker_idx in 0..50usize {
+            let stop_flag = Arc::clone(&stop);
+            let ops = Arc::clone(&completed_ops);
+            let big = payload_64k.clone();
+            workers.push(thread::spawn(move || {
+                let mut stream = connect_client(port);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                let key = format!("fork:w:{worker_idx}");
+                let mut iter = 0usize;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if worker_idx < 10 {
+                        // Backpressure readers: pipeline 4x 64 KiB GETs then pause briefly
+                        // before reading so mio WRITABLE partial-write draining is active
+                        // concurrently with fork().
+                        let req = encode_command(&[b"GET", b"big:payload"]);
+                        for _ in 0..4 {
+                            if stream.write_all(&req).is_err() {
+                                return;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                        for _ in 0..4 {
+                            match read_response(&mut stream) {
+                                RespFrame::BulkString(Some(val)) if val.len() == big.len() => {
+                                    ops.fetch_add(1, Ordering::Relaxed);
+                                }
+                                other => panic!("backpressure client {worker_idx} bad reply: {other:?}"),
+                            }
+                        }
+                    } else {
+                        let val = format!("v:{worker_idx}:{iter}");
+                        assert_eq!(
+                            send_command(&mut stream, &[b"SET", key.as_bytes(), val.as_bytes()]),
+                            RespFrame::SimpleString("OK".to_string())
+                        );
+                        ops.fetch_add(1, Ordering::Relaxed);
+                    }
+                    iter += 1;
+                }
+            }));
+        }
+
+        // Fire 20 consecutive persistence cycles (10 BGSAVE + 10 BGREWRITEAOF)
+        // while all 50 clients saturate reads/writes and backpressure buffers.
+        for cycle in 0..20usize {
+            assert_eq!(
+                proc_thread_count(pid),
+                1,
+                "pre-fork Threads count drifted above 1 at cycle {cycle}"
+            );
+            let cmd_name: &[u8] = if cycle % 2 == 0 {
+                b"BGSAVE"
+            } else {
+                b"BGREWRITEAOF"
+            };
+            let reply = send_command(&mut driver, &[cmd_name]);
+            assert!(
+                matches!(reply, RespFrame::SimpleString(_)),
+                "cycle {cycle} ({}) failed: {reply:?}",
+                String::from_utf8_lossy(cmd_name)
+            );
+            wait_no_background_child(&mut driver, Instant::now() + Duration::from_secs(20));
+            let marker_key = format!("cycle:marker:{cycle}");
+            let marker_val = format!("ok:{cycle}");
+            assert_eq!(
+                send_command(&mut driver, &[b"SET", marker_key.as_bytes(), marker_val.as_bytes()]),
+                RespFrame::SimpleString("OK".to_string())
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in workers {
+            handle.join().expect("client stress worker panicked");
+        }
+        assert!(
+            completed_ops.load(Ordering::Relaxed) >= 50,
+            "expected concurrent client traffic during fork cycles"
+        );
+
+        // Final BGSAVE + BGREWRITEAOF after traffic stops to capture exact deterministic frontier.
+        assert_eq!(
+            send_command(&mut driver, &[b"BGSAVE"]),
+            RespFrame::SimpleString("Background saving started".to_string())
+        );
+        wait_no_background_child(&mut driver, Instant::now() + Duration::from_secs(20));
+        assert_eq!(
+            send_command(&mut driver, &[b"BGREWRITEAOF"]),
+            RespFrame::SimpleString("Background append only file rewriting started".to_string())
+        );
+        wait_no_background_child(&mut driver, Instant::now() + Duration::from_secs(20));
+
+        assert_eq!(proc_thread_count(pid), 1, "post-stress Threads count must remain 1");
+
+        let _ = driver.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = driver.read(&mut eof);
+    }
+
+    let stderr_log = std::fs::read_to_string(&log_path).expect("read fork safety stderr log");
+    assert!(
+        !stderr_log.contains("refusing multi-threaded libc::fork()"),
+        "default server must execute real single-threaded fork(), never hit multi-threaded fallback:\n{stderr_log}"
+    );
+
+    // Reload persisted AOF+RDB into a fresh server and verify 100% dataset fidelity.
+    let port2 = reserve_port();
+    {
+        let _reloaded = spawn_frankenredis_with_config(port2, conf.to_str().unwrap());
+        let mut verify = connect_client(port2);
+        assert_eq!(
+            send_command(&mut verify, &[b"GET", b"big:payload"]),
+            RespFrame::BulkString(Some(payload_64k))
+        );
+        for cycle in 0..20usize {
+            let marker_key = format!("cycle:marker:{cycle}");
+            let marker_val = format!("ok:{cycle}");
+            assert_eq!(
+                send_command(&mut verify, &[b"GET", marker_key.as_bytes()]),
+                RespFrame::BulkString(Some(marker_val.into_bytes()))
+            );
+        }
+        let _ = verify.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = verify.read(&mut eof);
+    }
+}

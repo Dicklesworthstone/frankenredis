@@ -103,7 +103,9 @@ const MAX_TCP_LISTENERS: usize = MAX_LISTENERS - 1;
 const BACKGROUND_WAKE_TOKEN: Token = Token(usize::MAX);
 const URING_WRITER_WAKE_TOKEN: Token = Token(usize::MAX - 1);
 const REPLICA_PRIMARY_TOKEN: Token = Token(usize::MAX - 2);
+#[cfg_attr(not(test), allow(dead_code))]
 const WRITER_POOL_WORKERS: usize = 2;
+#[cfg_attr(not(test), allow(dead_code))]
 const WRITER_QUEUE_BOUND: usize = 1024;
 const SHARDED_SET_GET_TOTAL_QUEUE_BOUND: usize = 65_536;
 const SHARDED_SET_GET_MAX_WORKERS: usize = 256;
@@ -980,6 +982,7 @@ enum ReplicaSnapshotFraming {
 
 struct ReplicaHandshake {
     resolver: Option<mpsc::Receiver<io::Result<Vec<SocketAddr>>>>,
+    resolver_thread: Option<thread::JoinHandle<()>>,
     addresses: VecDeque<SocketAddr>,
     connection: Option<ReplicaPrimaryConnection>,
     commands: VecDeque<(Vec<u8>, ReplicaHandshakeReply)>,
@@ -1901,6 +1904,7 @@ struct WriterPool {
 }
 
 impl WriterPool {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(waker: Arc<Waker>) -> io::Result<Self> {
         let (job_tx, job_rx) = mpsc::sync_channel(WRITER_QUEUE_BOUND);
         let (completion_tx, completion_rx) = mpsc::channel();
@@ -5115,6 +5119,7 @@ fn reap_shared_nothing_connections(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn flush_writer_job(job: WriterJob) -> WriterCompletion {
     let WriterJob {
         token,
@@ -6465,6 +6470,7 @@ fn main() -> ExitCode {
             }
         }
     }
+    runtime.set_require_single_threaded_fork(true);
     runtime.set_cluster_enabled(config_cluster_enabled);
     let cluster_dir = cli_passthrough
         .iter()
@@ -6629,18 +6635,15 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    // mio permits exactly one Waker per Poll. Background pools share this
-    // registration and the event loop drains both completion queues whenever
-    // either producer wakes it.
-    let background_waker = match Waker::new(poll.registry(), BACKGROUND_WAKE_TOKEN) {
-        Ok(waker) => Arc::new(waker),
-        Err(e) => {
-            eprintln!("error: failed to create background completion waker: {e}");
-            return ExitCode::from(1);
-        }
-    };
     let sharded_set_get_pool = if let Some(worker_count) = key_sharded_set_get_workers {
-        match ShardedSetGetPool::new(worker_count, Arc::clone(&background_waker)) {
+        let background_waker = match Waker::new(poll.registry(), BACKGROUND_WAKE_TOKEN) {
+            Ok(waker) => Arc::new(waker),
+            Err(e) => {
+                eprintln!("error: failed to create background completion waker: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match ShardedSetGetPool::new(worker_count, background_waker) {
             Ok(pool) => {
                 eprintln!(
                     "experimental key-sharded command execution enabled: workers={worker_count}"
@@ -6655,13 +6658,12 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let writer_pool = match WriterPool::new(background_waker) {
-        Ok(pool) => Some(pool),
-        Err(e) => {
-            eprintln!("warn: writer handoff disabled: {e}");
-            None
-        }
-    };
+    // Keep default frankenredis strictly single-threaded (`Threads: 1`) so
+    // COW `libc::fork()` for BGSAVE/BGREWRITEAOF is sound under `mimalloc`
+    // without background worker locks, and `accept()` avoids per-socket dup().
+    // Partial socket writes fall through to non-blocking mio WRITABLE interest
+    // (or single-threaded io_uring batched writes when enabled).
+    let writer_pool: Option<WriterPool> = None;
 
     // (io-uring-writes) Batched write submission is both feature-gated and
     // runtime-opt-in. A feature-enabled binary without --io-uring-output takes
@@ -42562,25 +42564,37 @@ impl ReplicaHandshake {
         announce_ip: Option<&str>,
         announce_port: Option<u16>,
     ) -> io::Result<Self> {
-        let (resolver, addresses) = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            (None, VecDeque::from([SocketAddr::new(ip, port)]))
-        } else {
-            // Name resolution can block in libc. It must not prevent CLIENT
-            // commands, especially FAILOVER ABORT, from reaching the runtime.
-            let (sender, receiver) = mpsc::channel();
-            let host = host.to_owned();
-            thread::Builder::new()
-                .name("replica-resolver".to_string())
-                .stack_size(WORKER_THREAD_STACK_SIZE)
-                .spawn(move || {
-                    use std::net::ToSocketAddrs;
-                    let result = (host.as_str(), port)
-                        .to_socket_addrs()
-                        .map(|addresses| addresses.collect());
-                    let _ = sender.send(result);
-                })?;
-            (Some(receiver), VecDeque::new())
-        };
+        let (resolver, resolver_thread, addresses) =
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                (None, None, VecDeque::from([SocketAddr::new(ip, port)]))
+            } else if host.eq_ignore_ascii_case("localhost") {
+                (
+                    None,
+                    None,
+                    VecDeque::from([
+                        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
+                        SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+                    ]),
+                )
+            } else {
+                // Name resolution can block in libc. It must not prevent CLIENT
+                // commands, especially FAILOVER ABORT, from reaching the runtime.
+                // Retain the JoinHandle so we reap the thread deterministically
+                // right when resolution finishes, restoring Threads == 1 before fork().
+                let (sender, receiver) = mpsc::channel();
+                let host = host.to_owned();
+                let handle = thread::Builder::new()
+                    .name("replica-resolver".to_string())
+                    .stack_size(WORKER_THREAD_STACK_SIZE)
+                    .spawn(move || {
+                        use std::net::ToSocketAddrs;
+                        let result = (host.as_str(), port)
+                            .to_socket_addrs()
+                            .map(|addresses| addresses.collect());
+                        let _ = sender.send(result);
+                    })?;
+                (Some(receiver), Some(handle), VecDeque::new())
+            };
 
         let mut commands = VecDeque::new();
         // Upstream replication.c:2646-2696 sends PING before AUTH and accepts
@@ -42635,6 +42649,7 @@ impl ReplicaHandshake {
         ));
         Ok(Self {
             resolver,
+            resolver_thread,
             addresses,
             connection: None,
             commands,
@@ -42675,8 +42690,11 @@ impl ReplicaHandshake {
         if let Some(resolver) = self.resolver.as_ref() {
             match resolver.try_recv() {
                 Ok(result) => {
-                    self.addresses = result?.into();
                     self.resolver = None;
+                    if let Some(handle) = self.resolver_thread.take() {
+                        let _ = handle.join();
+                    }
+                    self.addresses = result?.into();
                     self.last_io_ms = now_ms;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -42685,6 +42703,10 @@ impl ReplicaHandshake {
                     return Ok(None);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.resolver = None;
+                    if let Some(handle) = self.resolver_thread.take() {
+                        let _ = handle.join();
+                    }
                     return Err(io::Error::other("replication resolver stopped"));
                 }
             }
@@ -45367,27 +45389,11 @@ fn drive_client_output_inner(
         }
     }
 
-    if !allow_sync_fallback {
-        arm_main_writable(token, conn, ctx.poll, ctx.write_tokens);
-        conn.session.output_buffer_bytes = conn.pending_output_bytes();
-        return;
-    }
-
-    match conn.try_flush() {
-        Ok(true) => {
-            ctx.runtime.note_write_event();
-            ctx.write_tokens.remove(&token);
-            ensure_main_writable_disarmed(token, conn, ctx.poll);
-        }
-        Ok(false) => {
-            arm_main_writable(token, conn, ctx.poll, ctx.write_tokens);
-        }
-        Err(_) => {
-            conn.write_failed = true;
-            conn.closing = true;
-            ctx.closing_tokens.insert(token);
-        }
-    }
+    // When `allow_sync_fallback` was true we already attempted one inline
+    // non-blocking `try_flush()` above and only reach here on partial/WouldBlock
+    // output (with no writer-pool handoff taken), so arm WRITABLE directly
+    // without issuing a redundant back-to-back write syscall.
+    arm_main_writable(token, conn, ctx.poll, ctx.write_tokens);
     conn.session.output_buffer_bytes = conn.pending_output_bytes();
 }
 
