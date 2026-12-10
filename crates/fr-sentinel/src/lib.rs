@@ -648,6 +648,29 @@ impl SentinelState {
         self.pending_pubsub_events.drain(..).collect()
     }
 
+    /// Emit startup events only after the complete configuration has been read,
+    /// when each master's notification-script and hostname policy are available.
+    pub fn generate_initial_monitor_events(&mut self) {
+        let mut names: Vec<_> = self.masters.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            if let Some(master) = self.masters.get(&name) {
+                let description = format!(
+                    "master {} {} {} quorum {}",
+                    master.name,
+                    master.addr.announced_host(self.announce_hostnames),
+                    master.addr.port,
+                    master.quorum
+                );
+                self.queue_notification_script(&name, "+monitor", &description);
+            }
+        }
+    }
+
+    /// Publish an instance-associated warning and queue its master's callback.
+    /// Redis 7.2.4 only runs notification scripts for LL_WARNING events with a
+    /// non-null instance. NOTICE/VERBOSE events and global +/-tilt events must
+    /// use record_pubsub_event instead.
     pub fn queue_notification_script(
         &mut self,
         master_name: &str,
@@ -2760,5 +2783,58 @@ sentinel current-epoch 7
             state.scripts_queue[0].start_time_ms,
             250 + state.debug_config.script_retry_delay
         );
+    }
+
+    #[test]
+    fn notification_queue_bounds_do_not_drop_pubsub_or_modify_existing_jobs() {
+        let mut state = SentinelState::new();
+        state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
+        state.get_master_mut("mymaster").unwrap().notification_script =
+            Some("/notify".to_string());
+        for epoch in 0..SENTINEL_SCRIPT_MAX_QUEUE + 10 {
+            state.queue_notification_script("mymaster", "+new-epoch", &epoch.to_string());
+        }
+        assert_eq!(state.scripts_queue.len(), SENTINEL_SCRIPT_MAX_QUEUE);
+        assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "0"]);
+        assert_eq!(
+            state.scripts_queue.last().unwrap().args,
+            vec![
+                "+new-epoch".to_string(),
+                (SENTINEL_SCRIPT_MAX_QUEUE - 1).to_string()
+            ]
+        );
+        assert!(
+            state
+                .scripts_queue
+                .iter()
+                .all(|job| job.pid.is_none() && job.retry_count == 0 && job.start_time_ms == 0)
+        );
+        assert_eq!(
+            state.drain_pubsub_events().len(),
+            SENTINEL_SCRIPT_MAX_QUEUE + 10
+        );
+    }
+
+    #[test]
+    fn tilt_events_remain_global_pubsub_events_without_script_callbacks() {
+        let mut state = SentinelState::new();
+        state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
+        state.get_master_mut("mymaster").unwrap().notification_script =
+            Some("/notify".to_string());
+        state.check_tilt(1000);
+        state.check_tilt(1000 + TILT_TRIGGER_MS + 1);
+        let start = state.tilt_start_time;
+        for now in (start + 1000..=start + TILT_PERIOD_MS).step_by(1000) {
+            state.check_tilt(now);
+        }
+        assert!(!state.tilt);
+        assert_eq!(
+            state.drain_pubsub_events(),
+            vec![
+                ("+tilt".to_string(), "#tilt mode entered".to_string()),
+                ("-tilt".to_string(), "#tilt mode exited".to_string())
+            ]
+        );
+        assert!(state.scripts_queue.is_empty());
     }
 }

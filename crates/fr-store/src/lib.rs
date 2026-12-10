@@ -9994,7 +9994,9 @@ impl Store {
     }
 
     pub fn sentinel_parse_config(&mut self, text: &str) -> Result<(), String> {
-        fr_sentinel::parse_sentinel_config(&mut self.sentinel_state, text)
+        fr_sentinel::parse_sentinel_config(&mut self.sentinel_state, text)?;
+        self.sentinel_state.generate_initial_monitor_events();
+        Ok(())
     }
 
     /// (frankenredis-pkdgs) Ingest a `__sentinel__:hello` payload received from a
@@ -10322,7 +10324,12 @@ impl Store {
             }
         }
         for (event, desc) in failover_events {
-            self.sentinel_state.record_pubsub_event(event, &desc);
+            if matches!(event, "+promoted-slave" | "+failover-state-reconf-slaves") {
+                self.sentinel_state
+                    .queue_notification_script(master, event, &desc);
+            } else {
+                self.sentinel_state.record_pubsub_event(event, &desc);
+            }
         }
         if let Some((event, desc)) = sdown_transition {
             self.sentinel_state
@@ -54070,6 +54077,11 @@ mod tests {
             .get_mut("mymaster")
             .unwrap()
             .down_after_period = 100;
+        store
+            .sentinel_state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .notification_script = Some("/notify".to_string());
 
         // First failed probe arms the disconnect; not yet down.
         store.apply_sentinel_probe_result("mymaster", 1000, None);
@@ -54086,6 +54098,8 @@ mod tests {
             store.sentinel_state.masters["mymaster"].is_o_down(),
             "quorum=1: the self S_DOWN vote alone must flip O_DOWN"
         );
+        store.apply_sentinel_probe_result("mymaster", 1550, None);
+        assert_eq!(store.sentinel_state.scripts_queue.len(), 2);
         // A successful PING+INFO probe clears both.
         let info = "# Server\r\nrun_id:abc\r\n# Replication\r\nrole:master\r\n";
         store.apply_sentinel_probe_result("mymaster", 1600, Some(info));
@@ -54097,6 +54111,125 @@ mod tests {
             !store.sentinel_state.masters["mymaster"].is_o_down(),
             "O_DOWN must clear once the master answers again"
         );
+        let descriptions = [
+            ("+sdown", "master mymaster 127.0.0.1 6379"),
+            ("+odown", "master mymaster 127.0.0.1 6379 #quorum 1/1"),
+            ("-sdown", "master mymaster 127.0.0.1 6379"),
+            ("-odown", "master mymaster 127.0.0.1 6379"),
+        ];
+        assert_eq!(store.sentinel_state.scripts_queue.len(), descriptions.len());
+        for (job, (event, description)) in
+            store.sentinel_state.scripts_queue.iter().zip(descriptions)
+        {
+            assert_eq!(job.args, vec![event, description]);
+        }
+        assert_eq!(store.drain_sentinel_pubsub_events().len(), descriptions.len());
+    }
+
+    #[test]
+    fn sentinel_boot_configuration_notifies_after_script_paths_are_loaded() {
+        let mut store = Store::new();
+        store
+            .sentinel_parse_config(
+                "sentinel monitor mymaster 127.0.0.1 6379 2\n\
+                 sentinel notification-script mymaster /notify\n",
+            )
+            .unwrap();
+        assert_eq!(store.sentinel_state.scripts_queue.len(), 1);
+        assert_eq!(store.sentinel_state.scripts_queue[0].path, "/notify");
+        assert_eq!(
+            store.sentinel_state.scripts_queue[0].args,
+            vec!["+monitor", "master mymaster 127.0.0.1 6379 quorum 2"]
+        );
+        assert_eq!(
+            store.drain_sentinel_pubsub_events(),
+            vec![(
+                "+monitor".to_string(),
+                "master mymaster 127.0.0.1 6379 quorum 2".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn sentinel_replica_promotion_notifies_once_and_reconfiguration_stays_pubsub_only() {
+        use fr_sentinel::{FailoverState, InstanceFlags, SentinelAddr, SentinelRedisInstance};
+
+        let mut store = Store::new();
+        store
+            .sentinel_state
+            .monitor("mymaster", "127.0.0.1", 6379, 1)
+            .unwrap();
+        {
+            let master = store.sentinel_state.get_master_mut("mymaster").unwrap();
+            master.notification_script = Some("/notify".to_string());
+            master.flags.insert(InstanceFlags::FAILOVER_IN_PROGRESS);
+            master.failover_state = FailoverState::WaitPromotion;
+            master.failover_epoch = 1;
+            let mut replica = SentinelRedisInstance::new_master(
+                "127.0.0.1:6380",
+                SentinelAddr::new("127.0.0.1", 6380),
+                1,
+            );
+            replica.flags = InstanceFlags::SLAVE;
+            replica.flags.insert(InstanceFlags::PROMOTED);
+            replica.initialize_created_link_state(1000);
+            master.promoted_slave = Some(Box::new(replica.clone()));
+            master.slaves.insert(replica.name.clone(), replica);
+        }
+        for now in [1100, 1200] {
+            store.apply_sentinel_replica_probe_result(
+                "mymaster",
+                "127.0.0.1:6380",
+                now,
+                Some("role:master\r\n"),
+            );
+        }
+        assert_eq!(store.sentinel_state.scripts_queue.len(), 2);
+        assert_eq!(
+            store.sentinel_state.scripts_queue[0].args,
+            vec![
+                "+promoted-slave",
+                "slave 127.0.0.1:6380 127.0.0.1 6380 @ mymaster 127.0.0.1 6379"
+            ]
+        );
+        assert_eq!(
+            store.sentinel_state.scripts_queue[1].args,
+            vec!["+failover-state-reconf-slaves", "master mymaster 127.0.0.1 6379"]
+        );
+        assert_eq!(store.drain_sentinel_pubsub_events().len(), 2);
+
+        let mut replica = SentinelRedisInstance::new_master(
+            "127.0.0.1:6381",
+            SentinelAddr::new("127.0.0.1", 6381),
+            1,
+        );
+        replica.flags = InstanceFlags::SLAVE;
+        replica.flags.insert(InstanceFlags::RECONF_SENT);
+        replica.initialize_created_link_state(1200);
+        store
+            .sentinel_state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .slaves
+            .insert(replica.name.clone(), replica);
+        store.apply_sentinel_replica_probe_result(
+            "mymaster",
+            "127.0.0.1:6381",
+            1300,
+            Some(
+                "role:slave\r\nmaster_host:127.0.0.1\r\n\
+                 master_port:6380\r\nmaster_link_status:up\r\n",
+            ),
+        );
+        let events = store.drain_sentinel_pubsub_events();
+        assert_eq!(
+            events
+                .iter()
+                .map(|(event, _)| event.as_str())
+                .collect::<Vec<_>>(),
+            vec!["+slave-reconf-inprog", "+slave-reconf-done"]
+        );
+        assert_eq!(store.sentinel_state.scripts_queue.len(), 2);
     }
 
     #[test]

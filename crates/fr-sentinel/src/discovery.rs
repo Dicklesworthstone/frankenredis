@@ -370,10 +370,14 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
                 state.record_pubsub_event(event_type, &desc);
             }
             if epoch_advanced {
-                state.record_pubsub_event("+new-epoch", &current_epoch.to_string());
+                state.queue_notification_script(
+                    &master_name,
+                    "+new-epoch",
+                    &current_epoch.to_string(),
+                );
             }
             if let Some(desc) = config_update_desc {
-                state.record_pubsub_event("+config-update-from", &desc);
+                state.queue_notification_script(&master_name, "+config-update-from", &desc);
             }
             queue_observer_reconfiguration(state, &master_name, switched_addrs);
             if should_update_runid_address {
@@ -421,10 +425,14 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
                 None
             };
             if epoch_advanced {
-                state.record_pubsub_event("+new-epoch", &current_epoch.to_string());
+                state.queue_notification_script(
+                    &master_name,
+                    "+new-epoch",
+                    &current_epoch.to_string(),
+                );
             }
             if let Some(desc) = config_update_desc {
-                state.record_pubsub_event("+config-update-from", &desc);
+                state.queue_notification_script(&master_name, "+config-update-from", &desc);
             }
             queue_observer_reconfiguration(state, &master_name, switched_addrs);
             if config_changed {
@@ -904,7 +912,8 @@ mod tests {
             if known_peer {
                 let action = process_hello_message(&state, &hello, 900);
                 apply_discovery_action(&mut state, action, 900);
-                assert!(state.scripts_queue.is_empty());
+                assert_eq!(state.scripts_queue.len(), 1);
+                assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "5"]);
             }
 
             hello.master_ip = "10.0.0.2".to_string();
@@ -920,15 +929,25 @@ mod tests {
             let master = state.get_master("mymaster").unwrap();
             assert_eq!(master.addr, SentinelAddr::new("10.0.0.2", 6380));
             assert_eq!(master.config_epoch, 5);
-            assert_eq!(state.scripts_queue.len(), 2);
+            assert_eq!(state.scripts_queue.len(), 4);
             assert_eq!(state.scripts_queue[0].path, "/notify");
-            assert_eq!(
-                state.scripts_queue[0].args,
-                vec!["+switch-master", "mymaster 10.0.0.1 6379 10.0.0.2 6380"]
-            );
-            assert_eq!(state.scripts_queue[1].path, "/reconfigure");
+            assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "5"]);
+            assert_eq!(state.scripts_queue[1].path, "/notify");
             assert_eq!(
                 state.scripts_queue[1].args,
+                vec![
+                    "+config-update-from",
+                    "sentinel other123 192.168.1.2 26379 @ mymaster 10.0.0.1 6379"
+                ]
+            );
+            assert_eq!(state.scripts_queue[2].path, "/notify");
+            assert_eq!(
+                state.scripts_queue[2].args,
+                vec!["+switch-master", "mymaster 10.0.0.1 6379 10.0.0.2 6380"]
+            );
+            assert_eq!(state.scripts_queue[3].path, "/reconfigure");
+            assert_eq!(
+                state.scripts_queue[3].args,
                 vec![
                     "mymaster", "observer", "start", "10.0.0.1", "6379", "10.0.0.2", "6380"
                 ]
@@ -940,14 +959,14 @@ mod tests {
                 hello.master_config_epoch = epoch;
                 let action = process_hello_message(&state, &hello, 1100);
                 apply_discovery_action(&mut state, action, 1100);
-                assert_eq!(state.scripts_queue.len(), 2);
+                assert_eq!(state.scripts_queue.len(), 4);
             }
             hello.master_config_epoch = 5;
             hello.master_ip = "10.0.0.9".to_string();
             hello.master_port = 6390;
             let action = process_hello_message(&state, &hello, 1200);
             apply_discovery_action(&mut state, action, 1200);
-            assert_eq!(state.scripts_queue.len(), 2);
+            assert_eq!(state.scripts_queue.len(), 4);
             assert_eq!(
                 state.get_master("mymaster").unwrap().addr,
                 SentinelAddr::new("10.0.0.2", 6380)
@@ -996,13 +1015,21 @@ mod tests {
         let action = process_hello_message(&state, &hello, 1001);
         apply_discovery_action(&mut state, action, 1001);
         assert!(crate::failover::failover_step(&mut state, "mymaster", 1002).is_empty());
-        assert_eq!(state.scripts_queue.len(), 2);
+        assert_eq!(state.scripts_queue.len(), 4);
+        assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "2"]);
         assert_eq!(
-            state.scripts_queue[0].args,
+            state.scripts_queue[1].args,
+            vec![
+                "+config-update-from",
+                "sentinel other123 192.168.1.2 26379 @ mymaster 10.0.0.1 6379"
+            ]
+        );
+        assert_eq!(
+            state.scripts_queue[2].args,
             vec!["+switch-master", "mymaster 10.0.0.1 6379 10.0.0.3 6381"]
         );
         assert_eq!(
-            state.scripts_queue[1].args,
+            state.scripts_queue[3].args,
             vec![
                 "mymaster", "observer", "start", "10.0.0.1", "6379", "10.0.0.3", "6381"
             ]
@@ -1717,5 +1744,55 @@ slave0:10.0.0.10,6379,online
         let events = state.drain_pubsub_events();
         assert_eq!(events.len(), crate::SENTINEL_PUBSUB_EVENT_MAX_QUEUE);
         assert_eq!(events[0].1, "ev-10");
+    }
+
+    #[test]
+    fn hello_notifies_epoch_and_configuration_warnings_but_not_discovery_notice() {
+        let mut state = SentinelState::new();
+        state.monitor("mymaster", "127.0.0.1", 6379, 2).unwrap();
+        state.get_master_mut("mymaster").unwrap().notification_script =
+            Some("/notify".to_string());
+        let peer = "a".repeat(40);
+        let hello = HelloMessage {
+            sentinel_ip: "10.0.0.2".to_string(),
+            sentinel_port: 26379,
+            sentinel_runid: peer.clone(),
+            current_epoch: 5,
+            master_name: "mymaster".to_string(),
+            master_ip: "127.0.0.9".to_string(),
+            master_port: 6380,
+            master_config_epoch: 5,
+        };
+        let action = process_hello_message(&state, &hello, 1000);
+        apply_discovery_action(&mut state, action, 1000);
+        let peer_description =
+            format!("sentinel {peer} 10.0.0.2 26379 @ mymaster 127.0.0.1 6379");
+        let events = state.drain_pubsub_events();
+        assert_eq!(
+            events,
+            vec![
+                ("+sentinel".to_string(), peer_description.clone()),
+                ("+new-epoch".to_string(), "5".to_string()),
+                ("+config-update-from".to_string(), peer_description.clone()),
+                (
+                    "+switch-master".to_string(),
+                    "mymaster 127.0.0.1 6379 127.0.0.9 6380".to_string()
+                )
+            ]
+        );
+        assert_eq!(state.scripts_queue.len(), 3);
+        assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "5"]);
+        assert_eq!(
+            state.scripts_queue[1].args,
+            vec!["+config-update-from".to_string(), peer_description]
+        );
+        assert_eq!(
+            state.scripts_queue[2].args,
+            vec!["+switch-master", "mymaster 127.0.0.1 6379 127.0.0.9 6380"]
+        );
+        let action = process_hello_message(&state, &hello, 2000);
+        apply_discovery_action(&mut state, action, 2000);
+        assert!(state.drain_pubsub_events().is_empty());
+        assert_eq!(state.scripts_queue.len(), 3);
     }
 }
