@@ -48,7 +48,7 @@ FrankenRedis is a genuinely impressive ~522k LOC clean-room Rust reimplementatio
    - **Post-`v0.3.0` data-engine & persistence leaps:** Boxed compact collection encodings (`KeyDict` + 40 B `Entry` / 24 B `Value` + `PackedStrMap`/`IntSet`/`PackedStrSet`/`PackedZSet`/`PackedStreamLog`), live RSS deltas now `1.08–1.24x` vs Redis (hashes `1.17x`, zsets `1.12x`, sets `1.24x`, streams `1.08x`), 64 KB `SET` `0.956x`, generation-safe v2 chunked RaptorQ sidecars + authenticated startup preflight recovery + `--repair-rdb`/`--repair-aof` CLI, ACL `%R~`/`%W~`/`%RW~` key selectors & `CLEARSELECTORS`, `INFO` AOF sizing & replication fields, static cluster replicas + `READONLY` + live slot migration, nonblocking Sentinel I/O + `sentinel.conf` loading + `FLUSHCONFIG` + `run_pending_scripts`.
 
 2. **What is NOT working, incomplete, dangerous, or unverified?**
-   - **GitHub Actions CI is completely disabled (`{"enabled": false}`):** Zero CI runs since **2026-10-08** (two months and 122+ commits), and the last 20/20 runs before disablement FAILED.
+   - **Automated release/verification pipeline uses `/dsr` ONLY (GitHub Actions intentionally disabled & forbidden):** Per explicit operator policy (`AGENTS.md`), FrankenRedis NEVER uses GitHub Actions for CI or releases (`enabled: false` is intentional) and ONLY uses **`/dsr`** (`dsr`) + fail-closed `rch`. However, the `/dsr` qualification gate has not yet been driven end-to-end for `v0.4.0` or integrated with `89/89` Tcl + `doc_truth_gate.py`.
    - **Complete upstream Redis 7.2.4 Tcl suite (`89/89` units) has NEVER passed:** Best committed artifact in tree is `v0.1.2` (`13/89` default, `21/89` `--tags -slow`, 16 errors). `v0.2.0` stopped at `56/89` (no JSON committed). `v0.3.0` committed zero receipts. Current `main` has never been qualified 89/89, `frankenredis-gng9g` (`expire-cycle` latency sample on 1M-member set) STILL fails live today, `tclsh` is missing on this host, and `legacy_redis_code/redis` lacks `.git` so `upstream_redis_tcl_fidelity.py` fails its SHA check locally.
    - **CRITICAL CONCURRENCY HAZARD — Multi-threaded `libc::fork()` without `exec()` under `mimalloc`:** `crates/fr-server/src/main.rs:6658` unconditionally spawns 2 `WriterPool` threads (plus `replica-resolver` DNS threads at `L42572`) sharing `mimalloc::MiMalloc`, while `crates/fr-runtime/src/lib.rs:62028` (`spawn_rdb_bgsave`) and `L62811` (`spawn_aof_rewrite`) call `unsafe { libc::fork() }` under a false `"single-threaded"` safety comment and run full Rust allocations/I/O/LZF/RaptorQ in the child without `exec()`. Any lock held by a worker thread at `fork()` causes permanent child deadlock or heap corruption.
    - **Shipped release `v0.3.0` is 122 commits behind `main`**, and GitHub Issues `#1` and `#3` are out of date.
@@ -62,13 +62,13 @@ FrankenRedis is a genuinely impressive ~522k LOC clean-room Rust reimplementatio
    - **Severe documentation & config drift (25 verified factual errors/contradictions across 10+ docs and `.gitignore`).**
 
 3. **What is blocking us from getting there?**
-   - **No active CI enforcement** (`actions/permissions` disabled + unconditional-fail workflow bug + debug-build Tcl workflow).
+   - **Unwired `/dsr` pre-release verification loop** (GitHub Actions is intentionally disabled and forbidden; verification must run locally / via `rch` and `/dsr` without stale `.github/workflows/*` dependencies).
    - **No disciplined bridge backlog** — 99.6% of beads are closed, and the remaining 13 beads are almost exclusively micro-perf/harness items (`12 perf + 1 bug`), leaving critical safety (`fork()`+`WriterPool`), security (`SCRIPT KILL` escape, Lua OOM, AUTH throttling), full 89/89 Tcl closure, RaptorQ 2.x migration, Cluster Bus wiring, DLRC resolution, and release qualification completely untracked!
    - **Missing quiet-host ratification + mixed-workload measurement** (`vibu6`, `g3z6n`, `hgqyu`, `vag28`) preventing honest release-grade performance ratcheting.
 
 4. **If we implemented ALL 13 open/in-progress/blocked/deferred beads, would we close the vision gap completely? Why or why not?**
    - **NO — not even close.** Of the 13 non-closed beads, **12 are performance/harness beads** (`5r1ry`, `6oavn`, `e1w1r`, `g3z6n`, `gu5nf`, `hgqyu`, `pg0t9`, `vag28`, `vibu6`, `xnw5u`, plus `vbacn` stream tombstones and `3hn7d` deferred cluster epic) and **only 1 is a correctness bug** (`gng9g`).
-   - Completing all 13 would STILL leave: (a) GitHub Actions CI disabled & broken, (b) upstream Redis 7.2.4 Tcl suite unverified beyond `v0.1.2`/`v0.2.0` stops, (c) multi-threaded `fork()` + `WriterPool` + `mimalloc` deadlock hazard live in production, (d) `SCRIPT KILL` caught by `pcall`/`xpcall` & unbounded Lua memory DoS, (e) zero AUTH rate limiting & silent `CONFIG SET tls-port`, (f) `raptorq` 1.8.1 → 2.x migration & incremental AOF FEC unexecuted, (g) Sentinel notification script events incomplete, (h) `fr-eventloop` DLRC claim & dead `ecosystem`/`icu_*` deps unresolved, (i) `O(chunks²)` large-SET zero-fill & `used_memory` ↔ `VmRSS` divergence unfixed, (j) 25 doc/config contradictions & stale `v0.3.0` release unaddressed.
+   - Completing all 13 would STILL leave: (a) `/dsr` pre-release verification & `89/89` Tcl qualification unrun, (b) upstream Redis 7.2.4 Tcl suite unverified beyond `v0.1.2`/`v0.2.0` stops, (c) multi-threaded `fork()` + `WriterPool` + `mimalloc` deadlock hazard live in production, (d) `SCRIPT KILL` caught by `pcall`/`xpcall` & unbounded Lua memory DoS, (e) zero AUTH rate limiting & silent `CONFIG SET tls-port`, (f) `raptorq` 1.8.1 → 2.x migration & incremental AOF FEC unexecuted, (g) Sentinel notification script events incomplete, (h) `fr-eventloop` DLRC claim & dead `ecosystem`/`icu_*` deps unresolved, (i) `O(chunks²)` large-SET zero-fill & `used_memory` ↔ `VmRSS` divergence unfixed, (j) 25 doc/config contradictions & stale `v0.3.0` release unaddressed.
 
 5. **What vision goals have ZERO bead coverage (`NO_BEAD`)?**
    - See the **13 `NO_BEAD` items** flagged directly in the Vision Checklist below!
@@ -81,7 +81,7 @@ FrankenRedis is a genuinely impressive ~522k LOC clean-room Rust reimplementatio
 |---|---|---|---|---|---|---|
 | 1 | Complete Redis 7.2.4 command surface (242 commands, 150 subcommands) & core protocol parity | README L39,93; SPEC §3 | `WORKING` | — | Closed | Live today: `command_arity_gate` 242/242+150/150 PASS; `config_set_validation` 0/195 div; `error_literal_census` 208/208 PASS; `protocol_client_parity` 45/45 PASS; `lua_string_sweep` 0 div; `aof_propagation_stream` 37/37 PASS |
 | 2 | Complete upstream Redis 7.2.4 external-mode Tcl suite green (`89/89` units, `anti_vacuity_ok=true`, durable release receipts) | AGENTS.md L283-313; README L40,1390-1399 | `REGRESSED` / `PARTIAL` | **Critical** | Partial (`gng9g` only; **`NO_BEAD`** for 89/89 closure + local harness SHA/Tcl fix + CI release build) | Issue #3 open; latest committed artifact is `v0.1.2` (`13/89` / `21/89`); `v0.3.0` had no counts; `gng9g` reproduced live today; CI workflow runs debug build and unconditionally fails |
-| 3 | Working, green CI gates on `main` (G1–G7 + upstream Tcl) | README L8,1841-1850; SPEC §18 | `REGRESSED` / `NOT_STARTED` | **Critical** | **`NO_BEAD`** | `gh api .../actions/permissions` → `enabled: false`; zero CI runs since Oct 8 (20/20 prior runs red); `upstream-redis-7.2.4-full.yml` ignores `enforce=false`; G5 bench gate never runs on push/PR |
+| 3 | Working `/dsr` + `rch` verification & release gates on `main` (NO GitHub Actions — `/dsr` ONLY) | AGENTS.md; SPEC §18 | `PARTIAL` | **Critical** | **`NO_BEAD`** | GitHub Actions is intentionally disabled & forbidden (`enabled: false`); verification/release gates must run cleanly via `/dsr` (`dsr quality`/`build`/`release`) and fail-closed `rch` scripts rather than stale `.github/workflows/*` |
 | 4 | Memory safety (`#![forbid(unsafe_code)]` default + sound audited `unsafe` boundaries) | AGENTS.md L122; README L38,210 | `WRONG_APPROACH` (fork hazard) | **Critical** | **`NO_BEAD`** | 12/16 crates `forbid(unsafe_code)`, 73 `unsafe` sites in 4 crates — **CRITICAL:** `spawn_rdb_bgsave`/`spawn_aof_rewrite` call `libc::fork()` without `exec()` while 2 `WriterPool` + resolver threads run under `mimalloc` (`fr-server/src/main.rs:6658`, `fr-runtime/src/lib.rs:62028,62811`) |
 | 5 | Shipped release parity & qualification (`v0.3.0` → `v0.4.0` with signed binaries & receipts) | AGENTS.md L290-299; README L1745 | `PARTIAL` | **Critical** | **`NO_BEAD`** | `v0.3.0` is **122 commits behind `main`**; misses post-v0.3.0 Tcl fixes, v2 RaptorQ recovery, static cluster replicas/migration, memory/perf wins, Waves 28-29; Issues #1/#3 stale |
 | 6 | Strict vs Hardened dual-mode policy & deterministic JSONL threat-event ledger | README L41,189-198,1501; SPEC §4,§16 | `WORKING` (core) / `PARTIAL` (docs/calibration) | Minor | Closed | `RuntimePolicy::decide`, 8 `ThreatClass`es, 4 allowlisted deviations, `threat-ledger.jsonl` SHA-256 redaction all wired; SPEC §6 Alien-Artifact posterior/loss-matrix controller remains planning prose |
@@ -136,16 +136,14 @@ Every gap below specifies concrete files/symbols, target architecture, mathemati
 - **Dependencies:** Gap #1 (fork safety needed for persistence Tcl units), Gap #4 (`SCRIPT KILL` / `xpcall` Tcl tests).
 - **Complexity:** XL | **Vision goals served:** #2, #17.
 
-#### Gap #3 (Critical — `NO_BEAD`): Resurrect & Harden GitHub Actions CI + Cut Qualified `v0.4.0` Release
-- **Current state:** GitHub Actions is disabled (`enabled: false`); zero runs since Oct 8 (20/20 prior runs red); `.github/workflows/upstream-redis-7.2.4-full.yml:141-174` unconditionally fails even when `enforce=false` and builds debug; `live-conformance-gates.yml` skips G5 benchmark gate on push/PR and has stale comment `2qwr3`; `v0.3.0` is 122 commits behind `main`; Issues `#1` and `#3` are stale.
+#### Gap #3 (Critical — `NO_BEAD`): Harden `/dsr` Release Qualification Pipeline + Cut Qualified `v0.4.0` Release (NO GitHub Actions)
+- **Current state:** GitHub Actions is intentionally disabled & forbidden (`AGENTS.md`: NEVER use GitHub Actions — ONLY ever use `/dsr`); `v0.3.0` is 122 commits behind `main`; Issues `#1` and `#3` are stale; stale README/AGENTS references still point to `.github/workflows/*`.
 - **Target state:**
-  1. Fix `.github/workflows/upstream-redis-7.2.4-full.yml`: build `--profile release-perf` (with optional debug matrix leg), keep `Verify complete upstream suite verdict` non-blocking when `enforce=false` (publishing full report/log artifacts cleanly) and strictly blocking when `enforce=true`.
-  2. Fix `.github/workflows/live-conformance-gates.yml`: remove stale `2qwr3` comment, ensure G1–G7 pass green on `main`, wire `scripts/doc_truth_gate.py`, and run a fast deterministic benchmark smoke/regression gate on PR/push (with full quiet-host ratchet on release dispatch).
-  3. Re-enable GitHub Actions on `Dicklesworthstone/frankenredis` (requires repo owner/admin enablement; documented clearly as a prerequisite step) and verify green push runs.
-  4. Cut and qualify **`v0.4.0`** (integrating all 122+ post-`v0.3.0` commits + Gaps #1–#2/#4/#5/#11), commit durable `artifacts/upstream_redis_tcl_full/` receipts, and update/reconcile GitHub Issues `#1` and `#3`.
+  1. Wire all quality & conformance gates (`rch` build/test, `scripts/upstream_redis_tcl_full.py` on `--profile release-perf`, `scripts/doc_truth_gate.py`, persistence upgrade checks) into the `/dsr` pre-release verification flow (zero GitHub Actions usage).
+  2. Cut and qualify **`v0.4.0`** via **`/dsr`** (`dsr quality` / `dsr build` / `dsr signing` / `dsr release`), commit durable `artifacts/upstream_redis_tcl_full/` receipts, and update/reconcile GitHub Issues `#1` and `#3`.
 - **Success criteria:**
-  - [ ] Both CI workflows pass green on `main` push; `upstream-redis-7.2.4-full.yml` passes with `enforce=true`.
-  - [ ] `v0.4.0` release published with signed binaries, `174/174` persistence upgrade checks (`v0.3.0 -> v0.4.0`), committed `89/89` Tcl receipts, and reconciled Issues `#1` & `#3`.
+  - [ ] `/dsr` quality, build, signing, and `v0.3.0 -> v0.4.0` persistence upgrade checks pass green on `main`; `scripts/upstream_redis_tcl_full.py` passes `89/89` (`anti_vacuity_ok=true`).
+  - [ ] `v0.4.0` release published via `/dsr` with signed binaries, committed `89/89` Tcl receipts, and reconciled Issues `#1` & `#3`.
 - **Dependencies:** Gaps #1, #2, #4, #5, #11.
 - **Complexity:** M | **Vision goals served:** #3, #5.
 
@@ -267,7 +265,7 @@ flowchart TD
     G9["Gap #9: Zero-Re-Zero-Fill Bulk + RESTORE>=1.15x + RSS<=0.95x + Ratchet"]
     G6["Gap #6: Live Cluster Bus + 10k-Seed DST Harness (3hn7d)"]
 
-    G3["Gap #3: Re-enable/Repair CI + Release Qualified v0.4.0"]
+    G3["Gap #3: /dsr Verification Pipeline + Release Qualified v0.4.0"]
 
     G1 --> G2
     G4 --> G2
@@ -289,7 +287,7 @@ When all Bridge Plan work is complete, every single box below must be checked wi
 
 - [ ] **Fork safety:** `/proc/self/status` `Threads: 1` verified pre-`fork()`; 20-cycle concurrent write + `BGSAVE`/`BGREWRITEAOF` stress test green under `mimalloc`.
 - [ ] **Upstream Redis 7.2.4 Tcl (`d2c8a4b9`):** `89/89` units completed, `anti_vacuity_ok == true`, `suite_passed == true`, `gng9g` green, committed under `artifacts/upstream_redis_tcl_full/`.
-- [ ] **GitHub Actions CI:** Enabled and green on `main` for both `live-conformance-gates.yml` (including `doc_truth_gate.py`) and `upstream-redis-7.2.4-full.yml` (`enforce=true`).
+- [ ] **`/dsr` Release Qualification (NO GitHub Actions):** `dsr quality`, `dsr build`, `dsr signing`, `v0.3.0 -> v0.4.0` persistence upgrade checks, and `scripts/doc_truth_gate.py` all green on `main`.
 - [ ] **Lua & Security:** Uncatchable `SCRIPT KILL` across `pcall`/`xpcall`; Lua memory limit stops OOM bomb; hardened `AUTH` brute-force backoff emits redacted `threat-ledger.jsonl`; `CONFIG SET tls-port <nonzero>` fails closed.
 - [ ] **Cluster & DST:** 10,000-seed DST suite (Cluster Bus + Sentinel + Replication) passes with 0 linearizability/split-brain violations; 6-node live TCP cluster e2e green.
 - [ ] **RaptorQ 2.x (Issue #1 closed):** Legacy `1.8.1` + new `2.x` envelopes + segmented incremental AOF corruption-recovery drills pass with `Committed` receipts.

@@ -78,6 +78,16 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
+## CI & Releases: NEVER Use GitHub Actions — ONLY Ever Use `/dsr`
+
+**WE NEVER USE GITHUB ACTIONS FOR CI, RELEASES, OR ANYTHING ELSE. WE ONLY EVER USE `/dsr` (`dsr` — Doodlestein Self-Releaser).**
+
+- **Forbidden:** Enabling, relying on, dispatching, debugging, or adding GitHub Actions workflows (`.github/workflows/*`) as a build, CI, test, or release mechanism. GitHub Actions is intentionally disabled (`enabled: false`) on this repository — do NOT ask to re-enable it and do NOT treat disabled GitHub Actions as a defect.
+- **Required:** Run all verification gates locally / via fail-closed `rch` (`RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo ...`) and run all cross-platform builds, signing, quality checks, and releases strictly through **`/dsr`** (`dsr quality`, `dsr build`, `dsr release`, `dsr fallback`).
+- **Release evidence:** Upstream Tcl fidelity (`scripts/upstream_redis_tcl_full.py`) and conformance/upgrade verification run directly on local/build hosts via `/dsr` and `rch`, with durable receipts committed in-tree under `artifacts/upstream_redis_tcl_full/` before tagging or publishing a release.
+
+---
+
 ## Toolchain: Rust & Cargo
 
 We only use **Cargo** in this project, NEVER any other package manager.
@@ -298,9 +308,9 @@ FrankenRedis has two first-class upstream-Tcl lanes in addition to its bespoke d
 - `scripts/upstream_redis_tcl_fidelity.py` is the fast hard gate: a curated, anti-vacuous set of unmodified Redis 7.2.4 Tcl assertions run against FrankenRedis through Redis's own `runtest --host/--port` external-server mode.
 - `scripts/upstream_redis_tcl_full.py` is the complete external-mode lane: it enumerates **every default unit returned by Redis 7.2.4 `runtest --list-tests`**, runs the unmodified upstream suite against FrankenRedis, preserves Redis's own `external:skip` decisions, and emits a machine-readable report plus the raw Tcl log.
 
-**Every release candidate MUST run the complete upstream suite, not merely the curated fast lane or the bespoke 4,975-case corpus.** The canonical CI workflow is `.github/workflows/upstream-redis-7.2.4-full.yml`. For a release candidate, dispatch that workflow with **`enforce=true`** so the upstream verdict is blocking.
+**Every release candidate MUST run the complete upstream suite, not merely the curated fast lane or the bespoke 4,975-case corpus.** Run `scripts/upstream_redis_tcl_full.py` directly on a Tcl-equipped build host as part of the **`/dsr`** release qualification pipeline (never via GitHub Actions).
 
-A release is not allowed to ship merely because the workflow produced artifacts. Before tagging or publishing a release, the release agent MUST verify all of the following from `artifacts/upstream_redis_tcl_full/report.json` and the raw log (the workflow publishes them as the artifact `upstream-redis-7.2.4-full-<run_id>`; for a release candidate, download and commit them under `artifacts/upstream_redis_tcl_full/` in the release commit so the gate evidence is durable in the tree, not just a per-run CI artifact):
+A release is not allowed to ship merely because a script ran. Before tagging or publishing a release via `/dsr`, the release agent MUST verify all of the following from `artifacts/upstream_redis_tcl_full/report.json` and the raw log, and commit both under `artifacts/upstream_redis_tcl_full/` in the release commit so the gate evidence is durable in the tree:
 
 1. The Redis source revision is exactly `d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7` (Redis 7.2.4).
 2. `anti_vacuity_ok` is true.
