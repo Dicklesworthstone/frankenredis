@@ -980,9 +980,13 @@ enum ReplicaSnapshotFraming {
     Eof { marker: [u8; 40], scan_from: usize },
 }
 
+struct ReplicaResolver {
+    result: mpsc::Receiver<io::Result<Vec<SocketAddr>>>,
+    worker: thread::JoinHandle<()>,
+}
+
 struct ReplicaHandshake {
-    resolver: Option<mpsc::Receiver<io::Result<Vec<SocketAddr>>>>,
-    resolver_thread: Option<thread::JoinHandle<()>>,
+    resolver: Option<ReplicaResolver>,
     addresses: VecDeque<SocketAddr>,
     connection: Option<ReplicaPrimaryConnection>,
     commands: VecDeque<(Vec<u8>, ReplicaHandshakeReply)>,
@@ -42564,37 +42568,39 @@ impl ReplicaHandshake {
         announce_ip: Option<&str>,
         announce_port: Option<u16>,
     ) -> io::Result<Self> {
-        let (resolver, resolver_thread, addresses) =
-            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                (None, None, VecDeque::from([SocketAddr::new(ip, port)]))
-            } else if host.eq_ignore_ascii_case("localhost") {
-                (
-                    None,
-                    None,
-                    VecDeque::from([
-                        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
-                        SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
-                    ]),
-                )
-            } else {
-                // Name resolution can block in libc. It must not prevent CLIENT
-                // commands, especially FAILOVER ABORT, from reaching the runtime.
-                // Retain the JoinHandle so we reap the thread deterministically
-                // right when resolution finishes, restoring Threads == 1 before fork().
-                let (sender, receiver) = mpsc::channel();
-                let host = host.to_owned();
-                let handle = thread::Builder::new()
-                    .name("replica-resolver".to_string())
-                    .stack_size(WORKER_THREAD_STACK_SIZE)
-                    .spawn(move || {
-                        use std::net::ToSocketAddrs;
-                        let result = (host.as_str(), port)
-                            .to_socket_addrs()
-                            .map(|addresses| addresses.collect());
-                        let _ = sender.send(result);
-                    })?;
-                (Some(receiver), Some(handle), VecDeque::new())
-            };
+        let (resolver, addresses) = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            (None, VecDeque::from([SocketAddr::new(ip, port)]))
+        } else if host.eq_ignore_ascii_case("localhost") {
+            (
+                None,
+                VecDeque::from([
+                    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
+                    SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+                ]),
+            )
+        } else {
+            // Name resolution can block in libc. It must not prevent CLIENT
+            // commands, especially FAILOVER ABORT, from reaching the runtime.
+            let (sender, receiver) = mpsc::channel();
+            let host = host.to_owned();
+            let worker = thread::Builder::new()
+                .name("replica-resolver".to_string())
+                .stack_size(WORKER_THREAD_STACK_SIZE)
+                .spawn(move || {
+                    use std::net::ToSocketAddrs;
+                    let result = (host.as_str(), port)
+                        .to_socket_addrs()
+                        .map(|addresses| addresses.collect());
+                    let _ = sender.send(result);
+                })?;
+            (
+                Some(ReplicaResolver {
+                    result: receiver,
+                    worker,
+                }),
+                VecDeque::new(),
+            )
+        };
 
         let mut commands = VecDeque::new();
         // Upstream replication.c:2646-2696 sends PING before AUTH and accepts
@@ -42649,7 +42655,6 @@ impl ReplicaHandshake {
         ));
         Ok(Self {
             resolver,
-            resolver_thread,
             addresses,
             connection: None,
             commands,
@@ -42687,29 +42692,30 @@ impl ReplicaHandshake {
         runtime: &mut Runtime,
         now_ms: u64,
     ) -> io::Result<Option<ReplicaPrimaryConnection>> {
-        if let Some(resolver) = self.resolver.as_ref() {
-            match resolver.try_recv() {
-                Ok(result) => {
-                    self.resolver = None;
-                    if let Some(handle) = self.resolver_thread.take() {
-                        let _ = handle.join();
-                    }
-                    self.addresses = result?.into();
-                    self.last_io_ms = now_ms;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    // Keep one resolution outstanding instead of spawning
-                    // unbounded retries behind a stuck system resolver.
-                    return Ok(None);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.resolver = None;
-                    if let Some(handle) = self.resolver_thread.take() {
-                        let _ = handle.join();
-                    }
-                    return Err(io::Error::other("replication resolver stopped"));
-                }
-            }
+        if self
+            .resolver
+            .as_ref()
+            .is_some_and(|resolver| !resolver.worker.is_finished())
+        {
+            // Keep one outstanding resolution and never block the event loop
+            // joining libc DNS. Persistence's OS-thread gate remains closed
+            // while this worker (including a cancelled handshake's worker) lives.
+            return Ok(None);
+        }
+        if let Some(resolver) = self.resolver.take() {
+            // Receiving the result alone is insufficient: send precedes worker
+            // teardown. Joining a finished worker includes its TLS destructors
+            // before replication proceeds to a possible persistence boundary.
+            resolver
+                .worker
+                .join()
+                .map_err(|_| io::Error::other("replication resolver panicked"))?;
+            self.addresses = resolver
+                .result
+                .try_recv()
+                .map_err(|_| io::Error::other("replication resolver stopped"))??
+                .into();
+            self.last_io_ms = now_ms;
         }
         let timeout_ms =
             u64::try_from(replica_handshake_read_timeout(runtime).as_millis()).unwrap_or(u64::MAX);
