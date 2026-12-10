@@ -67,6 +67,17 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
+## Git Worktrees: STRICTLY FORBIDDEN (NEVER USE WORKTREES)
+
+**NEVER create or use git worktrees in this project for ANY reason.**
+
+- **Forbidden:** `git worktree add`, `.worktrees/*`, sibling worktree checkouts, or separate feature branches for experiments, verification, benchmarking, A/B builds, or multi-agent work.
+- **Always work directly on `main`** in the single canonical checkout (`/data/projects/frankenredis`), keep local `main` and `origin/main` synchronized, and mirror `main` to `master` (`git push origin main:master`).
+- **Why:** Worktrees scatter incremental work across disconnected directories, drift behind `main`, cause accidental stale-branch replays or duplicate effort, and waste gigabytes of disk space.
+- **If you discover any stray or orphaned worktree:** Audit its diffs against `main`, integrate any genuinely useful/accretive changes directly into `main`, verify and push `main` (and mirror to `master`), and then remove the worktree (following the filesystem-deletion confirmation rules above) rather than continuing work inside it.
+
+---
+
 ## Toolchain: Rust & Cargo
 
 We only use **Cargo** in this project, NEVER any other package manager.

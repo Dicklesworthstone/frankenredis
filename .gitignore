@@ -11,7 +11,7 @@ target-*/
 
 # Local agent/task tooling state
 .bv/
-# Linked git worktrees created by agents (never part of the source tree).
+# Git worktrees are strictly forbidden in this repo (see AGENTS.md); ignored here only as a safety net.
 .worktrees/
 
 # Local oracle clone (not part of clean-room implementation)
