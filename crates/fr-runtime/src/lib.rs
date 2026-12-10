@@ -60267,7 +60267,15 @@ impl Runtime {
                         | "tls-port"
                 ) {
                     match parse_i64_arg(value_bytes) {
-                        Ok(v) if (0..=65535).contains(&v) => {}
+                        Ok(v) if (0..=65535).contains(&v) => {
+                            if canonical == "tls-port" && v != 0 {
+                                return config_set_failed(
+                                    canonical,
+                                    "wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
+                                     tls-port must be 0",
+                                );
+                            }
+                        }
                         Ok(_) => {
                             return config_set_failed(
                                 canonical,
@@ -103403,6 +103411,88 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             panic!("expected array");
         };
         assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn config_set_tls_port_fails_closed_atomically_in_both_modes() {
+        for policy in [RuntimePolicy::default(), RuntimePolicy::hardened()] {
+            let mut rt = Runtime::new(policy);
+            let expected = RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'tls-port') - \
+                 wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
+                 tls-port must be 0"
+                    .to_string(),
+            );
+            let before = rt.execute_frame(
+                command(&[b"CONFIG", b"GET", b"maxmemory", b"loglevel", b"tls-port"]),
+                0,
+            );
+            for value in [b"1".as_slice(), b"6380", b"65535"] {
+                assert_eq!(
+                    rt.execute_frame(
+                        command(&[
+                            b"CONFIG",
+                            b"SET",
+                            b"maxmemory",
+                            b"1mb",
+                            b"loglevel",
+                            b"debug",
+                            b"TlS-PoRt",
+                            value,
+                        ]),
+                        1,
+                    ),
+                    expected
+                );
+                assert_eq!(
+                    rt.execute_frame(
+                        command(&[b"CONFIG", b"GET", b"maxmemory", b"loglevel", b"tls-port"]),
+                        2,
+                    ),
+                    before,
+                    "refusing TLS must not apply another option in the batch"
+                );
+            }
+            assert_eq!(
+                rt.execute_startup_config_directive(b"tls-port", b"6380", 3),
+                expected
+            );
+            assert_eq!(
+                rt.execute_startup_config_directive(b"tls-port", b"0", 4),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"CONFIG", b"SET", b"tls-port", b"0"]), 5),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"CONFIG", b"GET", b"tls-port"]), 6),
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"tls-port".to_vec())),
+                    RespFrame::BulkString(Some(b"0".to_vec())),
+                ]))
+            );
+            for (value, detail) in [
+                (
+                    b"-1".as_slice(),
+                    "argument must be between 0 and 65535 inclusive",
+                ),
+                (
+                    b"65536".as_slice(),
+                    "argument must be between 0 and 65535 inclusive",
+                ),
+                (
+                    b"invalid".as_slice(),
+                    "argument couldn't be parsed into an integer",
+                ),
+            ] {
+                assert_eq!(
+                    rt.execute_frame(command(&[b"CONFIG", b"SET", b"tls-port", value]), 7),
+                    super::config_set_failed("tls-port", detail),
+                    "unsupported TLS must retain integer and range diagnostics"
+                );
+            }
+        }
     }
 
     #[test]

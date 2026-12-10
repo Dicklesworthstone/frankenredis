@@ -6335,6 +6335,8 @@ fn main() -> ExitCode {
     //   accepts. That trades a silent drop for a dead server, which is worse.
     //   A warning still fixes the original defect: the operator learns the
     //   directive did not take effect, where before there was nothing at all.
+    //   TLS listener settings are an exception: refusal must abort before any
+    //   plaintext listener can open under a configuration that requested TLS.
     // Upstream loadServerConfig appends CLI `--save <sec> <changes>` to any
     // `save` rules from the config file, unless `--save ""` cleared prior rules.
     if !cli_save_cleared
@@ -6355,6 +6357,14 @@ fn main() -> ExitCode {
     if sentinel_mode {
         let _ = runtime.execute_startup_config_directive(b"protected-mode", b"no", now_ms());
     }
+    // Validate the effective TLS port after normal file/CLI precedence. An
+    // explicit --tls-port 0 can disable a TLS port in an imported redis.conf.
+    let effective_tls_port = cli_passthrough
+        .iter()
+        .rev()
+        .chain(file_passthrough.iter().rev())
+        .find(|(name, _)| name.eq_ignore_ascii_case("tls-port"))
+        .map(|(_, value)| value.as_str());
     for (source, name, value) in effective_persistence
         .config_aof_name_directives
         .iter()
@@ -6370,6 +6380,9 @@ fn main() -> ExitCode {
                 .map(|(n, v)| ("command line", n.as_str(), v.as_str())),
         )
     {
+        if name.eq_ignore_ascii_case("tls-port") && Some(value) != effective_tls_port {
+            continue;
+        }
         // (frankenredis-fyi51) Startup directives go through the STARTUP entry
         // point, not the plain runtime CONFIG SET. Upstream enforces
         // PROTECTED_CONFIG in configSetCommand only, so `redis-server --dir /path`
@@ -6380,7 +6393,7 @@ fn main() -> ExitCode {
         let reply =
             runtime.execute_startup_config_directive(name.as_bytes(), value.as_bytes(), now_ms());
         if let RespFrame::Error(err) = reply {
-            if source == "command line" {
+            if source == "command line" || name.eq_ignore_ascii_case("tls-port") {
                 eprintln!("error: {source}: '{name} {value}': {err}");
                 return ExitCode::from(1);
             }

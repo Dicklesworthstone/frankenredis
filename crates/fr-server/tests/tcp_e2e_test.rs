@@ -11400,6 +11400,118 @@ fn tcp_inline_acl_default_off_does_not_block_startup_replica_configuration() {
 }
 
 #[test]
+fn tcp_tls_port_refuses_unsupported_listeners_and_accepts_disabled_tls() {
+    fn startup_command(
+        mode: &str,
+        from_file: bool,
+        tls_port: &str,
+        port: u16,
+        dir: &std::path::Path,
+    ) -> (Command, PathBuf) {
+        let log_path = dir.join("stderr.log");
+        let log_file = std::fs::File::create(&log_path).expect("create TLS startup log");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+        command
+            .args(["--bind", "127.0.0.1", "--port"])
+            .arg(port.to_string())
+            .args(["--mode", mode])
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+        if from_file {
+            let config = dir.join("redis.conf");
+            std::fs::write(&config, format!("tls-port {tls_port}\n"))
+                .expect("write TLS startup config");
+            command.arg("--config").arg(config);
+        } else {
+            command.args(["--tls-port", tls_port]);
+        }
+        (command, log_path)
+    }
+
+    for mode in ["strict", "hardened"] {
+        for from_file in [false, true] {
+            let port = reserve_port();
+            let dir = unique_temp_dir("frankenredis-tls-startup-rejected");
+            let (mut command, log_path) = startup_command(mode, from_file, "6380", port, &dir);
+            let mut server = ManagedChild::spawn_once(&mut command, Some(log_path));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                assert!(
+                    TcpStream::connect(("127.0.0.1", port)).is_err(),
+                    "unsupported TLS must be rejected before a plaintext listener opens"
+                );
+                if let Some(status) = server.child.try_wait().expect("poll TLS startup refusal") {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "unsupported TLS must abort startup: {:?}",
+                    server.log_contents()
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+            let log = server.log_contents().expect("read TLS startup refusal");
+            assert_eq!(status.code(), Some(1), "{log}");
+            assert!(
+                log.contains("wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy")
+                    && log.contains("tls-port must be 0"),
+                "the refusal must explain the supported TLS deployment: {log}"
+            );
+            drop(server);
+
+            let port = reserve_port();
+            let dir = unique_temp_dir("frankenredis-tls-startup-disabled");
+            let (command, log_path) = startup_command(mode, from_file, "0", port, &dir);
+            let _server = ManagedChild::spawn_ready(command, Some(log_path), port);
+            let mut client = BufferedTcpClient::connect(port);
+            assert_eq!(
+                client.send_command(&[b"PING"]),
+                RespFrame::SimpleString("PONG".to_string())
+            );
+            assert_eq!(
+                client.send_command(&[b"CONFIG", b"SET", b"tls-port", b"0"]),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            let RespFrame::Error(error) =
+                client.send_command(&[b"CONFIG", b"SET", b"tls-port", b"6380"])
+            else {
+                panic!("wire CONFIG SET must refuse an unsupported TLS listener");
+            };
+            assert!(error.contains("wire TLS is delegated"), "{error}");
+            assert_eq!(
+                client.send_command(&[b"CONFIG", b"GET", b"tls-port"]),
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"tls-port".to_vec())),
+                    RespFrame::BulkString(Some(b"0".to_vec())),
+                ]))
+            );
+            if from_file {
+                let override_port = reserve_port();
+                let override_dir = unique_temp_dir("frankenredis-tls-cli-override");
+                let (mut command, log_path) =
+                    startup_command(mode, true, "6380", override_port, &override_dir);
+                command.args(["--tls-port", "0"]);
+                let _override_server =
+                    ManagedChild::spawn_ready(command, Some(log_path), override_port);
+                let mut overridden = BufferedTcpClient::connect(override_port);
+                assert_eq!(
+                    overridden.send_command(&[b"PING"]),
+                    RespFrame::SimpleString("PONG".to_string())
+                );
+                assert_eq!(
+                    overridden.send_command(&[b"CONFIG", b"GET", b"tls-port"]),
+                    RespFrame::Array(Some(vec![
+                        RespFrame::BulkString(Some(b"tls-port".to_vec())),
+                        RespFrame::BulkString(Some(b"0".to_vec())),
+                    ]))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn tcp_inline_acl_invalid_startup_fails_closed_and_redacts_credentials() {
     for (declarations, expected, with_aclfile) in [
         (

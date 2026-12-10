@@ -21,9 +21,13 @@ Both servers are launched fresh & config-less by the gate (compiled-in defaults,
 so e.g. hash-max-listpack-* align at 512/-2 — see config_defaults_gate.py) and
 torn down at exit, so a stray CONFIG SET from another probe can't pollute it.
 
-KNOWN ISSUES: none — the full CONFIG SET validation surface is byte-exact,
-including CONFIG SET port (MODIFIABLE_CONFIG with a live listener rebind,
-frankenredis-zyx9q).
+SCOPE: malformed and out-of-range input remains byte-exact, including tls-port
+and CONFIG SET port (MODIFIABLE_CONFIG with a live listener rebind,
+frankenredis-zyx9q). In-range nonzero tls-port intentionally fails closed:
+FrankenRedis delegates wire TLS to stunnel, spiped, or a TLS reverse proxy.
+The gate separately requires that explicit refusal, tls-port 0 acceptance, and
+unchanged CONFIG GET tls-port state. TLS keeps all shared malformed-value probes;
+no other parameter's validation comparison is relaxed.
 
 Usage: config_set_validation_differ.py [--bin PATH] [--redis-bin PATH] [-v]
 Exit 0 if validation matches, else 1.
@@ -133,6 +137,12 @@ SKIP = {
 # Adversarial values exercised against every numeric/bool/charset param.
 TEST_VALUES = ["__garbage__", "-1", "99999999999999999999999", "1.5"]
 
+TLS_PORT_REFUSAL = (
+    b"-ERR CONFIG SET failed (possibly related to argument 'tls-port') - "
+    b"wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; "
+    b"tls-port must be 0"
+)
+
 
 def find_bin():
     here = os.path.dirname(os.path.abspath(__file__))
@@ -219,7 +229,8 @@ def main():
         for p in sorted(params):
             if p in SKIP:
                 continue
-            for v in TEST_VALUES:
+            values = TEST_VALUES + (["65536"] if p == "tls-port" else [])
+            for v in values:
                 ob = oc.raw_first_line(["CONFIG", "SET", p, v])
                 fb = fc.raw_first_line(["CONFIG", "SET", p, v])
                 if ob == fb:
@@ -232,7 +243,21 @@ def main():
                 else:
                     wording.append(rec)
 
-        def show(title, recs):
+        # Nonzero TLS ports are an explicit deployment boundary, not a skipped
+        # validation case. A false +OK or a stale nonzero CONFIG GET must fail.
+        tls_contract_failures = []
+        for v in ["0", "1", "6380", "65535"]:
+            expected = b"+OK" if v == "0" else TLS_PORT_REFUSAL
+            fb = fc.raw_first_line(["CONFIG", "SET", "tls-port", v])
+            if fb != expected:
+                tls_contract_failures.append(
+                    ("tls-port", v, expected.decode("latin1"), fb.decode("latin1")))
+            current = fc.parse(["CONFIG", "GET", "tls-port"])
+            if current != ["tls-port", "0"]:
+                tls_contract_failures.append(
+                    ("tls-port state", v, repr(["tls-port", "0"]), repr(current)))
+
+        def show(title, recs, expected_label="oracle"):
             print(f"\n=== {title}: {len(recs)} ===")
             seen = set()
             for p, v, ob, fb in recs:
@@ -240,16 +265,19 @@ def main():
                     continue
                 seen.add(p)
                 print(f"  {p}  (v={v!r})")
-                print(f"     oracle: {ob}")
+                print(f"     {expected_label}: {ob}")
                 print(f"     fr    : {fb}")
 
         show("ACCEPT-GAPs (fr accepts what redis rejects)", accept_gaps)
         show("REJECT-GAPs (fr rejects what redis accepts)", reject_gaps)
         show("WORDING divergences", wording)
-        total = len(accept_gaps) + len(reject_gaps) + len(wording)
+        show("TLS delegation contract failures", tls_contract_failures, "expected")
+        total = (len(accept_gaps) + len(reject_gaps) + len(wording)
+                 + len(tls_contract_failures))
         print(f"\n{len(params)} params swept; {total} divergence(s).")
         if total == 0:
-            print("PASS: CONFIG SET validation byte-exact vs redis 7.2.4.")
+            print("PASS: CONFIG SET validation byte-exact vs redis 7.2.4 "
+                  "within the documented TLS delegation scope.")
             sys.exit(0)
         print("FAIL: CONFIG SET validation divergences detected.")
         sys.exit(1)
