@@ -22,7 +22,14 @@ Legacy oracle:
 
 Exemplar reference:
 
-- `/data/projects/frankenredis/COMPREHENSIVE_SPEC_FOR_FRANKENSQLITE_V1_REFERENCE.md` (copied from `/dp/frankensqlite`).
+- Original design exemplar: `COMPREHENSIVE_SPEC_FOR_FRANKENSQLITE_V1_REFERENCE.md` (external sibling-repo reference from `/dp/frankensqlite`; not stored in this repository root).
+
+> **Implementation Status Reconciliation (2026-12-11):** This document is the V1 architectural specification. Key deltas reconciled against the live 16-crate workspace:
+> - **Crate count:** 16 workspace crates (`fr-fec`, `fr-sentinel`, `fr-bench`, `fr-simd`, `fr-uring` added to the initial 11).
+> - **Hash convention (§19):** `fr-fec` standardizes on `"sha256:..."` (matching ELF and benchmark ledger digests across the repository) rather than `"blake3:..."`.
+> - **RaptorQ sidecars (§19 / §24):** Implemented in `crates/fr-fec` (`frankenredis_fec_envelope/v1` and chunked `v2`, HMAC-SHA256 `.generation.json`, scrub/decode proofs, offline `--repair-rdb`/`--repair-aof`); `1.8.1 -> 2.x` migration and rolling AOF FEC tracked in `q3l7y` / Issue #1.
+> - **Asupersync / FrankenTUI (§23):** Asupersync was evaluated and rejected in [`docs/planning/UPGRADE_LOG.md`](UPGRADE_LOG.md) because `fr-server` uses a deterministic single-threaded `mio` loop with no async runtime; the unused placeholder `fr-runtime::ecosystem` stub traits were removed.
+> - **CI / Release gates (§20):** Verification and releases run exclusively through fail-closed `rch` and **`/dsr`** (never GitHub Actions).
 
 ## 1. Product Thesis
 
@@ -51,7 +58,7 @@ Planned crate families:
 - fr-runtime
 - fr-conformance
 - frankenredis (integration binary; shipped as `crates/fr-server`, binary name `frankenredis`)
-- fr-sentinel, fr-bench, fr-simd, fr-uring (added after this list was written; see the README crate map)
+- fr-fec, fr-sentinel, fr-bench, fr-simd, fr-uring (16 crates total in workspace `Cargo.toml`; see the README crate map)
 
 ## 4. Compatibility Model (frankenlibc/frankenfs-inspired)
 
@@ -333,7 +340,7 @@ Canonical envelope schema:
 {
   "artifact_id": "string",
   "artifact_type": "conformance|benchmark|ledger|manifest",
-  "source_hash": "blake3:...",
+  "source_hash": "sha256:...",
   "raptorq": {
     "k": 0,
     "repair_symbols": 0,
@@ -349,7 +356,7 @@ Canonical envelope schema:
       "ts_unix_ms": 0,
       "reason": "...",
       "recovered_blocks": 0,
-      "proof_hash": "blake3:..."
+      "proof_hash": "sha256:..."
     }
   ]
 }
@@ -419,9 +426,11 @@ Extended conformance coverage in this batch:
 - Protocol-negative fixture family for malformed RESP and fail-closed parse behavior.
 - Persistence replay fixture family using AOF-shaped records and post-replay assertions.
 
-## 23. Asupersync + FrankenTUI Adoption Contract
+## 23. Asupersync + FrankenTUI Adoption Contract (Historical — Superseded)
 
-### Asupersync adoption path
+> **Status (2026-12-11):** Superseded. Asupersync was evaluated and rejected on 2026-04-21/22 (`docs/planning/UPGRADE_LOG.md`) in favor of the deterministic single-threaded `mio` loop in `fr-server`, and the dead `fr-runtime::ecosystem` stub traits were removed. FrankenTUI remains an optional future external consumer of `threat-ledger.jsonl` and `INFO` metrics rather than a runtime dependency.
+
+### Asupersync adoption path (evaluated and not adopted)
 
 1. Replace placeholder eventloop scheduling with Asupersync-backed runtime adapter.
 2. Use structured-cancellation and tracing hooks for deterministic replication pipeline control.
@@ -440,7 +449,7 @@ Extended conformance coverage in this batch:
 | Adaptive Radix Tree for keyspace indexing | 5 | 3 | 3 | 5.0 | queue for post-baseline implementation |
 | Flat Combining for command-queue contention | 4 | 3 | 3 | 4.0 | queue after multi-client benchmark exists |
 | S3-FIFO eviction policy for memory pressure | 4 | 4 | 2 | 8.0 | prioritize once eviction path lands |
-| RaptorQ sidecars for conformance/benchmark artifacts | 5 | 4 | 2 | 10.0 | prioritized contract, implementation pending |
+| RaptorQ sidecars for conformance/benchmark artifacts | 5 | 4 | 2 | 10.0 | implemented in `fr-fec` (`v1`/`v2`, HMAC `.generation.json`); `1.8.1->2.x` migration in `q3l7y` |
 | e-values/conformal calibration for adaptive controller | 3 | 3 | 3 | 3.0 | add after first adaptive controller exists |
 
 All scores satisfy threshold (`>= 2.0`), but only one lever is permitted per optimization change.

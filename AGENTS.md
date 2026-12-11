@@ -166,9 +166,9 @@ We only use **Cargo** in this project, NEVER any other package manager.
 
 ### Release Profile
 
-The workspace does NOT override `[profile.release]`; a plain `--release` build uses cargo's
-defaults (`opt-level = 3`, `lto = false`, `codegen-units = 16`, `strip = "none"`). Performance
-claims are measured on the dedicated profile the root `Cargo.toml` defines for that purpose:
+The workspace root `Cargo.toml` defines `[profile.release]` (`opt-level = 3`, keeping cargo's
+default `lto = false`, `codegen-units = 16`, `strip = "none"`). Performance claims are measured on
+the dedicated profile the root `Cargo.toml` defines for that purpose:
 
 ```toml
 [profile.release-perf]
@@ -308,7 +308,7 @@ FrankenRedis has two first-class upstream-Tcl lanes in addition to its bespoke d
 - `scripts/upstream_redis_tcl_fidelity.py` is the fast hard gate: a curated, anti-vacuous set of unmodified Redis 7.2.4 Tcl assertions run against FrankenRedis through Redis's own `runtest --host/--port` external-server mode.
 - `scripts/upstream_redis_tcl_full.py` is the complete external-mode lane: it enumerates **every default unit returned by Redis 7.2.4 `runtest --list-tests`**, runs the unmodified upstream suite against FrankenRedis, preserves Redis's own `external:skip` decisions, and emits a machine-readable report plus the raw Tcl log.
 
-**Every release candidate MUST run the complete upstream suite, not merely the curated fast lane or the bespoke 4,975-case corpus.** Run `scripts/upstream_redis_tcl_full.py` directly on a Tcl-equipped build host as part of the **`/dsr`** release qualification pipeline (never via GitHub Actions).
+**Every release candidate MUST run the complete upstream suite, not merely the curated fast lane or the bespoke 5,076-case corpus.** Run `scripts/upstream_redis_tcl_full.py` directly on a Tcl-equipped build host as part of the **`/dsr`** release qualification pipeline (never via GitHub Actions).
 
 A release is not allowed to ship merely because a script ran. Before tagging or publishing a release via `/dsr`, the release agent MUST verify all of the following from `artifacts/upstream_redis_tcl_full/report.json` and the raw log, and commit both under `artifacts/upstream_redis_tcl_full/` in the release commit so the gate evidence is durable in the tree:
 
@@ -693,11 +693,11 @@ RCH offloads `cargo build`, `cargo test`, `cargo clippy`, and other compilation 
 
 **RCH is installed at `~/.local/bin/rch` and is hooked into Claude Code's PreToolUse automatically.** Most of the time you don't need to do anything if you are Claude Code — builds are intercepted and offloaded transparently.
 
-To manually offload a build:
+To manually offload a build (always fail-closed, unsetting `CARGO_TARGET_DIR`):
 ```bash
-rch exec -- cargo build --release
-rch exec -- cargo test
-rch exec -- cargo clippy
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build -j 2 --release
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo clippy -j 2 --workspace --all-targets -- -D warnings
 ```
 
 Quick commands:

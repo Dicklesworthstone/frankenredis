@@ -1,5 +1,7 @@
 # Dependency Upgrade Log
 
+> **Canonical log note (2026-12-11):** This root log records the 2026-09-11 workspace upgrade wave and is synced with current workspace pins; see also [`docs/planning/UPGRADE_LOG.md`](docs/planning/UPGRADE_LOG.md) for the earlier 2026-04-21/22 evaluation notes and the 2026-10-02 release-wave log (`tikv-jemallocator 0.7.0`, `libfuzzer-sys 0.4.13`, `raptorq 1.8.1` codec-migration analysis). As of 2026-12-11, `icu_collator`/`icu_locale_core` `2.4.0` are gated to `dev-dependencies` / optional `bench-reference` feature in `crates/fr-command/Cargo.toml` (not linked into default `fr-server` production builds), `mio` is `1.2.3`, `libc` is `0.2.191`, `serde` is `1.0.229`, `serde_json` is `1.0.154`, `io-uring` is `0.7.16`, and `raptorq` remains at `1.8.1` pending the dual-codec `2.x` migration (`docs/RAPTORQ_2X_MIGRATION.md`, Issue #1).
+
 **Date:** 2026-09-11 | **Project:** FrankenRedis | **Language:** Rust
 
 ## Summary

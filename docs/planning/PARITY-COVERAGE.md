@@ -1,16 +1,18 @@
 # Redis 7.2.4 Parity Coverage
 
-**Audit Date:** 2026-05-25  
+> **Reconciled Snapshot (2026-12-11):** Originally audited at `v0.1.0` (2026-05-25); updated below to reflect the current `v0.3.0` codebase (`KeyspaceDict` reverse-binary `SCAN` cursors, persistent 16-entry `EVPOOL_SIZE` eviction pool, boot-gated `--enable-hash-field-ttl`, static multi-node cluster topology, 5,076 bespoke conformance cases across 44 suite files, and fail-closed `rch` commands). For live upstream Redis 7.2.4 Tcl status and open gaps, see [`README.md`](../../README.md) and [`docs/REALITY_CHECK_AND_BRIDGE_PLAN.md`](../REALITY_CHECK_AND_BRIDGE_PLAN.md).
+
+**Original Audit Date:** 2026-05-25 (reconciled 2026-12-11)  
 **Redis Target:** 7.2.4  
-**FrankenRedis Version:** 0.1.0
+**FrankenRedis Version:** 0.3.0
 
 ## Summary
 
 | Metric | Count | Percentage |
 |--------|-------|------------|
-| Base Commands (241 upstream) | 241/241 | **100%** |
-| Subcommands (130 upstream) | 130/130 | **100%** |
-| Conformance Fixtures | 4,975 | differential |
+| Base Commands (242 upstream; 241 outside sentinel mode) | 242/242 | **100%** |
+| Subcommands (150 upstream) | 150/150 | **100%** |
+| Conformance Fixtures | 5,076 (44 suite files) | differential |
 | Fuzz Targets | 33 | active |
 
 ## Command Coverage
@@ -301,25 +303,25 @@ These are intentional divergences where FrankenRedis behavior is more correct or
 |---------|------------|-----------|
 | INCRBYFLOAT | Higher precision output | Rust f64 preserves more digits than Redis C sprintf %.17g |
 | cjson.encode | Deterministic key order | FR uses sorted BTreeMap; Redis uses Lua hash arbitrary order |
-| SCAN cursor | Always returns 0 | FR uses BTreeSet (ordered iteration) vs Redis dict bucket traversal |
-| Eviction | Fresh samples vs EVPOOL | FR samples fresh each round; Redis merges into sorted pool |
+| SCAN cursor | Reverse-binary `KeyspaceDict` cursor | `crates/fr-store/src/keyspace_dict.rs` implements Redis-style incremental two-table rehashing with reverse-binary cursor traversal (no longer always returns 0) |
+| Eviction | Persistent 16-entry `EVPOOL_SIZE` pool | `populate_eviction_pool` maintains a 16-entry sorted eviction pool matching upstream Redis |
 
-## Out of Scope (Not Redis 7.2.4)
+## Out of Scope / Opt-In (Not Redis 7.2.4 Default)
 
 | Feature | Redis Version | Status |
 |---------|---------------|--------|
-| HEXPIRE/HTTL/HPERSIST | 7.4 | Storage layer ready, commands not wired |
-| Multi-node cluster | N/A | Single-node cluster mode only |
-| TLS termination | Transport | Use stunnel/spiped/load-balancer |
+| HEXPIRE/HTTL/HPERSIST | 7.4 | Wired behind boot-only `--enable-hash-field-ttl yes` (default `no` for 7.2.4 parity) |
+| Multi-node cluster | 7.2.4 | Static primary/replica topology, `MOVED`/`ASK`, live slot migration shipped; live cluster-bus gossip/failover in progress (`ri7xn`) |
+| TLS termination | Transport | Intentionally excluded (`xzdbc` WONTFIX); nonzero `tls-port` fails closed; use `stunnel`/`spiped`/proxy |
 
 ## Verification
 
 ```bash
-# Run conformance tests
-rch exec -- cargo test -p fr-conformance
+# Run conformance tests (fail-closed rch)
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 -p fr-conformance
 
-# Run full workspace tests
-rch exec -- cargo test --workspace
+# Run full workspace tests (fail-closed rch)
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 --workspace
 
 # Run fuzz targets
 cargo +nightly fuzz list

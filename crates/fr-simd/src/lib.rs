@@ -1,9 +1,10 @@
 //! Narrow, audited SIMD kernels behind safe interfaces.
 //!
-//! This is the **one** place in the workspace where `unsafe` is permitted, and only under the
-//! terms AGENTS.md sets: *"If narrow unsafe usage is unavoidable, isolate it behind audited
-//! interfaces and tests."* Every other crate keeps `#![forbid(unsafe_code)]`, including
-//! `fr-store`, which calls into here.
+//! This crate is one of the **four** audited unsafe boundaries in the workspace (alongside
+//! `fr-uring` for feature-gated io_uring, `fr-command` for libc locale collation, and `fr-runtime`
+//! for Unix fork/signal/waitpid process lifecycle), under the terms AGENTS.md sets: *"If narrow
+//! unsafe usage is unavoidable, isolate it behind audited interfaces and tests."* The remaining
+//! 12 workspace crates keep `#![forbid(unsafe_code)]`, including `fr-store`, which calls into here.
 //!
 //! ## Why unsafe is unavoidable here
 //!

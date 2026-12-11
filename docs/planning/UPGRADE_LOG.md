@@ -1,4 +1,6 @@
-# Dependency Upgrade Log
+# Dependency Upgrade Log (Planning & Release-Wave Archive)
+
+> **Cross-reference (2026-12-11):** This document preserves the 2026-04-21/22 dependency evaluations (including the Asupersync rejection rationale) and the 2026-10-02 release-wave upgrade record. See root [`UPGRADE_LOG.md`](../../UPGRADE_LOG.md) and [`Cargo.toml`](../../Cargo.toml) for the consolidated current workspace dependency pins.
 
 ## 2026-10-02 release-wave qualification
 

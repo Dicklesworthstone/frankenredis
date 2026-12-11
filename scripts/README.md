@@ -125,9 +125,9 @@ Redis-vs-FrankenRedis matrix used by the main CI fidelity workflow.
 ./scripts/run_live_oracle_diff.sh --host 127.0.0.1 --port 6379 --matrix parity
 ```
 
-The repository also contains a 4,975-case bespoke conformance corpus spanning the command
+The repository also contains a 5,076-case bespoke conformance corpus (across 44 suite JSON files) spanning the command
 surface. That corpus size is useful inventory information; it must not be stated as though
-all 4,975 cases are necessarily executed by every CI invocation unless the selected matrix
+all 5,076 cases are necessarily executed by every `/dsr` or local run unless the selected matrix
 and report actually establish that.
 
 ## Invocation conventions

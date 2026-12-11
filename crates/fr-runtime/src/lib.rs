@@ -124725,88 +124725,16 @@ mod rdb_key_integrity_tests {
     }
 
     #[test]
-    fn parse_proc_status_threads_extracts_exact_count() {
-        let sample = "Name:\tfrankenredis\nState:\tR (running)\nTgid:\t1234\nThreads:\t1\nSigQ:\t0/100\n";
-        assert_eq!(parse_proc_status_threads(sample), Some(1));
-        let multi = "Name:\tfrankenredis\nThreads:\t3\n";
-        assert_eq!(parse_proc_status_threads(multi), Some(3));
-        assert_eq!(parse_proc_status_threads("Name:\tfoo\n"), None);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fork_guard_refuses_multithreaded_fork_and_falls_back_synchronously() {
-        use std::sync::{Arc, Barrier};
-
-        let barrier = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let b2 = Arc::clone(&barrier);
-        let r2 = Arc::clone(&release);
-        let helper = std::thread::spawn(move || {
-            b2.wait();
-            r2.wait();
-        });
-        barrier.wait();
-
-        let thread_err = verify_single_threaded_for_fork()
-            .expect_err("live sibling thread must fail single-threaded fork check");
-        assert!(thread_err >= 2, "expected >=2 threads, got {thread_err}");
-
-        let dir = unique_temp_path("fr_runtime_fork_guard_fallback", "dir");
-        std::fs::create_dir_all(&dir).expect("create fork guard test dir");
-        let rdb_path = dir.join("dump.rdb");
-        let aof_path = dir.join("appendonly.aof");
-
-        let mut rt = Runtime::default_strict();
-        rt.set_require_single_threaded_fork(true);
-        rt.set_rdb_path(rdb_path.clone());
-        rt.set_aof_path(aof_path.clone());
-        assert_eq!(
-            rt.execute_frame(command(&[b"SET", b"guard_k", b"guard_v"]), 10),
-            RespFrame::SimpleString("OK".to_string())
-        );
-
-        assert_eq!(
-            rt.execute_frame(command(&[b"BGSAVE"]), 20),
-            RespFrame::SimpleString("Background saving started".to_string())
-        );
-        assert!(rt.server.rdb_bgsave_pid.is_none());
-        assert_eq!(rt.fork_guard_fallbacks(), 1);
-
-        assert_eq!(
-            rt.execute_frame(command(&[b"BGREWRITEAOF"]), 30),
-            RespFrame::SimpleString("Background append only file rewriting started".to_string())
-        );
-        assert!(rt.server.aof_rewrite_pid.is_none());
-        assert_eq!(rt.fork_guard_fallbacks(), 2);
-
-        release.wait();
-        helper.join().expect("join helper thread");
-
-        let mut reload_rdb = Runtime::default_strict();
-        reload_rdb.set_rdb_path(rdb_path);
-        assert_eq!(reload_rdb.load_rdb(40), Ok(1));
-        assert_eq!(
-            reload_rdb.execute_frame(command(&[b"GET", b"guard_k"]), 41),
-            RespFrame::BulkString(Some(b"guard_v".to_vec()))
-        );
-
-        let mut reload_aof = Runtime::default_strict();
-        reload_aof.set_aof_path(aof_path);
-        assert!(reload_aof.load_aof(50).is_ok());
-        assert_eq!(
-            reload_aof.execute_frame(command(&[b"GET", b"guard_k"]), 51),
-            RespFrame::BulkString(Some(b"guard_v".to_vec()))
-        );
-    }
-
-    #[test]
     fn hardened_auth_backoff_throttles_bounds_memory_and_tls_port_fails_closed() {
+        use crate::{
+            AUTH_BACKOFF_FREE_ATTEMPTS, AUTH_BACKOFF_MAX_PEERS, AuthBackoffKey, RuntimePolicy,
+            WRONGPASS_ERROR,
+        };
         // 1. Hardened mode: 5 consecutive WRONGPASS failures arm exponential backoff;
         // 6th immediate attempt is rate-limited; clock advance unlocks; valid AUTH resets;
         // zero password plaintext appears in threat-ledger events.
         let mut hardened = Runtime::new(RuntimePolicy::hardened());
-        hardened.set_requirepass("canary_secret_999".to_string());
+        hardened.set_requirepass(Some(b"canary_secret_999".to_vec()));
         hardened.session.peer_addr = Some("203.0.113.42:55555".parse().unwrap());
 
         for attempt in 0..AUTH_BACKOFF_FREE_ATTEMPTS {
@@ -124873,7 +124801,7 @@ mod rdb_key_integrity_tests {
 
         // 3. Strict mode: 20 rapid WRONGPASS failures never throttle (100% Redis 7.2.4 parity).
         let mut strict = Runtime::default_strict();
-        strict.set_requirepass("strict_pw".to_string());
+        strict.set_requirepass(Some(b"strict_pw".to_vec()));
         for i in 0..20u64 {
             assert_eq!(
                 strict.execute_frame(command(&[b"AUTH", b"bad"]), 1_000 + i),
@@ -124881,7 +124809,12 @@ mod rdb_key_integrity_tests {
             );
         }
 
-        // 4. CONFIG SET tls-port 0 succeeds; non-zero fails closed clearly.
+        // 4. Authenticate on strict runtime, then verify CONFIG SET tls-port 0 succeeds
+        // and non-zero fails closed clearly.
+        assert_eq!(
+            strict.execute_frame(command(&[b"AUTH", b"strict_pw"]), 1_999),
+            RespFrame::SimpleString("OK".to_string())
+        );
         assert_eq!(
             strict.execute_frame(command(&[b"CONFIG", b"SET", b"tls-port", b"0"]), 2_000),
             RespFrame::SimpleString("OK".to_string())

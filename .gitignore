@@ -225,7 +225,7 @@ ubs_*.jsonl
 # were harmless; anything written into one would have aborted the whole test run
 # on a file no reviewer could see and no bisect could reach. Do not re-add .rs
 # paths under crates/*/{src,tests,benches,examples} here --
-# scripts/untracked_compiled_sources_gate.py fails on them.
+# Stray compiled outputs outside target/ (keep workspace clean for local/dsr verification gates).
 
 # Remote compilation helper per-job target shards (target-set + job-id +
 # nanos + retry counter) — created by concurrent `rch` cargo invocations.

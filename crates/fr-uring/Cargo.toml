@@ -4,11 +4,12 @@ version = "0.3.0"
 edition = "2024"
 
 # NOTE: this crate deliberately does NOT declare `#![forbid(unsafe_code)]`.
-# It is the single audited unsafe boundary for io_uring submission, so that
-# `fr-server` (which does forbid it) can batch socket writes without relaxing
-# its own guarantee. The entire unsafe surface is one all-or-nothing
-# `sq.push_multiple` call in the private `push_entries` helper. Its borrowed and
-# owned callers carry separate soundness arguments and real-ring tests.
+# It is the audited unsafe boundary for feature-gated io_uring submission (one
+# of four audited crates in the workspace alongside `fr-simd`, `fr-command`, and
+# `fr-runtime`), so that `fr-server` (which forbids unsafe) can batch socket
+# writes without relaxing its own guarantee. The unsafe surface covers
+# submission-queue entry pushing (`sq.push_multiple`), ring buffer ownership,
+# and kernel completion handling, each backed by soundness arguments and real-ring tests.
 
 [dependencies]
 io-uring = "0.7.16"

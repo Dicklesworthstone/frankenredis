@@ -9,10 +9,9 @@ history on `main`. Workspace version: **0.3.0**.
 
 Repository: <https://github.com/Dicklesworthstone/frankenredis>
 
-Scope window: project inception on 2026-02-13 through HEAD on 2026-08-19.
-This 2026-08-19 refresh covers the previously undocumented window **2026-05-17 through 2026-08-19**
-(Phases 12–15 plus the repo-janitor docs reorganization). Phases 1–11 are unchanged.
-Representative commits in each phase are live-linked to GitHub.
+Scope window: project inception on 2026-02-13 through `v0.3.0` (2026-11-25) and subsequent `main` development.
+Tagged releases (`v0.3.0`, `v0.2.0`, `v0.1.0`) sit at the top; earlier development is organized into date-bounded
+Phases 1–15 plus the 2026-08-18/19 repo-janitor docs reorganization. Representative commits in each phase are live-linked to GitHub.
 
 ---
 
@@ -1847,12 +1846,15 @@ from the pending-entries list; `XPENDING IDLE` (Redis 6.2+).
 | `fr-persist` | AOF record codec + RDB v11 (with LZF compression and upstream compact type tags 11/16/17/18/20/21) + standalone listpack decoder |
 | `fr-repl` | Replication handshake FSM (`Handshake` → `FullSync` → `Online`), `PSYNC`/`SYNC` decisioning, `WAIT`/`WAITAOF` evaluator |
 | `fr-config` | Strict/hardened mode policy engine, threat-class taxonomy, TLS configuration, encoding thresholds |
-| `fr-conformance` | Fixture-driven differential harness against vendored Redis 7.2.4 (4,975 cases across 43 fixtures) + 13 oracle/orchestrator binaries |
+| `fr-conformance` | Fixture-driven differential harness against vendored Redis 7.2.4 (5,076 cases across 44 suite files) + 13 oracle/orchestrator binaries |
 | `fr-runtime` | `Runtime` orchestrator: `ServerState`, `ClientSession`, ACL, Lua, transactions, threat-event ledger, AOF/RDB capture |
 | `fr-eventloop` | Deterministic event-loop planning with per-phase tick budgets |
 | `fr-server` | Standalone `frankenredis` TCP server binary using `mio` (session swapping for blocking commands, replica socket lifecycle) |
-| `fr-bench` | TCP benchmark harness (SET/GET/INCR/LPUSH/LPOP/HSET/HGET/MIXED workloads, HdrHistogram p50/p95/p99/p999) |
+| `fr-bench` | TCP benchmark harness (15 workloads: SET/GET/INCR/LPUSH/LPOP/HSET/HGET/XADD_MAXLEN/INTEGER_GET/MIXED/ZRANGE_WITHSCORES/LRANGE/HGETALL/SMEMBERS/DUMP; HdrHistogram p50/p95/p99/p999) |
 | `fr-sentinel` | Redis Sentinel reimplementation: `__sentinel__:hello` discovery, quorum-based S_DOWN/O_DOWN, epoch-based leader election, 7-state failover machine |
+| `fr-fec` | RaptorQ (RFC 6330) forward-error-correction sidecars, HMAC-SHA256 generation binding, scrubbing, and in-place recovery proofs |
+| `fr-simd` | Audited runtime-dispatched x86_64 SIMD kernels (BITCOUNT, BITPOS, BITOP, HLL merge, CRC64) with scalar references |
+| `fr-uring` | Feature-gated (`io-uring-writes`) audited `io_uring` batched-write and multishot-receive boundary |
 
 ---
 

@@ -2,27 +2,43 @@
 
 This directory contains fuzz targets for security-critical parser surfaces.
 
-## Targets
+## Targets (33 total)
 
 | Target | Function | Oracle Type |
 |--------|----------|-------------|
+| `fuzz_acl_rules` | ACL file parsing and canonicalization | Structure-aware round-trip + hostile text stabilization |
+| `fuzz_aof_decoder` | AOF file parsing | Crash detector |
+| `fuzz_aof_manifest_parser` | Multi-part AOF manifest parsing | Fail-closed manifest validation |
+| `fuzz_client_reply` | `CLIENT REPLY` mode parsing and suppression state transitions | Sequence differential against shadow model |
+| `fuzz_client_tracking` | `CLIENT TRACKING` option parsing and caching-mode validation | State round-trip + raw argv canonicalization |
+| `fuzz_command_option_parsers` | Command option/flag sub-parsers | Crash detector + option boundary invariants |
+| `fuzz_command_parse` | Core command parsing and dispatch | Crash detector + error normalization |
+| `fuzz_command_parse_advanced` | Extended/complex command parsing | Crash detector + argument invariants |
+| `fuzz_config_file` | Redis config file tokenization | Directive parsing + quoted-token hardening |
+| `fuzz_differential_runtime` | Runtime command stream differential | State/reply differential invariants |
+| `fuzz_dump_restore` | DUMP/RESTORE payload handling | Structure-aware round-trip + hostile payload invariants |
+| `fuzz_eventloop_validators` | Event-loop planning and validator invariants | State-machine/model checks + phase-trace replay |
+| `fuzz_function_restore` | FUNCTION LOAD/DUMP/RESTORE handling | Structure-aware round-trip + hostile restore atomicity |
+| `fuzz_glob_match` | Redis glob pattern matching | Crash detector + termination/matching bounds |
+| `fuzz_inline_parser` | Inline wire command parsing | Crash detector + quoting/escape invariants |
+| `fuzz_keyspace_events` | `notify-keyspace-events` config parsing | Flag-model validation + canonical string round-trip |
+| `fuzz_lua_eval` | Embedded Lua parser and evaluator | Pure-script determinism + OOM/abort containment |
+| `fuzz_migrate_request` | `MIGRATE` request parsing | Option-matrix validation + canonical argv round-trip |
+| `fuzz_psync_reply` | Replica PSYNC reply parsing | Parser shape validation + raw canonicalization |
+| `fuzz_rdb_decoder` | RDB file parsing | Crash detector + hostile payload bounds |
+| `fuzz_rdb_encode_round_trip` | RDB encode/decode round-trip | Round-trip value/TTL/type-tag fidelity |
+| `fuzz_rdb_structured` | Structured RDB stream synthesis | Type-tag & CRC64 invariants |
+| `fuzz_resp_configured_sequences` | Multi-frame RESP parser configs | Limit/mode-split differential invariants |
 | `fuzz_resp_parser` | RESP protocol parsing | Crash detector |
 | `fuzz_resp_roundtrip` | RESP encode/decode | Round-trip invariant |
-| `fuzz_aof_decoder` | AOF file parsing | Crash detector |
-| `fuzz_rdb_decoder` | RDB file parsing | Crash detector |
-| `fuzz_dump_restore` | DUMP/RESTORE payload handling | Structure-aware round-trip + hostile payload invariants |
-| `fuzz_acl_rules` | ACL file parsing and canonicalization | Structure-aware round-trip + hostile text stabilization |
-| `fuzz_runtime_execute_bytes` | Raw runtime RESP ingress | Structure-aware execute_bytes vs execute_frame differential |
-| `fuzz_function_restore` | FUNCTION LOAD/DUMP/RESTORE handling | Structure-aware round-trip + hostile restore atomicity |
-| `fuzz_psync_reply` | Replica PSYNC reply parsing | Structure-aware parser shape validation + raw canonicalization |
-| `fuzz_tls_config` | TLS config directive parsing and apply planning | Structure-aware parser/validator invariants + rewrite/apply determinism |
-| `fuzz_lua_eval` | Embedded Lua parser and evaluator | Structure-aware pure-script determinism + whitespace/semicolon invariance |
-| `fuzz_client_tracking` | `CLIENT TRACKING` option parsing and caching-mode validation | Structure-aware state round-trip + raw argv canonicalization |
-| `fuzz_client_reply` | `CLIENT REPLY` mode parsing and suppression state transitions | Structure-aware sequence differential against a shadow model + raw command-stream validation |
-| `fuzz_migrate_request` | `MIGRATE` request parsing | Structure-aware option-matrix validation + canonical argv round-trip |
-| `fuzz_keyspace_events` | `notify-keyspace-events` config parsing | Structure-aware flag-model validation + canonical string round-trip |
-| `fuzz_eventloop_validators` | Event-loop planning and validator invariants | Structure-aware state-machine/model checks + raw phase-trace replay |
-| `fuzz_config_file` | Redis config file tokenization | Structure-aware directive parsing + raw quoted-token hardening |
+| `fuzz_runtime_execute_bytes` | Raw runtime RESP ingress | `execute_bytes` vs `execute_frame` differential |
+| `fuzz_runtime_sequence` | Stateful runtime command sequences | Crash detector + store consistency invariants |
+| `fuzz_sentinel_parsers` | Sentinel INFO/hello/config parsers | Crash detector + parser invariants |
+| `fuzz_store_bitops` | Bitfield/BITOP/BITCOUNT/BITPOS store ops | Scalar vs SIMD parity + bounds invariants |
+| `fuzz_store_hll` | HyperLogLog sparse/dense store ops | Encoding promotion & merge invariants |
+| `fuzz_store_scan_family` | SCAN/HSCAN/SSCAN/ZSCAN cursor traversal | Cursor termination & completeness invariants |
+| `fuzz_store_stream_groups` | Stream consumer groups & PEL state | Group/XCLAIM/XACK state invariants |
+| `fuzz_tls_config` | TLS config directive parsing and apply planning | Parser/validator invariants + rewrite/apply determinism |
 
 ## Running Fuzz Tests
 

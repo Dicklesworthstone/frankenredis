@@ -5,11 +5,10 @@
 </div>
 
 <p align="center">
-  <a href="https://github.com/Dicklesworthstone/frankenredis/actions/workflows/live-conformance-gates.yml"><img alt="Live Conformance Gates" src="https://img.shields.io/github/actions/workflow/status/Dicklesworthstone/frankenredis/live-conformance-gates.yml?branch=main&label=conformance%20gates"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Rust 2024 (nightly)" src="https://img.shields.io/badge/rust-2024%20edition%20%2F%20nightly-orange">
   <img alt="Workspace 0.3.0" src="https://img.shields.io/badge/workspace-0.3.0-lightgrey">
-  <img alt="Unsafe forbidden" src="https://img.shields.io/badge/unsafe-forbidden-success">
+  <img alt="Unsafe fenced (12/16 forbid)" src="https://img.shields.io/badge/unsafe-12%2F16%20forbid%20%7C%204%20audited-blue">
 </p>
 
 > **FrankenRedis is a memory-safe, clean-room Rust reimplementation of Redis 7.2.4 with strict drop-in protocol parity, a first-class strict/hardened compatibility split, a Sentinel state machine, a 5,076-case bespoke differential conformance corpus, pinned live Redis 7.2.4 oracle gates, and direct execution of Redis 7.2.4's own unmodified Tcl test suite against FrankenRedis.**
@@ -35,12 +34,12 @@ FrankenRedis ships a Rust workspace whose crates each own one job (`fr-protocol`
 
 | You want… | FrankenRedis gives you |
 |---|---|
-| **A memory-safe Redis** | `#![forbid(unsafe_code)]` in 12 of 16 crates (parser, data engine, persistence, FEC sidecar, replication, sentinel, event loop, config, expire, server, conformance, bench). The `unsafe` that remains is fenced into four places with audited reasons: `fr-simd` (CPU-feature-gated SIMD kernels for BITCOUNT/BITOP/HyperLogLog/CRC64), `fr-uring` (the io_uring submission boundary, compiled only with the `io-uring-writes` feature), `fr-command` (a `libc` locale handle for `SORT ALPHA` collation), and `fr-runtime` (`libc::waitpid` for BGSAVE/BGREWRITEAOF children) |
-| **Drop-in protocol parity with Redis 7.2.4** | Every one of Redis 7.2.4's 242 top-level commands (241 visible outside sentinel mode) and 150 subcommands is recognized and implemented, a 5,076-case bespoke differential corpus, pinned Redis 7.2.4 live-oracle gates, and Redis 7.2.4's own unmodified Tcl tests executed against FrankenRedis. The Redis 7.4 hash-field TTL commands (`HEXPIRE`/`HTTL`/`HPERSIST`) exist in the tree but are deliberately not exposed, for 7.2.4 parity |
-| **Upstream fidelity evidence, not just home-grown tests** | A fast hard gate runs 72 selected upstream Redis 7.2.4 Tcl assertions; a dedicated full-suite workflow runs every default unit returned by Redis 7.2.4 `runtest --list-tests` in external-server mode, preserving upstream's own `external:skip` annotations and emitting machine-readable evidence |
+| **A memory-safe Redis** | `#![forbid(unsafe_code)]` in 12 of 16 crates (parser, data engine, persistence, FEC sidecar, replication, sentinel, event loop, config, expire, server, conformance, bench). The `unsafe` that remains (73 production sites) is fenced into four audited crates: `fr-simd` (46 sites: CPU-feature-gated SIMD kernels for BITCOUNT/BITPOS/BITOP/HyperLogLog/CRC64), `fr-uring` (5 sites: io_uring submission boundary, compiled only with the `io-uring-writes` feature), `fr-command` (11 sites: `libc` locale handle for `SORT ALPHA` and Lua collation), and `fr-runtime` (11 sites: Unix signals, single-thread-guarded `fork`, `kill`, `waitpid`, `_exit` for BGSAVE/BGREWRITEAOF children) |
+| **Drop-in protocol parity with Redis 7.2.4** | Every one of Redis 7.2.4's 242 top-level commands (241 visible outside sentinel mode) and 150 subcommands is recognized and implemented, a 5,076-case bespoke differential corpus (44 suite JSON files), pinned Redis 7.2.4 live-oracle gates, and Redis 7.2.4's own unmodified Tcl tests executed against FrankenRedis. The Redis 7.4 hash-field TTL commands (`HEXPIRE`/`HTTL`/`HPERSIST`) exist in the tree but are deliberately not exposed, for 7.2.4 parity |
+| **Upstream fidelity evidence, not just home-grown tests** | A fast hard gate runs 72 selected upstream Redis 7.2.4 Tcl assertions; a dedicated full-suite runner (`scripts/upstream_redis_tcl_full.py`, invoked via `/dsr`) runs every default unit returned by Redis 7.2.4 `runtest --list-tests` in external-server mode, preserving upstream's own `external:skip` annotations and emitting machine-readable evidence |
 | **A compatibility/security policy split** | `Mode::Strict` (byte-exact replies, no defensive repairs) vs `Mode::Hardened` (preserves contract, adds fail-closed guards for malformed/adversarial input) |
 | **A Sentinel state machine** | The `fr-sentinel` crate implements `__sentinel__:hello` discovery, quorum-based S_DOWN/O_DOWN, epoch leader election, and a 7-state failover machine, matching the conceptual model of Redis Sentinel. Driven live by `frankenredis --sentinel`: the peer vote exchange, leader election, promotion and follower convergence are exercised end to end by the fr-server TCP tests, including a three-sentinel quorum-2 failover. |
-| **Live differential parity testing** | The `fr-conformance` harness runs fixtures against FrankenRedis and a pinned Redis 7.2.4 oracle and diffs replies byte-for-byte across 43 fixture families covering every command domain |
+| **Live differential parity testing** | The `fr-conformance` harness runs fixtures against FrankenRedis and a pinned Redis 7.2.4 oracle and diffs replies byte-for-byte across 44 suite fixture files covering every command domain |
 | **Reproducible benchmarks and a regression gate** | `fr-bench` + checked-in baseline JSON under `baselines/` + `scripts/benchmark_gate.sh` with tunable p99/throughput thresholds |
 | **A clean architectural model to read or embed** | 16 small focused crates with explicit boundaries; the data engine, RESP codec, RDB codec, RaptorQ sidecar codec, replication FSM, and Lua evaluator are each usable independently |
 
@@ -90,7 +89,7 @@ The replica issues `PSYNC` / `FULLRESYNC` against the primary, streams the RDB s
 
 | Area | State | Detail |
 |---|---|---|
-| **Commands** | **All 242 Redis 7.2.4 top-level commands and 150 subcommands recognized.** Cluster mode supports static primary/replica topologies, replica reads, durable slot administration, `MOVED`/`ASK` routing, and live slot migration; operations that require the unimplemented cluster bus or automatic failover return explicit errors. `SCRIPT DEBUG` and ten `DEBUG` subcommands retain documented stub behavior. The Redis 7.4 hash-field TTL commands are compiled but not exposed. | All command families: strings, hashes, lists, sets, sorted sets, streams, geo, hyperloglog, bitmap, pub/sub, scripting (EVAL/FCALL), server, cluster, connection, ACL, transactions, debug, function, memory, slowlog, latency, monitor. |
+| **Commands** | **All 242 Redis 7.2.4 top-level commands and 150 subcommands recognized.** Cluster mode supports static primary/replica topologies, replica reads, durable slot administration, `MOVED`/`ASK` routing, and live slot migration; operations that require the unimplemented cluster bus or automatic failover return explicit errors. `SCRIPT DEBUG` and 16 diagnostic/crash `DEBUG` subcommands retain documented stub/unsupported-build behavior, and every subcommand advertised by `DEBUG HELP` resolves without `unknown subcommand` (`MALLCTL`/`MALLCTL-STR` report mimalloc, `RESTART`/`CRASH-AND-RECOVER` report unsupported in this build). The Redis 7.4 hash-field TTL commands are compiled but not exposed. | All command families: strings, hashes, lists, sets, sorted sets, streams, geo, hyperloglog, bitmap, pub/sub, scripting (EVAL/FCALL), server, cluster, connection, ACL, transactions, debug, function, memory, slowlog, latency, monitor. |
 | **Wire protocol** | RESP2 native; RESP3 inbound parsing with downconversion. | `fr-protocol` enforces upstream `max_bulk_len = 512 MiB`, `max_array_len = 1M`, `max_recursion_depth = 128`, CRLF-injection sanitization on error/string bodies. RESP3 `Map`/`Set` emitted on the reply side when the client negotiates `protocol_version=3` (`HELLO 3`) for `CONFIG GET`, `HGETALL`, `XINFO STREAM/GROUPS/CONSUMERS`. |
 | **Persistence** | AOF + RDB v11, both round-trip-tested. | Manifest-based multi-part AOF with `everysec`/`always`/`no` fsync; AOF replay with bounded tail-repair policies. RDB v11 with LZF compression on strings >20 B, CRC64 footer, standalone listpack decoder for upstream macro-node entries, and decoder coverage for upstream compact type tags `RDB_TYPE_SET_INTSET` (11), `RDB_TYPE_HASH_LISTPACK` (16), `RDB_TYPE_ZSET_LISTPACK` (17), `RDB_TYPE_LIST_QUICKLIST_2` (18), `RDB_TYPE_STREAM_LISTPACKS_2` (19), `RDB_TYPE_SET_LISTPACK` (20), and `RDB_TYPE_STREAM_LISTPACKS_3` (21). `FUNCTION DUMP`/`RESTORE` wrapped in an upstream version + CRC64 envelope so functions round-trip through vendored servers. |
 | **Replication** | TCP end-to-end, both directions. | `--replicaof` and `REPLICAOF`/`SLAVEOF` from clients; `AUTH`/`REPLCONF`/`PSYNC` handshake (including `REPLCONF rdb-only` and `REPLCONF rdb-filter-only functions` for `redis-cli --rdb`/`--functions-rdb`); `FULLRESYNC` snapshot stream; `CONTINUE` backlog replay; `REPLCONF ACK` offset accounting; replica-of-replica chaining; `min-replicas-to-write` / `min-replicas-max-lag` write admission; reconnect with backoff. Integration tests prove legacy → FrankenRedis, password-protected legacy → FrankenRedis, and FrankenRedis → replica → downstream replica. |
@@ -99,9 +98,9 @@ The replica issues `PSYNC` / `FULLRESYNC` against the primary, streams the RDB s
 | **ACL** | Full lifecycle. | `SETUSER`/`GETUSER`/`DELUSER`/`LIST`/`USERS`/`WHOAMI`/`CAT`/`GENPASS`/`LOG`/`SAVE`/`LOAD`/`DRYRUN`/`HELP`; per-command `+cmd`/`-cmd`, per-category `+@cat`/`-@cat`, `allcommands`/`nocommands`/`allkeys`/`allchannels`/`reset`, key pattern `~pattern`, channel pattern `&pattern`; deny-first precedence enforced at dispatch. |
 | **Pub/Sub** | Cross-client delivery. | SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/PUBLISH/PUBSUB plus shard variants SSUBSCRIBE/SUNSUBSCRIBE/SPUBLISH; subscription-mode command restriction; deterministic unsubscribe-all ordering. Keyspace notifications via `CONFIG SET notify-keyspace-events`. |
 | **Blocking ops** | Real socket-level blocking. | BLPOP/BRPOP/BLMOVE/BLMPOP/BRPOPLPUSH/BZPOPMIN/BZPOPMAX/BZMPOP/XREAD BLOCK/XREADGROUP BLOCK/WAIT/WAITAOF/CLIENT PAUSE with deadline tracking and session swap-out in the mio loop. |
-| **Conformance** | Bespoke differential + upstream Redis tests. | 5,076 fixture cases across 46 fixture files (36 `core_*` families plus packet-journey, replay and protocol corpora); a pinned Redis 7.2.4 live-oracle parity matrix; a 72-assertion upstream Tcl hard gate; and a dedicated workflow that runs every default Redis 7.2.4 `runtest` unit against FrankenRedis in external-server mode and records pass/skip/ignore/error counts plus exact unit completion. |
+| **Conformance** | Bespoke differential + upstream Redis tests. | 5,076 fixture cases across 44 suite fixture files (plus manifest/exemption metadata); a pinned Redis 7.2.4 live-oracle parity matrix; a 72-assertion upstream Tcl hard gate; and a dedicated full-suite runner (`scripts/upstream_redis_tcl_full.py`, executed via `/dsr`) that runs every default Redis 7.2.4 `runtest` unit against FrankenRedis in external-server mode and records pass/skip/ignore/error counts plus exact unit completion. |
 | **Fuzzing** | 33 `cargo-fuzz` targets. | Parser (RESP, inline), command parse, RDB encode/decode/structured, AOF decoder/manifest, store bitops/HLL/scan/stream-groups, runtime execute_bytes/sequence/eventloop validators, Lua eval, function restore, PSYNC reply, MIGRATE/DUMP, client tracking, keyspace events, glob match, config file, TLS config, ACL rules, sentinel parsers. |
-| **Benchmarks** | Checked-in baselines + regression gate. | `crates/fr-bench` issues 8 standard workloads (SET/GET/INCR/LPUSH/LPOP/HSET/HGET/MIXED), records HdrHistogram p50/p95/p99/p999, normalizes to `frankenredis_baseline/v1` JSON, and `scripts/benchmark_gate.sh` compares candidate runs against the checked-in baselines with tunable thresholds. |
+| **Benchmarks** | Checked-in baselines + regression gate. | `crates/fr-bench` issues 15 workloads (`set`, `get`, `incr`, `lpush`, `lpop`, `hset`, `hget`, `xadd_maxlen`, `integer_get`, `mixed`, `zrange_withscores`, `lrange`, `hgetall`, `smembers`, `dump`), records HdrHistogram p50/p95/p99/p999, normalizes to `frankenredis_baseline/v1` JSON, and `scripts/benchmark_gate.sh` compares candidate runs against the checked-in baselines with tunable thresholds. |
 
 ---
 
@@ -155,10 +154,10 @@ the whole story, and the repository's own evidence documents (`docs/RELEASE_READ
 
 | Surface | FrankenRedis ÷ Redis 7.2.4 | Source |
 |---|---:|---|
-| Resident memory, 1M short string keys (fresh process, kernel VmRSS delta) | 1.17x | 2026-09-02 probe on this host |
-| Resident memory, 100k ten-field hashes / 20k fifty-member zsets / 20k fifty-member sets / small streams | 2.3x–2.9x | 2026-09-02 probe; keyspace-dict work is bead `uhthd`, small-collection layout has no bead yet |
-| `SET` with 64 KB–256 KB values | 0.12x–0.42x | RELEASE_READINESS_SCORECARD (safe-Rust zero-fill framing tax) |
-| Collection `RESTORE` decode | 0.61x | NEGATIVE_EVIDENCE 2026-08-16, with CI and A/A null |
+| Resident memory, 1M short string keys (fresh process, kernel VmRSS delta) | 1.17x | 2026-09-02 probe (40B `Entry` / 24B `Value` landed; small-collection `PackedBlob` tracked in `j6rnr.3`) |
+| Resident memory, small collections (100k ten-field hashes / 20k fifty-member zsets / 20k fifty-member sets / small streams) | 1.08x–1.24x (down from 2.3x–2.9x in Sep 2026) | Live Dec 2026 probe after `KeyspaceDict` + `CompactStrSet` + `PackedStreamLog`; `PackedBlob` sub-Redis target (`<= 0.95x`) tracked in `j6rnr.3` |
+| `SET` with 64 KB–256 KB values | ~0.956x (up from 0.12x–0.42x) | Pre-bridge live probe; `LARGE_READ_SCRATCH` eliminates `O(chunks^2)` zero-fill, full `DirectBulkAccumulator` + release-perf A/B tracked in `j6rnr.1` |
+| Collection `RESTORE` decode | 0.61x | NEGATIVE_EVIDENCE 2026-08-16, with CI and A/A null; single-pass zero-copy decode tracked in `j6rnr.2` |
 | `FCALL` dispatch (instructions per op) | ~1.33x more | perf_negative_evidence_ledger, closed as dispatch layering |
 
 The scorecards' ratcheted matrix reads 7 wins / 6 losses / 2 neutral on its stable cells with a
@@ -207,7 +206,7 @@ A repeating "probe sweep" workflow uses adversarial command sequences to find ne
 
 ### 4. Memory safety as a structural property, not a slogan
 
-`#![forbid(unsafe_code)]` is set in 12 of 16 crates (the parser, data engine, persistence, replication, sentinel, event loop, config, expire, server, conformance, bench, fec). The other four hold every `unsafe` site in the workspace, each fenced with a stated reason: `fr-simd` (46 sites) is the SIMD kernel crate, where every `unsafe fn` is a `#[target_feature]` kernel for BITCOUNT, BITPOS, BITOP, HyperLogLog merging and the RDB CRC64, called only after `is_x86_feature_detected!` and shadowed by a scalar reference implementation; `fr-uring` (5 sites) is the io_uring submission boundary, compiled only with the `io-uring-writes` feature and off by default; `fr-command` (7 sites, `#![deny(unsafe_code)]`) holds a `libc` locale handle so `SORT ALPHA` collates the way glibc does; and `fr-runtime` (3 sites, `#![deny(unsafe_code)]`) wraps `libc::waitpid` to reap `BGSAVE` and `BGREWRITEAOF` child processes. The fork-and-wait pattern is unavoidable for those subsystems on Unix; everything else stays in safe Rust. Common dangerous helpers (`libc::getrusage`, `libc::clock_gettime`, raw FFI) are explicitly avoided. The custom Lua evaluator is written in safe Rust against a `LuaValue` enum, with no embedded C VM.
+`#![forbid(unsafe_code)]` is set in 12 of 16 crates (the parser, data engine, persistence, replication, sentinel, event loop, config, expire, server, conformance, bench, fec). The other four hold all 73 production `unsafe` sites in the workspace, each fenced with a stated reason: `fr-simd` (46 sites) is the SIMD kernel crate, where every `unsafe fn` is a `#[target_feature]` kernel for BITCOUNT, BITPOS, BITOP, HyperLogLog merging and the RDB CRC64, called only after `is_x86_feature_detected!` and shadowed by a scalar reference implementation; `fr-uring` (5 sites) is the io_uring submission boundary, compiled only with the `io-uring-writes` feature and off by default; `fr-command` (11 sites, `#![deny(unsafe_code)]`) holds a `libc` locale handle so `SORT ALPHA` and Lua string collation match glibc; and `fr-runtime` (11 sites, `#![deny(unsafe_code)]`) wraps Unix signal handling, single-thread-guarded `libc::fork`, `kill`, `waitpid`, and `_exit` for `BGSAVE` and `BGREWRITEAOF` child processes. Everything else stays in safe Rust, and the custom Lua evaluator is written in safe Rust against a `LuaValue` enum with no embedded C VM.
 
 ### 5. Audit-first, repair-second
 
@@ -280,7 +279,7 @@ Performance work is gated on showing that observable behavior didn't change. Eac
 | [`fr-runtime`](crates/fr-runtime) | The `Runtime` orchestrator: `ServerState`, `ClientSession`, ACL, transactions, threat-event ledger, AOF/replication signal capture, 230+ recognised `CONFIG` keys. |
 | [`fr-eventloop`](crates/fr-eventloop) | Deterministic event-loop planning with per-phase tick budgets and phase-replay validators. |
 | [`fr-server`](crates/fr-server) | The `frankenredis` binary; mio-based single-threaded TCP server; per-connection read/write buffers; blocked-client session swap; replica socket lifecycle. |
-| [`fr-bench`](crates/fr-bench) | TCP benchmark harness for 8 workloads with HdrHistogram percentile reporting. |
+| [`fr-bench`](crates/fr-bench) | TCP benchmark harness for 15 workloads with HdrHistogram percentile reporting. |
 | [`fr-conformance`](crates/fr-conformance) | Differential conformance harness + 13 binaries (live oracle diff, budget orchestrator, adversarial triage, schema gate, …). |
 | [`fr-sentinel`](crates/fr-sentinel) | Sentinel reimplementation: discovery, health, consensus, failover, `sentinel.conf` parser/formatter, `SENTINEL FLUSHCONFIG`, and full `SENTINEL` command set. |
 | [`fr-simd`](crates/fr-simd) | Runtime-dispatched SIMD kernels (popcount, bitwise ops, HyperLogLog register max, CRC64) with scalar reference implementations; the workspace's SIMD `unsafe` lives here. |
@@ -377,52 +376,44 @@ Opt-in detail for engineers who want to understand the internals (algorithms, da
 
 ### Data engine internals (`fr-store`)
 
-Every key in FrankenRedis is a `Vec<u8>` mapping to an `Entry`:
+Every key in FrankenRedis lives in `KeyspaceDict` (`crates/fr-store/src/keyspace_dict.rs`) mapping to a compact 40-byte `Entry` (expirations are kept in a separate per-DB table so non-expiring keys pay zero TTL bytes):
 
 ```rust
-struct Entry {
-    value: Value,
-    expires_at_ms: Option<u64>,
-    last_access_ms: u64,         // OBJECT IDLETIME / LRU eviction
-    lfu_freq: u8,                // OBJECT FREQ; LFU eviction
-    lfu_last_touch_min: u64,     // logarithmic LFU decay
+struct Entry {                   // compile-time asserted == 40 bytes
+    value: Value,                // 24 bytes (SmallStr pointer niche absorbs tag)
     modification_count: u64,     // WATCH ABA detection
-    // One-way encoding-promotion sticky flags (mirror upstream
-    // semantics — once promoted, never demoted).
-    force_raw_encoding: bool,
-    force_string_encoding: bool,
-    force_set_listpack_encoding: bool,
-    force_set_hashtable_encoding: bool,
-    force_hash_hashtable_encoding: bool,
-    force_zset_skiplist_encoding: bool,
+    last_access_ms: u32,         // OBJECT IDLETIME / LRU eviction (low 32 bits)
+    lfu_last_touch_min: u16,     // Redis 16-bit minute clock for LFU decay
+    lfu_freq: u8,                // OBJECT FREQ; LFU eviction
+    entry_flags: u8,             // packed sticky encoding-promotion & COPY bits
 }
 
-enum Value {
-    String(SmallStr),                      // inline <=23 B or heap Box<[u8]>
-    Integer(i64),                          // direct int-encoded strings
-    Hash(HashFieldMap),                    // compact inline/listpack or hashed map
-    List(ListValue),                       // compact listpack / quicklist deque
-    Set(SetValue),                         // intset / listpack / hashed set
-    SortedSet(SortedSet),                  // listpack or dict + skiplist
-    Stream(StreamValue),                   // PackedStreamLog macro-nodes + consumer groups
+enum Value {                     // compile-time asserted == 24 bytes
+    String(SmallStr),            // inline <=15 B or Heap(Vec<u8>)
+    Integer(i64),                // direct int-encoded strings
+    Hash(Box<HashFieldMap>),     // compact inline/listpack or hashed map
+    List(Box<ListValue>),        // packed small buffer / VecDeque quicklist
+    Set(Box<SetValue>),          // intset / listpack / CompactStrSet (`packed_set.rs`)
+    SortedSet(Box<SortedSet>),   // listpack or dict + BTreeMap + ZRankTreap
+    Stream(Box<StreamEntries>),  // PackedStreamLog macro-nodes + consumer groups
 }
 ```
 
-**Why dual-index sorted sets?** Redis uses a hash table (member → score) and a skiplist (ordered by score, then member) for large sorted sets, and a compact listpack for small ones. FrankenRedis's `SortedSet` mirrors this directly: small sorted sets stay in a compact `Listpack` (`Vec<(SmallStr, f64)>`), and larger ones promote to a dual-indexed `Skiplist` (`dict` + custom skiplist in `crates/fr-store/src/skiplist.rs`) providing `O(1)` `ZSCORE`/`ZADD` lookups and `O(log n)` rank/score/lex range queries with `f64::total_cmp` ordering.
+**Why dual-index sorted sets?** Redis uses a hash table (member → score) and a skiplist (ordered by score, then member) for large sorted sets, and a compact listpack for small ones. FrankenRedis's `SortedSet` mirrors this directly: small sorted sets stay in a compact `Listpack`, and larger ones promote to a dual-indexed representation (member→score map + ordered index with `ZRankTreap` in `crates/fr-store/src/lib.rs`) providing `O(1)` `ZSCORE`/`ZADD` lookups and `O(log n)` rank/score/lex range queries with `f64::total_cmp` ordering.
 
-**Encoding promotion is sticky.** Real Redis promotes encodings one-way: an `intset` that gets a non-integer member promotes to `listpack`, and once promoted it never demotes even if the offending member is removed. FrankenRedis enforces the same sticky contract via representation promotions and per-`Entry` flags. The promotion paths are:
+**Encoding promotion is sticky.** Real Redis promotes encodings one-way: an `intset` that gets a non-integer member promotes to `listpack`, and once promoted it never demotes even if the offending member is removed. FrankenRedis enforces the same sticky contract via representation promotions and packed per-`Entry` `entry_flags` bits. The promotion paths are:
 
 | Type | Initial | First promotion | Second promotion |
 |---|---|---|---|
 | String | `int` or `embstr` (≤44 B) | `raw` (any in-place mutation) | — |
 | Hash | `listpack` (compact inline `HashFieldMap`) | `hashtable` (exceeds `hash-max-listpack-{entries,value}`) | — |
 | List | `listpack` (compact `ListValue`) | `quicklist` (exceeds `list-max-listpack-size`) | — |
-| Set | `intset` (all-integer members) | `listpack` (first non-integer) | `hashtable` (exceeds `set-max-listpack-{entries,value}`) |
-| SortedSet | `listpack` (small + short values) | `skiplist` (exceeds `zset-max-listpack-{entries,value}`) | — |
+| Set | `intset` (all-integer members) | `listpack` (first non-integer) | `hashtable` (`CompactStrSet`, exceeds `set-max-listpack-{entries,value}`) |
+| SortedSet | `listpack` (small + short values) | `skiplist` (`ZRankTreap`, exceeds `zset-max-listpack-{entries,value}`) | — |
 
 `OBJECT ENCODING` reports the post-promotion name, which matters because real-world clients sometimes branch on it (e.g., to know whether a `HGETALL` is `O(n)` or `O(1)` in the hash size).
 
-**Keyspace `SCAN` uses Redis-style reverse-binary cursors.** FrankenRedis's keyspace `KeyDict` (`crates/fr-store/src/key_dict.rs`) uses incremental two-table rehashing with reverse-binary cursor traversal (`SCAN` survives table growth/shrink without missing keys), while `HSCAN`/`SSCAN`/`ZSCAN` short-circuit small-encoding values (returning all entries with cursor `0`) just like upstream does.
+**Keyspace `SCAN` uses Redis-style reverse-binary cursors.** FrankenRedis's keyspace `KeyspaceDict` (`crates/fr-store/src/keyspace_dict.rs`) uses incremental two-table rehashing with reverse-binary cursor traversal (`SCAN` survives table growth/shrink without missing keys), while `HSCAN`/`SSCAN`/`ZSCAN` short-circuit small-encoding values (returning all entries with cursor `0`) just like upstream does.
 
 **Hash field TTL** uses `hash_field_expires: BTreeMap<(key, field), expires_at_ms>` plus per-key reap counters, with RDB round-trips through `RDB_TYPE_HASH_WITH_TTLS` (tag 100). The Redis 7.4 `HEXPIRE`, `HTTL`, and `HPERSIST` commands ship behind a boot-only opt-in: start with `--enable-hash-field-ttl yes` (or the `enable-hash-field-ttl` config directive) to register them on the wire. The default is `no`, which preserves Redis 7.2.4 parity — the three answer unknown-command and are absent from `COMMAND`/`ACL CAT` introspection, pinned by tests in both postures. The storage keeps per-field TTLs so that a 7.4-produced RDB round-trips either way, and elapsed fields are reaped on read.
 
@@ -891,9 +882,8 @@ cargo build --release -p fr-server
 ./target/release/frankenredis --help
 ```
 
-The workspace `Cargo.toml` does not override `[profile.release]`, so a plain
-`--release` build uses cargo's defaults (`opt-level = 3`, `lto = false`,
-`codegen-units = 16`, `strip = "none"`). Performance claims are measured on the
+The workspace `Cargo.toml` sets `[profile.release]` (`opt-level = 3`, keeping cargo's
+default `lto = false`, `codegen-units = 16`, `strip = "none"`). Performance claims are measured on the
 dedicated `[profile.release-perf]` profile the workspace root defines
 (`inherits = "release"`, `lto = "thin"`, `codegen-units = 1`,
 `debug = "line-tables-only"`); build it with `--profile release-perf`.
@@ -1142,7 +1132,7 @@ All 241 Redis 7.2 base commands are implemented and exposed. The Redis 7.4 `HEXP
 - Decoder handles upstream type tags 11/16/17/18/19/20/21 including the two stream encodings.
 - `FUNCTION DUMP` payloads are wrapped in an upstream version + CRC64 envelope so they round-trip through vendored servers.
 
-RaptorQ persistence sidecars are experimental and opt-in (`rdb-fec yes`; default `no`). They are written best-effort after the primary data commits and bound to authenticated `.generation.json` records. Startup loads and validates committed RDB/AOF primary files without automatic sidecar replacement; invalid primaries fail without modification. Recovery hardening remains tracked in [issue #1](https://github.com/Dicklesworthstone/frankenredis/issues/1).
+RaptorQ persistence sidecars are experimental and opt-in (`rdb-fec yes`; default `no`). They are written best-effort after the primary data commits and bound to authenticated `.generation.json` records. `crates/fr-persist/src/startup_recovery.rs` provides authenticated generation-bound preflight verification and offline repair support, while normal server startup preserves committed primaries and fails closed on invalid primaries rather than silently overwriting them with sidecars. Recovery hardening and `1.8.1 → 2.x` migration remain tracked in [issue #1](https://github.com/Dicklesworthstone/frankenredis/issues/1).
 
 Use the server binary for format-validated offline persistence repair:
 
@@ -1275,7 +1265,7 @@ This topology is managed explicitly by the operator. There is no cluster-bus gos
 
 ## Sentinel
 
-The `fr-sentinel` crate is a clean-room reimplementation of Redis Sentinel, modeled on the same conceptual layers as `redis/src/sentinel.c`. `frankenredis --sentinel` brings a process up in sentinel mode: no keyspace, the `SENTINEL` command surface, and a monitoring tick that PINGs, INFOs and gossips on every monitored master and every replica it discovers. The failover state machine in `fr-sentinel::failover` is pure; the server loop drives it once a second and performs the `SLAVEOF` writes it asks for (`fr_sentinel::failover::failover_step`), so both `SENTINEL FAILOVER` and automatic failover after O_DOWN promote the best replica, reconfigure the rest, and demote a former master that comes back. Sentinels also exchange `SENTINEL IS-MASTER-DOWN-BY-ADDR` questions over persistent non-blocking links (a blocking ask deadlocks three single-threaded sentinels that ask each other in the same tick), so O_DOWN for a quorum above 1 rests on the peers' answers; the failover is upstream's two-step election (claim an epoch, ask for votes in the same tick, win a majority and at least `quorum` ballots, or abort at the election timeout), and a sentinel that lost learns the new master from the leader's hello on the promoted replica's channel. A replica that reports `role:master` is only converted back once this sentinel's own master looks sane and the role has held for four publish periods, as upstream's convert-to-slave path does; without that grace a follower demoted the replica a peer had just promoted. Sentinel config files (`sentinel monitor ...` directives) and notification scripts are also still open; masters are registered at runtime with `SENTINEL MONITOR`.
+The `fr-sentinel` crate is a clean-room reimplementation of Redis Sentinel, modeled on the same conceptual layers as `redis/src/sentinel.c`. `frankenredis --sentinel` brings a process up in sentinel mode: no keyspace, the `SENTINEL` command surface, and a monitoring tick that PINGs, INFOs and gossips on every monitored master and every replica it discovers. The failover state machine in `fr-sentinel::failover` is pure; the server loop drives it once a second and performs the `SLAVEOF` writes it asks for (`fr_sentinel::failover::failover_step`), so both `SENTINEL FAILOVER` and automatic failover after O_DOWN promote the best replica, reconfigure the rest, and demote a former master that comes back. Sentinels also exchange `SENTINEL IS-MASTER-DOWN-BY-ADDR` questions over persistent non-blocking links (a blocking ask deadlocks three single-threaded sentinels that ask each other in the same tick), so O_DOWN for a quorum above 1 rests on the peers' answers; the failover is upstream's two-step election (claim an epoch, ask for votes in the same tick, win a majority and at least `quorum` ballots, or abort at the election timeout), and a sentinel that lost learns the new master from the leader's hello on the promoted replica's channel. A replica that reports `role:master` is only converted back once this sentinel's own master looks sane and the role has held for four publish periods, as upstream's convert-to-slave path does; without that grace a follower demoted the replica a peer had just promoted. Startup `sentinel.conf` loading (`sentinel monitor`, `down-after-milliseconds`, `failover-timeout`, `parallel-syncs`, `auth-pass`, `auth-user`, `notification-script`, `client-reconfig-script`, `announce-ip`, `announce-port`, `known-replica`, `known-sentinel`, `current-epoch`, `myid`), atomic `SENTINEL FLUSHCONFIG` rewrites, and bounded `notification-script` / `client-reconfig-script` execution (`run_pending_scripts` across the upstream `LL_WARNING` event catalog with `auth-pass`/`auth-user` redaction) are all wired live.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
@@ -1334,7 +1324,7 @@ redis-cli ACL SAVE
 | Deny-first precedence at dispatch (`explicit deny > explicit allow > category deny > category allow`) | ✓ |
 | ACL log with negative-count clamp | ✓ |
 | `ACL SAVE` / `ACL LOAD` against an ACL file | ✓ |
-| `%R` / `%W` / `%RW` key selectors (Redis 7.0 feature) | not yet (tracked as parity bead) |
+| `%R` / `%W` / `%RW` key selectors (Redis 7.0 feature) | ✓ (enforced at dispatch alongside `~pattern`) |
 
 ### ACL precedence: a worked example
 
@@ -1387,14 +1377,14 @@ cargo run -p fr-conformance --bin live_oracle_orchestrator -- --matrix parity
 
 ### Redis 7.2.4's own upstream Tcl tests
 
-The repository now runs the **unmodified upstream Redis 7.2.4 test harness itself** against FrankenRedis. CI checks out Redis at the exact release commit `d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7`, builds its test-support binaries, and uses upstream's native external-server support (`runtest --host/--port`).
+The repository runs the **unmodified upstream Redis 7.2.4 test harness itself** against FrankenRedis. Qualification verifies Redis at the exact release commit `d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7` (or its fail-closed non-git content-tree SHA-256), builds its test-support binaries, and uses upstream's native external-server support (`runtest --host/--port`).
 
 There are two upstream lanes:
 
 - `scripts/upstream_redis_tcl_fidelity.py`: a fast, blocking anti-vacuity gate over 72 selected client-visible assertions spanning strings, integer arithmetic, keyspace semantics, transactions, and protocol behavior.
 - `scripts/upstream_redis_tcl_full.py`: the complete default external-mode lane. It obtains the unit inventory from `runtest --list-tests`, schedules every listed unit, requires each one to complete exactly once, preserves Redis's own `external:skip` decisions, detects early FrankenRedis exits/timeouts/partial runs, and emits a structured JSON report plus the raw Tcl log.
 
-The dedicated workflow is `.github/workflows/upstream-redis-7.2.4-full.yml`. It runs on relevant changes to `main`, nightly, and manually. Automatic runs publish the full evidence even while remaining incompatibilities are being closed; release candidates are required by `AGENTS.md` to dispatch the workflow with **`enforce=true`**, making the complete upstream verdict blocking.
+Release candidates run `scripts/upstream_redis_tcl_full.py` directly on a Tcl-equipped build host as part of the **`/dsr`** qualification pipeline (never GitHub Actions), requiring **`anti_vacuity_ok == true`**, `completed_unit_count == expected_unit_count`, zero failing assertions, and committing `artifacts/upstream_redis_tcl_full/report.json` and `runtest.log` in-tree as durable release evidence (see `AGENTS.md`).
 
 Redis also ships separate `runtest-cluster`, `runtest-sentinel`, and `runtest-moduleapi` entrypoints. Those are different evidence classes: cluster/Sentinel own multi-process topologies, while module API tests build and load native Redis C modules. They are not silently counted as passing external-server tests.
 
@@ -1424,7 +1414,7 @@ crates/fr-conformance/fixtures/
                                 TLS — 8 fixture files)
 ```
 
-Total: **5,076 cases across 46 fixture files** (counted from the JSON on disk at 2026-09-02; the tree above lists the families by size at the time it was drawn). Each case carries an `argv`, a `now_ms`, and an `ExpectedFrame` (`Simple` / `Error` / `Integer` / `Bulk` / `Array` / `SimplePattern` with `{hex40}` and `{int}` placeholders). Some carry threat-event expectations and structured-log contracts.
+Total: **5,076 cases across 44 suite fixture files** (counted from the JSON on disk; the tree above lists the major families). Each case carries an `argv`, a `now_ms`, and an `ExpectedFrame` (`Simple` / `Error` / `Integer` / `Bulk` / `Array` / `SimplePattern` with `{hex40}` and `{int}` placeholders). Some carry threat-event expectations and structured-log contracts.
 
 ### Differential testing
 
@@ -1471,10 +1461,10 @@ FrankenRedis emits the same observability surface Redis operators are used to, p
 | `server` | `redis_version` (advertised as `7.2.4` for client compatibility), `run_id`, `tcp_port`, `process_id`, `uptime_in_seconds`, `uptime_in_days`, `arch_bits`, `os`, etc. ~21 fields |
 | `clients` | `connected_clients`, `cluster_connections`, `maxclients`, `client_recent_max_input_buffer`, `client_recent_max_output_buffer`, `blocked_clients`, etc. |
 | `memory` | `used_memory`, `used_memory_rss` (read from `/proc/self/status`), `used_memory_peak`, `maxmemory`, `maxmemory_policy`, `mem_fragmentation_ratio`, etc. |
-| `persistence` | `loading`, `rdb_changes_since_last_save` (dirty counter), `rdb_bgsave_in_progress`, `rdb_last_save_time`, `aof_enabled`, `aof_rewrite_in_progress`, `aof_last_bgrewrite_status`, `aof_last_write_status`, etc. Not emitted: the AOF *sizing* group upstream prints when `appendonly yes` — `aof_current_size`, `aof_base_size`, `aof_pending_rewrite`, `aof_buffer_length`, `aof_pending_bio_fsync`, `aof_delayed_fsync` (`frankenredis-w1djx`). |
+| `persistence` | `loading`, `rdb_changes_since_last_save` (dirty counter), `rdb_bgsave_in_progress`, `rdb_last_save_time`, `aof_enabled`, `aof_rewrite_in_progress`, `aof_last_bgrewrite_status`, `aof_last_write_status`, and when `appendonly yes` the AOF sizing group (`aof_current_size`, `aof_base_size`, `aof_pending_rewrite`, `aof_buffer_length`, `aof_pending_bio_fsync`, `aof_delayed_fsync` — with structural zeroes where FrankenRedis's synchronous/non-BIO path has no queued background fsyncs). |
 | `stats` | `total_connections_received`, `total_commands_processed`, `instantaneous_ops_per_sec`, `total_net_input_bytes`, `total_net_output_bytes`, `rejected_connections`, `expired_keys`, `evicted_keys`, etc. |
 | `cpu` | `used_cpu_sys`, `used_cpu_user`, `used_cpu_sys_children`, `used_cpu_user_children` |
-| `replication` | `role`, `connected_slaves`, `master_replid`, `master_repl_offset`, plus per-replica lines; on a replica, `master_host`, `master_link_status`, `slave_priority`, `slave_read_only`, `replica_announced`. Not emitted: `min_slaves_good_slaves` (the only `min_slaves_*` field upstream puts in this section) and the `master_sync_*` progress fields (`frankenredis-w1djx`). |
+| `replication` | `role`, `connected_slaves`, `min_slaves_good_slaves`, `master_replid`, `master_repl_offset`, plus per-replica lines; on a replica, `master_host`, `master_link_status`, `master_sync_in_progress`, `slave_priority`, `slave_read_only`, `replica_announced`. |
 | `commandstats` | per-command `calls`, `usec`, `usec_per_call`, `rejected_calls`, `failed_calls` |
 | `errorstats` | per-error-prefix counts (e.g., `errorstat_WRONGTYPE:count=N`) |
 | `latencystats` | per-event latency-monitor entries |
@@ -1490,7 +1480,7 @@ FrankenRedis emits the same observability surface Redis operators are used to, p
 
 ### `CLIENT LIST` / `CLIENT INFO`
 
-`CLIENT LIST` returns one line per connected client with the standard fields: `id addr laddr fd name age idle flags db sub psub ssub multi qbuf qbuf-free argv-mem multi-mem rbs rbp obl oll omem tot-mem events cmd user redir resp lib-name lib-ver`. The flag string preserves the upstream alphabet (`e` evicted, `T` no-touch, `t` keys-tracking, `B` blocked, `P` pubsub, `r` readonly, `x` MULTI/EXEC, …) so existing dashboards and parsers keep working.
+`CLIENT LIST` returns one line per connected client with the standard fields: `id addr laddr fd name age idle flags db sub psub ssub multi qbuf qbuf-free argv-mem multi-mem rbs rbp obl oll omem tot-mem events cmd user redir resp lib-name lib-ver`. The flag string preserves the upstream alphabet (`e` evicted, `T` no-touch, `t` keys-tracking, `b` blocked, `P` pubsub, `r` readonly, `x` MULTI/EXEC, …) so existing dashboards and parsers keep working.
 
 ### Keyspace notifications
 
@@ -1646,7 +1636,7 @@ The Performance table above is the surface report; this is how the harness actua
 4. For each request, samples `(send_unix_us, recv_unix_us)` and records `(recv − send)` into a `Histogram<u64>` (HdrHistogram, max value 60 s) at microsecond precision.
 5. At the end, computes `p50`, `p95`, `p99`, `p999`, `max`, `mean`, `samples`, plus `ops_per_sec = requests / total_time_sec`, `bytes_sent`, and `bytes_received`.
 
-Results are normalized into the `frankenredis_baseline/v1` JSON schema. Eight workload variants ship:
+Results are normalized into the `frankenredis_baseline/v1` JSON schema. Fifteen workload variants ship:
 
 | Workload | Shape |
 |---|---|
@@ -1657,7 +1647,14 @@ Results are normalized into the `frankenredis_baseline/v1` JSON schema. Eight wo
 | `lpop`  | `LPOP key` (after pre-fill of `requests / keyspace / pipeline` per key) |
 | `hset`  | `HSET key field value` |
 | `hget`  | `HGET key field` (after pre-fill) |
+| `xadd_maxlen` | `XADD key MAXLEN ~ 1000 * field value` stream append + trim |
+| `integer_get` | `GET` against integer-encoded keys |
 | `mixed` | 50% `GET` / 50% `SET` blend |
+| `zrange_withscores` | `ZRANGE key 0 -1 WITHSCORES` over pre-filled sorted sets |
+| `lrange` | `LRANGE key 0 -1` over pre-filled lists |
+| `hgetall` | `HGETALL key` over pre-filled hashes |
+| `smembers` | `SMEMBERS key` over pre-filled sets |
+| `dump` | `DUMP key` RDB serialization over pre-filled keys |
 
 ### Pipelining
 
@@ -1718,17 +1715,17 @@ In strict mode, the default decision for every threat class is `FailClosed` with
 | | FrankenRedis | Redis 7.2.4 | KeyDB | Dragonfly | Microsoft Garnet | Valkey |
 |---|---|---|---|---|---|---|
 | Language | Rust | C | C++ | C++ | C# / .NET | C |
-| Memory safety | `#![forbid(unsafe_code)]` in 12/16 crates (61 audited sites) | manual | manual | manual | runtime + GC | manual |
+| Memory safety | `#![forbid(unsafe_code)]` in 12/16 crates (73 audited sites) | manual | manual | manual | runtime + GC | manual |
 | Drop-in protocol parity goal | Redis 7.2.4 byte-exact | (oracle) | Redis fork | RESP-compatible subset | RESP-compatible subset | Redis fork |
-| Threading model | single-threaded mio loop | single-threaded | multi-threaded | multi-threaded shared-nothing | multi-threaded | single-threaded |
-| Differential test against canonical Redis | **yes (live diff in CI + upstream Tcl)** | n/a | no | no | no | implicit |
+| Threading model | single-threaded mio loop (plus experimental sharded reactor mode) | single-threaded | multi-threaded | multi-threaded shared-nothing | multi-threaded | single-threaded |
+| Differential test against canonical Redis | **yes (live diff via `/dsr` + upstream Tcl)** | n/a | no | no | no | implicit |
 | First-class strict/hardened mode split | **yes** | no | no | no | no | no |
 | Built-in Sentinel | **yes (`fr-sentinel`)** | yes (external binary) | yes | no (Raft built-in) | no | yes |
-| Cluster sharding | static topology | yes | yes | yes | partial | yes |
+| Cluster sharding | static topology (cluster bus in progress) | yes | yes | yes | partial | yes |
 | RaptorQ durability sidecar | authenticated sidecars and explicit in-place repair shipped (`fr-fec`); automatic DB repair open (#1) | no | no | no | no | no |
 | License | MIT | BSD-3 (≤7.2), then dual SSPLv1 / RSALv2 (7.4+) | BSD-3 | BSL 1.1 | MIT | BSD-3 (Linux Foundation Redis 7.2.4 fork) |
 
-**Position.** FrankenRedis does not aim to be faster than Redis or to multithread it. The goal is the same observable behavior with `unsafe` removed, a real strict/hardened policy split, an explicit threat-event ledger, and a clean enough internal model that the data engine, RDB codec, replication FSM, and Lua evaluator can be embedded into other Rust projects.
+**Position.** FrankenRedis prioritizes Redis 7.2.4 byte-exact compatibility, fenced memory safety (12/16 crates `#![forbid(unsafe_code)]`), a real strict/hardened policy split, and an explicit threat-event ledger — while aggressively pursuing performance leadership on the single-threaded path (and exploring an opt-in experimental per-core reactor mode) backed by profile-and-proof discipline and isomorphism proofs. Its internal crates (data engine, RDB codec, replication FSM, Sentinel, Lua evaluator) remain cleanly embeddable into other Rust projects.
 
 ---
 
@@ -1752,7 +1749,7 @@ Honest list of what FrankenRedis does *not* do today. The roadmap below tracks c
 2. **A benchmark client that is not the bottleneck.** A single-core `redis-benchmark` saturates at ~75k ops/s while the server still has headroom, so `pipeline=1` `ops/s` cannot currently show a server-side win. This is a prerequisite for any further unpipelined claim.
 3. ~~Multi-sentinel consensus~~ **Shipped 2026-09-03**: `is-master-down-by-addr` vote exchange and epoch leader election across peer sentinels work, quorum above one can fail over, and a three-sentinel quorum-2 automatic failover is covered by an end-to-end TCP test (bead `rc-sentinel-peer-votes`, closed).
 4. **Automatic RaptorQ persistence recovery.** Authenticated generation binding and explicit repair with preserved primaries and durable recovery receipts have shipped. Automatic database repair remains disabled; broader recovery integration and hardening are tracked in [issue #1](https://github.com/Dicklesworthstone/frankenredis/issues/1).
-5. **Operator dashboard adapter** for the deployment story. (An Asupersync runtime adapter was evaluated and rejected in `docs/planning/UPGRADE_LOG.md`; the trait stubs in `fr-runtime` are empty.)
+5. **Operator dashboard adapter** for the deployment story. (An Asupersync runtime adapter was evaluated and rejected in `docs/planning/UPGRADE_LOG.md`, and the dead `fr-runtime::ecosystem` stub traits were removed.)
 
 Wire-level TLS is not on this list on purpose: it was decided as a scope exclusion (bead `xzdbc`, closed WONTFIX on 2026-05-25) and stays delegated to the operational layer, as the Limitations section says.
 
@@ -1838,15 +1835,14 @@ The CHANGELOG's Phase 11 section is largely the output of this workflow. The met
 | Run a single fixture case against both runtimes | `cargo run -p fr-conformance --bin live_oracle_diff -- --case <case_name> command <fixture.json> 127.0.0.1 6390` |
 | Re-verify a probe-sweep hunch | `cargo run -p fr-conformance --bin adversarial_triage -- --manifest <path>` (see `--help`) |
 
-### What runs in CI
+### Verification & Release Qualification (`/dsr` + fail-closed `rch`)
 
-`.github/workflows/live-conformance-gates.yml` is the main fast conformance workflow. It pins the behavioral oracle to the exact Redis 7.2.4 release SHA, builds that source, and drives formatting/lints/workspace tests, the broad live-oracle `parity` matrix, the 72-assertion upstream Tcl hard gate, protocol/Lua/bead parity probes, coverage/flake budgets, adversarial triage, schema gates, benchmark gating when requested, and failure-forensics artifacts.
+FrankenRedis does **not** use GitHub Actions for CI or releases (GitHub Actions is intentionally disabled). All compilation, verification, quality checks, cross-platform builds, signing, and releases run via fail-closed `rch` (`RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo ...`) and **`/dsr`** (`dsr quality`, `dsr build`, `dsr release`, `dsr fallback`):
 
-An honest note on history: until 2026-09-03 neither workflow had ever completed a run. The conformance workflow failed at `cargo fmt --check` from March 2026 and then at YAML parse time from 2026-08-19; the full upstream Tcl workflow invoked `runtest` from the wrong directory on every run since it was created. Both defects were fixed in commit `780b5aa09`; the Actions tab shows the state since then, and the local equivalents (`parity_suite.py`, `upstream_redis_tcl_fidelity.py`, `cargo test --workspace`) remain the evidence to run before trusting a badge.
+- **Fast conformance & truth gates:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 scripts/doc_truth_gate.py`, the live-oracle `parity` matrix (`live_oracle_orchestrator --matrix parity`), and the 72-assertion upstream Tcl hard gate (`scripts/upstream_redis_tcl_fidelity.py`).
+- **Complete upstream Tcl qualification (`scripts/upstream_redis_tcl_full.py`):** verifies the exact Redis 7.2.4 source (commit SHA or non-git content-tree SHA-256), builds Redis's test-support binaries, builds FrankenRedis, and runs every default unit from Redis's own `runtest --list-tests` against FrankenRedis in external-server mode. **Release candidates must run this complete lane via `/dsr` and commit `artifacts/upstream_redis_tcl_full/report.json` and `runtest.log` in-tree; see `AGENTS.md`.**
 
-`.github/workflows/upstream-redis-7.2.4-full.yml` is the complete upstream-test workflow. It checks out and verifies the exact Redis 7.2.4 source, builds Redis's test-support binaries, builds FrankenRedis, and then runs every default unit from Redis's own `runtest --list-tests` against FrankenRedis in external-server mode. It publishes the raw Tcl log and structured report on relevant pushes, nightly, and on manual dispatch. **Release candidates must run this workflow with `enforce=true`; see `AGENTS.md`.**
-
-The two workflows answer different questions and neither number should be inflated into the other: the bespoke differential corpus measures FrankenRedis's explicit parity model, while the upstream Tcl lane asks Redis's own tests directly.
+The bespoke differential corpus and the upstream Tcl lane answer different questions and neither number should be inflated into the other: the bespoke differential corpus measures FrankenRedis's explicit parity model, while the upstream Tcl lane asks Redis's own tests directly.
 
 ---
 
@@ -1981,7 +1977,7 @@ Organized by date-bounded development phases (Phase 1–15 plus the 2026-08-18/1
 ```
 frankenredis/
 ├── AGENTS.md                                    # multi-agent + release-fidelity doctrine
-├── CHANGELOG.md                                 # 15 phases + janitor wave, through 2026-08-19
+├── CHANGELOG.md                                 # v0.1.0–v0.3.0 releases + Phases 1–15 history
 ├── README.md                                    # (this file)
 ├── docs/planning/                               # design spec, porting plan, parity + threat matrices
 │
@@ -1989,7 +1985,7 @@ frankenredis/
 ├── rust-toolchain.toml                          # nightly pin
 │
 ├── crates/
-│   ├── fr-protocol/                             # RESP2/3 parser + encoder
+│   ├── fr-protocol/                             # RESP2/3 parser + encoder + cluster-bus wire codec
 │   ├── fr-command/                              # dispatch + Lua 5.1 evaluator
 │   ├── fr-store/                                # data engine
 │   ├── fr-expire/                               # TTL evaluation
@@ -2003,45 +1999,43 @@ frankenredis/
 │   ├── fr-bench/                                # TCP benchmark harness
 │   ├── fr-conformance/                          # differential conformance + orchestrators
 │   ├── fr-sentinel/                             # Sentinel reimplementation
-│   ├── fr-simd/                                 # runtime-dispatched SIMD kernels (the workspace's `unsafe`)
+│   ├── fr-simd/                                 # runtime-dispatched SIMD kernels (audited unsafe)
 │   └── fr-uring/                                # optional io_uring write path (`io-uring-writes` feature)
 │
 ├── legacy_redis_code/redis/                     # local/pinned Redis 7.2.4 oracle checkout
 ├── baselines/                                   # checked-in baseline JSON
 ├── artifacts/                                   # optimization proofs, schema gates, durability notes
 ├── fuzz/                                        # 33 cargo-fuzz targets
-├── scripts/                                     # differential + upstream-Tcl runners
-├── docs/                                        # THREAT_MODEL.md
-├── .github/workflows/live-conformance-gates.yml # fast live-oracle + selected upstream Tcl CI
-└── .github/workflows/upstream-redis-7.2.4-full.yml # complete default upstream Tcl lane
+├── scripts/                                     # differential + upstream-Tcl + doc-truth runners
+└── docs/                                        # THREAT_MODEL.md, BENCH_METHODOLOGY.md, scorecards
 ```
 
 ---
 
 ## Validation commands
 
-The set of commands a contributor runs before sending a PR. If `rch` is available, all Cargo invocations should follow the fail-closed conventions in `AGENTS.md`.
+The set of commands a contributor runs before sending a PR. All Cargo invocations MUST use fail-closed `rch` with `CARGO_TARGET_DIR` unset (`-j 2` on `cargo`), and releases/CI run strictly through **`/dsr`** (never GitHub Actions — see `AGENTS.md`).
 
 ```bash
-# Formatting + lints + workspace check
-rch exec -- cargo fmt --check
-rch exec -- cargo check  --workspace --all-targets
-rch exec -- cargo clippy --workspace --all-targets -- -D warnings
+# Formatting + lints + workspace check (fail-closed rch)
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo fmt --check
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo check -j 2 --workspace --all-targets
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo clippy -j 2 --workspace --all-targets -- -D warnings
 
 # Unit + conformance tests
-rch exec -- cargo test --workspace
-rch exec -- cargo test -p fr-conformance -- --nocapture
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 --workspace
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 -p fr-conformance -- --nocapture
 
 # Phase 2c schema readiness gate (extraction packets)
-rch exec -- cargo run -p fr-conformance --bin phase2c_schema_gate -- --optimization-gate
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo run -j 2 -p fr-conformance --bin phase2c_schema_gate -- --optimization-gate
 
 # Benchmarks
-rch exec -- cargo bench
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo bench -j 2
 ./scripts/record_baselines.sh                    # writes baselines/
 ./scripts/benchmark_gate.sh                      # gates a candidate run
 ```
 
-For release candidates, the complete upstream Redis 7.2.4 external-mode Tcl workflow is additionally mandatory. Dispatch `.github/workflows/upstream-redis-7.2.4-full.yml` with `enforce=true` and inspect its `report.json`/raw Tcl log; the exact release requirements are documented in `AGENTS.md`.
+For release candidates, run the complete upstream Redis 7.2.4 external-mode Tcl suite (`scripts/upstream_redis_tcl_full.py`) directly on a Tcl-equipped build host as part of the **`/dsr`** qualification pipeline (never GitHub Actions), inspect `artifacts/upstream_redis_tcl_full/report.json` and the raw Tcl log, and commit both in-tree; exact release requirements are documented in `AGENTS.md`.
 
 ---
 
@@ -2049,13 +2043,13 @@ For release candidates, the complete upstream Redis 7.2.4 external-mode Tcl work
 
 - [`AGENTS.md`](AGENTS.md) — multi-agent build/coordination conventions and mandatory release-fidelity procedure
 - [`scripts/README.md`](scripts/README.md) — fidelity layers, upstream Tcl runners, and differential gate taxonomy
-- [`CHANGELOG.md`](CHANGELOG.md) — date-bounded phase history
-- [`docs/planning/FEATURE_PARITY.md`](docs/planning/FEATURE_PARITY.md) — per-feature parity matrix
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes and date-bounded phase history
+- [`docs/planning/FEATURE_PARITY.md`](docs/planning/FEATURE_PARITY.md) — historical V1 per-feature parity matrix
 - [`docs/planning/COMPREHENSIVE_SPEC_FOR_FRANKENREDIS_V1.md`](docs/planning/COMPREHENSIVE_SPEC_FOR_FRANKENREDIS_V1.md) — design spec
 - [`docs/planning/SECURITY_COMPATIBILITY_THREAT_MATRIX_V1.md`](docs/planning/SECURITY_COMPATIBILITY_THREAT_MATRIX_V1.md) — threat-class matrix
 - [`docs/planning/TEST_LOG_SCHEMA_V1.md`](docs/planning/TEST_LOG_SCHEMA_V1.md) — structured test log contract
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — threat model
-- [`artifacts/optimization/phase2-final/DELTA_REPORT.md`](artifacts/optimization/phase2-final/DELTA_REPORT.md) — current performance delta
+- [`artifacts/optimization/phase2-final/DELTA_REPORT.md`](artifacts/optimization/phase2-final/DELTA_REPORT.md) — historical (2026-04-13) Phase 2 performance delta
 - [`artifacts/optimization/throughput-gap/ISOMORPHISM_PROOF_LAZY_DIGEST.md`](artifacts/optimization/throughput-gap/ISOMORPHISM_PROOF_LAZY_DIGEST.md) — throughput-recovery proof
 
 ---
@@ -2072,7 +2066,7 @@ Pointers to the literature and to related projects whose decisions FrankenRedis 
 
 ### Algorithms
 
-- **Skiplist.** William Pugh, *"Skip Lists: A Probabilistic Alternative to Balanced Trees"* (CACM 1990). FrankenRedis implements a custom skiplist (`crates/fr-store/src/skiplist.rs`) alongside a compact listpack for sorted sets, matching upstream's `O(log n)` ordered access, by-rank lookup, and by-range scan.
+- **Ordered sorted-set rank index (`ZRankTreap`).** William Pugh, *"Skip Lists: A Probabilistic Alternative to Balanced Trees"* (CACM 1990) inspired Redis's sorted-set layout; FrankenRedis implements an order-statistic treap (`ZRankTreap` in `crates/fr-store/src/lib.rs`) alongside a compact listpack for sorted sets, matching upstream's `O(log n)` ordered access, by-rank lookup, and by-range scan.
 - **HyperLogLog.** Flajolet, Fusy, Gandouet, Meunier, *"HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm"* (2007); plus Heule, Nunkesser, Hall, *"HyperLogLog in Practice"* (2013) for the small-cardinality bias correction and the sparse representation.
 - **Geohash.** G. M. Morton, *"A computer-oriented geodetic data base and a new technique in file sequencing"* (IBM 1966); the Z-order curve / bit-interleaving idea Redis applies to spatial indexing.
 - **CRC64.** Jones polynomial as adapted in `redis/src/crc64.c`; the Reed-Solomon-style polynomial-arithmetic background is covered in Koopman & Chakravarty, *"32-Bit Cyclic Redundancy Codes for Internet Applications"* (DSN 2002).
@@ -2115,15 +2109,15 @@ Numbers behind the "clean-room reimplementation" claim:
 | Commits on `main` (2026-09-03) | ~8,400 |
 | Active development days | 171 |
 | Conformance fixture cases | 5,076 |
-| Conformance fixture families | 43 |
+| Conformance fixture suite files | 44 |
 | Upstream Redis Tcl fast hard gate | 72 selected assertions |
 | Complete upstream Redis Tcl lane | every default Redis 7.2.4 `runtest --list-tests` unit, external mode |
 | `cargo-fuzz` targets | 33 |
 | Redis 7.2.4 base commands implemented | 241 |
 | Distinct command-name dispatch arms in `fr-command` | 231 |
 | RDB version emitted | 11 |
-| Live beads | 59 as of 2026-09-03 (8 open, 42 in_progress, 1 blocked, 6 deferred, 1 frozen, plus new reality-check beads). This row goes stale by design — the live count is `jq -r '.status' .beads/issues.jsonl \| sort \| uniq -c` |
-| `unsafe` sites across all 16 crates | 61: `fr-simd` 46 (SIMD kernels), `fr-command` 7 (libc locale for `SORT ALPHA`), `fr-uring` 5 (io_uring, feature-gated), `fr-runtime` 3 (`libc::waitpid`) |
+| Live beads | 59 as of 2026-09-03 (tracked live via `jq -r '.status' .beads/issues.jsonl \| sort \| uniq -c`) |
+| `unsafe` sites across all 16 crates | 73: `fr-simd` 46 (SIMD kernels), `fr-command` 11 (libc locale for `SORT ALPHA` + Lua collation), `fr-uring` 5 (io_uring, feature-gated), `fr-runtime` 11 (Unix signals, guarded `fork`, `kill`, `waitpid`, `_exit`) |
 | Tagged releases | Pre-1.0 (`v0.3.0` tagged on GitHub) |
 
 ---
@@ -2153,8 +2147,8 @@ Numbers behind the "clean-room reimplementation" claim:
 | **RDB** | Redis Database. A binary point-in-time snapshot of the keyspace. FrankenRedis emits RDB version 11. |
 | **RESP / RESP2 / RESP3** | REdis Serialization Protocol. RESP2 is the legacy line/bulk/array/integer/error protocol; RESP3 adds map/set/double/bool/null/big-number types. Negotiated via `HELLO`. |
 | **S_DOWN / O_DOWN** | Sentinel subjective-down / objective-down. Subjective = "this Sentinel hasn't heard from the instance in `down-after-milliseconds`"; objective = "at least `quorum` Sentinels agree." |
-| **SDS** | Simple Dynamic String. Redis's string type. FrankenRedis stores strings as `SmallStr` (inline ≤23 B or heap `Box<[u8]>`) or `Value::Integer(i64)` with promotion metadata on the wrapping `Entry`. |
-| **skiplist** | Probabilistic ordered data structure Redis uses for the ordered side of large sorted sets. FrankenRedis implements a custom skiplist (`crates/fr-store/src/skiplist.rs`) paired with a compact listpack for small sorted sets. |
+| **SDS** | Simple Dynamic String. Redis's string type. FrankenRedis stores strings as `SmallStr` (inline ≤15 B or heap `Vec<u8>`) or `Value::Integer(i64)` inside a 40-byte `Entry` / 24-byte `Value`. |
+| **skiplist** | Probabilistic ordered data structure Redis uses for the ordered side of large sorted sets. FrankenRedis implements an order-statistic treap (`ZRankTreap` in `crates/fr-store/src/lib.rs`) paired with a compact listpack for small sorted sets. |
 | **threat class** | One of eight categories in `fr-config::ThreatClass` describing what kind of misbehavior a request represents. Drives the policy decision in hardened mode. |
 | **upstream Tcl lane** | Redis 7.2.4's own unmodified default `runtest` suite executed against FrankenRedis through upstream's external-server mode. |
 | **vendored Redis** | The pinned Redis 7.2.4 source/binary used as the canonical live behavioral oracle by the conformance harness. |

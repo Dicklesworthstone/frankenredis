@@ -1,5 +1,7 @@
 # FEATURE_PARITY
 
+> **Historical V1 Baseline Notice (2026-12-11):** The parity matrix below captures the initial April 2026 V1 implementation wave (when counts were 227/241 commands and ~3,700 conformance cases). It predates later work (5,076 bespoke cases across 44 suite files, upstream Redis 7.2.4 Tcl harness, Sentinel peer voting/failover/scripts, fork-safety hardening, Lua memory/abort hardening, and ongoing cluster-bus/RaptorQ-2.x closure). For current live status, measured gaps, and release readiness, see [`README.md`](../../README.md), [`docs/RELEASE_READINESS_SCORECARD.md`](../RELEASE_READINESS_SCORECARD.md), and [`docs/REALITY_CHECK_AND_BRIDGE_PLAN.md`](../REALITY_CHECK_AND_BRIDGE_PLAN.md).
+
 Non-negotiable policy:
 - This matrix tracks progress toward absolute, total drop-in parity.
 - No row may be permanently excluded; sequencing deferrals must convert to closure work.

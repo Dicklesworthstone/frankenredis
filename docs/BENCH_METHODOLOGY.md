@@ -298,10 +298,12 @@ replace, the exclusive `[trj] CLAIM` / `[trj] RELEASE` booking contract.
   `perf_event_paranoid = 4` (no counters, no sampling); `hz1` completed a full profile + PMU A/B in
   one fail-closed invocation. A perf failure on one worker is **not** a fleet-wide blocker — retry,
   and record which worker produced the number.
-- `rch` does **not** return a linked binary. An **in-crate bench target** (`cargo bench -p <crate>`)
-  runs entirely inside the worker's own process and therefore works; a **server A/B** (two
-  `fr-server` binaries under `perf stat`) does not, because the binaries never come back. This is the
-  line between what can and cannot be measured today.
+- `rch` artifact retrieval **requires `env -u CARGO_TARGET_DIR`** (see Section 2 above). With
+  `CARGO_TARGET_DIR` unset, `RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build
+  --profile release-perf -p fr-server` retrieves the linked `target/release-perf/frankenredis`
+  binary cleanly. Leaving `CARGO_TARGET_DIR` exported from `~/.zshrc` makes artifact retrieval
+  return ~0 bytes, which previously prevented server A/B comparisons until `fb1bbf73d` resolved the
+  retrieval path. In-crate benches (`cargo bench -p <crate>`) run directly inside the remote worker.
 - This host has `perf_event_paranoid = 1`, so profiling an **already-existing** binary is always
   available and needs no Cargo at all.
 

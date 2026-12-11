@@ -13221,3 +13221,266 @@ fn large_fragmented_writes_and_dlrc_multi_client_fairness() {
     }
     flood.join().expect("flood client panicked");
 }
+
+/// Companion live 3-sentinel quorum-2 TCP E2E test for `6ax94.6`:
+/// configures executable `notification-script` and `client-reconfig-script`
+/// across 3 Sentinel processes (quorum=2), kills the primary, verifies
+/// automatic quorum failover, restarts the former primary to verify demotion,
+/// and asserts real script execution across the full Sentinel lifecycle.
+#[cfg(unix)]
+#[test]
+fn three_fr_sentinels_quorum_two_execute_notification_and_reconfig_scripts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("fr-e2e-sentinel-scripts");
+    let master_port = reserve_port();
+    let replica1_port = reserve_port();
+    let replica2_port = reserve_port();
+    let sentinel_ports = [reserve_port(), reserve_port(), reserve_port()];
+
+    let master_dir = dir.join("master");
+    let replica1_dir = dir.join("replica1");
+    let replica2_dir = dir.join("replica2");
+    std::fs::create_dir_all(&master_dir).expect("mkdir master");
+    std::fs::create_dir_all(&replica1_dir).expect("mkdir replica1");
+    std::fs::create_dir_all(&replica2_dir).expect("mkdir replica2");
+
+    let master_conf = master_dir.join("redis.conf");
+    std::fs::write(&master_conf, format!("dir {}\nsave \"\"\n", master_dir.display()))
+        .expect("write master conf");
+    let _master = spawn_frankenredis_with_config(master_port, master_conf.to_str().unwrap());
+    let _replica1 = spawn_frankenredis(replica1_port, Some(master_port));
+    let _replica2 = spawn_frankenredis(replica2_port, Some(master_port));
+    wait_for_replica_sync(replica1_port, Duration::from_secs(10));
+    wait_for_replica_sync(replica2_port, Duration::from_secs(10));
+
+    let mut notify_logs = Vec::new();
+    let mut reconfig_logs = Vec::new();
+    let mut sentinels = Vec::new();
+
+    for (idx, &sport) in sentinel_ports.iter().enumerate() {
+        let sdir = dir.join(format!("sentinel-{idx}"));
+        std::fs::create_dir_all(&sdir).expect("mkdir sentinel dir");
+        let nlog = sdir.join("notify.log");
+        let rlog = sdir.join("reconfig.log");
+        let nscript = sdir.join("notify.sh");
+        let rscript = sdir.join("reconfig.sh");
+        std::fs::write(
+            &nscript,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$1\" \"$2\" >> \"{}\"\n",
+                nlog.display()
+            ),
+        )
+        .expect("write notify script");
+        std::fs::set_permissions(&nscript, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod notify script");
+        std::fs::write(
+            &rscript,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" >> \"{}\"\n",
+                rlog.display()
+            ),
+        )
+        .expect("write reconfig script");
+        std::fs::set_permissions(&rscript, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod reconfig script");
+
+        let sconf = sdir.join("sentinel.conf");
+        std::fs::write(
+            &sconf,
+            format!(
+                "port {sport}\n\
+                 sentinel deny-scripts-reconfig no\n\
+                 sentinel monitor m1 127.0.0.1 {master_port} 2\n\
+                 sentinel down-after-milliseconds m1 1500\n\
+                 sentinel failover-timeout m1 20000\n\
+                 sentinel notification-script m1 {}\n\
+                 sentinel client-reconfig-script m1 {}\n",
+                nscript.display(),
+                rscript.display(),
+            ),
+        )
+        .expect("write sentinel.conf");
+
+        let log_path = sdir.join("stderr.log");
+        let log_file = std::fs::File::create(&log_path).expect("create sentinel stderr log");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+        cmd.arg("--bind")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(sport.to_string())
+            .arg("--mode")
+            .arg("strict")
+            .arg("--sentinel")
+            .arg("--config")
+            .arg(&sconf)
+            .current_dir(&sdir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+        sentinels.push(ManagedChild::spawn_ready(cmd, Some(log_path), sport));
+        notify_logs.push(nlog);
+        reconfig_logs.push(rlog);
+    }
+
+    for port in sentinel_ports {
+        wait_until(
+            Duration::from_secs(40),
+            || sentinel_master_field(port, b"m1", "num-other-sentinels").as_deref() == Some("2"),
+            "each sentinel to discover its two peers",
+        );
+        wait_for_sentinel_replica_probed(port, b"m1", replica1_port);
+        wait_for_sentinel_replica_probed(port, b"m1", replica2_port);
+    }
+
+    // Helper that tolerates transient client disconnects during SLAVEOF / FULLRESYNC
+    // role demotions on non-promoted replicas and restarted former primaries.
+    fn try_fetch_info_replication(port: u16) -> Option<String> {
+        let mut client = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
+        let _ = client.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = client.set_write_timeout(Some(Duration::from_millis(500)));
+        client.write_all(&encode_command(&[b"INFO", b"replication"])).ok()?;
+        let mut acc = Vec::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..16 {
+            match client.read(&mut buf) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    acc.extend_from_slice(&buf[..n]);
+                    if let Ok(parsed) = parse_frame(&acc) {
+                        return match parsed.frame {
+                            RespFrame::BulkString(Some(bytes)) => String::from_utf8(bytes).ok(),
+                            _ => None,
+                        };
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    // Kill primary and wait for automatic quorum-2 failover to one of the two replicas.
+    send_shutdown_nosave(master_port);
+
+    let promoted_by = Instant::now() + Duration::from_secs(90);
+    let promoted_port = loop {
+        if try_fetch_info_replication(replica1_port).is_some_and(|i| i.contains("role:master")) {
+            break replica1_port;
+        }
+        if try_fetch_info_replication(replica2_port).is_some_and(|i| i.contains("role:master")) {
+            break replica2_port;
+        }
+        assert!(
+            Instant::now() < promoted_by,
+            "no sentinel promoted a replica within 90s; {}",
+            sentinel_master_snapshot(&sentinel_ports, b"m1")
+        );
+        thread::sleep(Duration::from_millis(200));
+    };
+    let promoted_port_str = promoted_port.to_string();
+    for port in sentinel_ports {
+        let converged_by = Instant::now() + Duration::from_secs(60);
+        while sentinel_master_field(port, b"m1", "port").as_deref()
+            != Some(promoted_port_str.as_str())
+        {
+            assert!(
+                Instant::now() < converged_by,
+                "sentinel {port} did not converge on promoted master {promoted_port}; {}",
+                sentinel_master_snapshot(&sentinel_ports, b"m1")
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    // Restart former primary on its original port and wait for Sentinel to demote it to replica.
+    let _restarted_old_master =
+        spawn_frankenredis_with_config(master_port, master_conf.to_str().unwrap());
+    let demoted_by = Instant::now() + Duration::from_secs(45);
+    while !try_fetch_info_replication(master_port)
+        .is_some_and(|info| info.contains("role:slave") && info.contains(&promoted_port_str))
+    {
+        assert!(
+            Instant::now() < demoted_by,
+            "restarted former master was not demoted to replica of {promoted_port}; {}",
+            sentinel_master_snapshot(&sentinel_ports, b"m1")
+        );
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    // Give notification/reconfig script runners a moment to drain all queued executions.
+    let drain_by = Instant::now() + Duration::from_secs(15);
+    loop {
+        let all_combined: String = notify_logs
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reconfig_combined: String = reconfig_logs
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if all_combined.contains("+switch-master|") && !reconfig_combined.is_empty() {
+            break;
+        }
+        if Instant::now() >= drain_by {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let combined_notify: String = notify_logs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            format!(
+                "=== sentinel-{i} notify ===\n{}",
+                std::fs::read_to_string(p).unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let combined_reconfig: String = reconfig_logs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            format!(
+                "=== sentinel-{i} reconfig ===\n{}",
+                std::fs::read_to_string(p).unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for required_event in [
+        "+monitor|",
+        "+sdown|",
+        "+odown|",
+        "+new-epoch|",
+        "+elected-leader|",
+        "+selected-slave|",
+        "+promoted-slave|",
+        "+switch-master|",
+    ] {
+        assert!(
+            combined_notify.contains(required_event),
+            "missing required Sentinel notification event `{required_event}` across 3-sentinel logs!\n{combined_notify}\n{combined_reconfig}\n{}",
+            sentinel_master_snapshot(&sentinel_ports, b"m1")
+        );
+    }
+
+    let expected_reconfig_tail = format!("127.0.0.1|{master_port}|127.0.0.1|{promoted_port}");
+    assert!(
+        combined_reconfig.contains(&expected_reconfig_tail),
+        "missing expected client-reconfig-script transition `{expected_reconfig_tail}`!\n{combined_reconfig}\n{combined_notify}"
+    );
+
+    send_shutdown_nosave(master_port);
+    send_shutdown_nosave(replica1_port);
+    send_shutdown_nosave(replica2_port);
+    for port in sentinel_ports {
+        send_shutdown_nosave(port);
+    }
+    drop(sentinels);
+}

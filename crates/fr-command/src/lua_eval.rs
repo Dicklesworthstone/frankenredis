@@ -13479,7 +13479,6 @@ impl<'a> LuaState<'a> {
                         t.inner.borrow_mut().array.push(val);
                     }
                 } else {
-                    self.charge_lua_memory(32)?;
                     // (frankenredis-jwkhc) Redis's vendored Lua has the bounds
                     // check stripped from ltablib.c::tinsert:
                     //   if (pos > e) e = pos;  /* `grow' array if necessary */
@@ -13487,6 +13486,7 @@ impl<'a> LuaState<'a> {
                     // array (or stores in the hash part for non-positive keys)
                     // rather than erroring.
                     let pos_i = lua_required_integer_arg(inv, 2, &args[1])?;
+                    self.charge_lua_memory(32)?;
                     let val = args[2].clone();
                     if let LuaValue::Table(ref mut t) = args[0] {
                         if pos_i >= 1 {
@@ -35561,10 +35561,10 @@ end
         // 1. xpcall with an error handler that returns nothing yields (false, nil), NOT err_val.
         let mut store = Store::new();
         let res = eval_script(
-            &mut store,
             b"local ok, val = xpcall(function() error('boom') end, function() end); return {ok and 1 or 0, val == nil and 1 or 0}",
             &[],
             &[],
+            &mut store,
             1,
         )
         .expect("xpcall empty handler");
@@ -35574,28 +35574,28 @@ end
             "xpcall with empty-return handler must return (false, nil)"
         );
 
-        // 2. newproxy(true) userdata dispatches `__len` metamethod on `#u`.
+        // 2. newproxy(true) userdata dispatches `__len` metamethod on `#u` with Lua 5.1 `(userdata, nil)` args.
         let res = eval_script(
+            b"local u = newproxy(true); local mt = getmetatable(u); mt.__len = function(a, b) return (a == u and b == nil) and 77 or -1 end; return #u",
+            &[],
+            &[],
             &mut store,
-            b"local u = newproxy(true); local mt = getmetatable(u); mt.__len = function(a, b) return (a == u and b == u) and 77 or -1 end; return #u",
-            &[],
-            &[],
             2,
         )
         .expect("newproxy __len");
         assert_eq!(res, RespFrame::Integer(77));
 
         // Userdata without `__len` still errors cleanly.
-        let err = eval_script(&mut store, b"local u = newproxy(true); return #u", &[], &[], 3)
+        let err = eval_script(b"local u = newproxy(true); return #u", &[], &[], &mut store, 3)
             .expect_err("userdata without __len must error");
         assert!(err.contains("attempt to get length of"), "unexpected err: {err}");
 
         // 3. collectgarbage("count") & gcinfo() reflect real growing allocations (not hardcoded 32.0).
         let res = eval_script(
-            &mut store,
             b"local a = collectgarbage('count'); local g1 = gcinfo(); local s = string.rep('x', 131072); local b = collectgarbage('count'); local g2 = gcinfo(); return {b > a and 1 or 0, g2 > g1 and 1 or 0, #s}",
             &[],
             &[],
+            &mut store,
             4,
         )
         .expect("gcinfo growth");
@@ -35610,53 +35610,63 @@ end
 
         // 4. Uncatchable memory-limit abort: exponential string bomb inside pcall/xpcall/coroutine
         // cannot be caught by any Lua error handler.
-        let mut state = LuaState::new(&mut store, 5);
-        state.set_memory_limit_bytes(512 * 1024);
-        let oom_pcall = state.execute(
-            b"return pcall(function() local s = 'a'; for i = 1, 30 do s = s .. s end; return #s end)",
-        );
-        assert!(
-            matches!(oom_pcall, Err(ref e) if e.contains("not enough memory")),
-            "pcall must NOT swallow Lua memory limit abort: {oom_pcall:?}"
-        );
+        {
+            let mut state = LuaState::new(&mut store, 5);
+            state.set_memory_limit_bytes(512 * 1024);
+            let oom_pcall = state.execute(
+                b"return pcall(function() local s = 'a'; for i = 1, 30 do s = s .. s end; return #s end)",
+            );
+            assert!(
+                matches!(oom_pcall, Err(ref e) if e.contains("not enough memory")),
+                "pcall must NOT swallow Lua memory limit abort: {oom_pcall:?}"
+            );
+        }
 
-        let mut state2 = LuaState::new(&mut store, 6);
-        state2.set_memory_limit_bytes(512 * 1024);
-        let oom_xpcall = state2.execute(
-            b"return xpcall(function() return string.rep('z', 2 * 1024 * 1024) end, function() return 'swallowed' end)",
-        );
-        assert!(
-            matches!(oom_xpcall, Err(ref e) if e.contains("not enough memory")),
-            "xpcall must NOT swallow Lua memory limit abort: {oom_xpcall:?}"
-        );
+        {
+            let mut state2 = LuaState::new(&mut store, 6);
+            state2.set_memory_limit_bytes(512 * 1024);
+            let oom_xpcall = state2.execute(
+                b"return xpcall(function() return string.rep('z', 2 * 1024 * 1024) end, function() return 'swallowed' end)",
+            );
+            assert!(
+                matches!(oom_xpcall, Err(ref e) if e.contains("not enough memory")),
+                "xpcall must NOT swallow Lua memory limit abort: {oom_xpcall:?}"
+            );
+        }
 
-        let mut state3 = LuaState::new(&mut store, 7);
-        state3.set_memory_limit_bytes(512 * 1024);
-        let oom_coro = state3.execute(
-            b"local co = coroutine.create(function() return string.rep('z', 2 * 1024 * 1024) end); return coroutine.resume(co)",
-        );
-        assert!(
-            matches!(oom_coro, Err(ref e) if e.contains("not enough memory")),
-            "coroutine.resume must NOT swallow Lua memory limit abort: {oom_coro:?}"
-        );
+        {
+            let mut state3 = LuaState::new(&mut store, 7);
+            state3.set_memory_limit_bytes(512 * 1024);
+            let oom_coro = state3.execute(
+                b"local co = coroutine.create(function() return string.rep('z', 2 * 1024 * 1024) end); return coroutine.resume(co)",
+            );
+            assert!(
+                matches!(oom_coro, Err(ref e) if e.contains("not enough memory")),
+                "coroutine.resume must NOT swallow Lua memory limit abort: {oom_coro:?}"
+            );
+        }
 
         // 5. Uncatchable timeout/iteration abort across pcall & xpcall.
-        let mut state4 = LuaState::new(&mut store, 8);
-        let iter_pcall = state4.execute(
-            b"return pcall(function() while true do end end)",
-        );
-        assert!(
-            matches!(iter_pcall, Err(ref e) if e.contains("maximum iteration count")),
-            "pcall must NOT swallow script timeout/kill abort: {iter_pcall:?}"
-        );
+        {
+            let mut state4 = LuaState::new(&mut store, 8);
+            let iter_pcall = state4.execute(
+                b"return pcall(function() while true do end end)",
+            );
+            assert!(
+                matches!(iter_pcall, Err(ref e) if e.contains("maximum iteration count")),
+                "pcall must NOT swallow script timeout/kill abort: {iter_pcall:?}"
+            );
+        }
 
-        let mut state5 = LuaState::new(&mut store, 9);
-        let iter_xpcall_handler = state5.execute(
-            b"return xpcall(function() error('trigger') end, function() while true do end end)",
-        );
-        assert!(
-            matches!(iter_xpcall_handler, Err(ref e) if e.contains("maximum iteration count")),
-            "xpcall error handler abort must NOT be swallowed as 'error in error handling': {iter_xpcall_handler:?}"
-        );
+        {
+            let mut state5 = LuaState::new(&mut store, 9);
+            let iter_xpcall_handler = state5.execute(
+                b"return xpcall(function() error('trigger') end, function() while true do end end)",
+            );
+            assert!(
+                matches!(iter_xpcall_handler, Err(ref e) if e.contains("maximum iteration count")),
+                "xpcall error handler abort must NOT be swallowed as 'error in error handling': {iter_xpcall_handler:?}"
+            );
+        }
     }
 }
