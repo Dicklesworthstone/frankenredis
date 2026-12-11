@@ -14,6 +14,7 @@ use fr_store::{
     StreamPendingRecord, Value, ValueType, decode_db_key, glob_match, read_rss_bytes,
     read_total_system_memory_bytes, redis_score_to_string, sha1_hex_public,
 };
+#[cfg(any(test, feature = "bench-reference"))]
 use icu_collator::CollatorBorrowed;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
@@ -30857,6 +30858,33 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         // "Unknown node <name>" wording.
         let node_id = String::from_utf8_lossy(&argv[4]);
         Ok(RespFrame::Error(format!("ERR Unknown node {node_id}")))
+    } else if sub.eq_ignore_ascii_case("MALLCTL") || sub.eq_ignore_ascii_case("MALLCTL-STR") {
+        // Advertised in DEBUG HELP for Redis 7.2.4 parity; FrankenRedis uses
+        // mimalloc (not jemalloc), so return an explicit diagnostic rather than
+        // falling through to "unknown subcommand".
+        if argv.len() < 3 || argv.len() > 4 {
+            return Err(debug_subcommand_envelope_error(sub));
+        }
+        Ok(RespFrame::Error(format!(
+            "ERR DEBUG {sub} requires jemalloc (not supported with mimalloc allocator)"
+        )))
+    } else if sub.eq_ignore_ascii_case("RESTART") || sub.eq_ignore_ascii_case("CRASH-AND-RECOVER") {
+        // Advertised in DEBUG HELP for Redis 7.2.4 parity; validate optional
+        // delay argument and fail closed cleanly rather than "unknown subcommand".
+        if argv.len() > 3 {
+            return Err(debug_subcommand_envelope_error(sub));
+        }
+        if let Some(delay_arg) = argv.get(2) {
+            let delay = parse_i64_arg(delay_arg)?;
+            if delay < 0 {
+                return Err(CommandError::Custom(
+                    "ERR value is not an integer or out of range".to_string(),
+                ));
+            }
+        }
+        Ok(RespFrame::Error(format!(
+            "ERR DEBUG {sub} is not supported in this server build"
+        )))
     } else {
         // Upstream debug.c::debugCommand routes the unknown-subcommand
         // fallthrough through addReplySubcommandSyntaxError, which
@@ -32680,6 +32708,7 @@ fn partial_sort_window<T>(
 /// `a/A < b/B < ... < z/Z`, and case is a TERTIARY difference — so the two halves of a
 /// case pair share ONE primary rank here and are separated only by
 /// [`ascii_alnum_tertiary_table`].
+#[cfg(any(test, feature = "bench-reference"))]
 const fn ascii_alnum_primary_table() -> [u8; 256] {
     let mut table = [0u8; 256];
     let mut digit = 0usize;
@@ -32697,6 +32726,7 @@ const fn ascii_alnum_primary_table() -> [u8; 256] {
 }
 
 /// Tertiary (case) rank: lowercase and digits below uppercase, `0` outside the domain.
+#[cfg(any(test, feature = "bench-reference"))]
 const fn ascii_alnum_tertiary_table() -> [u8; 256] {
     let mut table = [0u8; 256];
     let mut digit = 0usize;
@@ -32713,9 +32743,12 @@ const fn ascii_alnum_tertiary_table() -> [u8; 256] {
     table
 }
 
+#[cfg(any(test, feature = "bench-reference"))]
 static ASCII_ALNUM_PRIMARY: [u8; 256] = ascii_alnum_primary_table();
+#[cfg(any(test, feature = "bench-reference"))]
 static ASCII_ALNUM_TERTIARY: [u8; 256] = ascii_alnum_tertiary_table();
 
+#[cfg(any(test, feature = "bench-reference"))]
 #[inline]
 fn in_ascii_alnum_collation_domain(value: &[u8]) -> bool {
     value
@@ -32743,6 +32776,7 @@ fn in_ascii_alnum_collation_domain(value: &[u8]) -> bool {
 /// the letters rather than by length. Both live outside the domain and have to be
 /// recognised as such BEFORE the fast path commits to an answer, which a scan that
 /// stopped at the first difference would not do.
+#[cfg(any(test, feature = "bench-reference"))]
 #[inline]
 fn ascii_alnum_collate(left: &[u8], right: &[u8]) -> Option<Ordering> {
     if !in_ascii_alnum_collation_domain(left) || !in_ascii_alnum_collation_domain(right) {
@@ -33194,6 +33228,7 @@ fn sort_alpha_order_glibc(
 ///
 /// `pub` so `benches/sort_alpha_compare.rs` can A/B it in one binary against its `#[inline(never)]`
 /// pre-short-circuit reference arm (see `docs/BENCH_METHODOLOGY.md`).
+#[cfg(any(test, feature = "bench-reference"))]
 pub fn sort_alpha_compare(
     collator: Option<&CollatorBorrowed<'_>>,
     left: &[u8],
@@ -33215,6 +33250,7 @@ pub fn sort_alpha_compare(
 /// `sort_alpha_compare` keeps its old signature and its old behaviour verbatim, so
 /// `benches/sort_alpha_compare.rs` and the existing pinning tests measure and assert the
 /// same thing they did before.
+#[cfg(any(test, feature = "bench-reference"))]
 pub fn sort_alpha_compare_with_ascii_fast_path(
     collator: Option<&CollatorBorrowed<'_>>,
     ascii_fast_path: bool,
@@ -92227,6 +92263,25 @@ mod tests {
                     "CLIENT REPLY ON should clear any pending SKIP before later commands",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn debug_help_advertised_subcommands_never_return_unknown_subcommand() {
+        let mut store = Store::new();
+        for argv in [
+            vec![b"DEBUG".to_vec(), b"MALLCTL".to_vec(), b"arenas.narenas".to_vec()],
+            vec![b"DEBUG".to_vec(), b"MALLCTL-STR".to_vec(), b"opt.abort".to_vec()],
+            vec![b"DEBUG".to_vec(), b"RESTART".to_vec()],
+            vec![b"DEBUG".to_vec(), b"RESTART".to_vec(), b"100".to_vec()],
+            vec![b"DEBUG".to_vec(), b"CRASH-AND-RECOVER".to_vec()],
+            vec![b"DEBUG".to_vec(), b"CRASH-AND-RECOVER".to_vec(), b"50".to_vec()],
+        ] {
+            let reply = dispatch_argv(&argv, &mut store, 1).expect("debug subcommand reply");
+            assert!(
+                matches!(reply, RespFrame::Error(ref msg) if !msg.contains("unknown subcommand")),
+                "advertised DEBUG HELP subcommand {argv:?} returned unknown subcommand: {reply:?}"
+            );
         }
     }
 }
