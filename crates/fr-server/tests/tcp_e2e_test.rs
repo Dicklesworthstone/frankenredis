@@ -7846,6 +7846,263 @@ fn tcp_multi_client_concurrent_access_roundtrip_with_pipeline_depth_ten() {
 
 // ---------- Persistence restart tests ----------
 
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_background_persistence_stays_single_threaded_under_output_backpressure() {
+    fn assert_single_threaded(server: &ManagedChild) {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", server.child.id()))
+            .expect("read live server thread count");
+        let threads = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Threads:"))
+            .expect("Linux process status has a Threads field")
+            .trim()
+            .parse::<usize>()
+            .expect("numeric Threads field");
+        assert_eq!(
+            threads, 1,
+            "background persistence must not inherit writer or resolver threads"
+        );
+    }
+
+    fn readers_have_pending_output(client: &mut BufferedTcpClient, names: &[&str]) -> bool {
+        let RespFrame::BulkString(Some(body)) = client.send_command(&[b"CLIENT", b"LIST"]) else {
+            panic!("CLIENT LIST must return a bulk string");
+        };
+        let listing = String::from_utf8_lossy(&body);
+        names.iter().all(|name| {
+            let field = format!("name={name}");
+            listing.lines().any(|line| {
+                line.split_ascii_whitespace()
+                    .any(|item| item == field.as_str())
+                    && line.split_ascii_whitespace().any(|item| {
+                        item.strip_prefix("obl=")
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .is_some_and(|bytes| bytes > 0)
+                    })
+            })
+        })
+    }
+
+    fn assert_dataset(
+        client: &mut BufferedTcpClient,
+        payload: &[u8],
+        counter: u64,
+        has_later_write: bool,
+    ) {
+        assert_eq!(
+            client.send_command(&[b"GET", b"fork:payload"]),
+            RespFrame::BulkString(Some(payload.to_vec()))
+        );
+        assert_eq!(
+            client.send_command(&[b"GET", b"fork:counter"]),
+            RespFrame::BulkString(Some(counter.to_string().into_bytes()))
+        );
+        assert_eq!(
+            client.send_command(&[b"HGET", b"fork:hash", b"field"]),
+            RespFrame::BulkString(Some(b"value".to_vec()))
+        );
+        assert_eq!(
+            client.send_command(&[b"LRANGE", b"fork:list", b"0", b"-1"]),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"first".to_vec())),
+                RespFrame::BulkString(Some(b"second".to_vec())),
+            ]))
+        );
+        assert_eq!(
+            client.send_command(&[b"GET", b"fork:after-snapshot"]),
+            RespFrame::BulkString(has_later_write.then(|| b"incremental".to_vec()))
+        );
+        assert_eq!(
+            client.send_command(&[b"DBSIZE"]),
+            RespFrame::Integer(if has_later_write { 5 } else { 4 })
+        );
+    }
+
+    const REPLIES_PER_READER: usize = 256;
+    const CYCLES: u64 = 3;
+    let reader_names = ["fork-slow-0", "fork-slow-1"];
+    let payload: Vec<u8> = (0..=u8::MAX).cycle().take(64 * 1024).collect();
+    let dir = unique_temp_dir("frankenredis-single-thread-fork");
+    let rdb = dir.join("dump.rdb");
+    let aof = dir.join("appendonly.aof");
+    let rdb_path = rdb.to_str().expect("RDB path");
+    let aof_path = aof.to_str().expect("AOF path");
+    let port = reserve_port();
+    {
+        let server = spawn_frankenredis_opts(port, None, Some(aof_path), Some(rdb_path));
+        let mut control = BufferedTcpClient::connect(port);
+        assert_eq!(
+            control.send_command(&[
+                b"CONFIG",
+                b"SET",
+                b"save",
+                b"",
+                b"auto-aof-rewrite-percentage",
+                b"0",
+                b"appendfsync",
+                b"always",
+                b"client-output-buffer-limit",
+                b"normal 64mb 0 0",
+            ]),
+            RespFrame::SimpleString("OK".into())
+        );
+        assert_single_threaded(&server);
+        assert_eq!(
+            control.send_command(&[b"SET", b"fork:payload", &payload]),
+            RespFrame::SimpleString("OK".into())
+        );
+        assert_eq!(
+            control.send_command(&[b"SET", b"fork:counter", b"0"]),
+            RespFrame::SimpleString("OK".into())
+        );
+        assert_eq!(
+            control.send_command(&[b"HSET", b"fork:hash", b"field", b"value"]),
+            RespFrame::Integer(1)
+        );
+        assert_eq!(
+            control.send_command(&[b"RPUSH", b"fork:list", b"first", b"second"]),
+            RespFrame::Integer(2)
+        );
+
+        let mut pipeline = Vec::new();
+        for _ in 0..REPLIES_PER_READER {
+            pipeline.extend_from_slice(&encode_command(&[b"GET", b"fork:payload"]));
+        }
+        let mut readers = Vec::new();
+        for name in reader_names {
+            let mut reader = BufferedTcpClient::connect(port);
+            assert_eq!(
+                reader.send_command(&[b"CLIENT", b"SETNAME", name.as_bytes()]),
+                RespFrame::SimpleString("OK".into())
+            );
+            reader.write_all(&pipeline);
+            readers.push(reader);
+        }
+
+        // Each reader leaves 16 MiB unread. Require observable buffered output,
+        // so a host with generous socket buffers cannot vacuously pass this case.
+        for cycle in 1..=CYCLES {
+            assert_eq!(
+                control.send_command(&[b"INCR", b"fork:counter"]),
+                RespFrame::Integer(i64::try_from(cycle).expect("small cycle count"))
+            );
+            for (command, counter, progress, success) in [
+                (
+                    b"BGSAVE".as_slice(),
+                    "rdb_saves",
+                    "rdb_bgsave_in_progress",
+                    "rdb_last_bgsave_status:ok\r\n",
+                ),
+                (
+                    b"BGREWRITEAOF".as_slice(),
+                    "aof_rewrites",
+                    "aof_rewrite_in_progress",
+                    "aof_last_bgrewrite_status:ok\r\n",
+                ),
+            ] {
+                wait_until(
+                    Duration::from_secs(10),
+                    || readers_have_pending_output(&mut control, &reader_names),
+                    "both slow readers must have pending output before persistence starts",
+                );
+                assert_single_threaded(&server);
+                let before = parse_info_u64(
+                    &control.send_command(&[b"INFO", b"persistence"]),
+                    counter,
+                );
+                let expected = if command == b"BGSAVE" {
+                    "Background saving started"
+                } else {
+                    "Background append only file rewriting started"
+                };
+                assert_eq!(
+                    control.send_command(&[command]),
+                    RespFrame::SimpleString(expected.into())
+                );
+                wait_until(
+                    Duration::from_secs(30),
+                    || {
+                        assert_single_threaded(&server);
+                        assert_eq!(
+                            control.send_command(&[b"PING"]),
+                            RespFrame::SimpleString("PONG".into())
+                        );
+                        let info = control.send_command(&[b"INFO", b"persistence"]);
+                        parse_info_u64(&info, counter) == before + 1
+                            && parse_info_u64(&info, progress) == 0
+                    },
+                    "background persistence must finish while readers remain backpressured",
+                );
+                let RespFrame::BulkString(Some(info)) =
+                    control.send_command(&[b"INFO", b"persistence"])
+                else {
+                    panic!("INFO persistence must return a bulk string");
+                };
+                assert!(
+                    String::from_utf8_lossy(&info).contains(success),
+                    "persistence failed: {}",
+                    String::from_utf8_lossy(&info)
+                );
+            }
+        }
+        assert!(rdb.is_file(), "BGSAVE must publish its configured snapshot");
+        let log = server.log_contents().expect("read persistence subprocess log");
+        assert!(
+            !log.contains("background RDB save is synchronous")
+                && !log.contains("background AOF rewrite is synchronous"),
+            "the single-threaded server must use real persistence children: {log}"
+        );
+
+        // These writes belong only to the incremental AOF, after the last RDB
+        // snapshot and rewritten AOF base have both completed.
+        assert_eq!(
+            control.send_command(&[b"INCR", b"fork:counter"]),
+            RespFrame::Integer(i64::try_from(CYCLES + 1).expect("small cycle count"))
+        );
+        assert_eq!(
+            control.send_command(&[b"SET", b"fork:after-snapshot", b"incremental"]),
+            RespFrame::SimpleString("OK".into())
+        );
+        for reader in &mut readers {
+            for _ in 0..REPLIES_PER_READER {
+                assert_eq!(
+                    reader.read_response(),
+                    RespFrame::BulkString(Some(payload.clone()))
+                );
+            }
+            assert_eq!(
+                reader.send_command(&[b"PING"]),
+                RespFrame::SimpleString("PONG".into())
+            );
+        }
+        assert_single_threaded(&server);
+        assert_dataset(&mut control, &payload, CYCLES + 1, true);
+        // Abrupt termination prevents a shutdown save from hiding a failed
+        // background snapshot or a lost incremental append.
+        drop(server);
+    }
+
+    let rdb_port = reserve_port();
+    {
+        let _server = spawn_frankenredis_opts(rdb_port, None, None, Some(rdb_path));
+        assert_dataset(
+            &mut BufferedTcpClient::connect(rdb_port),
+            &payload,
+            CYCLES,
+            false,
+        );
+    }
+    let aof_port = reserve_port();
+    let _server = spawn_aof_reply_barrier_server(aof_port, &aof, "always", None);
+    assert_dataset(
+        &mut BufferedTcpClient::connect(aof_port),
+        &payload,
+        CYCLES + 1,
+        true,
+    );
+}
+
 #[test]
 fn tcp_automatic_aof_rewrite_compacts_history_and_preserves_later_writes() {
     let dir = unique_temp_dir("frankenredis-automatic-aof");
@@ -11143,6 +11400,118 @@ fn tcp_inline_acl_default_off_does_not_block_startup_replica_configuration() {
 }
 
 #[test]
+fn tcp_tls_port_refuses_unsupported_listeners_and_accepts_disabled_tls() {
+    fn startup_command(
+        mode: &str,
+        from_file: bool,
+        tls_port: &str,
+        port: u16,
+        dir: &std::path::Path,
+    ) -> (Command, PathBuf) {
+        let log_path = dir.join("stderr.log");
+        let log_file = std::fs::File::create(&log_path).expect("create TLS startup log");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+        command
+            .args(["--bind", "127.0.0.1", "--port"])
+            .arg(port.to_string())
+            .args(["--mode", mode])
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+        if from_file {
+            let config = dir.join("redis.conf");
+            std::fs::write(&config, format!("tls-port {tls_port}\n"))
+                .expect("write TLS startup config");
+            command.arg("--config").arg(config);
+        } else {
+            command.args(["--tls-port", tls_port]);
+        }
+        (command, log_path)
+    }
+
+    for mode in ["strict", "hardened"] {
+        for from_file in [false, true] {
+            let port = reserve_port();
+            let dir = unique_temp_dir("frankenredis-tls-startup-rejected");
+            let (mut command, log_path) = startup_command(mode, from_file, "6380", port, &dir);
+            let mut server = ManagedChild::spawn_once(&mut command, Some(log_path));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                assert!(
+                    TcpStream::connect(("127.0.0.1", port)).is_err(),
+                    "unsupported TLS must be rejected before a plaintext listener opens"
+                );
+                if let Some(status) = server.child.try_wait().expect("poll TLS startup refusal") {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "unsupported TLS must abort startup: {:?}",
+                    server.log_contents()
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+            let log = server.log_contents().expect("read TLS startup refusal");
+            assert_eq!(status.code(), Some(1), "{log}");
+            assert!(
+                log.contains("wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy")
+                    && log.contains("tls-port must be 0"),
+                "the refusal must explain the supported TLS deployment: {log}"
+            );
+            drop(server);
+
+            let port = reserve_port();
+            let dir = unique_temp_dir("frankenredis-tls-startup-disabled");
+            let (command, log_path) = startup_command(mode, from_file, "0", port, &dir);
+            let _server = ManagedChild::spawn_ready(command, Some(log_path), port);
+            let mut client = BufferedTcpClient::connect(port);
+            assert_eq!(
+                client.send_command(&[b"PING"]),
+                RespFrame::SimpleString("PONG".to_string())
+            );
+            assert_eq!(
+                client.send_command(&[b"CONFIG", b"SET", b"tls-port", b"0"]),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            let RespFrame::Error(error) =
+                client.send_command(&[b"CONFIG", b"SET", b"tls-port", b"6380"])
+            else {
+                panic!("wire CONFIG SET must refuse an unsupported TLS listener");
+            };
+            assert!(error.contains("wire TLS is delegated"), "{error}");
+            assert_eq!(
+                client.send_command(&[b"CONFIG", b"GET", b"tls-port"]),
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"tls-port".to_vec())),
+                    RespFrame::BulkString(Some(b"0".to_vec())),
+                ]))
+            );
+            if from_file {
+                let override_port = reserve_port();
+                let override_dir = unique_temp_dir("frankenredis-tls-cli-override");
+                let (mut command, log_path) =
+                    startup_command(mode, true, "6380", override_port, &override_dir);
+                command.args(["--tls-port", "0"]);
+                let _override_server =
+                    ManagedChild::spawn_ready(command, Some(log_path), override_port);
+                let mut overridden = BufferedTcpClient::connect(override_port);
+                assert_eq!(
+                    overridden.send_command(&[b"PING"]),
+                    RespFrame::SimpleString("PONG".to_string())
+                );
+                assert_eq!(
+                    overridden.send_command(&[b"CONFIG", b"GET", b"tls-port"]),
+                    RespFrame::Array(Some(vec![
+                        RespFrame::BulkString(Some(b"tls-port".to_vec())),
+                        RespFrame::BulkString(Some(b"0".to_vec())),
+                    ]))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn tcp_inline_acl_invalid_startup_fails_closed_and_redacts_credentials() {
     for (declarations, expected, with_aclfile) in [
         (
@@ -12353,17 +12722,17 @@ fn config_rewrite_output_restarts_cleanly_with_mutated_config_acl_and_aof() {
 #[cfg(target_os = "linux")]
 #[test]
 fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_cycles() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::AtomicBool;
 
     fn proc_thread_count(pid: u32) -> usize {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .expect("read /proc/<pid>/status");
+        let status =
+            std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read /proc/<pid>/status");
         status
             .lines()
-            .find_map(|line| line.strip_prefix("Threads:").and_then(|v| v.trim().parse().ok()))
+            .find_map(|line| {
+                line.strip_prefix("Threads:")
+                    .and_then(|value| value.trim().parse().ok())
+            })
             .expect("parse Threads from /proc/<pid>/status")
     }
 
@@ -12389,7 +12758,9 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
             }
             thread::sleep(Duration::from_millis(20));
         }
-        panic!("timed out waiting for background BGSAVE/BGREWRITEAOF child to complete (possible fork deadlock)");
+        panic!(
+            "timed out waiting for background BGSAVE/BGREWRITEAOF child to complete (possible fork deadlock)"
+        );
     }
 
     let dir = unique_temp_dir("fr-e2e-fork-safety-50c-20cyc");
@@ -12398,7 +12769,10 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
     let conf = dir.join("redis.conf");
     std::fs::write(
         &conf,
-        format!("dir {}\nsave \"\"\nappendonly yes\nappendfsync everysec\n", dir.display()),
+        format!(
+            "dir {}\nsave \"\"\nappendonly yes\nappendfsync everysec\n",
+            dir.display()
+        ),
     )
     .expect("write redis.conf");
 
@@ -12441,11 +12815,16 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
             let ops = Arc::clone(&completed_ops);
             let big = payload_64k.clone();
             workers.push(thread::spawn(move || {
-                let mut stream = connect_client(port);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                let mut pipe_buf: Vec<u8> = Vec::new();
-                let mut tmp = vec![0u8; 65536];
+                // Preserve any coalesced reply suffix while draining pipelined GETs.
+                let mut client = BufferedTcpClient::connect(port);
+                client
+                    .stream
+                    .set_read_timeout(Some(Duration::from_secs(15)))
+                    .expect("set stress client read timeout");
+                client
+                    .stream
+                    .set_write_timeout(Some(Duration::from_secs(15)))
+                    .expect("set stress client write timeout");
                 let key = format!("fork:w:{worker_idx}");
                 let mut iter = 0usize;
                 while !stop_flag.load(Ordering::Relaxed) {
@@ -12455,34 +12834,23 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
                         // concurrently with fork(). Retain trailing bytes across frames!
                         let req = encode_command(&[b"GET", b"big:payload"]);
                         for _ in 0..4 {
-                            if stream.write_all(&req).is_err() {
-                                return;
-                            }
+                            client.write_all(&req);
                         }
                         thread::sleep(Duration::from_millis(5));
                         for _ in 0..4 {
-                            let frame = loop {
-                                if let Ok(parsed) = parse_frame(&pipe_buf) {
-                                    pipe_buf.drain(..parsed.consumed);
-                                    break parsed.frame;
-                                }
-                                match stream.read(&mut tmp) {
-                                    Ok(0) => panic!("backpressure client {worker_idx}: unexpected EOF"),
-                                    Ok(n) => pipe_buf.extend_from_slice(&tmp[..n]),
-                                    Err(e) => panic!("backpressure client {worker_idx}: read error: {e}"),
-                                }
-                            };
-                            match frame {
-                                RespFrame::BulkString(Some(val)) if val.len() == big.len() => {
+                            match client.read_response() {
+                                RespFrame::BulkString(Some(val)) if val == big => {
                                     ops.fetch_add(1, Ordering::Relaxed);
                                 }
-                                other => panic!("backpressure client {worker_idx} bad reply: {other:?}"),
+                                other => {
+                                    panic!("backpressure client {worker_idx} bad reply: {other:?}")
+                                }
                             }
                         }
                     } else {
                         let val = format!("v:{worker_idx}:{iter}");
                         assert_eq!(
-                            send_command(&mut stream, &[b"SET", key.as_bytes(), val.as_bytes()]),
+                            client.send_command(&[b"SET", key.as_bytes(), val.as_bytes()]),
                             RespFrame::SimpleString("OK".to_string())
                         );
                         ops.fetch_add(1, Ordering::Relaxed);
@@ -12541,7 +12909,11 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
         );
         wait_no_background_child(&mut driver, Instant::now() + Duration::from_secs(20));
 
-        assert_eq!(proc_thread_count(pid), 1, "post-stress Threads count must remain 1");
+        assert_eq!(
+            proc_thread_count(pid),
+            1,
+            "post-stress Threads count must remain 1"
+        );
 
         let _ = driver.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
         let mut eof = [0u8; 1];
@@ -12549,12 +12921,18 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
     }
 
     let stderr_log = std::fs::read_to_string(&log_path).expect("read fork safety stderr log");
-    assert!(
-        !stderr_log.contains("refusing multi-threaded libc::fork()"),
-        "default server must execute real single-threaded fork(), never hit multi-threaded fallback:\n{stderr_log}"
-    );
+    for fallback in [
+        "refusing multi-threaded libc::fork()",
+        "background RDB save is synchronous",
+        "background AOF rewrite is synchronous",
+    ] {
+        assert!(
+            !stderr_log.contains(fallback),
+            "default server must execute real single-threaded fork(), never hit fallback:\n{stderr_log}"
+        );
+    }
 
-    // Reload persisted AOF+RDB into a fresh server and verify 100% dataset fidelity.
+    // Reload persisted AOF+RDB into a fresh server and verify the payload and every marker.
     let port2 = reserve_port();
     {
         let _reloaded = spawn_frankenredis_with_config(port2, conf.to_str().unwrap());
@@ -12682,7 +13060,7 @@ fn hardened_auth_backoff_redacted_ledger_and_fail_closed_tls_port() {
     );
     let bad_tls_stderr = String::from_utf8_lossy(&bad_tls_out.stderr);
     assert!(
-        bad_tls_stderr.contains("wire TLS is not supported") || bad_tls_stderr.contains("tls-port"),
+        bad_tls_stderr.contains("wire TLS is delegated") || bad_tls_stderr.contains("tls-port"),
         "expected operational-TLS diagnostic on stderr, got:\n{bad_tls_stderr}"
     );
 
@@ -12741,7 +13119,7 @@ fn hardened_auth_backoff_redacted_ledger_and_fail_closed_tls_port() {
     );
     let tls_err = send_command(&mut client, &[b"CONFIG", b"SET", b"tls-port", b"6380"]);
     assert!(
-        matches!(tls_err, RespFrame::Error(ref e) if e.contains("wire TLS is not supported")),
+        matches!(tls_err, RespFrame::Error(ref e) if e.contains("wire TLS is delegated")),
         "CONFIG SET tls-port 6380 must fail closed, got: {tls_err:?}"
     );
 

@@ -419,26 +419,19 @@ fn cmd_set(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
     let name = String::from_utf8_lossy(args[0]);
     let announce_hostnames = state.announce_hostnames;
     let deny_scripts_reconfig = state.deny_scripts_reconfig;
-    let master_desc = match state.get_master(&name) {
-        Some(m) => format!(
-            "master {} {} {}",
-            m.name,
-            m.addr.announced_host(announce_hostnames),
-            m.addr.port
-        ),
-        None => return missing_master_error(),
-    };
-    let mut set_events: Vec<String> = Vec::new();
-    let master = match state.get_master_mut(&name) {
-        Some(m) => m,
-        None => return missing_master_error(),
-    };
+    if state.get_master(&name).is_none() {
+        return missing_master_error();
+    }
 
     let mut i = 1;
     while i < args.len() {
+        let master = match state.get_master_mut(&name) {
+            Some(master) => master,
+            None => return missing_master_error(),
+        };
+        let option_index = i;
         let option_raw = String::from_utf8_lossy(args[i]);
         let option = option_raw.to_ascii_lowercase();
-        let start_i = i;
 
         match option.as_str() {
             "down-after-milliseconds" => {
@@ -591,29 +584,24 @@ fn cmd_set(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
                 return unknown_sentinel_set_option(&option_raw);
             }
         }
-        // Upstream sentinel.c:4494-4503 emits LL_WARNING `+set` per directive,
-        // omitting secret values for `auth-pass` / `auth-user`.
-        let consumed = i.saturating_sub(start_i);
-        let event_desc = if matches!(option.as_str(), "auth-pass" | "auth-user") {
-            format!("{master_desc} {option_raw}")
-        } else if consumed == 3 {
-            format!(
-                "{master_desc} {option_raw} {} {}",
-                String::from_utf8_lossy(args[start_i + 1]),
-                String::from_utf8_lossy(args[start_i + 2]),
-            )
-        } else if consumed == 2 {
-            format!(
-                "{master_desc} {option_raw} {}",
-                String::from_utf8_lossy(args[start_i + 1]),
-            )
-        } else {
-            format!("{master_desc} {option_raw}")
-        };
-        set_events.push(event_desc);
-    }
-    for desc in set_events {
-        state.queue_notification_script(&name, "+set", &desc);
+        // Redis emits one warning per applied option, even when a later option
+        // fails. Resolve the script after each mutation so enabling/disabling a
+        // notification script takes effect for that option's own event. auth-pass and auth-user values are redacted.
+        let mut description = format!(
+            "master {} {} {} {option_raw}",
+            master.name,
+            master.addr.announced_host(announce_hostnames),
+            master.addr.port
+        );
+        for value in &args[option_index + 1..i] {
+            description.push(' ');
+            if option == "auth-pass" || option == "auth-user" {
+                description.push_str("******");
+            } else {
+                description.push_str(&String::from_utf8_lossy(value));
+            }
+        }
+        state.queue_notification_script(&name, "+set", &description);
     }
     cmd_flushconfig(state)
 }
@@ -707,6 +695,7 @@ fn cmd_reset(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
     }
     let pattern = String::from_utf8_lossy(args[0]);
     let now_ms = state.previous_time;
+    let announce_hostnames = state.announce_hostnames;
     let mut count = 0i64;
 
     let names_to_reset: Vec<String> = state
@@ -716,7 +705,6 @@ fn cmd_reset(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
         .cloned()
         .collect();
 
-    let announce_hostnames = state.announce_hostnames;
     let mut reset_events: Vec<(String, String)> = Vec::new();
     for name in names_to_reset {
         if let Some(master) = state.masters.get_mut(&name) {
@@ -3398,6 +3386,166 @@ mod tests {
         };
         assert_eq!(master.notification_script, None);
         assert_eq!(master.client_reconfig_script, None);
+    }
+
+    #[test]
+    fn sentinel_set_notifications_preserve_partial_success_and_redact_passwords() {
+        let mut state = SentinelState::new();
+        state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
+        state.get_master_mut("mymaster").unwrap().notification_script =
+            Some("/notify".to_string());
+
+        let reply = dispatch_sentinel_command(
+            &mut state,
+            &[
+                b"SET",
+                b"mymaster",
+                b"QuOrUm",
+                b"3",
+                b"auth-pass",
+                b"secret-password",
+                b"rename-command",
+                b"CONFIG",
+                b"CF",
+                b"unknown-option",
+                b"bad",
+            ],
+        );
+        assert!(matches!(reply, RespFrame::Error(_)));
+        assert_eq!(state.get_master("mymaster").unwrap().quorum, 3);
+        let descriptions = [
+            "master mymaster 127.0.0.1 6379 QuOrUm 3",
+            "master mymaster 127.0.0.1 6379 auth-pass ******",
+            "master mymaster 127.0.0.1 6379 rename-command CONFIG CF",
+        ];
+        assert_eq!(state.scripts_queue.len(), descriptions.len());
+        for (job, description) in state.scripts_queue.iter().zip(descriptions) {
+            assert_eq!(job.path, "/notify");
+            assert_eq!(job.args, vec!["+set", description]);
+        }
+        assert_eq!(
+            state.drain_pubsub_events(),
+            descriptions
+                .into_iter()
+                .map(|description| ("+set".to_string(), description.to_string()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn sentinel_set_script_changes_apply_to_each_options_notification() {
+        let mut state = SentinelState::new();
+        state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
+        state.deny_scripts_reconfig = false;
+        let executable = std::env::current_exe()
+            .expect("test executable")
+            .to_string_lossy()
+            .into_owned();
+
+        let reply = dispatch_sentinel_command(
+            &mut state,
+            &[
+                b"SET",
+                b"mymaster",
+                b"notification-script",
+                executable.as_bytes(),
+                b"quorum",
+                b"2",
+                b"notification-script",
+                b"",
+                b"quorum",
+                b"3",
+            ],
+        );
+        assert_eq!(reply, RespFrame::SimpleString("OK".into()));
+        assert!(
+            state
+                .get_master("mymaster")
+                .unwrap()
+                .notification_script
+                .is_none()
+        );
+        assert_eq!(state.scripts_queue.len(), 2);
+        assert_eq!(state.scripts_queue[0].path, executable);
+        assert_eq!(
+            state.scripts_queue[0].args,
+            vec![
+                "+set".to_string(),
+                format!("master mymaster 127.0.0.1 6379 notification-script {executable}")
+            ]
+        );
+        assert_eq!(
+            state.scripts_queue[1].args,
+            vec!["+set", "master mymaster 127.0.0.1 6379 quorum 2"]
+        );
+        let events = state.drain_pubsub_events();
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[2],
+            (
+                "+set".to_string(),
+                "master mymaster 127.0.0.1 6379 notification-script ".to_string()
+            )
+        );
+        assert_eq!(
+            events[3],
+            (
+                "+set".to_string(),
+                "master mymaster 127.0.0.1 6379 quorum 3".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn sentinel_vote_notifications_are_emitted_only_for_new_epoch_and_vote() {
+        let mut state = SentinelState::new();
+        state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
+        state.get_master_mut("mymaster").unwrap().notification_script =
+            Some("/notify".to_string());
+        let candidate = "b".repeat(40);
+        for now in [1000, 2000] {
+            assert_eq!(
+                sentinel_vote_leader(&mut state, "mymaster", 7, &candidate, now),
+                (Some(candidate.clone()), 7)
+            );
+        }
+        assert_eq!(state.scripts_queue.len(), 2);
+        assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "7"]);
+        assert_eq!(
+            state.scripts_queue[1].args,
+            vec!["+vote-for-leader".to_string(), format!("{candidate} 7")]
+        );
+        assert_eq!(state.drain_pubsub_events().len(), 2);
+    }
+
+    #[test]
+    fn sentinel_reset_and_remove_notify_the_configured_master_once() {
+        let mut state = SentinelState::new();
+        state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
+        state.get_master_mut("mymaster").unwrap().notification_script =
+            Some("/notify".to_string());
+        assert_eq!(
+            dispatch_sentinel_command(&mut state, &[b"RESET", b"mymaster"]),
+            RespFrame::Integer(1)
+        );
+        assert_eq!(
+            dispatch_sentinel_command(&mut state, &[b"REMOVE", b"mymaster"]),
+            RespFrame::SimpleString("OK".into())
+        );
+        assert!(matches!(
+            dispatch_sentinel_command(&mut state, &[b"REMOVE", b"mymaster"]),
+            RespFrame::Error(_)
+        ));
+        assert_eq!(state.scripts_queue.len(), 2);
+        assert_eq!(
+            state.scripts_queue[0].args,
+            vec!["+reset-master", "master mymaster 127.0.0.1 6379"]
+        );
+        assert_eq!(
+            state.scripts_queue[1].args,
+            vec!["-monitor", "master mymaster 127.0.0.1 6379"]
+        );
+        assert_eq!(state.drain_pubsub_events().len(), 2);
     }
 
     #[test]

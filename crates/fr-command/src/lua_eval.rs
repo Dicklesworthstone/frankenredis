@@ -3950,12 +3950,16 @@ pub struct LuaState<'a> {
     /// `MAX_ITERATIONS`; under the server it is unbounded like upstream, which never ends a
     /// script on its own and instead serves `SCRIPT KILL` / `SHUTDOWN NOSAVE` while it runs.
     iteration_limit: u64,
+    /// The server installs its immutable hook before accepting client commands. Snapshot it
+    /// per execution so interrupt handling and the iteration-limit policy stay consistent.
+    busy_hook: Option<fr_store::BusyScriptHook>,
     /// Read lazily at the first check, so a script shorter than one check interval never
     /// touches the clock.
     busy_started_at: Option<Instant>,
     busy_last_hook_at: Option<Instant>,
-    /// A KILL was accepted. Every later statement fails, so `pcall` cannot swallow the kill
-    /// (upstream re-arms its count hook to fire on every line for the same reason).
+    /// A KILL or FUNCTION LOAD timeout was accepted. This is terminal state, checked at
+    /// protected-call and result boundaries as well as at later statements. A final return
+    /// from pcall/coroutine.resume must not turn an abort into a successful script reply.
     killed: bool,
     /// Structurally uncatchable VM abort reason (`Killed`, `TimedOut`, `MemoryExceeded`).
     /// `pcall`, `xpcall`, and `coroutine.resume` must propagate any error when set.
@@ -4105,6 +4109,10 @@ pub struct LuaState<'a> {
     /// tracking, so the yield must error rather than silently drop
     /// iterations on resume. (frankenredis-ztawj)
     nested_exec_stmts_depth: usize,
+    /// Non-yieldable calls on the active coroutine. A metamethod cannot suspend
+    /// even when its enclosing expression is a bare call. Explicit coroutine
+    /// resumption temporarily clears this depth for the resumed coroutine.
+    non_yieldable_depth: usize,
     /// 1-based source line of the statement currently being executed, updated
     /// by `exec_stmts` from the parser's per-statement line tags. Used to stamp
     /// the real line into the `user_script:N:` error prefix at the uncaught-
@@ -6264,7 +6272,7 @@ impl<'a> LuaState<'a> {
             }
             return false;
         }
-        let Some(hook) = fr_store::busy_script_hook() else {
+        let Some(hook) = self.busy_hook else {
             return false;
         };
         let started = *self.busy_started_at.get_or_insert_with(Instant::now);
@@ -6303,6 +6311,17 @@ impl<'a> LuaState<'a> {
         false
     }
 
+    /// Re-raise authoritative VM aborts before a boundary can package an error as Lua data.
+    /// Checking state, rather than the error text, keeps user-forged kill messages catchable.
+    /// Polling only at the next statement is insufficient for a final protected-call return.
+    fn check_script_abort(&self) -> Result<(), String> {
+        if self.killed {
+            Err(self.stop_error.clone())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Registrations made by the body executed on this state, in call order.
     pub(crate) fn registered_function_specs(&self) -> &[RegisterFunctionSpec] {
         &self.registered_functions
@@ -6325,6 +6344,7 @@ impl<'a> LuaState<'a> {
         callback: &LuaValue,
         args: &mut [LuaValue],
     ) -> Result<Vec<LuaValue>, String> {
+        self.check_script_abort()?;
         if let LuaValue::Function(entry_func) = callback {
             self.call_depth += 1;
             if self.call_depth > MAX_CALL_DEPTH {
@@ -6336,6 +6356,7 @@ impl<'a> LuaState<'a> {
                 self.call_lua_closure_with_continuations(entry_func, args, Vec::new(), true);
             self.call_depth -= 1;
             self.lua_frame_kinds.pop();
+            self.check_script_abort()?;
             return result;
         }
         let mut env = Env::new();
@@ -6377,6 +6398,7 @@ impl<'a> LuaState<'a> {
 
     fn with_globals(store: &'a mut Store, now_ms: u64, globals: LuaGlobals) -> Self {
         let rng_seed = store.rng_seed;
+        let busy_hook = fr_store::busy_script_hook();
         // (frankenredis-lwj8o, frankenredis-rw6bu) Load math.random's persistent
         // 48-bit redisLrand48 state from Store so consecutive scripts continue
         // the PRNG stream instead of restarting from the same seed on every EVAL,
@@ -6405,11 +6427,12 @@ impl<'a> LuaState<'a> {
             arg_scratch: scratch.arg_scratch,
             iterations: 0,
             next_check_at: SCRIPT_STOP_CHECK_INTERVAL,
-            iteration_limit: if fr_store::busy_script_hook().is_some() {
+            iteration_limit: if busy_hook.is_some() {
                 u64::MAX
             } else {
                 MAX_ITERATIONS
             },
+            busy_hook,
             busy_started_at: None,
             busy_last_hook_at: None,
             killed: false,
@@ -6433,6 +6456,7 @@ impl<'a> LuaState<'a> {
             current_invocation_name: None,
             current_invocation_is_method: false,
             nested_exec_stmts_depth: 0,
+            non_yieldable_depth: 0,
             inside_bare_expression_stmt: false,
         }
     }
@@ -6472,6 +6496,7 @@ impl<'a> LuaState<'a> {
     }
 
     fn execute_compiled(&mut self, compiled: &CompiledChunk) -> Result<LuaValue, String> {
+        self.check_script_abort()?;
         // (frankenredis-j02x9) Lock the globals table — from this point
         // forward any user-script write to globals raises a readonly-
         // table error and any read of an undefined global raises the
@@ -6528,6 +6553,7 @@ impl<'a> LuaState<'a> {
         self.lua_frame_kinds.push((true, self.current_line));
         let outcome = self.exec_block(&compiled.top_level, &mut env, &mut varargs);
         self.lua_frame_kinds.pop();
+        self.check_script_abort()?;
         match outcome {
             Ok(ControlFlow::Return(vals)) => Ok(vals.into_iter().next().unwrap_or(LuaValue::Nil)),
             // (frankenredis-lua-tail-calls-ps0le) The CHUNK is a Lua frame but it is not entered
@@ -6537,7 +6563,9 @@ impl<'a> LuaState<'a> {
             // ControlFlow variant reaching a `_ =>` is silently wrong, not a compile error, and
             // this is the one site in the file where that could have happened unnoticed.
             Ok(ControlFlow::TailCall(tail)) => {
-                let vals = self.settle_tail_call(*tail, &mut env, &mut varargs)?;
+                let settled = self.settle_tail_call(*tail, &mut env, &mut varargs);
+                self.check_script_abort()?;
+                let vals = settled?;
                 Ok(vals.into_iter().next().unwrap_or(LuaValue::Nil))
             }
             Ok(ControlFlow::None | ControlFlow::Break) => Ok(LuaValue::Nil),
@@ -6754,6 +6782,11 @@ impl<'a> LuaState<'a> {
             return Err("attempt to yield across metamethod/C-call boundary".to_string());
         }
         let values = self.eval_call_args(yield_args, env, varargs)?;
+        // Arguments run before the yield call, including observable side effects,
+        // even when the active metamethod boundary must reject suspension.
+        if self.non_yieldable_depth > 0 {
+            return Err("attempt to yield across metamethod/C-call boundary".to_string());
+        }
         if let Some(coroutine) = &self.current_coroutine {
             coroutine.inner.borrow_mut().continuation = Some(continuation);
         }
@@ -7984,21 +8017,28 @@ impl<'a> LuaState<'a> {
                 // returns the raw array.len(), which diverges
                 // from vendored on sparse / nil-hole tables.
                 LuaValue::Table(t) => Ok(LuaValue::Number(t.inner.borrow().border_len() as f64)),
-                // Lua 5.1 lvm.c::OP_LEN dispatches `__len` on userdata (including
-                // `newproxy(true)` proxies), passing `(u, u)` to the metamethod.
                 LuaValue::Userdata(LuaUserdata::Proxy(proxy)) => {
                     let handler = proxy
                         .metatable
                         .as_ref()
                         .map(|mt| mt.get(&LuaValue::Str(b"__len".to_vec())))
-                        .filter(|v| !matches!(v, LuaValue::Nil));
-                    if let Some(handler) = handler {
-                        let mut args = vec![val.clone(), val.clone()];
-                        let results = self.call_function(&handler, &mut args, env, varargs)?;
-                        Ok(results.into_iter().next().unwrap_or(LuaValue::Nil))
-                    } else {
-                        Err(self.type_error_with_label("get length of", inner, &val, env))
+                        .unwrap_or(LuaValue::Nil);
+                    if matches!(handler, LuaValue::Nil) {
+                        return Err(self.type_error_with_label("get length of", inner, &val, env));
                     }
+                    // Lua 5.1 OP_LEN calls call_binTM(value, nil, TM_LEN): the
+                    // dummy second argument is observable by vararg handlers.
+                    // callTMres requests one result, padding an empty return with nil.
+                    let mut args = vec![val.clone(), LuaValue::Nil];
+                    // A surrounding bare call such as sink(#u) does not make the
+                    // metamethod yieldable. Restore the boundary before propagating
+                    // a runtime error or an accepted SCRIPT KILL.
+                    let previous_yield_depth = self.non_yieldable_depth;
+                    self.non_yieldable_depth = previous_yield_depth.saturating_add(1);
+                    let result = self.call_function(&handler, &mut args, env, varargs);
+                    self.non_yieldable_depth = previous_yield_depth;
+                    let results = result?;
+                    Ok(results.into_iter().next().unwrap_or(LuaValue::Nil))
                 }
                 // (frankenredis-7w22v / frankenredis-9ckvq) Prepend
                 // user_script:1: prefix and label the bad operand.
@@ -9822,6 +9862,7 @@ impl<'a> LuaState<'a> {
         coroutine: &LuaCoroutine,
         args: &[LuaValue],
     ) -> Result<Vec<LuaValue>, String> {
+        self.check_script_abort()?;
         let (func, mut env, mut func_varargs, pc, continuation) = {
             let mut inner = coroutine.inner.borrow_mut();
             match inner.status {
@@ -9867,6 +9908,7 @@ impl<'a> LuaState<'a> {
         // bump back to >= 1 and are correctly rejected by yield's
         // depth check. (frankenredis-ztawj)
         let previous_nested_depth = std::mem::replace(&mut self.nested_exec_stmts_depth, 0);
+        let previous_non_yieldable_depth = std::mem::replace(&mut self.non_yieldable_depth, 0);
         // Reset the bare-stmt flag too — the coroutine body's outer
         // stmts are dispatched by exec_coroutine_stmts (not by an
         // outer Stmt::Expression), so the flag must start false and
@@ -9892,9 +9934,14 @@ impl<'a> LuaState<'a> {
         self.lua_frame_kinds.pop();
         self.inside_bare_expression_stmt = previous_bare_stmt;
         self.nested_exec_stmts_depth = previous_nested_depth;
+        self.non_yieldable_depth = previous_non_yieldable_depth;
         self.current_coroutine = previous_coroutine;
         self.pending_yield = previous_yield;
 
+        if let Err(err) = self.check_script_abort() {
+            coroutine.inner.borrow_mut().status = LuaCoroutineStatus::Dead;
+            return Err(err);
+        }
         match run_result {
             Ok(CoroutineRun::Complete(vals)) => {
                 coroutine.inner.borrow_mut().status = LuaCoroutineStatus::Dead;
@@ -10680,6 +10727,7 @@ impl<'a> LuaState<'a> {
         varargs: &mut Vec<LuaValue>,
         continuations: Vec<NonTailCallFrame>,
     ) -> Result<Vec<LuaValue>, String> {
+        self.check_script_abort()?;
         self.call_depth += 1;
         if self.call_depth > MAX_CALL_DEPTH {
             self.call_depth -= 1;
@@ -10725,17 +10773,16 @@ impl<'a> LuaState<'a> {
         }
         let result = match func {
             LuaValue::RustFunction(name) => self.call_builtin(name, args, env),
-            LuaValue::WrappedCoroutine(coroutine) => {
-                let resumed = self.resume_coroutine(coroutine, args)?;
-                match resumed.as_slice() {
+            LuaValue::WrappedCoroutine(coroutine) => self
+                .resume_coroutine(coroutine, args)
+                .and_then(|resumed| match resumed.as_slice() {
                     [LuaValue::Bool(true), values @ ..] => Ok(values.to_vec()),
                     [LuaValue::Bool(false), LuaValue::Str(err), ..] => {
                         Err(String::from_utf8_lossy(err).to_string())
                     }
                     [LuaValue::Bool(false), ..] => Err("cannot resume coroutine".to_string()),
                     _ => Ok(Vec::new()),
-                }
-            }
+                }),
             // (frankenredis-lua-tail-calls-ps0le) THE TRAMPOLINE. A `return f(...)` in the body
             // arrives as `ControlFlow::TailCall` instead of having been performed, and this loop
             // REBINDS the callee and re-runs, reusing the frame `call_function` already holds.
@@ -10794,6 +10841,7 @@ impl<'a> LuaState<'a> {
         };
         self.call_depth -= 1;
         self.lua_frame_kinds.pop();
+        self.check_script_abort()?;
         result
     }
 
@@ -11671,6 +11719,7 @@ impl<'a> LuaState<'a> {
                 self.current_invocation_name = prev_inv;
                 self.current_invocation_is_method = prev_method;
                 set_call_is_method(prev_tl_method);
+                self.check_script_abort()?;
                 match result {
                     Ok(vals) => {
                         // Drop any stale typed-error stash; the protected
@@ -11744,6 +11793,7 @@ impl<'a> LuaState<'a> {
                 self.current_invocation_name = prev_inv;
                 self.current_invocation_is_method = prev_method;
                 set_call_is_method(prev_tl_method);
+                self.check_script_abort()?;
                 match result {
                     Ok(vals) => {
                         self.pending_error_value = None;
@@ -11782,13 +11832,15 @@ impl<'a> LuaState<'a> {
                             )
                         };
                         self.pending_error_is_raw_body = false;
-                        let mut handler_args = vec![err_val.clone()];
-                        match self.call_function(
+                        let mut handler_args = vec![err_val];
+                        let handler_result = self.call_function(
                             &err_handler,
                             &mut handler_args,
                             env,
                             &mut Vec::new(),
-                        ) {
+                        );
+                        self.check_script_abort()?;
+                        match handler_result {
                             Ok(handler_results) => {
                                 // Lua 5.1 lbaselib.c::luaB_xpcall: if the error handler
                                 // returns nothing, the second return value is `nil`, NOT
@@ -12788,6 +12840,7 @@ impl<'a> LuaState<'a> {
                 // with the upstream Lua 5.1 wording instead of
                 // letting the impl produce wrong results.
                 if self.current_coroutine.is_none()
+                    || self.non_yieldable_depth > 0
                     || self.nested_exec_stmts_depth > 0
                     || !self.inside_bare_expression_stmt
                 {
@@ -24228,6 +24281,199 @@ mod tests {
         assert_eq!(frame, RespFrame::BulkString(Some(b"false".to_vec())));
     }
 
+    fn accept_readonly_script_kill_for_test(busy: &mut fr_store::BusyScriptState<'_>) {
+        assert!(!busy.wrote, "the test must kill before any script write");
+        busy.killed = true;
+    }
+
+    fn script_state_with_test_kill(store: &mut Store) -> LuaState<'_> {
+        store.busy_reply_threshold_ms = 0;
+        let mut state = LuaState::new(store, 0);
+        // Do not register the process-wide OnceLock hook: that would change iteration
+        // limits for unrelated tests. Exercise the same interrupt path on this state.
+        state.busy_hook = Some(accept_readonly_script_kill_for_test);
+        state
+    }
+
+    #[test]
+    fn script_kill_cannot_escape_through_protected_calls_or_coroutines() {
+        let scripts: &[&[u8]] = &[
+            b"return pcall(function() while true do end end)",
+            b"return pcall(pcall, function() while true do end end)",
+            b"local u = newproxy(true); rawset(getmetatable(u), '__len', function() while true do end end); return pcall(function() return #u end)",
+            b"return xpcall(function() while true do end end, function(e) redis.call('SET', 'kill-handler-ran', '1'); return e end)",
+            b"return xpcall(function() error('ordinary error') end, function() while true do end end)",
+            b"return pcall(xpcall, function() error('ordinary error') end, function() while true do end end)",
+            b"return coroutine.resume(coroutine.create(function() while true do end end))",
+            b"return pcall(coroutine.wrap(function() while true do end end))",
+            b"return coroutine.wrap(function() return pcall(function() while true do end end) end)()",
+            b"return pcall(function() return coroutine.resume(coroutine.create(function() while true do end end)) end)",
+            b"return loadstring('return pcall(function() while true do end end)')()",
+            b"local function f() return pcall(function() while true do end end) end; return f()",
+        ];
+        for &script in scripts {
+            let mut store = Store::new();
+            let mut state = script_state_with_test_kill(&mut store);
+            let err = state
+                .execute(script)
+                .expect_err("SCRIPT KILL must abort the script");
+            assert_eq!(
+                err,
+                "Script killed by user with SCRIPT KILL...",
+                "{}",
+                String::from_utf8_lossy(script)
+            );
+            assert!(state.killed);
+            assert_eq!(state.call_depth, 0);
+            assert!(state.lua_frame_kinds.is_empty());
+            assert!(state.current_coroutine.is_none());
+            assert_eq!(state.nested_exec_stmts_depth, 0);
+            assert_eq!(state.non_yieldable_depth, 0);
+            assert_eq!(
+                state
+                    .execute(b"return 7")
+                    .expect_err("an aborted state stays terminal"),
+                err
+            );
+            drop(state);
+            assert_eq!(
+                eval_script(
+                    b"return redis.call('EXISTS', 'kill-handler-ran')",
+                    &[],
+                    &[],
+                    &mut store,
+                    0,
+                )
+                .unwrap(),
+                RespFrame::Integer(0)
+            );
+            assert_eq!(
+                eval_script(b"return 7", &[], &[], &mut store, 0).unwrap(),
+                RespFrame::Integer(7)
+            );
+        }
+    }
+
+    #[test]
+    fn function_kill_aborts_the_registered_callback_path() {
+        let mut store = Store::new();
+        let callback = {
+            let mut state = LuaState::new(&mut store, 0);
+            state
+                .execute(b"return function() return pcall(function() while true do end end) end")
+                .unwrap()
+        };
+        let mut state = script_state_with_test_kill(&mut store);
+        state.mark_function_call(b"kill_test", &[]);
+        state.lock_globals_for_registered_call();
+        state.busy_hook = Some(|busy| {
+            assert!(!busy.is_eval);
+            accept_readonly_script_kill_for_test(busy);
+        });
+        let err = state
+            .call_registered_function(&callback, &mut [])
+            .expect_err("cached FCALL callbacks must propagate a kill");
+        assert_eq!(err, "Script killed by user with SCRIPT KILL...");
+        assert_eq!(state.call_depth, 0);
+        assert!(state.lua_frame_kinds.is_empty());
+    }
+
+    #[test]
+    fn function_load_timeout_remains_terminal_at_result_boundaries() {
+        let mut store = Store::new();
+        let mut state = LuaState::new_for_function_load(&mut store, 0);
+        state.load_deadline = Some(std::time::Instant::now());
+        assert_eq!(
+            state.execute(b"while true do end").unwrap_err(),
+            "FUNCTION LOAD timeout"
+        );
+        // Empty chunks and cached function callbacks have no next statement at which
+        // the periodic hook could re-raise an already accepted timeout.
+        assert_eq!(state.execute(b"").unwrap_err(), "FUNCTION LOAD timeout");
+        assert_eq!(
+            state
+                .call_registered_function(&LuaValue::Nil, &mut [])
+                .unwrap_err(),
+            "FUNCTION LOAD timeout"
+        );
+    }
+
+    #[test]
+    fn forged_script_kill_messages_remain_catchable_runtime_errors() {
+        let scripts: &[&[u8]] = &[
+            b"local ok, err = pcall(error, 'Script killed by user with SCRIPT KILL...', 0); return {tostring(ok), err}",
+            b"local ok, err = xpcall(function() error('Script killed by user with SCRIPT KILL...', 0) end, function(e) return e end); return {tostring(ok), err}",
+            b"local ok, err = coroutine.resume(coroutine.create(function() error('Script killed by user with SCRIPT KILL...', 0) end)); return {tostring(ok), err}",
+            b"local ok, err = pcall(coroutine.wrap(function() error('Script killed by user with SCRIPT KILL...', 0) end)); return {tostring(ok), err}",
+        ];
+        let mut store = Store::new();
+        for &script in scripts {
+            let frame = eval_script(script, &[], &[], &mut store, 0).unwrap();
+            let RespFrame::Array(Some(values)) = frame else {
+                panic!("expected a caught runtime error");
+            };
+            assert_eq!(
+                values.first(),
+                Some(&RespFrame::BulkString(Some(b"false".to_vec())))
+            );
+            let Some(RespFrame::BulkString(Some(message))) = values.get(1) else {
+                panic!("expected the original error message");
+            };
+            // A wrapped coroutine may add source information; the message is still
+            // an ordinary catchable error rather than an authoritative VM abort.
+            assert!(
+                message.ends_with(b"Script killed by user with SCRIPT KILL..."),
+                "{}: {}",
+                String::from_utf8_lossy(script),
+                String::from_utf8_lossy(message)
+            );
+        }
+        assert_eq!(
+            eval_script(
+                b"local ok, err = pcall(error, 'FUNCTION LOAD timeout', 0); return {tostring(ok), err}",
+                &[],
+                &[],
+                &mut store,
+                0,
+            )
+            .unwrap(),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"false".to_vec())),
+                RespFrame::BulkString(Some(b"FUNCTION LOAD timeout".to_vec())),
+            ]))
+        );
+    }
+
+    #[test]
+    fn xpcall_empty_handler_returns_nil_with_two_results() {
+        let mut store = Store::new();
+        for handler in [
+            "function() end",
+            "function() return end",
+            "function() return unpack({}) end",
+        ] {
+            let script = format!(
+                "local ok, err = xpcall(function() error('original') end, {handler}); return {{tostring(ok), type(err)}}"
+            );
+            assert_eq!(
+                eval_script(script.as_bytes(), &[], &[], &mut store, 0).unwrap(),
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"false".to_vec())),
+                    RespFrame::BulkString(Some(b"nil".to_vec())),
+                ])),
+                "{handler}"
+            );
+            let count = format!(
+                "return select('#', xpcall(function() error('original') end, {handler}))"
+            );
+            assert_eq!(
+                eval_script(count.as_bytes(), &[], &[], &mut store, 0).unwrap(),
+                RespFrame::Integer(2),
+                "{handler}"
+            );
+        }
+    }
+
     #[test]
     fn lua_pcall_preserves_typed_error_values() {
         // Pins frankenredis-cxmsu. Lua 5.1 (vendored Redis 7.2.4) keeps
@@ -27385,6 +27631,198 @@ end
         )
         .unwrap();
         assert_eq!(frame, RespFrame::BulkString(Some(b"{\"a\":null}".to_vec())));
+    }
+
+    #[test]
+    fn lua_userdata_len_matches_lua51_metamethod_arguments_and_results() {
+        let mut store = Store::new();
+        let cases: &[(&[u8], RespFrame)] = &[
+            (
+                b"local u = newproxy(true); rawset(getmetatable(u), '__len', function(value, ...) return {tostring(value == u), select('#', ...), type(...)} end); return #u",
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"true".to_vec())),
+                    RespFrame::Integer(1),
+                    RespFrame::BulkString(Some(b"nil".to_vec())),
+                ])),
+            ),
+            (
+                b"local u = newproxy(true); rawset(getmetatable(u), '__len', function() return 'length', 'extra' end); return #u",
+                RespFrame::BulkString(Some(b"length".to_vec())),
+            ),
+            (
+                b"local u = newproxy(true); rawset(getmetatable(u), '__len', function() return end); return type(#u)",
+                RespFrame::BulkString(Some(b"nil".to_vec())),
+            ),
+            (
+                b"local u = newproxy(true); rawset(getmetatable(u), '__len', function(value) if value == u then return 1 else return 2 end end); local v = newproxy(u); return {#u, #v}",
+                RespFrame::Array(Some(vec![RespFrame::Integer(1), RespFrame::Integer(2)])),
+            ),
+            (
+                b"local u = newproxy(true); local handler = setmetatable({}, {__call = function(self, ...) return select('#', ...) end}); rawset(getmetatable(u), '__len', handler); return #u",
+                RespFrame::Integer(2),
+            ),
+            (
+                b"local u = newproxy(true); local original = {}; rawset(getmetatable(u), '__len', function() error(original) end); local ok, err = pcall(function() return #u end); return {tostring(ok), tostring(err == original)}",
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"false".to_vec())),
+                    RespFrame::BulkString(Some(b"true".to_vec())),
+                ])),
+            ),
+        ];
+        for (script, expected) in cases {
+            assert_eq!(
+                &eval_script(script, &[], &[], &mut store, 0).unwrap(),
+                expected,
+                "{}",
+                String::from_utf8_lossy(script)
+            );
+        }
+    }
+
+    #[test]
+    fn lua_userdata_len_rejects_missing_invalid_and_yielding_handlers() {
+        let mut store = Store::new();
+        for script in [
+            b"return #newproxy()".as_slice(),
+            b"local u = newproxy(true); return #u".as_slice(),
+            b"local u = newproxy(true); setmetatable(getmetatable(u), {__index = {__len = function() return 9 end}}); return #u".as_slice(),
+            b"return #cjson.null".as_slice(),
+        ] {
+            let err = eval_script(script, &[], &[], &mut store, 0).unwrap_err();
+            assert!(
+                err.contains("get length of") && err.contains("userdata"),
+                "{err}"
+            );
+        }
+        let err = eval_script(
+            b"local u = newproxy(true); rawset(getmetatable(u), '__len', 7); return #u",
+            &[],
+            &[],
+            &mut store,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.contains("attempt to call a number value"), "{err}");
+        assert_eq!(
+            eval_script(
+                b"local u = newproxy(true); rawset(getmetatable(u), '__len', coroutine.yield); return {coroutine.resume(coroutine.create(function() return #u end))}",
+                &[],
+                &[],
+                &mut store,
+                0,
+            )
+            .unwrap(),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(None),
+                RespFrame::BulkString(Some(
+                    b"attempt to yield across metamethod/C-call boundary".to_vec()
+                )),
+            ]))
+        );
+    }
+
+    #[test]
+    fn lua_userdata_len_blocks_yield_in_bare_call_arguments() {
+        let mut store = Store::new();
+        for (handler, expected_bumps) in [
+            ("coroutine.yield", 0),
+            ("setmetatable({}, {__call = coroutine.yield})", 0),
+            (
+                "function() for i = 1, 1 do coroutine.yield(bump()) end end",
+                1,
+            ),
+            (
+                "function() local y = coroutine.yield; for i = 1, 1 do y(bump()) end end",
+                1,
+            ),
+            (
+                "function() local child = coroutine.create(function() coroutine.yield(1) end); assert(coroutine.resume(child)); for i = 1, 1 do coroutine.yield(bump()) end end",
+                1,
+            ),
+        ] {
+            let script = format!(
+                "
+                local bumps = 0
+                local function bump()
+                    bumps = bumps + 1
+                    return 'escape'
+                end
+                local u = newproxy(true)
+                rawset(getmetatable(u), '__len', {handler})
+                local called = false
+                local co = coroutine.create(function()
+                    local function sink(...) called = true end
+                    sink(#u)
+                    return 'escaped'
+                end)
+                local ok, err = coroutine.resume(co)
+                return {{tostring(ok), err, coroutine.status(co), tostring(called), bumps}}
+                "
+            );
+            assert_eq!(
+                eval_script(script.as_bytes(), &[], &[], &mut store, 0).unwrap(),
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"false".to_vec())),
+                    RespFrame::BulkString(Some(
+                        b"attempt to yield across metamethod/C-call boundary".to_vec()
+                    )),
+                    RespFrame::BulkString(Some(b"dead".to_vec())),
+                    RespFrame::BulkString(Some(b"false".to_vec())),
+                    RespFrame::Integer(expected_bumps),
+                ])),
+                "{handler}"
+            );
+        }
+    }
+
+    #[test]
+    fn lua_userdata_len_restores_boundary_around_nested_coroutines() {
+        let mut store = Store::new();
+        let script = b"
+            local child = coroutine.create(function()
+                coroutine.yield('fail')
+                coroutine.yield(7)
+                return 9
+            end)
+            local u = newproxy(true)
+            local marker = {}
+            rawset(getmetatable(u), '__len', function()
+                local ok, value = coroutine.resume(child)
+                assert(ok)
+                if value == 'fail' then error(marker) end
+                return value
+            end)
+            local outer = coroutine.create(function()
+                local ok, err = pcall(function() return #u end)
+                coroutine.yield(tostring(ok) .. ':' .. tostring(err == marker))
+                local received = 0
+                local function sink(value) received = value end
+                sink(#u)
+                coroutine.yield(received)
+                sink(#u)
+                return received
+            end)
+            local ok1, first = coroutine.resume(outer)
+            local child_status = coroutine.status(child)
+            local ok2, second = coroutine.resume(outer)
+            local ok3, third = coroutine.resume(outer)
+            return {tostring(ok1), first, child_status, tostring(ok2), second,
+                    tostring(ok3), third, coroutine.status(child), coroutine.status(outer)}
+        ";
+        assert_eq!(
+            eval_script(script, &[], &[], &mut store, 0).unwrap(),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"true".to_vec())),
+                RespFrame::BulkString(Some(b"false:true".to_vec())),
+                RespFrame::BulkString(Some(b"suspended".to_vec())),
+                RespFrame::BulkString(Some(b"true".to_vec())),
+                RespFrame::Integer(7),
+                RespFrame::BulkString(Some(b"true".to_vec())),
+                RespFrame::Integer(9),
+                RespFrame::BulkString(Some(b"dead".to_vec())),
+                RespFrame::BulkString(Some(b"dead".to_vec())),
+            ]))
+        );
     }
 
     #[test]

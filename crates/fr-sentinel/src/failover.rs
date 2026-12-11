@@ -1511,7 +1511,16 @@ mod tests {
             );
             assert_eq!(observer.scripts_queue.len(), 4);
             assert_eq!(observer.scripts_queue[0].args, vec!["+new-epoch", "3"]);
-            assert_eq!(observer.scripts_queue[1].args[0], "+config-update-from");
+            assert_eq!(
+                observer.scripts_queue[1].args,
+                vec![
+                    "+config-update-from".to_string(),
+                    format!(
+                        "sentinel {} 192.168.1.2 26379 @ m1 {from_host} 6379",
+                        "c".repeat(40)
+                    )
+                ]
+            );
             assert_eq!(
                 observer.scripts_queue[2].args,
                 vec!["+switch-master".to_string(), switch_description]
@@ -2816,5 +2825,59 @@ mod tests {
             }),
             "expected immediate -failover-abort-no-good-slave, got {events:?}"
         );
+    }
+
+    #[test]
+    fn failover_warning_notifications_follow_election_and_topology_transitions() {
+        let mut state = SentinelState::new();
+        let start = 1_000_000;
+        monitored_master_with_probed_replicas(&mut state, start);
+        let myid = state.myid_hex();
+        {
+            let master = state.get_master_mut("m1").unwrap();
+            master.notification_script = Some("/notify".to_string());
+            master.set_s_down(true, start);
+            master.set_o_down(true, start);
+        }
+        let promoted = drive_to_finalize(&mut state, start);
+        assert_eq!(promoted, "10.0.0.11:6379");
+        let expected = [
+            ("+new-epoch", "1".to_string()),
+            ("+try-failover", "master m1 10.0.0.1 6379".to_string()),
+            ("+vote-for-leader", format!("{myid} 1")),
+            ("+elected-leader", "master m1 10.0.0.1 6379".to_string()),
+            (
+                "+failover-state-select-slave",
+                "master m1 10.0.0.1 6379".to_string(),
+            ),
+            (
+                "+selected-slave",
+                "slave 10.0.0.11:6379 10.0.0.11 6379 @ m1 10.0.0.1 6379".to_string(),
+            ),
+            ("+failover-end", "master m1 10.0.0.1 6379".to_string()),
+            (
+                "+switch-master",
+                "m1 10.0.0.1 6379 10.0.0.11 6379".to_string(),
+            ),
+        ];
+        assert_eq!(state.scripts_queue.len(), expected.len());
+        for (job, (event, description)) in state.scripts_queue.iter().zip(&expected) {
+            assert_eq!(job.path, "/notify");
+            assert_eq!(job.args, vec![(*event).to_string(), description.clone()]);
+        }
+        let events = state.drain_pubsub_events();
+        assert!(
+            events
+                .iter()
+                .any(|(event, _)| event == "+failover-state-send-slaveof-noone")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(event, _)| event == "+failover-state-wait-promotion")
+        );
+        // NOTICE transitions above stay on Pub/Sub and never add script jobs.
+        let _ = failover_step(&mut state, "m1", start + 20_000);
+        assert_eq!(state.scripts_queue.len(), expected.len());
     }
 }
