@@ -801,6 +801,24 @@ pub fn rotate_aof_incremental(
     basename: &str,
     minimum_sequence: u64,
 ) -> Result<AofRewriteGeneration, PersistError> {
+    rotate_aof_incremental_with_sidecar(dir, basename, minimum_sequence, false, 0)
+}
+
+/// Like [`rotate_aof_incremental`], and when `with_sidecar` is true seals all
+/// now-immutable prior incremental segments (if non-empty and not already bound
+/// to an enabled generation) plus the updated AOF manifest with authenticated
+/// RaptorQ v2 (`raptorq-2.x-rfc6330`) sidecars (spec §9/§19).
+///
+/// The caller must drop any open [`AofAppendSession`] on the previous
+/// incremental before calling so exclusive generation authority transfers
+/// cleanly to the sidecar encoder.
+pub fn rotate_aof_incremental_with_sidecar(
+    dir: &Path,
+    basename: &str,
+    minimum_sequence: u64,
+    with_sidecar: bool,
+    now_unix_ms: u64,
+) -> Result<AofRewriteGeneration, PersistError> {
     if !is_aof_manifest_basename(basename) || matches!(basename, "." | "..") {
         return Err(PersistError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -877,6 +895,20 @@ pub fn rotate_aof_incremental(
                     manifest_bytes.as_bytes(),
                     std::fs::File::sync_all,
                 )?;
+                if with_sidecar {
+                    // Commit the manifest first; sealing now-immutable previous
+                    // incrementals and refreshing the manifest sidecar is best
+                    // effort so auxiliary I/O never rolls back a committed rotation.
+                    for prior in &previous_manifest.incremental {
+                        let prior_path = dir.join(&prior.file_name);
+                        let _ = seal_incremental_aof_if_unsealed(&prior_path, now_unix_ms);
+                    }
+                    write_sidecar_best_effort(
+                        &manifest_path,
+                        manifest_bytes.as_bytes(),
+                        now_unix_ms,
+                    );
+                }
                 return Ok(AofRewriteGeneration {
                     directory: dir.to_path_buf(),
                     basename: basename.to_string(),
@@ -890,6 +922,94 @@ pub fn rotate_aof_incremental(
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// Seal a closed incremental AOF segment with an authenticated RaptorQ v2
+/// (`raptorq-2.x-rfc6330`) generation-bound sidecar using the default 12.5%
+/// repair-symbol overhead ratio. Returns `Ok(false)` if the segment is empty
+/// (no bytes to encode).
+///
+/// The caller must release any [`AofAppendSession`] lock on `incr_path` before
+/// calling; active append writers hold the same exclusive generation guard.
+pub fn seal_incremental_aof_with_sidecar(
+    incr_path: &Path,
+    now_unix_ms: u64,
+) -> Result<bool, String> {
+    seal_incremental_aof_with_sidecar_overhead(
+        incr_path,
+        fr_fec::DEFAULT_REPAIR_OVERHEAD_RATIO,
+        now_unix_ms,
+    )
+}
+
+/// Like [`seal_incremental_aof_with_sidecar`] with an explicit fractional
+/// repair-symbol overhead ratio (e.g. `0.25` for 25% repair overhead).
+pub fn seal_incremental_aof_with_sidecar_overhead(
+    incr_path: &Path,
+    overhead_ratio: f64,
+    now_unix_ms: u64,
+) -> Result<bool, String> {
+    let meta = std::fs::symlink_metadata(incr_path).map_err(|error| {
+        format!(
+            "inspect incremental AOF {} before sealing: {error}",
+            incr_path.display()
+        )
+    })?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(format!(
+            "incremental AOF {} is not a regular file",
+            incr_path.display()
+        ));
+    }
+    let byte_len = meta.len();
+    if byte_len == 0 {
+        return Ok(false);
+    }
+    let symbol_size = 512_u16;
+    let k = (byte_len as usize).div_ceil(symbol_size as usize);
+    let repair_symbols = fr_fec::repair_symbol_count_for_overhead(k, overhead_ratio, 8, 128);
+    let parent = incr_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let auth_key = fr_fec::load_or_create_generation_auth_key(parent)?;
+    fr_fec::write_generation_bound_sidecar(
+        incr_path,
+        "state",
+        repair_symbols,
+        symbol_size,
+        None,
+        &auth_key,
+        now_unix_ms,
+    )?;
+    Ok(true)
+}
+
+fn seal_incremental_aof_if_unsealed(incr_path: &Path, now_unix_ms: u64) -> Result<bool, String> {
+    let meta = std::fs::symlink_metadata(incr_path).map_err(|error| {
+        format!(
+            "inspect incremental AOF {} before sealing: {error}",
+            incr_path.display()
+        )
+    })?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 {
+        return Ok(false);
+    }
+    let parent = incr_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (envelope_path, symbols_path) = fr_fec::sidecar_paths(incr_path);
+    if let Ok(auth_key) = fr_fec::load_existing_generation_auth_key(parent)
+        && let Ok(record) = fr_fec::read_authenticated_generation_record(incr_path, &auth_key)
+        && record.fec_enabled
+        && record.primary_len == meta.len()
+        && envelope_path.is_file()
+        && symbols_path.is_file()
+    {
+        return Ok(false);
+    }
+    seal_incremental_aof_with_sidecar(incr_path, now_unix_ms)
 }
 
 /// Write a redis 7 multi-part AOF (`appendonlydir`) into `dir`: a base RDB
@@ -9091,10 +9211,24 @@ pub fn recover_aof_artifact_in_place_verified(
 }
 
 fn write_sidecar_best_effort(path: &Path, bytes: &[u8], now_unix_ms: u64) {
+    write_sidecar_with_overhead_best_effort(
+        path,
+        bytes,
+        fr_fec::DEFAULT_REPAIR_OVERHEAD_RATIO,
+        now_unix_ms,
+    );
+}
+
+fn write_sidecar_with_overhead_best_effort(
+    path: &Path,
+    bytes: &[u8],
+    overhead_ratio: f64,
+    now_unix_ms: u64,
+) {
     if !bytes.is_empty() {
         let symbol_size = 512_u16;
         let k = bytes.len().div_ceil(symbol_size as usize);
-        let repair_symbols = (k / 8).clamp(8, 128);
+        let repair_symbols = fr_fec::repair_symbol_count_for_overhead(k, overhead_ratio, 8, 128);
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

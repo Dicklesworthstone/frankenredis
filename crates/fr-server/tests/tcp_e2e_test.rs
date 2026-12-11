@@ -13873,3 +13873,215 @@ fn six_node_live_tcp_cluster_meet_gossip_failover_forget_and_spublish() {
     }
     drop(procs);
 }
+
+#[test]
+fn live_server_raptorq_2x_rdb_base_and_sealed_incremental_aof_corruption_recovery_drill() {
+    let ok = RespFrame::SimpleString("OK".to_string());
+    let dir = unique_temp_dir("fr-e2e-raptorq-2x-segmented-aof");
+    let conf_path = dir.join("redis.conf");
+    std::fs::write(
+        &conf_path,
+        format!(
+            "dir {}\nsave \"\"\nappendonly yes\nappendfsync always\nrdb-fec yes\naof-fec-segment-bytes 256\n",
+            dir.display()
+        ),
+    )
+    .expect("write segmented-aof config");
+
+    let key_count = 40_usize;
+    let mut expected_pairs = Vec::with_capacity(key_count);
+    let port1 = reserve_port();
+    {
+        let _server = spawn_frankenredis_with_config(port1, conf_path.to_str().unwrap());
+        let mut client = connect_client(port1);
+        assert_eq!(
+            send_command(&mut client, &[b"CONFIG", b"GET", b"aof-fec-segment-bytes"]),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"aof-fec-segment-bytes".to_vec())),
+                RespFrame::BulkString(Some(b"256".to_vec())),
+            ]))
+        );
+        for i in 0..key_count {
+            let key = format!("rq2:seg:{i:02}");
+            let val = format!("payload-{i:02}-{}", "x".repeat(24));
+            assert_eq!(
+                send_command(&mut client, &[b"SET", key.as_bytes(), val.as_bytes()]),
+                ok
+            );
+            expected_pairs.push((key, val));
+        }
+        // Cleanly stop server so the final active tail incremental is also sealed.
+        let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = client.read(&mut eof);
+    }
+
+    let appendonlydir = dir.join("appendonlydir");
+    let manifest_path = appendonlydir.join("appendonly.aof.manifest");
+    let manifest_text = std::fs::read_to_string(&manifest_path).expect("read manifest");
+    let mut base_file = None;
+    let mut incr_files = Vec::new();
+    for line in manifest_text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 6 && parts[0] == "file" && parts[4] == "type" {
+            match parts[5] {
+                "b" => base_file = Some(parts[1].to_string()),
+                "i" => incr_files.push(parts[1].to_string()),
+                _ => {}
+            }
+        }
+    }
+    let base_name = base_file.expect("manifest must contain base file");
+    assert!(
+        incr_files.len() >= 3,
+        "expected >= 3 rolled incremental AOF segments under aof-fec-segment-bytes=256, got {incr_files:?}\n{manifest_text}"
+    );
+
+    // Verify RaptorQ 2.x codec_id across base, manifest, and every non-empty sealed incremental.
+    let base_path = appendonlydir.join(&base_name);
+    let mut sealed_incr_paths = Vec::new();
+    for incr_name in &incr_files {
+        let p = appendonlydir.join(incr_name);
+        if std::fs::metadata(&p).expect("incr meta").len() > 0 {
+            let env_path = appendonlydir.join(format!("{incr_name}.envelope.json"));
+            let gen_path = appendonlydir.join(format!("{incr_name}.generation.json"));
+            assert!(
+                env_path.is_file() && gen_path.is_file(),
+                "non-empty incremental {incr_name} must have RaptorQ v2 sidecar & generation record"
+            );
+            let env_json = std::fs::read_to_string(&env_path).expect("read incr envelope");
+            assert!(
+                env_json.contains("\"codec_id\": \"raptorq-2.x-rfc6330\""),
+                "expected raptorq-2.x-rfc6330 in {env_path:?}, got {env_json}"
+            );
+            sealed_incr_paths.push(p);
+        }
+    }
+    assert!(
+        sealed_incr_paths.len() >= 2,
+        "expected >= 2 non-empty sealed incremental segments"
+    );
+    let base_env_json =
+        std::fs::read_to_string(appendonlydir.join(format!("{base_name}.envelope.json")))
+            .expect("read base envelope");
+    assert!(
+        base_env_json.contains("\"codec_id\": \"raptorq-2.x-rfc6330\""),
+        "expected raptorq-2.x-rfc6330 in base envelope"
+    );
+
+    // Compute expected pre-corruption SHA-256 dataset digest.
+    let mut pre_buf = Vec::new();
+    for (k, v) in &expected_pairs {
+        pre_buf.extend_from_slice(k.as_bytes());
+        pre_buf.push(b'=');
+        pre_buf.extend_from_slice(v.as_bytes());
+        pre_buf.push(b'\n');
+    }
+    let pre_digest = fr_persist::startup_recovery::artifact_sha256_hex(&pre_buf);
+
+    // Inject multi-byte corruption into BOTH the base RDB AND two sealed incremental segments.
+    let orig_base = std::fs::read(&base_path).expect("read orig base");
+    let mut bad_base = orig_base.clone();
+    bad_base[0] ^= 0xff;
+    let base_mid = bad_base.len() / 2;
+    bad_base[base_mid] ^= 0xaa;
+    std::fs::write(&base_path, &bad_base).expect("corrupt base");
+
+    let target_incr_a = &sealed_incr_paths[0];
+    let target_incr_b = &sealed_incr_paths[sealed_incr_paths.len() - 1];
+    let orig_incr_a = std::fs::read(target_incr_a).expect("read orig incr_a");
+    let orig_incr_b = std::fs::read(target_incr_b).expect("read orig incr_b");
+    let mut bad_incr_a = orig_incr_a.clone();
+    bad_incr_a[0] ^= 0xff;
+    let incr_a_mid = bad_incr_a.len() / 2;
+    bad_incr_a[incr_a_mid] ^= 0x55;
+    std::fs::write(target_incr_a, &bad_incr_a).expect("corrupt sealed incr_a");
+
+    let mut bad_incr_b = orig_incr_b.clone();
+    bad_incr_b[1] ^= 0xee;
+    std::fs::write(target_incr_b, &bad_incr_b).expect("corrupt sealed incr_b");
+
+    // Restart live server and verify startup preflight recovers base + both sealed incrementals.
+    let port2 = reserve_port();
+    let mut post_buf = Vec::new();
+    {
+        let _server = spawn_frankenredis_with_config(port2, conf_path.to_str().unwrap());
+        let mut client = connect_client(port2);
+        for (k, expected_v) in &expected_pairs {
+            let reply = send_command(&mut client, &[b"GET", k.as_bytes()]);
+            assert_eq!(
+                reply,
+                RespFrame::BulkString(Some(expected_v.as_bytes().to_vec())),
+                "key {k} did not survive base + segmented AOF corruption recovery"
+            );
+            post_buf.extend_from_slice(k.as_bytes());
+            post_buf.push(b'=');
+            post_buf.extend_from_slice(expected_v.as_bytes());
+            post_buf.push(b'\n');
+        }
+        let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+        let mut eof = [0u8; 1];
+        let _ = client.read(&mut eof);
+    }
+    let post_digest = fr_persist::startup_recovery::artifact_sha256_hex(&post_buf);
+    assert_eq!(
+        pre_digest, post_digest,
+        "pre/post SHA-256 dataset digest mismatch"
+    );
+
+    // Verify exact byte restoration and Committed recovery receipts + forensic backups.
+    assert_eq!(std::fs::read(&base_path).expect("repaired base"), orig_base);
+    assert_eq!(
+        std::fs::read(target_incr_a).expect("repaired incr_a"),
+        orig_incr_a
+    );
+    assert_eq!(
+        std::fs::read(target_incr_b).expect("repaired incr_b"),
+        orig_incr_b
+    );
+
+    let mut receipt_paths = Vec::new();
+    let mut corrupt_backups = Vec::new();
+    for entry in std::fs::read_dir(&appendonlydir)
+        .expect("list appendonlydir")
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(".recovery-proof.") {
+            let receipt = std::fs::read_to_string(entry.path()).expect("read proof receipt");
+            assert!(
+                receipt.contains("\"publication_state\": \"committed\""),
+                "expected committed recovery receipt in {name}: {receipt}"
+            );
+            receipt_paths.push(entry.path().display().to_string());
+        } else if name.contains(".corrupt.") {
+            corrupt_backups.push(entry.path().display().to_string());
+        }
+    }
+    assert!(
+        receipt_paths.len() >= 3,
+        "expected >= 3 Committed recovery proof receipts (base + 2 sealed incrementals), got {receipt_paths:?}"
+    );
+    assert!(
+        corrupt_backups.len() >= 3,
+        "expected >= 3 forensic .corrupt.* backups, got {corrupt_backups:?}"
+    );
+
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "drill": "live_server_raptorq_2x_rdb_base_and_sealed_incremental_aof_corruption_recovery_drill",
+            "codec_id": "raptorq-2.x-rfc6330",
+            "rolled_incremental_segments": incr_files.len(),
+            "corrupted_artifacts": [
+                {"path": base_path.display().to_string(), "offsets": [0, base_mid]},
+                {"path": target_incr_a.display().to_string(), "offsets": [0, incr_a_mid]},
+                {"path": target_incr_b.display().to_string(), "offsets": [1]},
+            ],
+            "receipt_paths": receipt_paths,
+            "corrupt_backups": corrupt_backups,
+            "pre_sha256": pre_digest,
+            "post_sha256": post_digest,
+        })
+    );
+}

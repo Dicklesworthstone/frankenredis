@@ -1944,9 +1944,12 @@ fn append_config_rewrite_lines(lines: &mut Vec<String>, key: &str, val_bytes: &[
         return;
     }
 
-    // Omit FrankenRedis-specific `rdb-fec` when at its default `no` so standard
-    // `CONFIG REWRITE` files remain directly bootable by upstream Redis 7.2.4.
-    if key == "rdb-fec" && val_bytes.eq_ignore_ascii_case(b"no") {
+    // Omit FrankenRedis-specific `rdb-fec` / `aof-fec-segment-bytes` when at
+    // their defaults so standard `CONFIG REWRITE` files remain directly
+    // bootable by upstream Redis 7.2.4.
+    if (key == "rdb-fec" && val_bytes.eq_ignore_ascii_case(b"no"))
+        || (key == "aof-fec-segment-bytes" && val_bytes == b"4194304")
+    {
         return;
     }
 
@@ -2293,6 +2296,7 @@ const CONFIG_STATIC_PARAMS: &[(&str, &str)] = &[
     ("rdbcompression", "yes"),
     ("rdbchecksum", "yes"),
     ("rdb-fec", "no"),
+    ("aof-fec-segment-bytes", "4194304"),
     ("dbfilename", "dump.rdb"),
     ("rdb-del-sync-files", "no"),
     ("dir", "."),
@@ -2564,6 +2568,7 @@ fn config_static_param_is_dynamic(name: &str) -> bool {
             "appendonly",
             "stop-writes-on-bgsave-error",
             "rdb-fec",
+            "aof-fec-segment-bytes",
             "appendfilename",
             "appenddirname",
             "dbfilename",
@@ -5296,6 +5301,9 @@ pub struct ServerState {
     rdb_save_points: Vec<(u64, u64)>,
     /// Whether RaptorQ FEC sidecars (.envelope.json and .symbols) are generated on RDB snapshot saves.
     pub rdb_fec_enabled: bool,
+    /// Byte threshold for rolling checkpoint sealing of incremental AOF segments
+    /// when `rdb-fec yes` is active (default 4 MiB; `0` disables size-based rotation).
+    pub aof_fec_segment_bytes: u64,
     /// Replica promotion priority reported in INFO replication / CONFIG.
     pub replica_priority: usize,
     /// (frankenredis-w1djx) Longest single event-loop cycle observed, in microseconds.
@@ -5684,6 +5692,7 @@ impl Default for ServerState {
             stop_writes_on_bgsave_error: true,
             rdb_save_points: vec![(3600, 1), (300, 100), (60, 10_000)],
             rdb_fec_enabled: false,
+            aof_fec_segment_bytes: 4 * 1024 * 1024,
             masteruser: None,
             masterauth: None,
             replica_serve_stale_data: true,
@@ -6007,6 +6016,10 @@ impl ServerState {
 
     pub fn set_rdb_fec(&mut self, enabled: bool) {
         self.rdb_fec_enabled = enabled;
+    }
+
+    pub fn set_aof_fec_segment_bytes(&mut self, bytes: u64) {
+        self.aof_fec_segment_bytes = bytes;
     }
 
     pub fn set_acl_file_path(&mut self, path: std::path::PathBuf) {
@@ -8432,6 +8445,8 @@ fn parse_aof_history_seq(name: &str, basename: &str) -> Option<u64> {
         && suffix != "base.aof.symbols"
         && suffix != "base.aof.generation.json"
         && suffix != "incr.aof.generation.json"
+        && suffix != "incr.aof.envelope.json"
+        && suffix != "incr.aof.symbols"
     {
         return None;
     }
@@ -8800,6 +8815,15 @@ impl Runtime {
     #[must_use]
     pub fn rdb_fec_enabled(&self) -> bool {
         self.server.rdb_fec_enabled
+    }
+
+    pub fn set_aof_fec_segment_bytes(&mut self, bytes: u64) {
+        self.server.aof_fec_segment_bytes = bytes;
+    }
+
+    #[must_use]
+    pub fn aof_fec_segment_bytes(&self) -> u64 {
+        self.server.aof_fec_segment_bytes
     }
 
     pub fn set_acl_file_path(&mut self, path: std::path::PathBuf) {
@@ -58471,6 +58495,17 @@ impl Runtime {
                 },
             )));
         }
+        if Self::config_pattern_matches_known(pattern, is_literal, "aof-fec-segment-bytes") {
+            entries.push(RespFrame::BulkString(Some(
+                b"aof-fec-segment-bytes".to_vec(),
+            )));
+            entries.push(RespFrame::BulkString(Some(
+                self.server
+                    .aof_fec_segment_bytes
+                    .to_string()
+                    .into_bytes(),
+            )));
+        }
         if Self::config_pattern_matches_known(pattern, is_literal, "appendfilename") {
             entries.push(RespFrame::BulkString(Some(b"appendfilename".to_vec())));
             let filename = self
@@ -58706,6 +58741,7 @@ impl Runtime {
         let mut next_min_replicas_max_lag: Option<u64> = None;
         let mut next_stop_writes_on_bgsave_error: Option<bool> = None;
         let mut next_rdb_fec_enabled: Option<bool> = None;
+        let mut next_aof_fec_segment_bytes: Option<u64> = None;
         let mut next_query_buffer_limit: Option<usize> = None;
         let mut next_proto_max_bulk_len: Option<usize> = None;
         let mut next_client_output_buffer_limits: Option<ClientOutputBufferLimits> = None;
@@ -59435,6 +59471,16 @@ impl Runtime {
                         "no".to_string()
                     },
                 ));
+                continue;
+            }
+            if parameter.eq_ignore_ascii_case("aof-fec-segment-bytes") {
+                let parsed = match parse_memory_config_value("aof-fec-segment-bytes", &pair[1], 0) {
+                    Ok(value) => value,
+                    Err(resp) => return resp,
+                };
+                next_aof_fec_segment_bytes = Some(parsed);
+                static_override_updates
+                    .push(("aof-fec-segment-bytes".to_string(), parsed.to_string()));
                 continue;
             }
             if parameter.eq_ignore_ascii_case("cluster-allow-reads-when-down") {
@@ -61137,6 +61183,9 @@ impl Runtime {
         }
         if let Some(fec) = next_rdb_fec_enabled {
             self.server.rdb_fec_enabled = fec;
+        }
+        if let Some(segment_bytes) = next_aof_fec_segment_bytes {
+            self.server.aof_fec_segment_bytes = segment_bytes;
         }
         if let Some(save_points) = next_save_points {
             self.server.rdb_save_points = save_points;
@@ -63007,7 +63056,19 @@ impl Runtime {
         if result.is_ok() && flush_error.is_none() {
             self.server.record_aof_fsync(now_ms);
         }
-        if !self.server.aof_base_pending {
+        if result.is_ok()
+            && flush_error.is_none()
+            && self.server.rdb_fec_enabled
+            && !self.server.aof_base_pending
+        {
+            // Release the active-writer generation guard before sealing the
+            // stopped incremental AOF segment with an authenticated RaptorQ v2
+            // sidecar. Leaving `aof_incr_file = None` forces any future append
+            // to reopen via `AofAppendSession::open`, which atomically revokes
+            // `fec_enabled` before mutating the file.
+            drop(file);
+            let _ = fr_persist::seal_incremental_aof_with_sidecar(&incr_path, now_ms);
+        } else if !self.server.aof_base_pending {
             self.server.aof_incr_file = Some((self.server.aof_current_seq, file));
         }
         match flush_error {
@@ -63171,7 +63232,13 @@ impl Runtime {
             self.server.aof_disk_flushed_records = self.server.aof_records.len();
             self.server.store.record_aof_write_status(true);
         }
-        if want_fsync {
+        let should_rotate_fec_segment = self.server.rdb_fec_enabled
+            && self.server.aof_fec_segment_bytes > 0
+            && self.server.aof_last_incr_size >= self.server.aof_fec_segment_bytes
+            && !self.server.aof_base_pending
+            && self.server.aof_rewrite_pid.is_none()
+            && !suppress_fsync_for_rewrite;
+        if want_fsync || should_rotate_fec_segment {
             sync(file.file())?;
             self.server.record_aof_fsync(now_ms);
         } else if !self.server.aof_fsync_pending {
@@ -63180,8 +63247,35 @@ impl Runtime {
             self.server.replication_ack_state.local_fsync_offset =
                 self.server.replication_ack_state.primary_offset;
         }
-        // Keep the handle open for the next flush (persistent-fd like redis).
-        self.server.aof_incr_file = Some((self.server.aof_current_seq, file));
+        if should_rotate_fec_segment {
+            // Drop the append session to release the exclusive generation guard
+            // on the closed segment before rotating and sealing it with a
+            // RaptorQ v2 sidecar.
+            drop(file);
+            let minimum_sequence = self.server.aof_current_seq.saturating_add(1);
+            match fr_persist::rotate_aof_incremental_with_sidecar(
+                &dir,
+                &basename,
+                minimum_sequence,
+                true,
+                now_ms,
+            ) {
+                Ok(generation) => {
+                    self.server.aof_current_seq = generation.sequence;
+                    self.server.aof_last_incr_size = 0;
+                    self.server.aof_incr_file = None;
+                    self.server.aof_selected_db = usize::MAX;
+                    self.server.aof_cur_timestamp_sec = 0;
+                }
+                Err(error) => {
+                    eprintln!("warn: failed to rotate FEC incremental AOF segment: {error:?}");
+                    self.server.aof_incr_file = None;
+                }
+            }
+        } else {
+            // Keep the handle open for the next flush (persistent-fd like redis).
+            self.server.aof_incr_file = Some((self.server.aof_current_seq, file));
+        }
         self.server.discard_flushed_aof_only_records();
         self.server.trim_replication_backlog();
         Ok(())
@@ -63277,8 +63371,13 @@ impl Runtime {
             .aof_current_seq
             .checked_add(1)
             .ok_or_else(|| std::io::Error::other("AOF rewrite sequence exhausted"))?;
-        let generation = match fr_persist::rotate_aof_incremental(&dir, &basename, minimum_sequence)
-        {
+        let generation = match fr_persist::rotate_aof_incremental_with_sidecar(
+            &dir,
+            &basename,
+            minimum_sequence,
+            self.server.rdb_fec_enabled,
+            now_ms,
+        ) {
             Ok(generation) => generation,
             Err(error) => {
                 // The manifest rename may have succeeded before its directory
@@ -101196,6 +101295,35 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             RespFrame::SimpleString("OK".to_string())
         );
         assert!(rt.rdb_fec_enabled());
+
+        // Rolling incremental AOF FEC checkpoint threshold defaults to 4 MiB and supports Redis memory units.
+        assert_eq!(rt.aof_fec_segment_bytes(), 4 * 1024 * 1024);
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"GET", b"aof-fec-segment-bytes"]),
+                0
+            ),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"aof-fec-segment-bytes".to_vec())),
+                RespFrame::BulkString(Some(b"4194304".to_vec())),
+            ]))
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"aof-fec-segment-bytes", b"64kb"]),
+                0
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.aof_fec_segment_bytes(), 65_536);
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"aof-fec-segment-bytes", b"0"]),
+                0
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.aof_fec_segment_bytes(), 0);
     }
 
     /// (frankenredis-vlh11) Upstream Redis resolves CONFIG GET dir to

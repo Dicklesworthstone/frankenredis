@@ -6,6 +6,7 @@ description = "RaptorQ-Everywhere durability sidecar: systematic FEC encode/scru
 
 [dependencies]
 raptorq.workspace = true
+raptorq_v1.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true

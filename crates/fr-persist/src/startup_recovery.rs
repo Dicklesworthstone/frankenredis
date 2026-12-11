@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use fr_fec::InPlaceRecoveryProof;
+pub use fr_fec::{InPlaceRecoveryProof, sha256_hex as artifact_sha256_hex};
 
 use crate::{AofManifestFileType, PersistError, decode_aof_for_recovery, decode_rdb_prefix};
 
@@ -766,5 +766,168 @@ mod tests {
         std::os::unix::fs::symlink(directory.join("absent"), &manifest).unwrap();
         assert!(recover_aof_manifest_for_startup(&manifest, 2).is_err());
         assert_eq!(receipt_count(&directory), 0);
+    }
+
+    #[test]
+    fn rolling_segmented_aof_raptorq_v2_recovery_and_unsealed_active_fail_closed() {
+        use std::io::Write;
+
+        let directory = directory("rolling-segmented-aof-v2");
+        let basename = "appendonly.aof";
+        let base_rdb = rdb();
+        let initial_records = vec![AofRecord {
+            argv: vec![b"SET".to_vec(), b"seg1_a".to_vec(), b"alpha".to_vec()],
+        }];
+        crate::write_aof_manifest_dir_with_sidecar(
+            &directory,
+            basename,
+            1,
+            crate::AofBase::Rdb(&base_rdb),
+            &initial_records,
+            100,
+        )
+        .expect("write initial manifest with sidecars");
+
+        // Append more commands to seq 1 via AofAppendSession, then release lock and rotate.
+        let incr1_path = directory.join(format!("{basename}.1.incr.aof"));
+        let incr1_len = fs::metadata(&incr1_path).expect("meta incr1").len();
+        {
+            let mut session =
+                crate::AofAppendSession::open(&incr1_path, incr1_len).expect("open incr1");
+            let more = crate::encode_aof_stream(&[AofRecord {
+                argv: vec![b"SET".to_vec(), b"seg1_b".to_vec(), b"beta".to_vec()],
+            }]);
+            session.file_mut().write_all(&more).expect("append incr1");
+            session.file().sync_all().expect("sync incr1");
+        }
+
+        let gen2 = crate::rotate_aof_incremental_with_sidecar(&directory, basename, 2, true, 200)
+            .expect("rotate to seq 2 and seal seq 1");
+        assert_eq!(gen2.sequence, 2);
+        let (incr1_env_path, _) = fr_fec::sidecar_paths(&incr1_path);
+        assert!(
+            incr1_env_path.is_file(),
+            "rotating with sidecars must seal previous incremental segment"
+        );
+        let incr1_env = fr_fec::envelope_from_json(
+            &fs::read_to_string(&incr1_env_path).expect("read incr1 envelope"),
+        )
+        .expect("parse incr1 envelope");
+        assert_eq!(
+            incr1_env.codec_id.as_deref(),
+            Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330)
+        );
+
+        // Append to seq 2 and rotate to seq 3 so seq 2 is also sealed.
+        let incr2_path = gen2.incremental_path();
+        {
+            let mut session = crate::AofAppendSession::open(&incr2_path, 0).expect("open incr2");
+            let rec2 = crate::encode_aof_stream(&[AofRecord {
+                argv: vec![b"SET".to_vec(), b"seg2_c".to_vec(), b"gamma".to_vec()],
+            }]);
+            session.file_mut().write_all(&rec2).expect("append incr2");
+            session.file().sync_all().expect("sync incr2");
+        }
+        let gen3 = crate::rotate_aof_incremental_with_sidecar(&directory, basename, 3, true, 300)
+            .expect("rotate to seq 3 and seal seq 2");
+        assert_eq!(gen3.sequence, 3);
+        let (incr2_env_path, _) = fr_fec::sidecar_paths(&incr2_path);
+        let incr2_env = fr_fec::envelope_from_json(
+            &fs::read_to_string(&incr2_env_path).expect("read incr2 envelope"),
+        )
+        .expect("parse incr2 envelope");
+        assert_eq!(
+            incr2_env.codec_id.as_deref(),
+            Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330)
+        );
+
+        // Append to active tail seq 3 and seal it cleanly (as on graceful shutdown).
+        let incr3_path = gen3.incremental_path();
+        {
+            let mut session = crate::AofAppendSession::open(&incr3_path, 0).expect("open incr3");
+            let rec3 = crate::encode_aof_stream(&[AofRecord {
+                argv: vec![b"SET".to_vec(), b"seg3_d".to_vec(), b"delta".to_vec()],
+            }]);
+            session.file_mut().write_all(&rec3).expect("append incr3");
+            session.file().sync_all().expect("sync incr3");
+        }
+        assert!(
+            crate::seal_incremental_aof_with_sidecar(&incr3_path, 350).expect("seal tail incr3"),
+            "non-empty tail incremental must be sealed"
+        );
+
+        // Snapshot originals, then corrupt base RDB, sealed seq 1, and sealed seq 2 simultaneously.
+        let manifest_path = directory.join(format!("{basename}.manifest"));
+        let base_path = directory.join(format!("{basename}.1.base.rdb"));
+        let orig_base = fs::read(&base_path).expect("read base");
+        let orig_incr1 = fs::read(&incr1_path).expect("read incr1");
+        let orig_incr2 = fs::read(&incr2_path).expect("read incr2");
+        let orig_incr3 = fs::read(&incr3_path).expect("read incr3");
+
+        let mut bad_base = orig_base.clone();
+        bad_base[0] ^= 0xff;
+        fs::write(&base_path, &bad_base).expect("corrupt base");
+
+        let mut bad_incr1 = orig_incr1.clone();
+        bad_incr1[4] ^= 0xff;
+        fs::write(&incr1_path, &bad_incr1).expect("corrupt incr1");
+
+        let mut bad_incr2 = orig_incr2.clone();
+        bad_incr2[2] ^= 0xff;
+        fs::write(&incr2_path, &bad_incr2).expect("corrupt incr2");
+
+        let proofs =
+            recover_aof_manifest_for_startup(&manifest_path, 400).expect("recover all 3 files");
+        assert_eq!(proofs.len(), 3, "expected repairs for base + incr1 + incr2");
+        for proof in &proofs {
+            assert_eq!(
+                proof.publication_state,
+                fr_fec::InPlaceRecoveryPublicationState::Committed
+            );
+            assert_eq!(proof.codec_id, fr_fec::CODEC_ID_RAPTORQ_2_RFC6330);
+            assert!(Path::new(&proof.preserved_corrupt_primary_path).is_file());
+            assert!(Path::new(&proof.proof_path).is_file());
+        }
+        assert_eq!(fs::read(&base_path).expect("repaired base"), orig_base);
+        assert_eq!(fs::read(&incr1_path).expect("repaired incr1"), orig_incr1);
+        assert_eq!(fs::read(&incr2_path).expect("repaired incr2"), orig_incr2);
+        assert_eq!(fs::read(&incr3_path).expect("intact incr3"), orig_incr3);
+
+        let replayed = crate::read_aof_manifest_dir(&manifest_path).expect("replay repaired AOF");
+        assert_eq!(replayed.records.len(), 4);
+        assert_eq!(replayed.records[0].argv[1], b"seg1_a");
+        assert_eq!(replayed.records[1].argv[1], b"seg1_b");
+        assert_eq!(replayed.records[2].argv[1], b"seg2_c");
+        assert_eq!(replayed.records[3].argv[1], b"seg3_d");
+
+        // Negative test: reopen seq 3 for live append (which atomically revokes fec_enabled),
+        // write a record, simulate crash (no seal), then corrupt seq 3 -> startup preflight
+        // must NOT silently roll back to the pre-append generation; ordinary AOF load fails closed.
+        let incr3_len = fs::metadata(&incr3_path).expect("meta incr3").len();
+        {
+            let mut session =
+                crate::AofAppendSession::open(&incr3_path, incr3_len).expect("reopen incr3");
+            let rec4 = crate::encode_aof_stream(&[AofRecord {
+                argv: vec![b"SET".to_vec(), b"seg3_live".to_vec(), b"unsealed".to_vec()],
+            }]);
+            session.file_mut().write_all(&rec4).expect("append live");
+            session.file().sync_all().expect("sync live");
+        }
+        let unsealed_corrupt = b"***CORRUPT_UNSEALED_ACTIVE_AOF***";
+        fs::write(&incr3_path, unsealed_corrupt).expect("corrupt unsealed active incr3");
+        let after_crash_proofs = recover_aof_manifest_for_startup(&manifest_path, 500)
+            .expect("preflight must skip disabled/unsealed active tail without silent rollback");
+        assert!(
+            after_crash_proofs.is_empty(),
+            "must not roll back unsealed active incremental"
+        );
+        assert_eq!(
+            fs::read(&incr3_path).expect("unsealed bytes preserved"),
+            unsealed_corrupt
+        );
+        assert!(
+            crate::read_aof_manifest_dir(&manifest_path).is_err(),
+            "ordinary AOF replay must fail closed on corrupted unsealed active incremental"
+        );
     }
 }

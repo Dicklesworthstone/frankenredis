@@ -472,7 +472,8 @@ name = "fr-fec"
 version = "0.3.0"
 dependencies = [
  "hex",
- "raptorq",
+ "raptorq 1.8.1",
+ "raptorq 2.0.2",
  "serde",
  "serde_json",
  "sha2",
@@ -1085,6 +1086,12 @@ name = "raptorq"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cc8cd0bcb2d520fff368264b5a6295e064c60955349517d09b14473afae4856"
+
+[[package]]
+name = "raptorq"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69817398c33b84f78ff95d94a30b010a1bc422758a309f7e506bbbb57130e541"
 
 [[package]]
 name = "rayon"

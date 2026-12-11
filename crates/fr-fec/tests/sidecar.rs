@@ -776,7 +776,7 @@ fn generation_bound_sidecar_roundtrip_export_and_in_place_recovery() {
     );
     assert_eq!(
         env.codec_id.as_deref(),
-        Some(fr_fec::CODEC_ID_RAPTORQ_1_8_1)
+        Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330)
     );
 
     // Read-only generation-bound gate succeeds on intact primary.
@@ -1197,15 +1197,131 @@ fn generation_bound_recovery_refuses_stale_disabled_tampered_interrupted_missing
     assert!(err.contains("missing primary artifact"), "{err}");
     assert!(!p_miss.exists());
 
-    // 6. Unknown/future codec_id (e.g. raptorq-2.x-rfc6330) fails closed.
+    // 6. Unknown/future codec_id fails closed.
     let dir_codec = unique_gen_dir("bad-codec");
     let p_codec = dir_codec.join("dump.rdb");
     fs::write(&p_codec, b"codec discrimination").expect("write");
     let (mut env, env_path, _) = write_sidecar(&p_codec, "state", 4, 64, NOW).expect("sidecar");
-    env.codec_id = Some("raptorq-2.x-rfc6330".to_string());
+    env.codec_id = Some("raptorq-9.9-unknown".to_string());
     fs::write(&env_path, fr_fec::envelope_to_json(&env)).expect("write future codec");
     let err = verify_sidecar_gate(&p_codec, NOW + 5).unwrap_err();
     assert!(err.contains("unsupported FEC codec_id"), "{err}");
+}
+
+#[test]
+fn dual_codec_raptorq_1_8_1_and_2x_interop_and_mismatch_fail_closed() {
+    // Use 25 * 128 = 3200 bytes so K = 25 != K' (RFC 6330 Table 2 extended source
+    // block size), exercising the exact PayloadId ESI divergence between
+    // raptorq 1.8.1 and RFC 6330-compliant raptorq 2.x.
+    let payload: Vec<u8> = (0..3200u32)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+
+    // 1. Legacy 1.8.1 encoded artifact decodes and repairs cleanly under dual-codec build.
+    let enc_v1 = fr_fec::encode_artifact_with_codec(
+        "legacy-v1-fixture",
+        "state",
+        &payload,
+        6,
+        128,
+        NOW,
+        fr_fec::FecCodec::RaptorQ1_8_1,
+    )
+    .expect("encode v1");
+    assert_eq!(
+        enc_v1.envelope.codec_id.as_deref(),
+        Some(fr_fec::CODEC_ID_RAPTORQ_1_8_1)
+    );
+    // Drop 3 source symbols so repair symbols MUST be used by the 1.8.1 decoder!
+    let mut damaged_v1 = enc_v1.symbols.clone();
+    damaged_v1.remove(0);
+    damaged_v1.remove(2);
+    damaged_v1.remove(4);
+    let (rec_v1, proof_v1) =
+        fr_fec::decode_artifact(&enc_v1.envelope, &damaged_v1, "v1 repair drill", NOW + 1)
+            .expect("v1 repair must succeed");
+    assert_eq!(rec_v1, payload);
+    assert_eq!(proof_v1.proof_hash, fr_fec::sha256_hex(&payload));
+
+    // 2. Default 2.x RFC 6330 encoded artifact stamps CODEC_ID_RAPTORQ_2_RFC6330 and repairs cleanly.
+    let enc_v2 = fr_fec::encode_artifact("v2-default", "state", &payload, 6, 128, NOW + 2)
+        .expect("encode v2");
+    assert_eq!(
+        enc_v2.envelope.codec_id.as_deref(),
+        Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330)
+    );
+    let mut damaged_v2 = enc_v2.symbols.clone();
+    damaged_v2.remove(0);
+    damaged_v2.remove(2);
+    damaged_v2.remove(4);
+    let (rec_v2, proof_v2) =
+        fr_fec::decode_artifact(&enc_v2.envelope, &damaged_v2, "v2 repair drill", NOW + 3)
+            .expect("v2 repair must succeed");
+    assert_eq!(rec_v2, payload);
+    assert_eq!(proof_v2.proof_hash, fr_fec::sha256_hex(&payload));
+
+    // 3. Adversarial cross-codec mismatch: pairing 1.8.1 repair symbols with a 2.x codec_id
+    //    (and vice versa) MUST fail closed — NEVER silently returning corrupt bytes!
+    let mut spoofed_as_v2 = enc_v1.envelope.clone();
+    spoofed_as_v2.codec_id = Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330.to_string());
+    assert!(
+        fr_fec::decode_artifact(&spoofed_as_v2, &damaged_v1, "spoofed v1->v2", NOW + 4).is_err(),
+        "1.8.1 repair symbols must fail closed under 2.x decoder"
+    );
+
+    let mut spoofed_as_v1 = enc_v2.envelope.clone();
+    spoofed_as_v1.codec_id = Some(fr_fec::CODEC_ID_RAPTORQ_1_8_1.to_string());
+    assert!(
+        fr_fec::decode_artifact(&spoofed_as_v1, &damaged_v2, "spoofed v2->v1", NOW + 5).is_err(),
+        "2.x repair symbols must fail closed under 1.8.1 decoder"
+    );
+
+    // 4. Generation-bound codec_id rollover & tamper rejection.
+    let dir = unique_gen_dir("codec-v2-gen");
+    let primary = dir.join("dump.rdb");
+    fs::write(&primary, &payload).expect("write primary");
+    let key = fr_fec::load_or_create_generation_auth_key(&dir).expect("key");
+    let (mut rec, env, gen_path, _, _) = fr_fec::write_generation_bound_sidecar(
+        &primary,
+        "state",
+        6,
+        128,
+        Some(1024),
+        &key,
+        NOW + 6,
+    )
+    .expect("chunked v2 generation-bound sidecar");
+    assert_eq!(
+        rec.codec_id.as_deref(),
+        Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330)
+    );
+    assert_eq!(
+        env.codec_id.as_deref(),
+        Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330)
+    );
+    // Corrupt primary and recover in-place under 2.x chunked layout!
+    let mut corrupted = payload.clone();
+    corrupted[0] ^= 0xff;
+    corrupted[2048] ^= 0xaa;
+    fs::write(&primary, &corrupted).expect("corrupt primary");
+    let proof = fr_fec::recover_sidecar_in_place(&primary, Some(&key), NOW + 7)
+        .expect("recover 2.x chunked primary");
+    assert_eq!(proof.codec_id, fr_fec::CODEC_ID_RAPTORQ_2_RFC6330);
+    assert_eq!(fs::read(&primary).expect("read repaired"), payload);
+
+    // Tampering generation record codec_id without valid HMAC fails closed!
+    rec.codec_id = Some(fr_fec::CODEC_ID_RAPTORQ_1_8_1.to_string());
+    fs::write(&gen_path, serde_json::to_vec_pretty(&rec).unwrap()).expect("tamper gen");
+    assert!(
+        fr_fec::verify_generation_binding(&primary, &key).is_err(),
+        "tampered generation record codec_id must fail HMAC authentication"
+    );
+
+    // 5. Verify RFC 6330 recovery-failure upper bound helper monotonicity and precision.
+    assert!(fr_fec::rfc6330_recovery_failure_upper_bound(0) <= 0.01);
+    assert!(fr_fec::rfc6330_recovery_failure_upper_bound(2) <= 1.6e-5);
+    assert!(fr_fec::rfc6330_recovery_failure_upper_bound(4) <= 2.4e-10);
+    assert!(fr_fec::rfc6330_recovery_failure_upper_bound(8) <= 6.0e-20);
 }
 
 #[test]
@@ -1644,4 +1760,102 @@ fn generation_guard_uses_canonical_parent_and_distinct_non_utf8_names() {
     drop(first_guard);
     let _alias_guard = fr_fec::ArtifactGenerationGuard::acquire(alias.join(first_name))
         .expect("aliased path works after release");
+}
+
+#[test]
+fn rfc6330_recovery_failure_bounds_and_configurable_overhead_ratio() {
+    // Exact RFC 6330 §5.3 upper bounds P_fail <= 2^(-8 * extra_symbols).
+    assert!((fr_fec::rfc6330_recovery_failure_upper_bound(0) - 0.01).abs() < 1e-12);
+    assert!((fr_fec::rfc6330_recovery_failure_upper_bound(1) - 2.0_f64.powi(-8)).abs() < 1e-15);
+    assert!((fr_fec::rfc6330_recovery_failure_upper_bound(2) - 2.0_f64.powi(-16)).abs() < 1e-18);
+    assert!((fr_fec::rfc6330_recovery_failure_upper_bound(4) - 2.0_f64.powi(-32)).abs() < 1e-24);
+    assert!(
+        fr_fec::rfc6330_recovery_failure_upper_bound(8)
+            < fr_fec::rfc6330_recovery_failure_upper_bound(4)
+    );
+    assert!(fr_fec::rfc6330_recovery_failure_upper_bound(8) <= 2.0_f64.powi(-64) * 1.0001);
+
+    // Configurable repair-symbol overhead ratio calculations & clamping.
+    assert_eq!(
+        fr_fec::repair_symbol_count_for_overhead(64, 0.125, 8, 128),
+        8
+    );
+    assert_eq!(
+        fr_fec::repair_symbol_count_for_overhead(64, 0.25, 8, 128),
+        16
+    );
+    assert_eq!(
+        fr_fec::repair_symbol_count_for_overhead(200, 0.50, 8, 128),
+        100
+    );
+    assert_eq!(
+        fr_fec::repair_symbol_count_for_overhead(1000, 0.25, 8, 128),
+        128
+    );
+    assert_eq!(fr_fec::repair_symbol_count_for_overhead(2, 0.05, 8, 128), 8);
+    // Non-positive or NaN overhead ratios fall back safely to DEFAULT_REPAIR_OVERHEAD_RATIO.
+    assert_eq!(
+        fr_fec::repair_symbol_count_for_overhead(128, 0.0, 8, 128),
+        fr_fec::repair_symbol_count_for_overhead(
+            128,
+            fr_fec::DEFAULT_REPAIR_OVERHEAD_RATIO,
+            8,
+            128
+        )
+    );
+    assert_eq!(
+        fr_fec::repair_symbol_count_for_overhead(128, f64::NAN, 8, 128),
+        16
+    );
+
+    // Multi-sector byte corruption injection + recovery under high overhead (25%) with RaptorQ 2.x.
+    let dir = unique_gen_dir("multi-sector-v2-drill");
+    let primary = dir.join("dataset.rdb");
+    let original: Vec<u8> = (0..16_384_usize)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 4)) & 0xff) as u8)
+        .collect();
+    fs::write(&primary, &original).expect("write primary");
+    let symbol_size = 512_u16;
+    let k = original.len().div_ceil(symbol_size as usize);
+    let repair_symbols = fr_fec::repair_symbol_count_for_overhead(k, 0.25, 8, 128);
+    assert_eq!(repair_symbols, 8);
+    let key = fr_fec::load_or_create_generation_auth_key(&dir).expect("key");
+    let (record, env, _, _, _) = fr_fec::write_generation_bound_sidecar(
+        &primary,
+        "state",
+        repair_symbols,
+        symbol_size,
+        None,
+        &key,
+        NOW,
+    )
+    .expect("write v2 sidecar");
+    assert_eq!(
+        env.codec_id.as_deref(),
+        Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330)
+    );
+    assert_eq!(
+        record.codec_id.as_deref(),
+        Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330)
+    );
+
+    // Inject multi-sector corruption across 4 distinct 512-byte sectors.
+    let mut damaged = original.clone();
+    for sector in [0_usize, 5, 17, 30] {
+        let start = sector * 512;
+        for byte in &mut damaged[start..start + 64] {
+            *byte ^= 0xa5;
+        }
+    }
+    fs::write(&primary, &damaged).expect("inject multi-sector corruption");
+
+    let proof = fr_fec::recover_sidecar_in_place(&primary, Some(&key), NOW + 10).expect("recover");
+    assert_eq!(
+        proof.publication_state,
+        fr_fec::InPlaceRecoveryPublicationState::Committed
+    );
+    assert_eq!(proof.codec_id, fr_fec::CODEC_ID_RAPTORQ_2_RFC6330);
+    assert_eq!(fs::read(&primary).expect("repaired primary"), original);
+    assert!(std::path::Path::new(&proof.preserved_corrupt_primary_path).is_file());
+    assert!(std::path::Path::new(&proof.proof_path).is_file());
 }

@@ -25458,6 +25458,7 @@ const CONFIG_STATIC_DEFAULTS: &[(&str, &str)] = &[
     ("rdbcompression", "yes"),
     ("rdbchecksum", "yes"),
     ("rdb-fec", "no"),
+    ("aof-fec-segment-bytes", "4194304"),
     ("dbfilename", "dump.rdb"),
     ("dir", "."),
     ("appendonly", "no"),

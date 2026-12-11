@@ -29,6 +29,73 @@ pub const CHUNKED_ENVELOPE_SCHEMA_VERSION: &str = "frankenredis_fec_envelope/v2"
 pub const GENERATION_SCHEMA_VERSION: &str = "frankenredis_fec_generation/v1";
 pub const IN_PLACE_RECOVERY_SCHEMA_VERSION: &str = "frankenredis_fec_in_place_recovery/v2";
 pub const CODEC_ID_RAPTORQ_1_8_1: &str = "raptorq-1.8.1";
+pub const CODEC_ID_RAPTORQ_2_RFC6330: &str = "raptorq-2.x-rfc6330";
+pub const DEFAULT_CODEC_ID: &str = CODEC_ID_RAPTORQ_2_RFC6330;
+
+/// Supported RaptorQ FEC wire codecs discriminated by `FecEnvelope::codec_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FecCodec {
+    /// Legacy `raptorq 1.8.1` (pre-2.0 `PayloadId` assignment; read-compatible).
+    RaptorQ1_8_1,
+    /// RFC 6330-compliant `raptorq 2.x` (default encoder for all newly written sidecars).
+    RaptorQ2Rfc6330,
+}
+
+impl FecCodec {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RaptorQ1_8_1 => CODEC_ID_RAPTORQ_1_8_1,
+            Self::RaptorQ2Rfc6330 => CODEC_ID_RAPTORQ_2_RFC6330,
+        }
+    }
+
+    pub fn from_envelope_id(codec_id: Option<&str>) -> Result<Self, String> {
+        match codec_id {
+            None | Some(CODEC_ID_RAPTORQ_1_8_1) => Ok(Self::RaptorQ1_8_1),
+            Some(CODEC_ID_RAPTORQ_2_RFC6330) => Ok(Self::RaptorQ2Rfc6330),
+            Some(other) => Err(format!(
+                "unsupported FEC codec_id '{other}'; supported codecs: '{CODEC_ID_RAPTORQ_1_8_1}', '{CODEC_ID_RAPTORQ_2_RFC6330}' (see docs/RAPTORQ_2X_MIGRATION.md)"
+            )),
+        }
+    }
+}
+
+/// RFC 6330 §5.3 systematic inactivation-decoding recovery-failure probability
+/// upper bound `P_fail <= 2^(-8 * extra_symbols)` when `K + extra_symbols`
+/// intact encoding symbols are available (`extra_symbols = N_intact - K`).
+#[must_use]
+pub fn rfc6330_recovery_failure_upper_bound(extra_symbols: u32) -> f64 {
+    if extra_symbols == 0 {
+        0.01
+    } else {
+        let clamped = extra_symbols.min(128) as i32;
+        256.0_f64.powi(-clamped)
+    }
+}
+
+/// Default fractional repair-symbol overhead ratio (12.5% = 1/8 of `K`).
+pub const DEFAULT_REPAIR_OVERHEAD_RATIO: f64 = 0.125;
+
+/// Compute the repair-symbol count `K_repair` for `source_symbols` (`K`)
+/// given a target fractional overhead ratio (e.g. `0.125` for 12.5% overhead),
+/// clamped to `min_repair..=max_repair` (RFC 6330 §5.3).
+#[must_use]
+pub fn repair_symbol_count_for_overhead(
+    source_symbols: usize,
+    overhead_ratio: f64,
+    min_repair: usize,
+    max_repair: usize,
+) -> usize {
+    let ratio = if overhead_ratio.is_finite() && overhead_ratio > 0.0 {
+        overhead_ratio
+    } else {
+        DEFAULT_REPAIR_OVERHEAD_RATIO
+    };
+    let desired = ((source_symbols as f64) * ratio).ceil() as usize;
+    let hi = max_repair.max(min_repair);
+    desired.clamp(min_repair, hi)
+}
 pub const GENERATION_AUTH_SCHEME_HMAC_SHA256: &str = "hmac-sha256-v1";
 pub const DEFAULT_CHUNK_SIZE_BYTES: u64 = 16 * 1024 * 1024;
 const V2_SYMBOL_STREAM_MAGIC: &[u8; 8] = b"FRFQ2\0\0\0";
@@ -412,12 +479,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn validate_codec_id(codec_id: Option<&str>) -> Result<(), String> {
-    match codec_id {
-        None | Some(CODEC_ID_RAPTORQ_1_8_1) => Ok(()),
-        Some(other) => Err(format!(
-            "unsupported FEC codec_id '{other}'; this build supports only '{CODEC_ID_RAPTORQ_1_8_1}' (see docs/RAPTORQ_2X_MIGRATION.md)"
-        )),
-    }
+    FecCodec::from_envelope_id(codec_id).map(|_| ())
+}
+
+fn effective_codec_id(codec_id: Option<&str>) -> &str {
+    codec_id.unwrap_or(CODEC_ID_RAPTORQ_1_8_1)
 }
 
 /// Hash a reader with bounded memory, returning the byte count and the same
@@ -553,6 +619,28 @@ pub fn encode_artifact(
     symbol_size: u16,
     now_unix_ms: u64,
 ) -> Result<EncodedArtifact, String> {
+    encode_artifact_with_codec(
+        artifact_id,
+        artifact_type,
+        data,
+        repair_symbols,
+        symbol_size,
+        now_unix_ms,
+        FecCodec::RaptorQ2Rfc6330,
+    )
+}
+
+/// Like [`encode_artifact`], selecting the explicit RaptorQ codec generation
+/// (`RaptorQ2Rfc6330` default or legacy `RaptorQ1_8_1` for cross-version fixtures).
+pub fn encode_artifact_with_codec(
+    artifact_id: &str,
+    artifact_type: &str,
+    data: &[u8],
+    repair_symbols: usize,
+    symbol_size: u16,
+    now_unix_ms: u64,
+    codec: FecCodec,
+) -> Result<EncodedArtifact, String> {
     let parameters = encoding_parameters(data.len(), repair_symbols, symbol_size)?;
     let mut padded = Vec::new();
     padded
@@ -561,8 +649,22 @@ pub fn encode_artifact(
     padded.extend_from_slice(data);
     padded.resize(parameters.padded_len, 0);
 
-    let encoder = Encoder::new(&padded, parameters.oti);
-    let packets = encoder.get_encoded_packets(parameters.repairs_per_block);
+    let packets: Vec<EncodingPacket> = match codec {
+        FecCodec::RaptorQ2Rfc6330 => {
+            let encoder = Encoder::new(&padded, parameters.oti);
+            encoder.get_encoded_packets(parameters.repairs_per_block)
+        }
+        FecCodec::RaptorQ1_8_1 => {
+            let oti_v1 =
+                raptorq_v1::ObjectTransmissionInformation::deserialize(&parameters.oti.serialize());
+            let encoder = raptorq_v1::Encoder::new(&padded, oti_v1);
+            encoder
+                .get_encoded_packets(parameters.repairs_per_block)
+                .into_iter()
+                .map(|pkt| EncodingPacket::deserialize(&pkt.serialize()))
+                .collect()
+        }
+    };
     let expected_packets =
         u64::from(parameters.source_symbols) + u64::from(parameters.total_repair_symbols);
     if u64::try_from(packets.len()).ok() != Some(expected_packets) {
@@ -580,7 +682,7 @@ pub fn encode_artifact(
             artifact_id: artifact_id.to_string(),
             artifact_type: artifact_type.to_string(),
             source_hash: sha256_hex(data),
-            codec_id: Some(CODEC_ID_RAPTORQ_1_8_1.to_string()),
+            codec_id: Some(codec.as_str().to_string()),
             generation: None,
             chunked: None,
             padding: parameters.padding,
@@ -636,7 +738,7 @@ fn decode_verified_symbols(
             envelope.schema_version
         ));
     }
-    validate_codec_id(envelope.codec_id.as_deref())?;
+    let codec = FecCodec::from_envelope_id(envelope.codec_id.as_deref())?;
     let oti = ObjectTransmissionInformation::deserialize(&envelope.oti);
     let symbol_size = usize::from(oti.symbol_size());
     let source_blocks = u64::from(oti.source_blocks());
@@ -707,12 +809,27 @@ fn decode_verified_symbols(
         return Err(undecodable());
     }
 
-    let mut decoder = raptorq::Decoder::new(oti);
     let mut reconstructed = None;
-    for packet in intact {
-        if let Some(source) = decoder.decode(packet.clone()) {
-            reconstructed = Some(source);
-            break;
+    match codec {
+        FecCodec::RaptorQ2Rfc6330 => {
+            let mut decoder = raptorq::Decoder::new(oti);
+            for packet in intact {
+                if let Some(source) = decoder.decode(packet.clone()) {
+                    reconstructed = Some(source);
+                    break;
+                }
+            }
+        }
+        FecCodec::RaptorQ1_8_1 => {
+            let oti_v1 = raptorq_v1::ObjectTransmissionInformation::deserialize(&envelope.oti);
+            let mut decoder = raptorq_v1::Decoder::new(oti_v1);
+            for packet in intact {
+                let pkt_v1 = raptorq_v1::EncodingPacket::deserialize(&packet.serialize());
+                if let Some(source) = decoder.decode(pkt_v1) {
+                    reconstructed = Some(source);
+                    break;
+                }
+            }
         }
     }
     let Some(mut source) = reconstructed else {
@@ -1547,7 +1664,7 @@ fn write_sidecar_chunked_inner(
         artifact_id: path.to_string_lossy().into_owned(),
         artifact_type: artifact_type.to_string(),
         source_hash: whole_source_hash,
-        codec_id: Some(CODEC_ID_RAPTORQ_1_8_1.to_string()),
+        codec_id: Some(DEFAULT_CODEC_ID.to_string()),
         generation: None,
         chunked: Some(ChunkedLayout {
             chunk_size: options.chunk_size,
@@ -1749,7 +1866,7 @@ pub fn write_generation_bound_sidecar(
     record.sidecar_generation_id = Some(record.generation_id.clone());
     record.sidecar_envelope_sha256 = Some(envelope_sha256);
     record.sidecar_symbols_sha256 = Some(symbols_sha256);
-    record.codec_id = Some(CODEC_ID_RAPTORQ_1_8_1.to_string());
+    record.codec_id = Some(DEFAULT_CODEC_ID.to_string());
     record.auth_mac = compute_generation_record_mac(&record, auth_key);
     let gen_path = generation_path(path);
     let record_bytes = serde_json::to_vec_pretty(&record)
@@ -1814,6 +1931,14 @@ pub fn verify_generation_binding(
         ));
     }
     validate_codec_id(envelope.codec_id.as_deref())?;
+    let record_codec = effective_codec_id(record.codec_id.as_deref());
+    let envelope_codec = effective_codec_id(envelope.codec_id.as_deref());
+    if record_codec != envelope_codec {
+        return Err(format!(
+            "codec_id mismatch for {}: generation record has '{record_codec}', envelope has '{envelope_codec}'",
+            envelope_path.display()
+        ));
+    }
     let Some(binding) = envelope.generation.as_ref() else {
         return Err(format!(
             "envelope {} lacks authenticated generation binding metadata",

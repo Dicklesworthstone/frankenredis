@@ -9,8 +9,9 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fr_fec::{
-    CODEC_ID_RAPTORQ_1_8_1, ENVELOPE_SCHEMA_VERSION, ScrubOutcome, decode_artifact,
-    encode_artifact, envelope_to_json, scrub, serialize_symbol_stream, verify_sidecar_gate,
+    CODEC_ID_RAPTORQ_1_8_1, DEFAULT_CODEC_ID, ENVELOPE_SCHEMA_VERSION, ScrubOutcome,
+    decode_artifact, encode_artifact, envelope_to_json, scrub, serialize_symbol_stream,
+    verify_sidecar_gate,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -776,7 +777,7 @@ mod tests {
         let parsed_syms =
             fr_fec::deserialize_symbol_stream(&sym_bytes).expect("parse canonical symbols");
         assert_eq!(parsed_env.schema_version, ENVELOPE_SCHEMA_VERSION);
-        assert_eq!(parsed_env.codec_id.as_deref(), Some(CODEC_ID_RAPTORQ_1_8_1));
+        assert_eq!(parsed_env.codec_id.as_deref(), Some(DEFAULT_CODEC_ID));
         assert!(matches!(
             scrub(&parsed_env, &parsed_syms, 1_788_700_000_100),
             ScrubOutcome::Clean
