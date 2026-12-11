@@ -14,8 +14,10 @@ and is intended to grow monotonically.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -24,6 +26,10 @@ import time
 from pathlib import Path
 
 REDIS_724_COMMIT = "d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7"
+# SHA-256 content digest over unmodified Redis 7.2.4 `runtest`, `src/version.h`,
+# and every `tests/**/*.tcl` file (205 files), used when `legacy_redis_code/redis`
+# is a vendored non-git checkout without its own `.git` directory.
+REDIS_724_TREE_SHA256 = "5a8e1a7bad4534e11fc5dfbb408a302ce410330ef417a7fc02bcf94924672c48"
 
 SUITES: dict[str, tuple[str, ...]] = {
     "unit/type/string": (
@@ -122,16 +128,79 @@ def run_checked(cmd: list[str], cwd: Path | None = None) -> str:
     return result.stdout.strip()
 
 
-def verify_upstream(upstream: Path) -> None:
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_upstream_tree_sha256(upstream: Path) -> tuple[str, int]:
+    files = [upstream / "runtest", upstream / "src" / "version.h"]
+    files.extend(sorted((upstream / "tests").rglob("*.tcl")))
+    h = hashlib.sha256()
+    for p in files:
+        if not p.is_file():
+            raise RuntimeError(f"missing required upstream Redis 7.2.4 file: {p}")
+        rel = p.relative_to(upstream).as_posix()
+        data = p.read_bytes()
+        h.update(f"{rel}\0{len(data)}\0".encode("utf-8"))
+        h.update(data)
+    return h.hexdigest(), len(files)
+
+
+def verify_upstream(upstream: Path) -> str:
     helper = upstream / "tests" / "test_helper.tcl"
     runtest = upstream / "runtest"
-    if not helper.is_file() or not runtest.is_file():
-        raise RuntimeError(f"{upstream} is not a Redis source tree with runtest and tests/test_helper.tcl")
-    head = run_checked(["git", "-C", str(upstream), "rev-parse", "HEAD"])
-    if head != REDIS_724_COMMIT:
+    version_h = upstream / "src" / "version.h"
+    if not helper.is_file() or not runtest.is_file() or not version_h.is_file():
         raise RuntimeError(
-            f"wrong Redis source revision: expected {REDIS_724_COMMIT}, got {head or '<empty>'}"
+            f"{upstream} is not a Redis source tree with runtest, src/version.h, and tests/test_helper.tcl"
         )
+    if (upstream / ".git").exists():
+        head = run_checked(["git", "-C", str(upstream), "rev-parse", "HEAD"])
+        if head != REDIS_724_COMMIT:
+            raise RuntimeError(
+                f"wrong Redis source revision: expected {REDIS_724_COMMIT}, got {head or '<empty>'}"
+            )
+        return "git_commit"
+    version_text = version_h.read_text(encoding="utf-8", errors="replace")
+    if 'REDIS_VERSION "7.2.4"' not in version_text:
+        raise RuntimeError(f"wrong Redis version in {version_h}: expected 7.2.4")
+    digest, file_count = compute_upstream_tree_sha256(upstream)
+    if digest != REDIS_724_TREE_SHA256:
+        raise RuntimeError(
+            f"wrong Redis 7.2.4 content-tree SHA-256 ({file_count} files): "
+            f"expected {REDIS_724_TREE_SHA256}, got {digest}"
+        )
+    return "content_tree_sha256"
+
+
+def run_self_test(upstream: Path) -> int:
+    mode = verify_upstream(upstream)
+    print(f"self-test: live upstream verified via {mode}")
+    with tempfile.TemporaryDirectory(prefix="fr-tcl-selftest-") as tmp:
+        copy_root = Path(tmp) / "redis"
+        (copy_root / "src").mkdir(parents=True)
+        (copy_root / "tests").mkdir(parents=True)
+        shutil.copy2(upstream / "runtest", copy_root / "runtest")
+        shutil.copy2(upstream / "src" / "version.h", copy_root / "src" / "version.h")
+        for tcl in (upstream / "tests").rglob("*.tcl"):
+            dst = copy_root / tcl.relative_to(upstream)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tcl, dst)
+        assert verify_upstream(copy_root) == "content_tree_sha256"
+        # Planted negative: mutate 1 byte of test_helper.tcl and confirm fail-closed.
+        helper = copy_root / "tests" / "test_helper.tcl"
+        helper.write_bytes(helper.read_bytes() + b"\n# tamper\n")
+        try:
+            verify_upstream(copy_root)
+        except RuntimeError as exc:
+            assert "content-tree SHA-256" in str(exc), f"unexpected error: {exc}"
+            print("self-test: planted-negative tamper check rejected as expected")
+            return 0
+        raise RuntimeError("self-test FAILED: tampered upstream tree was accepted!")
 
 
 def resp_ping(port: int) -> bool:
@@ -207,15 +276,21 @@ def run_unit(upstream: Path, port: int, unit: str, expected: tuple[str, ...]) ->
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", type=Path, default=Path("legacy_redis_code/redis"))
-    parser.add_argument("--fr", type=Path, required=True)
+    parser.add_argument("--fr", type=Path)
     parser.add_argument("--port", type=int, default=29171)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--self-test", action="store_true", help="verify hermetic upstream integrity checks")
     args = parser.parse_args()
 
     try:
-        verify_upstream(args.upstream)
+        if args.self_test:
+            return run_self_test(args.upstream.resolve())
+        if args.fr is None:
+            raise RuntimeError("--fr is required unless --self-test is passed")
+        verification_mode = verify_upstream(args.upstream.resolve())
         if not args.fr.is_file():
             raise RuntimeError(f"FrankenRedis binary not found: {args.fr}")
+        fr_sha256 = sha256_file(args.fr.resolve())
 
         selected = sum(len(names) for names in SUITES.values())
         reports: list[dict[str, object]] = []
@@ -260,6 +335,10 @@ def main() -> int:
             "schema_version": "fr_upstream_redis_tcl_fidelity/v1",
             "redis_version": "7.2.4",
             "redis_commit": REDIS_724_COMMIT,
+            "redis_tree_sha256": REDIS_724_TREE_SHA256,
+            "upstream_verification_mode": verification_mode,
+            "frankenredis_binary": str(args.fr.resolve()),
+            "frankenredis_binary_sha256": fr_sha256,
             "selected_count": selected,
             "passed_count": passed,
             "all_selected_executed_exactly_once": all_ok and passed == selected,

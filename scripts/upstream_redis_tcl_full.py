@@ -17,8 +17,10 @@ units completed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -27,6 +29,10 @@ import time
 from pathlib import Path
 
 REDIS_724_COMMIT = "d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7"
+# SHA-256 content digest over unmodified Redis 7.2.4 `runtest`, `src/version.h`,
+# and every `tests/**/*.tcl` file (205 files), used when `legacy_redis_code/redis`
+# is a vendored non-git checkout without its own `.git` directory.
+REDIS_724_TREE_SHA256 = "5a8e1a7bad4534e11fc5dfbb408a302ce410330ef417a7fc02bcf94924672c48"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 OK_RE = re.compile(r"^\[ok\]: (.+?) \(\d+ ms\)$")
 SKIP_RE = re.compile(r"^\[skip\]: (.+)$")
@@ -43,14 +49,79 @@ def run_checked(cmd: list[str], cwd: Path | None = None, timeout: int = 60) -> s
     return result.stdout.strip()
 
 
-def verify_upstream(upstream: Path) -> None:
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_upstream_tree_sha256(upstream: Path) -> tuple[str, int]:
+    files = [upstream / "runtest", upstream / "src" / "version.h"]
+    files.extend(sorted((upstream / "tests").rglob("*.tcl")))
+    h = hashlib.sha256()
+    for p in files:
+        if not p.is_file():
+            raise RuntimeError(f"missing required upstream Redis 7.2.4 file: {p}")
+        rel = p.relative_to(upstream).as_posix()
+        data = p.read_bytes()
+        h.update(f"{rel}\0{len(data)}\0".encode("utf-8"))
+        h.update(data)
+    return h.hexdigest(), len(files)
+
+
+def verify_upstream(upstream: Path) -> str:
     helper = upstream / "tests" / "test_helper.tcl"
     runtest = upstream / "runtest"
-    if not helper.is_file() or not runtest.is_file():
-        raise RuntimeError(f"{upstream} is not a Redis source tree with runtest and tests/test_helper.tcl")
-    head = run_checked(["git", "-C", str(upstream), "rev-parse", "HEAD"])
-    if head != REDIS_724_COMMIT:
-        raise RuntimeError(f"wrong Redis source revision: expected {REDIS_724_COMMIT}, got {head or '<empty>'}")
+    version_h = upstream / "src" / "version.h"
+    if not helper.is_file() or not runtest.is_file() or not version_h.is_file():
+        raise RuntimeError(
+            f"{upstream} is not a Redis source tree with runtest, src/version.h, and tests/test_helper.tcl"
+        )
+    if (upstream / ".git").exists():
+        head = run_checked(["git", "-C", str(upstream), "rev-parse", "HEAD"])
+        if head != REDIS_724_COMMIT:
+            raise RuntimeError(
+                f"wrong Redis source revision: expected {REDIS_724_COMMIT}, got {head or '<empty>'}"
+            )
+        return "git_commit"
+    version_text = version_h.read_text(encoding="utf-8", errors="replace")
+    if 'REDIS_VERSION "7.2.4"' not in version_text:
+        raise RuntimeError(f"wrong Redis version in {version_h}: expected 7.2.4")
+    digest, file_count = compute_upstream_tree_sha256(upstream)
+    if digest != REDIS_724_TREE_SHA256:
+        raise RuntimeError(
+            f"wrong Redis 7.2.4 content-tree SHA-256 ({file_count} files): "
+            f"expected {REDIS_724_TREE_SHA256}, got {digest}"
+        )
+    return "content_tree_sha256"
+
+
+def run_self_test(upstream: Path) -> int:
+    mode = verify_upstream(upstream)
+    print(f"self-test: live upstream verified via {mode}")
+    with tempfile.TemporaryDirectory(prefix="fr-tcl-full-selftest-") as tmp:
+        copy_root = Path(tmp) / "redis"
+        (copy_root / "src").mkdir(parents=True)
+        (copy_root / "tests").mkdir(parents=True)
+        shutil.copy2(upstream / "runtest", copy_root / "runtest")
+        shutil.copy2(upstream / "src" / "version.h", copy_root / "src" / "version.h")
+        for tcl in (upstream / "tests").rglob("*.tcl"):
+            dst = copy_root / tcl.relative_to(upstream)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tcl, dst)
+        assert verify_upstream(copy_root) == "content_tree_sha256"
+        # Planted negative: mutate 1 byte of runtest and confirm fail-closed.
+        rt = copy_root / "runtest"
+        rt.write_bytes(rt.read_bytes() + b"\n# tamper\n")
+        try:
+            verify_upstream(copy_root)
+        except RuntimeError as exc:
+            assert "content-tree SHA-256" in str(exc), f"unexpected error: {exc}"
+            print("self-test: planted-negative tamper check rejected as expected")
+            return 0
+        raise RuntimeError("self-test FAILED: tampered upstream tree was accepted!")
 
 
 def list_units(upstream: Path) -> list[str]:
@@ -152,7 +223,7 @@ def parse_report(output: str, expected_units: list[str], exit_code: int, server_
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", type=Path, default=Path("legacy_redis_code/redis"))
-    parser.add_argument("--fr", type=Path, required=True)
+    parser.add_argument("--fr", type=Path)
     parser.add_argument("--port", type=int, default=29181)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--log", type=Path)
@@ -163,19 +234,35 @@ def main() -> int:
         help='passed to runtest --tags, e.g. "-slow" as upstream\'s own external-server CI does; '
         "the default runs every default test",
     )
+    parser.add_argument(
+        "--unit-isolate",
+        action="store_true",
+        help="triage mode: run each unit in its own fresh FrankenRedis instance to enumerate all failing units in one sweep (non-release-qualifying)",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="verify hermetic upstream integrity checks (including planted-negative tamper detection)",
+    )
     args = parser.parse_args()
 
     try:
         upstream = args.upstream.resolve()
-        verify_upstream(upstream)
+        if args.self_test:
+            return run_self_test(upstream)
+        if args.fr is None:
+            raise RuntimeError("--fr is required unless --self-test is passed")
+        verification_mode = verify_upstream(upstream)
         expected_units = list_units(upstream)
         if not args.fr.is_file():
             raise RuntimeError(f"FrankenRedis binary not found: {args.fr}")
+        fr_resolved = args.fr.resolve()
+        fr_sha256 = sha256_file(fr_resolved)
         assert_port_unoccupied(args.port)
 
-        print(f"Redis 7.2.4 default upstream units: {len(expected_units)}")
+        print(f"Redis 7.2.4 default upstream units: {len(expected_units)} (verified via {verification_mode})")
         print("Running the complete upstream suite in external-server mode; upstream external:skip tags remain authoritative.")
-        cmd = [
+        base_cmd = [
             str(upstream / "runtest"),
             "--host", "127.0.0.1",
             "--port", str(args.port),
@@ -185,30 +272,77 @@ def main() -> int:
             "--no-latency",
         ]
         if args.tags:
-            cmd += ["--tags", args.tags]
+            base_cmd += ["--tags", args.tags]
             print(f"runtest --tags {args.tags!r}: tests excluded by these tags are not run or counted.")
-        with tempfile.TemporaryDirectory(prefix="fr-upstream-tcl-full-") as tmp:
-            proc = subprocess.Popen(
-                [str(args.fr.resolve()), "--port", str(args.port), "--save", "", "--appendonly", "no", "--enable-debug-command", "yes"],
-                cwd=tmp,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            try:
-                wait_ready(proc, args.port)
-                result = subprocess.run(cmd, cwd=upstream, text=True, capture_output=True, timeout=args.timeout)
-                combined = result.stdout + ("\n" + result.stderr if result.stderr else "")
-                early_exit = proc.poll()
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=5)
 
-        report = parse_report(combined, expected_units, result.returncode, early_exit)
+        if args.unit_isolate:
+            combined_chunks: list[str] = []
+            unit_exit_codes: dict[str, int] = {}
+            any_early_exit: int | None = None
+            per_unit_timeout = max(60, args.timeout // max(1, len(expected_units)))
+            for unit in expected_units:
+                with tempfile.TemporaryDirectory(prefix="fr-upstream-tcl-iso-") as tmp:
+                    proc = subprocess.Popen(
+                        [str(fr_resolved), "--port", str(args.port), "--save", "", "--appendonly", "no", "--enable-debug-command", "yes"],
+                        cwd=tmp,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    try:
+                        wait_ready(proc, args.port)
+                        res = subprocess.run(
+                            base_cmd + ["--single", unit],
+                            cwd=upstream,
+                            text=True,
+                            capture_output=True,
+                            timeout=per_unit_timeout,
+                        )
+                        chunk = res.stdout + ("\n" + res.stderr if res.stderr else "")
+                        combined_chunks.append(chunk)
+                        unit_exit_codes[unit] = res.returncode
+                        if proc.poll() is not None and any_early_exit is None:
+                            any_early_exit = proc.poll()
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=5)
+            combined = "\n".join(combined_chunks)
+            suite_rc = 0 if all(rc == 0 for rc in unit_exit_codes.values()) else 1
+            early_exit = any_early_exit
+        else:
+            with tempfile.TemporaryDirectory(prefix="fr-upstream-tcl-full-") as tmp:
+                proc = subprocess.Popen(
+                    [str(fr_resolved), "--port", str(args.port), "--save", "", "--appendonly", "no", "--enable-debug-command", "yes"],
+                    cwd=tmp,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    wait_ready(proc, args.port)
+                    result = subprocess.run(base_cmd, cwd=upstream, text=True, capture_output=True, timeout=args.timeout)
+                    combined = result.stdout + ("\n" + result.stderr if result.stderr else "")
+                    suite_rc = result.returncode
+                    early_exit = proc.poll()
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+
+        report = parse_report(combined, expected_units, suite_rc, early_exit)
+        report["redis_tree_sha256"] = REDIS_724_TREE_SHA256
+        report["upstream_verification_mode"] = verification_mode
+        report["frankenredis_binary"] = str(fr_resolved)
+        report["frankenredis_binary_sha256"] = fr_sha256
+        report["isolation_triage_mode"] = bool(args.unit_isolate)
+        report["release_qualifying"] = not bool(args.unit_isolate) and not bool(args.tags)
         if args.log:
             args.log.parent.mkdir(parents=True, exist_ok=True)
             args.log.write_text(combined, encoding="utf-8", errors="replace")
