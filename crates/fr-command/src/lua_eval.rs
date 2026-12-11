@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 
 /// (CrimsonHawk) Fast, DoS-resistant hasher for the Lua interpreter's HOT maps —
@@ -778,82 +778,168 @@ struct LuaCoroutineInner {
     status: LuaCoroutineStatus,
     env: Option<Env>,
     varargs: Vec<LuaValue>,
-    pc: usize,
-    continuation: Option<LuaCoroutineContinuation>,
+    /// Explicit heap-allocated resumable continuation stack (front = innermost,
+    /// back = outermost) populated when `coroutine.yield` unwinds through nested
+    /// lexical blocks, loops, expressions, and Lua-to-Lua helper calls.
+    frames: VecDeque<CoroutineFrame>,
+    /// Bytes currently charged to `LuaState::memory_bytes` for suspended `frames`.
+    accounted_frame_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
-enum LuaCoroutineContinuation {
+struct UnwindingCalleeState {
+    env: Env,
+    varargs: Vec<LuaValue>,
+    prev_source_label: Option<String>,
+    callee_source_label: Option<String>,
+    non_tail_continuations: Vec<NonTailCallFrame>,
+    call_line: u32,
+}
+
+#[derive(Clone, Debug)]
+enum TableConstructorResumeSlot {
+    Positional { is_last: bool },
+    Named(Rc<str>),
+    IndexKey(Expr),
+    IndexValue(LuaValue),
+}
+
+#[derive(Clone, Debug)]
+enum CoroutineFrame {
+    /// Resume remaining statements of a lexical block starting at `next_pc`.
+    Block {
+        stmts: Block,
+        next_pc: usize,
+        pop_scope: bool,
+    },
+    /// Bare `Stmt::Expression` discards the resumed expression value.
+    DiscardValue,
+    /// Resume `a, b = prefix..., <yielded>, remaining...`.
     Assign {
         lhs: Vec<Expr>,
         prefix: Vec<LuaValue>,
         remaining: Vec<Expr>,
         yield_was_last: bool,
     },
+    /// Resume `local a, b = prefix..., <yielded>, remaining...`.
     LocalAssign {
         names: Vec<String>,
         prefix: Vec<LuaValue>,
         remaining: Vec<Expr>,
         yield_was_last: bool,
     },
+    /// Resume `return prefix..., <yielded>, remaining...`.
     Return {
         prefix: Vec<LuaValue>,
         remaining: Vec<Expr>,
         yield_was_last: bool,
     },
-    NumericFor {
-        name: String,
-        stop: f64,
-        step: f64,
-        body: Block,
-        current: f64,
-        body_pc: usize,
-    },
-    NumericForLocalAssign {
-        names: Vec<String>,
-        prefix: Vec<LuaValue>,
-        remaining: Vec<Expr>,
-        yield_was_last: bool,
-        name: String,
-        stop: f64,
-        step: f64,
-        body: Block,
-        current: f64,
-        body_pc: usize,
-    },
-    /// (CrimsonHawk 7lmle) A top-level `if <coroutine.yield(...)> then ...` whose
-    /// branch condition was a bare yield. On resume the yielded value becomes that
-    /// condition's result: truthy → run `then_body`; falsy → fall through to the
-    /// `remaining` branches / `else_body` (evaluated normally — a second bare-yield
-    /// condition there errors exactly as before, so this is purely additive).
-    If {
+    /// Top-level tail call return marker inside a coroutine body.
+    TopLevelReturn,
+    /// Resume `if <yielded> then ... elseif ... else ... end`.
+    IfCond {
         then_body: Block,
         remaining: Vec<(Expr, Block)>,
         else_body: Option<Block>,
     },
-    /// (CrimsonHawk 7lmle) A top-level `while <coroutine.yield(...)> do ... end`
-    /// whose loop condition is a bare yield. The condition is evaluated (and thus
-    /// suspends) once per iteration: on a truthy resume the body runs and the loop
-    /// re-yields at the condition; a falsy resume exits the loop. A body-level
-    /// yield still errors exactly as before, so this is purely additive.
-    While { cond: Expr, body: Block },
-    /// (CrimsonHawk 7lmle) A top-level `repeat ... until <coroutine.yield(...)>`
-    /// whose loop condition is a bare yield. The body runs first, then the
-    /// condition suspends (still inside the body's scope, so the yield args see
-    /// body locals): a truthy resume exits the loop, a falsy resume re-runs the
-    /// body and re-yields. Additive — a body-level yield still errors as before.
-    Repeat { body: Block, cond: Expr },
-    /// (CrimsonHawk 7lmle) A top-level `for <names> in <iter exprs> do ... end`
-    /// whose iterator expression list contains a bare `coroutine.yield(...)`.
-    /// On resume the yielded value(s) complete the iterator triple (fn, state,
-    /// control) — exactly as for a local/assign RHS — and the loop then runs to
-    /// completion. A body-level yield still errors as before (additive).
-    GenericFor {
+    /// Resume `while <yielded> do <body> end`.
+    WhileCond { cond: Expr, body: Block },
+    /// Resume `while <cond> do <body> end` after its body completed.
+    WhileAfterBody { cond: Expr, body: Block },
+    /// Resume `repeat <body> until <yielded>` (body scope is still pushed on `env`).
+    RepeatCond { body: Block, cond: Expr },
+    /// Resume `repeat <body> until <cond>` after its body completed (body scope still pushed).
+    RepeatAfterBody { body: Block, cond: Expr },
+    /// Resume `for name = start, stop, step do <body> end` after its body completed
+    /// (loop scope is still pushed on `env`).
+    NumericForAfterBody {
+        name: String,
+        stop: f64,
+        step: f64,
+        body: Block,
+        current: f64,
+    },
+    /// Resume `for <names> in <iter_exprs> do <body> end` after `<iter_exprs>` yielded.
+    GenericForIter {
         names: Vec<String>,
         prefix: Vec<LuaValue>,
         remaining: Vec<Expr>,
         yield_was_last: bool,
         body: Block,
+    },
+    /// Resume `for <names> in <iter_fn, state, control>` after a Lua `iter_fn` yielded.
+    GenericForAfterIterCall {
+        names: Vec<String>,
+        iter_fn: LuaValue,
+        state: LuaValue,
+        body: Block,
+    },
+    /// Resume `for <names> in ... do <body> end` after its body completed
+    /// (iteration scope is still pushed on `env`).
+    GenericForAfterBody {
+        names: Vec<String>,
+        iter_fn: LuaValue,
+        state: LuaValue,
+        control: LuaValue,
+        body: Block,
+    },
+    /// Boundary for a suspended Lua-to-Lua function call inside a coroutine.
+    /// Restores caller's lexical `env`, `varargs`, source label, and applies any
+    /// deferred `NonTailCallFrame`s before passing return values to the caller.
+    LuaCallReturn {
+        caller_env: Env,
+        caller_varargs: Vec<LuaValue>,
+        prev_source_label: Option<String>,
+        callee_source_label: Option<String>,
+        non_tail_continuations: Vec<NonTailCallFrame>,
+        call_line: u32,
+    },
+    /// Expression continuations so yields inside arbitrary compound expressions
+    /// (`1 + helper()`, `not helper()`, `f(a, helper())`, `t[helper()]`, `{helper()}`)
+    /// resume cleanly with full Lua 5.1 semantics.
+    ExprUnaryOp { op: UnaryOp, inner_expr: Expr },
+    ExprBinOpLeft {
+        op: BinOp,
+        left_expr: Expr,
+        right_expr: Expr,
+    },
+    ExprBinOpRight {
+        left_val: LuaValue,
+        op: BinOp,
+        left_expr: Expr,
+        right_expr: Expr,
+    },
+    ExprField { table_expr: Expr, field: Rc<str> },
+    ExprIndexTable { table_expr: Expr, key_expr: Expr },
+    ExprIndexKey { table: LuaValue, table_expr: Expr },
+    ExprCallAfterFunc { func_expr: Expr, args: Vec<Expr> },
+    ExprCallAfterArg {
+        func_expr: Expr,
+        func: LuaValue,
+        args_exprs: Vec<Expr>,
+        prefix: Vec<LuaValue>,
+        remaining: Vec<Expr>,
+        yield_was_last: bool,
+    },
+    ExprMethodAfterObj {
+        obj_expr: Expr,
+        method: Rc<str>,
+        args: Vec<Expr>,
+    },
+    ExprMethodAfterArg {
+        obj_expr: Expr,
+        obj: LuaValue,
+        func: LuaValue,
+        method: Rc<str>,
+        prefix: Vec<LuaValue>,
+        remaining: Vec<Expr>,
+        yield_was_last: bool,
+    },
+    ExprTableField {
+        table: LuaTable,
+        auto_idx: usize,
+        slot: TableConstructorResumeSlot,
+        remaining_fields: Vec<TableField>,
     },
 }
 
@@ -861,6 +947,7 @@ enum LuaCoroutineContinuation {
 enum LuaCoroutineStatus {
     Suspended,
     Running,
+    Normal,
     Dead,
 }
 
@@ -872,8 +959,8 @@ impl LuaCoroutine {
                 status: LuaCoroutineStatus::Suspended,
                 env: None,
                 varargs: Vec::new(),
-                pc: 0,
-                continuation: None,
+                frames: VecDeque::new(),
+                accounted_frame_bytes: 0,
             })),
         }
     }
@@ -882,6 +969,7 @@ impl LuaCoroutine {
         match self.inner.borrow().status {
             LuaCoroutineStatus::Suspended => b"suspended",
             LuaCoroutineStatus::Running => b"running",
+            LuaCoroutineStatus::Normal => b"normal",
             LuaCoroutineStatus::Dead => b"dead",
         }
     }
@@ -3835,7 +3923,7 @@ struct TailCall {
 /// The completed portion of a non-tail binary return.  The vector containing
 /// these frames is the interpreter's heap stack; `call_function` pops it once
 /// the deferred callee has produced its first result.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct NonTailCallFrame {
     left: LuaValue,
     op: BinOp,
@@ -3860,7 +3948,21 @@ enum CoroutineRun {
     Complete(Vec<LuaValue>),
     Yield {
         values: Vec<LuaValue>,
-        next_pc: usize,
+        frames: VecDeque<CoroutineFrame>,
+    },
+}
+
+enum ResumeSignal {
+    Value(Vec<LuaValue>),
+    Flow(ControlFlow),
+}
+
+enum ExprListYieldable {
+    Values(Vec<LuaValue>),
+    Yielded {
+        prefix: Vec<LuaValue>,
+        remaining: Vec<Expr>,
+        yield_was_last: bool,
     },
 }
 
@@ -4128,6 +4230,17 @@ pub struct LuaState<'a> {
     /// arg evaluation that would have its bind step skipped).
     /// (frankenredis-gdbca)
     inside_bare_expression_stmt: bool,
+    /// Unwound continuation frames populated innermost-first while a real
+    /// `coroutine.yield` propagates up the Rust call stack.
+    unwinding_frames: Vec<CoroutineFrame>,
+    /// Callee environment transferred from `call_lua_closure_with_continuations`
+    /// to its immediate `call_function_with_continuations` caller on yield.
+    unwinding_callee_state: Option<UnwindingCalleeState>,
+    /// Coroutine observability counters (6ax94.7).
+    coroutine_yield_count: u64,
+    coroutine_resume_count: u64,
+    coroutine_peak_frame_depth: usize,
+    coroutine_peak_frame_bytes: usize,
 }
 
 /// (frankenredis-lwj8o) Redis 7.2.4 overrides Lua's math.random/randomseed
@@ -6458,6 +6571,12 @@ impl<'a> LuaState<'a> {
             nested_exec_stmts_depth: 0,
             non_yieldable_depth: 0,
             inside_bare_expression_stmt: false,
+            unwinding_frames: Vec::new(),
+            unwinding_callee_state: None,
+            coroutine_yield_count: 0,
+            coroutine_resume_count: 0,
+            coroutine_peak_frame_depth: 0,
+            coroutine_peak_frame_bytes: 0,
         }
     }
 
@@ -6599,6 +6718,161 @@ impl<'a> LuaState<'a> {
         }
     }
 
+    #[inline]
+    fn is_active_yield(&self, err: &str) -> bool {
+        self.pending_yield.is_some() && is_lua_yield_signal(err)
+    }
+
+    #[inline]
+    fn with_non_yieldable<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.non_yieldable_depth;
+        self.non_yieldable_depth = prev.saturating_add(1);
+        let out = f(self);
+        self.non_yieldable_depth = prev;
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_unwind_frame(&mut self, frame: CoroutineFrame) {
+        self.unwinding_frames.push(frame);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_block_frame(&mut self, stmts: &[(u32, Stmt)], next_pc: usize, pop_scope: bool) {
+        self.unwinding_frames.push(CoroutineFrame::Block {
+            stmts: stmts.to_vec(),
+            next_pc,
+            pop_scope,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_lua_call_boundary(&mut self, env: &mut Env, varargs: &mut Vec<LuaValue>) {
+        if let Some(mut callee) = self.unwinding_callee_state.take() {
+            std::mem::swap(env, &mut callee.env);
+            std::mem::swap(varargs, &mut callee.varargs);
+            self.unwinding_frames.push(CoroutineFrame::LuaCallReturn {
+                caller_env: callee.env,
+                caller_varargs: callee.varargs,
+                prev_source_label: callee.prev_source_label,
+                callee_source_label: callee.callee_source_label,
+                non_tail_continuations: callee.non_tail_continuations,
+                call_line: callee.call_line,
+            });
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_expr_binop_left(&mut self, op: &BinOp, left: &Expr, right: &Expr) {
+        self.unwinding_frames.push(CoroutineFrame::ExprBinOpLeft {
+            op: op.clone(),
+            left_expr: left.clone(),
+            right_expr: right.clone(),
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_expr_binop_right(&mut self, left_val: LuaValue, op: &BinOp, left: &Expr, right: &Expr) {
+        self.unwinding_frames.push(CoroutineFrame::ExprBinOpRight {
+            left_val,
+            op: op.clone(),
+            left_expr: left.clone(),
+            right_expr: right.clone(),
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_expr_call_after_func(&mut self, func_expr: &Expr, args: &[Expr]) {
+        self.unwinding_frames
+            .push(CoroutineFrame::ExprCallAfterFunc {
+                func_expr: func_expr.clone(),
+                args: args.to_vec(),
+            });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_discard_frame(&mut self) {
+        self.unwinding_frames.push(CoroutineFrame::DiscardValue);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_return_frame(
+        &mut self,
+        prefix: Vec<LuaValue>,
+        remaining: Vec<Expr>,
+        yield_was_last: bool,
+    ) {
+        self.unwinding_frames.push(CoroutineFrame::Return {
+            prefix,
+            remaining,
+            yield_was_last,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_local_assign_frame(
+        &mut self,
+        names: &[String],
+        prefix: Vec<LuaValue>,
+        remaining: Vec<Expr>,
+        yield_was_last: bool,
+    ) {
+        self.unwinding_frames.push(CoroutineFrame::LocalAssign {
+            names: names.to_vec(),
+            prefix,
+            remaining,
+            yield_was_last,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_assign_frame(
+        &mut self,
+        lhs: &[Expr],
+        prefix: Vec<LuaValue>,
+        remaining: Vec<Expr>,
+        yield_was_last: bool,
+    ) {
+        self.unwinding_frames.push(CoroutineFrame::Assign {
+            lhs: lhs.to_vec(),
+            prefix,
+            remaining,
+            yield_was_last,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_expr_call_after_arg(
+        &mut self,
+        func_expr: &Expr,
+        func: LuaValue,
+        args_exprs: &[Expr],
+        prefix: Vec<LuaValue>,
+        remaining: Vec<Expr>,
+        yield_was_last: bool,
+    ) {
+        self.unwinding_frames
+            .push(CoroutineFrame::ExprCallAfterArg {
+                func_expr: func_expr.clone(),
+                func,
+                args_exprs: args_exprs.to_vec(),
+                prefix,
+                remaining,
+                yield_was_last,
+            });
+    }
+
     fn exec_block(
         &mut self,
         stmts: &[(u32, Stmt)],
@@ -6606,8 +6880,16 @@ impl<'a> LuaState<'a> {
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
         env.push_scope();
-        let result = self.exec_stmts(stmts, env, varargs);
-        env.pop_scope();
+        let result = self.exec_stmts_with_scope_flag(stmts, 0, true, env, varargs);
+        match &result {
+            Err(err) if self.is_active_yield(err) => {
+                // Keep lexical scope live on `env` until `CoroutineFrame::Block`
+                // resumes and exits it.
+            }
+            _ => {
+                env.pop_scope();
+            }
+        }
         result
     }
 
@@ -6617,16 +6899,20 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
-        // Bump nested-exec depth so coroutine.yield can detect it's
-        // about to fire from inside a control-flow block / function-
-        // call body. bw15's resume_coroutine only tracks outer-stmt
-        // PC, so yielding from a nested scope would silently drop
-        // iterations on resume. The decrement runs even on error
-        // via a manual fallthrough so the counter stays balanced.
-        // (frankenredis-ztawj)
+        self.exec_stmts_with_scope_flag(stmts, 0, false, env, varargs)
+    }
+
+    fn exec_stmts_with_scope_flag(
+        &mut self,
+        stmts: &[(u32, Stmt)],
+        start_pc: usize,
+        pop_scope_on_exit: bool,
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<ControlFlow, String> {
         self.nested_exec_stmts_depth = self.nested_exec_stmts_depth.saturating_add(1);
         let mut outcome: Result<ControlFlow, String> = Ok(ControlFlow::None);
-        for (line, stmt) in stmts {
+        for (offset, (line, stmt)) in stmts.iter().enumerate().skip(start_pc) {
             self.current_line = *line;
             self.iterations += 1;
             if self.iterations >= self.next_check_at && self.script_must_stop() {
@@ -6640,6 +6926,9 @@ impl<'a> LuaState<'a> {
                     break;
                 }
                 Err(err) => {
+                    if self.is_active_yield(&err) {
+                        self.unwind_block_frame(stmts, offset + 1, pop_scope_on_exit);
+                    }
                     outcome = Err(err);
                     break;
                 }
@@ -6649,48 +6938,134 @@ impl<'a> LuaState<'a> {
         outcome
     }
 
-    fn direct_coroutine_yield_args(expr: &Expr) -> Option<&[Expr]> {
-        let Expr::Call(func_expr, args) = expr else {
-            return None;
-        };
-        let Expr::Field(table_expr, method) = func_expr.as_ref() else {
-            return None;
-        };
-        if method.as_ref() == "yield"
-            && matches!(table_expr.as_ref(), Expr::Name(name) if name.as_ref() == "coroutine")
-        {
-            Some(args)
-        } else {
-            None
-        }
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn split_direct_yield_exprs(
+    #[inline(never)]
+    fn eval_expr_list_yieldable(
         &mut self,
         exprs: &[Expr],
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
-    ) -> Result<Option<(Vec<LuaValue>, Vec<Expr>, Vec<Expr>, bool)>, String> {
-        for (idx, expr) in exprs.iter().enumerate() {
-            let Some(yield_args) = Self::direct_coroutine_yield_args(expr) else {
-                continue;
-            };
-            let mut prefix = Vec::with_capacity(idx);
-            for prefix_expr in &exprs[..idx] {
-                prefix.push(self.eval_expr(prefix_expr, env, varargs)?);
-            }
-            return Ok(Some((
-                prefix,
-                yield_args.to_vec(),
-                exprs[idx + 1..].to_vec(),
-                idx + 1 == exprs.len(),
-            )));
+    ) -> Result<ExprListYieldable, String> {
+        if exprs.is_empty() {
+            return Ok(ExprListYieldable::Values(Vec::new()));
         }
-        Ok(None)
+        let mut vals = Vec::with_capacity(exprs.len());
+        let last_idx = exprs.len() - 1;
+        for (i, expr) in exprs.iter().enumerate() {
+            let is_last = i == last_idx;
+            if is_last {
+                match expr {
+                    Expr::VarArgs => {
+                        vals.extend(varargs.clone());
+                    }
+                    Expr::Call(func_expr, call_args) => {
+                        let func = match self.eval_expr(func_expr, env, varargs) {
+                            Ok(v) => v,
+                            Err(err) if self.is_active_yield(&err) => {
+                                self.unwind_expr_call_after_func(func_expr, call_args);
+                                return Ok(ExprListYieldable::Yielded {
+                                    prefix: vals,
+                                    remaining: Vec::new(),
+                                    yield_was_last: true,
+                                });
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let arg_vals = match self.eval_expr_list_yieldable(call_args, env, varargs)?
+                        {
+                            ExprListYieldable::Values(v) => v,
+                            ExprListYieldable::Yielded {
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            } => {
+                                self.unwind_expr_call_after_arg(
+                                    func_expr,
+                                    func,
+                                    call_args,
+                                    prefix,
+                                    remaining,
+                                    yield_was_last,
+                                );
+                                return Ok(ExprListYieldable::Yielded {
+                                    prefix: vals,
+                                    remaining: Vec::new(),
+                                    yield_was_last: true,
+                                });
+                            }
+                        };
+                        match self.invoke_call_expr(
+                            func_expr, &func, arg_vals, call_args, env, varargs,
+                        ) {
+                            Ok(results) => vals.extend(results),
+                            Err(err) if self.is_active_yield(&err) => {
+                                return Ok(ExprListYieldable::Yielded {
+                                    prefix: vals,
+                                    remaining: Vec::new(),
+                                    yield_was_last: true,
+                                });
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Expr::IntrinsicCall(intrinsic, fallback, call_args) => {
+                        match self.eval_intrinsic_call(
+                            *intrinsic, fallback, call_args, env, varargs,
+                        ) {
+                            Ok(results) => vals.extend(results),
+                            Err(err) if self.is_active_yield(&err) => {
+                                return Ok(ExprListYieldable::Yielded {
+                                    prefix: vals,
+                                    remaining: Vec::new(),
+                                    yield_was_last: true,
+                                });
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Expr::MethodCall(obj_expr, method, call_args) => {
+                        match self.eval_method_call_multi(obj_expr, method, call_args, env, varargs)
+                        {
+                            Ok(results) => vals.extend(results),
+                            Err(err) if self.is_active_yield(&err) => {
+                                return Ok(ExprListYieldable::Yielded {
+                                    prefix: vals,
+                                    remaining: Vec::new(),
+                                    yield_was_last: true,
+                                });
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    _ => match self.eval_expr(expr, env, varargs) {
+                        Ok(v) => vals.push(v),
+                        Err(err) if self.is_active_yield(&err) => {
+                            return Ok(ExprListYieldable::Yielded {
+                                prefix: vals,
+                                remaining: Vec::new(),
+                                yield_was_last: true,
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    },
+                }
+            } else {
+                match self.eval_expr(expr, env, varargs) {
+                    Ok(v) => vals.push(v),
+                    Err(err) if self.is_active_yield(&err) => {
+                        return Ok(ExprListYieldable::Yielded {
+                            prefix: vals,
+                            remaining: exprs[i + 1..].to_vec(),
+                            yield_was_last: false,
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(ExprListYieldable::Values(vals))
     }
 
-    fn complete_exprs_after_yield(
+    fn complete_exprs_after_yield_yieldable(
         &mut self,
         mut prefix: Vec<LuaValue>,
         remaining: &[Expr],
@@ -6698,19 +7073,35 @@ impl<'a> LuaState<'a> {
         resume_args: &[LuaValue],
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
-    ) -> Result<Vec<LuaValue>, String> {
+    ) -> Result<ExprListYieldable, String> {
         if yield_was_last {
             prefix.extend_from_slice(resume_args);
-        } else {
-            prefix.push(resume_args.first().cloned().unwrap_or(LuaValue::Nil));
-            prefix.extend(self.eval_call_args(remaining, env, varargs)?);
+            return Ok(ExprListYieldable::Values(prefix));
         }
-        Ok(prefix)
+        prefix.push(resume_args.first().cloned().unwrap_or(LuaValue::Nil));
+        match self.eval_expr_list_yieldable(remaining, env, varargs)? {
+            ExprListYieldable::Values(rest) => {
+                prefix.extend(rest);
+                Ok(ExprListYieldable::Values(prefix))
+            }
+            ExprListYieldable::Yielded {
+                prefix: more_prefix,
+                remaining: more_remaining,
+                yield_was_last: more_last,
+            } => {
+                prefix.extend(more_prefix);
+                Ok(ExprListYieldable::Yielded {
+                    prefix,
+                    remaining: more_remaining,
+                    yield_was_last: more_last,
+                })
+            }
+        }
     }
 
     /// Run a generic-for loop given its already-resolved iterator values
     /// (fn, state, control). Shared by the direct `Stmt::GenericFor` path and
-    /// the coroutine resume path where the iterator expression list yielded.
+    /// the coroutine resume path.
     fn run_generic_for_from_iter_vals(
         &mut self,
         names: &[String],
@@ -6720,10 +7111,24 @@ impl<'a> LuaState<'a> {
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
         let iter_fn = iter_vals.first().cloned().unwrap_or(LuaValue::Nil);
-        let mut state = iter_vals.get(1).cloned().unwrap_or(LuaValue::Nil);
-        let mut control = iter_vals.get(2).cloned().unwrap_or(LuaValue::Nil);
+        let state = iter_vals.get(1).cloned().unwrap_or(LuaValue::Nil);
+        let control = iter_vals.get(2).cloned().unwrap_or(LuaValue::Nil);
+        self.run_generic_for_loop(names, iter_fn, state, control, body, env, varargs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_generic_for_loop(
+        &mut self,
+        names: &[String],
+        iter_fn: LuaValue,
+        mut state: LuaValue,
+        mut control: LuaValue,
+        body: &[(u32, Stmt)],
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<ControlFlow, String> {
         // (CrimsonHawk) Per-var loop-cell reuse (same Rc::strong_count trick as
-        // numeric-for): reuse each name.s cell unless a closure captured it.
+        // numeric-for): reuse each name's cell unless a closure captured it.
         let mut loop_cells: Vec<Option<LuaCell>> = vec![None; names.len()];
 
         loop {
@@ -6732,7 +7137,19 @@ impl<'a> LuaState<'a> {
                 return Err(self.stop_error.clone());
             }
             let mut iter_args = vec![state.clone(), control.clone()];
-            let results = self.call_function(&iter_fn, &mut iter_args, env, varargs)?;
+            let results = match self.call_function(&iter_fn, &mut iter_args, env, varargs) {
+                Ok(r) => r,
+                Err(err) if self.is_active_yield(&err) => {
+                    self.push_unwind_frame(CoroutineFrame::GenericForAfterIterCall {
+                        names: names.to_vec(),
+                        iter_fn,
+                        state: iter_args[0].clone(),
+                        body: body.to_vec(),
+                    });
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             // Update state from mutated args (needed for stateful iterators like gmatch)
             state = iter_args[0].clone();
             let first = results.first().cloned().unwrap_or(LuaValue::Nil);
@@ -6755,7 +7172,23 @@ impl<'a> LuaState<'a> {
                     }
                 }
             }
-            let cf = self.exec_stmts(body, env, varargs)?;
+            let cf = match self.exec_stmts(body, env, varargs) {
+                Ok(cf) => cf,
+                Err(err) if self.is_active_yield(&err) => {
+                    self.push_unwind_frame(CoroutineFrame::GenericForAfterBody {
+                        names: names.to_vec(),
+                        iter_fn,
+                        state,
+                        control,
+                        body: body.to_vec(),
+                    });
+                    return Err(err);
+                }
+                Err(err) => {
+                    env.pop_scope();
+                    return Err(err);
+                }
+            };
             env.pop_scope();
             match cf {
                 ControlFlow::Break => break,
@@ -6770,108 +7203,52 @@ impl<'a> LuaState<'a> {
         Ok(ControlFlow::None)
     }
 
-    fn start_coroutine_yield(
+    fn run_generic_for_after_iter_results(
         &mut self,
-        yield_args: &[Expr],
-        continuation: LuaCoroutineContinuation,
-        allow_nested: bool,
-        env: &mut Env,
-        varargs: &mut Vec<LuaValue>,
-    ) -> Result<ControlFlow, String> {
-        if self.current_coroutine.is_none() || (self.nested_exec_stmts_depth > 0 && !allow_nested) {
-            return Err("attempt to yield across metamethod/C-call boundary".to_string());
-        }
-        let values = self.eval_call_args(yield_args, env, varargs)?;
-        // Arguments run before the yield call, including observable side effects,
-        // even when the active metamethod boundary must reject suspension.
-        if self.non_yieldable_depth > 0 {
-            return Err("attempt to yield across metamethod/C-call boundary".to_string());
-        }
-        if let Some(coroutine) = &self.current_coroutine {
-            coroutine.inner.borrow_mut().continuation = Some(continuation);
-        }
-        self.pending_yield = Some(values);
-        Err(LUA_YIELD_SENTINEL.to_string())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exec_numeric_for_body_from(
-        &mut self,
-        name: &str,
-        stop: f64,
-        step: f64,
+        names: &[String],
+        iter_fn: LuaValue,
+        state: LuaValue,
+        results: Vec<LuaValue>,
         body: &[(u32, Stmt)],
-        current: f64,
-        start_pc: usize,
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
-        self.nested_exec_stmts_depth = self.nested_exec_stmts_depth.saturating_add(1);
-        let mut outcome = Ok(ControlFlow::None);
-        for (offset, (line, stmt)) in body.iter().enumerate().skip(start_pc) {
-            self.current_line = *line;
-            self.iterations += 1;
-            if self.iterations >= self.next_check_at && self.script_must_stop() {
-                outcome = Err(self.stop_error.clone());
-                break;
+        let first = results.first().cloned().unwrap_or(LuaValue::Nil);
+        if matches!(first, LuaValue::Nil) {
+            return Ok(ControlFlow::None);
+        }
+        let control = first;
+        env.push_scope();
+        for (i, name) in names.iter().enumerate() {
+            let val = results.get(i).cloned().unwrap_or(LuaValue::Nil);
+            env.set_local(name, val);
+        }
+        let cf = match self.exec_stmts(body, env, varargs) {
+            Ok(cf) => cf,
+            Err(err) if self.is_active_yield(&err) => {
+                self.push_unwind_frame(CoroutineFrame::GenericForAfterBody {
+                    names: names.to_vec(),
+                    iter_fn,
+                    state,
+                    control,
+                    body: body.to_vec(),
+                });
+                return Err(err);
             }
-            if let Stmt::Expression(expr) = stmt
-                && let Some(yield_args) = Self::direct_coroutine_yield_args(expr)
-            {
-                outcome = self.start_coroutine_yield(
-                    yield_args,
-                    LuaCoroutineContinuation::NumericFor {
-                        name: name.to_string(),
-                        stop,
-                        step,
-                        body: body.to_vec(),
-                        current,
-                        body_pc: offset + 1,
-                    },
-                    true,
-                    env,
-                    varargs,
-                );
-                break;
+            Err(err) => {
+                env.pop_scope();
+                return Err(err);
             }
-            if let Stmt::LocalAssign(names, exprs) = stmt
-                && let Some((prefix, yield_args, remaining, yield_was_last)) =
-                    self.split_direct_yield_exprs(exprs, env, varargs)?
-            {
-                outcome = self.start_coroutine_yield(
-                    &yield_args,
-                    LuaCoroutineContinuation::NumericForLocalAssign {
-                        names: names.clone(),
-                        prefix,
-                        remaining,
-                        yield_was_last,
-                        name: name.to_string(),
-                        stop,
-                        step,
-                        body: body.to_vec(),
-                        current,
-                        body_pc: offset + 1,
-                    },
-                    true,
-                    env,
-                    varargs,
-                );
-                break;
-            }
-            match self.exec_stmt(stmt, env, varargs) {
-                Ok(ControlFlow::None) => {}
-                Ok(other) => {
-                    outcome = Ok(other);
-                    break;
-                }
-                Err(err) => {
-                    outcome = Err(err);
-                    break;
-                }
+        };
+        env.pop_scope();
+        match cf {
+            ControlFlow::Break => Ok(ControlFlow::None),
+            ControlFlow::Return(v) => Ok(ControlFlow::Return(v)),
+            ControlFlow::TailCall(tc) => Ok(ControlFlow::TailCall(tc)),
+            ControlFlow::None => {
+                self.run_generic_for_loop(names, iter_fn, state, control, body, env, varargs)
             }
         }
-        self.nested_exec_stmts_depth = self.nested_exec_stmts_depth.saturating_sub(1);
-        outcome
     }
 
     fn numeric_for_add_assign_accumulator_slot(
@@ -7120,35 +7497,36 @@ impl<'a> LuaState<'a> {
             if self.iterations >= self.next_check_at && self.script_must_stop() {
                 return Err(self.stop_error.clone());
             }
-            // (CrimsonHawk 7lmle) A bare `coroutine.yield(...)` loop
-            // condition suspends here; on resume the yielded value is the
-            // condition result (truthy → run body then re-check; falsy →
-            // exit). Only valid at the coroutine's top statement level;
-            // deeper it errors as before.
-            if let Some(yield_args) = Self::direct_coroutine_yield_args(cond) {
-                return self.start_coroutine_yield(
-                    yield_args,
-                    LuaCoroutineContinuation::While {
+            let cv = match self.eval_expr(cond, env, varargs) {
+                Ok(cv) => cv,
+                Err(err) if self.is_active_yield(&err) => {
+                    self.push_unwind_frame(CoroutineFrame::WhileCond {
                         cond: cond.clone(),
                         body: body.to_vec(),
-                    },
-                    false,
-                    env,
-                    varargs,
-                );
-            }
-            let cv = self.eval_expr(cond, env, varargs)?;
+                    });
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             if !cv.is_truthy() {
                 break;
             }
-            match self.exec_block(body, env, varargs)? {
-                ControlFlow::Break => break,
-                ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+            match self.exec_block(body, env, varargs) {
+                Ok(ControlFlow::Break) => break,
+                Ok(ControlFlow::Return(v)) => return Ok(ControlFlow::Return(v)),
                 // (frankenredis-lua-tail-calls-ps0le) A tail call propagates exactly like a
                 // return: it IS a return whose value is not computed yet, and only the Lua frame
                 // that owns the body may reuse itself for it.
-                ControlFlow::TailCall(tc) => return Ok(ControlFlow::TailCall(tc)),
-                ControlFlow::None => {}
+                Ok(ControlFlow::TailCall(tc)) => return Ok(ControlFlow::TailCall(tc)),
+                Ok(ControlFlow::None) => {}
+                Err(err) if self.is_active_yield(&err) => {
+                    self.push_unwind_frame(CoroutineFrame::WhileAfterBody {
+                        cond: cond.clone(),
+                        body: body.to_vec(),
+                    });
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(ControlFlow::None)
@@ -7169,7 +7547,22 @@ impl<'a> LuaState<'a> {
                 return Err(self.stop_error.clone());
             }
             env.push_scope();
-            let cf = self.exec_stmts(body, env, varargs)?;
+            let cf = match self.exec_stmts(body, env, varargs) {
+                Ok(cf) => cf,
+                Err(err) if self.is_active_yield(&err) => {
+                    // Keep body scope live on `env` until `RepeatAfterBody` evaluates `cond`
+                    // or pops it on `break`/`return`.
+                    self.push_unwind_frame(CoroutineFrame::RepeatAfterBody {
+                        body: body.to_vec(),
+                        cond: cond.clone(),
+                    });
+                    return Err(err);
+                }
+                Err(err) => {
+                    env.pop_scope();
+                    return Err(err);
+                }
+            };
             // A `break`/`return` in the body exits before the until
             // condition is ever evaluated (matches Lua 5.1).
             match cf {
@@ -7188,24 +7581,22 @@ impl<'a> LuaState<'a> {
                 }
                 ControlFlow::None => {}
             }
-            // (CrimsonHawk 7lmle) A bare `coroutine.yield(...)` until
-            // condition suspends here. The body scope stays pushed so the
-            // yield args see body locals; it is saved with the env on
-            // yield and popped in the resume handler. Top-level only;
-            // deeper it errors as before.
-            if let Some(yield_args) = Self::direct_coroutine_yield_args(cond) {
-                return self.start_coroutine_yield(
-                    yield_args,
-                    LuaCoroutineContinuation::Repeat {
+            let cv = match self.eval_expr(cond, env, varargs) {
+                Ok(cv) => cv,
+                Err(err) if self.is_active_yield(&err) => {
+                    // Body scope stays pushed so `cond` sees body locals across resume;
+                    // `RepeatCond` pops it once `cond` resolves.
+                    self.push_unwind_frame(CoroutineFrame::RepeatCond {
                         body: body.to_vec(),
                         cond: cond.clone(),
-                    },
-                    false,
-                    env,
-                    varargs,
-                );
-            }
-            let cv = self.eval_expr(cond, env, varargs)?;
+                    });
+                    return Err(err);
+                }
+                Err(err) => {
+                    env.pop_scope();
+                    return Err(err);
+                }
+            };
             env.pop_scope();
             if cv.is_truthy() {
                 break;
@@ -7224,42 +7615,103 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
-        // (CrimsonHawk 7lmle) A bare `coroutine.yield(...)` anywhere in
-        // the iterator expression list suspends here; on resume the
-        // yielded value(s) complete the iterator triple and the loop
-        // runs. Top-level only; deeper it errors as before.
-        if let Some((prefix, yield_args, remaining, yield_was_last)) =
-            self.split_direct_yield_exprs(iter_exprs, env, varargs)?
-        {
-            return self.start_coroutine_yield(
-                &yield_args,
-                LuaCoroutineContinuation::GenericFor {
-                    names: names.to_vec(),
+        let iter_vals = if self.current_coroutine.is_some() {
+            match self.eval_expr_list_yieldable(iter_exprs, env, varargs)? {
+                ExprListYieldable::Values(v) => v,
+                ExprListYieldable::Yielded {
                     prefix,
                     remaining,
                     yield_was_last,
-                    body: body.to_vec(),
-                },
-                false,
-                env,
-                varargs,
-            );
-        }
-        let iter_vals = self.eval_expr_list(iter_exprs, env, varargs)?;
+                } => {
+                    self.push_unwind_frame(CoroutineFrame::GenericForIter {
+                        names: names.to_vec(),
+                        prefix,
+                        remaining,
+                        yield_was_last,
+                        body: body.to_vec(),
+                    });
+                    return Err(LUA_YIELD_SENTINEL.to_string());
+                }
+            }
+        } else {
+            self.eval_expr_list(iter_exprs, env, varargs)?
+        };
         self.run_generic_for_from_iter_vals(names, iter_vals, body, env, varargs)
     }
 
-    /// (frankenredis-lua-call-depth-ug22x) Extracted from `exec_stmt`'s match, for the same
-    /// reason `exec_while_stmt`, `exec_repeat_stmt` and `exec_generic_for_stmt` were: Rust
-    /// sizes a match frame for its LARGEST arm, so every statement kind was paying for this
-    /// one. It was the biggest arm left inline -- three evaluated LuaValues plus loop state
-    /// and a fast-path helper's temporaries -- and `exec_stmt` is the largest single term in
-    /// the Lua call cycle the recursion budget gate charges.
-    ///
-    /// Body moved VERBATIM; the only edits are the signature and the de-indent, so a reader
-    /// comparing against the previous revision sees no behaviour to re-derive.
-    // An extracted statement body: its parameters are the enclosing frame's locals, and
-    // bundling them into a struct would add a move per loop for no reader's benefit.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn exec_numeric_for_loop_from(
+        &mut self,
+        name: &str,
+        stop: f64,
+        step: f64,
+        body: &[(u32, Stmt)],
+        mut current: f64,
+        mut scope_open: bool,
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<ControlFlow, String> {
+        loop {
+            self.iterations += 1;
+            if self.iterations >= self.next_check_at && self.script_must_stop() {
+                if scope_open {
+                    env.pop_scope();
+                }
+                return Err(self.stop_error.clone());
+            }
+            if (step > 0.0 && current > stop) || (step < 0.0 && current < stop) {
+                break;
+            }
+            if scope_open {
+                env.rearm_loop_scope(LuaValue::Number(current));
+            } else {
+                env.push_scope();
+                env.set_local(name, LuaValue::Number(current));
+                scope_open = true;
+            }
+            let cf = match self.exec_stmts(body, env, varargs) {
+                Ok(cf) => cf,
+                Err(err) if self.is_active_yield(&err) => {
+                    // Keep loop scope live on `env` until `NumericForAfterBody` finishes
+                    // or pops it on `break`/`return`.
+                    self.push_unwind_frame(CoroutineFrame::NumericForAfterBody {
+                        name: name.to_string(),
+                        stop,
+                        step,
+                        body: body.to_vec(),
+                        current,
+                    });
+                    return Err(err);
+                }
+                Err(err) => {
+                    if scope_open {
+                        env.pop_scope();
+                    }
+                    return Err(err);
+                }
+            };
+            match cf {
+                ControlFlow::Break => break,
+                ControlFlow::Return(v) => {
+                    env.pop_scope();
+                    return Ok(ControlFlow::Return(v));
+                }
+                // (frankenredis-lua-tail-calls-ps0le) Same scope discipline as the return arm.
+                ControlFlow::TailCall(tc) => {
+                    env.pop_scope();
+                    return Ok(ControlFlow::TailCall(tc));
+                }
+                ControlFlow::None => {}
+            }
+            current += step;
+        }
+        if scope_open {
+            env.pop_scope();
+        }
+        Ok(ControlFlow::None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn exec_numeric_for_stmt(
@@ -7272,10 +7724,6 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
-        // (frankenredis-7vqyo) Upstream luaV_execute raises these
-        // via luaG_runerror which prepends the script source
-        // location. The initial-value variant reads "initial
-        // value" (not "start") in Lua 5.1's lvm.c.
         let s = self
             .eval_expr(start, env, varargs)?
             .to_number()
@@ -7291,67 +7739,40 @@ impl<'a> LuaState<'a> {
                 .ok_or("user_script:1: 'for' step must be a number")?,
             None => 1.0,
         };
-        // (frankenredis-4hhz5) Lua 5.1 allows step=0; the body
-        // either breaks/returns or the loop is infinite (caller's
-        // responsibility, same as `while true do end`). Vendored
-        // does not reject step=0 at the runtime layer.
         if let Some(result) =
             self.execute_numeric_for_add_assign_fast_path(name.as_ref(), e, st, body, s, env)
         {
             return result;
         }
-        let mut i = s;
-        // (frankenredis-lua-rediscall-loop-interpreter-bound-d3al0) ONE
-        // scope for the whole loop, re-armed per iteration, rather than a
-        // push/pop pair per iteration. The old shape cleared the scope and
-        // re-pushed the loop binding every pass, which re-allocated the
-        // binding's `name` String each time; `rearm_loop_scope` truncates
-        // to the loop variable and overwrites its cell instead, reaching
-        // the identical `[loop_var]` state. Cell reuse keeps the same
-        // strong_count == 1 guard as before -- now read off the scope's own
-        // binding, which is the sole owner precisely when nothing captured
-        // it.
-        let mut scope_open = false;
-        loop {
-            self.iterations += 1;
-            if self.iterations >= self.next_check_at && self.script_must_stop() {
-                if scope_open {
-                    env.pop_scope();
+        self.exec_numeric_for_loop_from(name.as_ref(), e, st, body, s, false, env, varargs)
+    }
+
+    fn exec_if_branches(
+        &mut self,
+        branches: &[(Expr, Block)],
+        else_body: &Option<Block>,
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<ControlFlow, String> {
+        for (idx, (cond, body)) in branches.iter().enumerate() {
+            let cv = match self.eval_expr(cond, env, varargs) {
+                Ok(cv) => cv,
+                Err(err) if self.is_active_yield(&err) => {
+                    self.push_unwind_frame(CoroutineFrame::IfCond {
+                        then_body: body.clone(),
+                        remaining: branches[idx + 1..].to_vec(),
+                        else_body: else_body.clone(),
+                    });
+                    return Err(err);
                 }
-                return Err(self.stop_error.clone());
+                Err(err) => return Err(err),
+            };
+            if cv.is_truthy() {
+                return self.exec_block(body, env, varargs);
             }
-            if (st > 0.0 && i > e) || (st < 0.0 && i < e) {
-                break;
-            }
-            if scope_open {
-                env.rearm_loop_scope(LuaValue::Number(i));
-            } else {
-                env.push_scope();
-                env.set_local(name.as_ref(), LuaValue::Number(i));
-                scope_open = true;
-            }
-            // NOTE the `?` deliberately leaves the scope unpopped on the
-            // error path, exactly as the per-iteration shape did: an error
-            // here unwinds the whole script.
-            let cf =
-                self.exec_numeric_for_body_from(name.as_ref(), e, st, body, i, 0, env, varargs)?;
-            match cf {
-                ControlFlow::Break => break,
-                ControlFlow::Return(v) => {
-                    env.pop_scope();
-                    return Ok(ControlFlow::Return(v));
-                }
-                // (frankenredis-lua-tail-calls-ps0le) Same scope discipline as the return arm.
-                ControlFlow::TailCall(tc) => {
-                    env.pop_scope();
-                    return Ok(ControlFlow::TailCall(tc));
-                }
-                ControlFlow::None => {}
-            }
-            i += st;
         }
-        if scope_open {
-            env.pop_scope();
+        if let Some(body) = else_body {
+            return self.exec_block(body, env, varargs);
         }
         Ok(ControlFlow::None)
     }
@@ -7364,39 +7785,39 @@ impl<'a> LuaState<'a> {
     ) -> Result<ControlFlow, String> {
         match stmt {
             Stmt::Return(exprs) => {
-                if let Some((prefix, yield_args, remaining, yield_was_last)) =
-                    self.split_direct_yield_exprs(exprs, env, varargs)?
-                {
-                    return self.start_coroutine_yield(
-                        &yield_args,
-                        LuaCoroutineContinuation::Return {
-                            prefix,
-                            remaining,
-                            yield_was_last,
-                        },
-                        false,
-                        env,
-                        varargs,
-                    );
-                }
-                // (frankenredis-lua-tail-calls-ps0le) TAIL POSITION. Lua 5.1 makes `return f(...)`
-                // reuse the caller's frame, so the recursion is unbounded; fr nested a frame for
-                // it and refused at 513 where the incumbent runs to any depth.
-                //
-                // THE GUARD IS `exprs.len() == 1`, and it is upstream's rule, not a conservative
-                // approximation: only a single call expression is in tail position. `return f(), 1`
-                // and `return 1, f()` both need the caller's frame to assemble the value list, and
-                // Lua does not treat either as a tail call.
-                //
-                // ONLY A LUA CLOSURE IS TRAMPOLINED. A builtin, a `__call` table or a
-                // non-callable keeps the ordinary path verbatim -- those arms carry the callee-AST
-                // error wording (`attempt to call field 'f'`), the invocation-name stash that
-                // builtin argument errors read, and the table-mutation write-back for
-                // `table.insert`/`sort`/`remove`/`rawset`. Rerouting them would risk all of that
-                // to buy nothing: a builtin does not grow the Lua frame stack.
                 if let [Expr::Call(func_expr, call_args)] = exprs.as_slice() {
-                    let func = self.eval_expr(func_expr, env, varargs)?;
-                    let arg_vals = self.eval_call_args(call_args, env, varargs)?;
+                    let func = match self.eval_expr(func_expr, env, varargs) {
+                        Ok(v) => v,
+                        Err(err) if self.is_active_yield(&err) => {
+                            self.unwind_expr_call_after_func(func_expr, call_args);
+                            self.unwind_return_frame(Vec::new(), Vec::new(), true);
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let arg_vals = if self.current_coroutine.is_some() && !call_args.is_empty() {
+                        match self.eval_expr_list_yieldable(call_args, env, varargs)? {
+                            ExprListYieldable::Values(v) => v,
+                            ExprListYieldable::Yielded {
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            } => {
+                                self.unwind_expr_call_after_arg(
+                                    func_expr,
+                                    func,
+                                    call_args,
+                                    prefix,
+                                    remaining,
+                                    yield_was_last,
+                                );
+                                self.unwind_return_frame(Vec::new(), Vec::new(), true);
+                                return Err(LUA_YIELD_SENTINEL.to_string());
+                            }
+                        }
+                    } else {
+                        self.eval_call_args(call_args, env, varargs)?
+                    };
                     if matches!(func, LuaValue::Function(_)) {
                         return Ok(ControlFlow::TailCall(Box::new(TailCall {
                             callee: func,
@@ -7404,23 +7825,17 @@ impl<'a> LuaState<'a> {
                             continuations: Vec::new(),
                         })));
                     }
-                    return Ok(ControlFlow::Return(self.invoke_call_expr(
-                        func_expr, &func, arg_vals, call_args, env, varargs,
-                    )?));
+                    return match self
+                        .invoke_call_expr(func_expr, &func, arg_vals, call_args, env, varargs)
+                    {
+                        Ok(vals) => Ok(ControlFlow::Return(vals)),
+                        Err(err) if self.is_active_yield(&err) => {
+                            self.unwind_return_frame(Vec::new(), Vec::new(), true);
+                            Err(err)
+                        }
+                        Err(err) => Err(err),
+                    };
                 }
-                // (frankenredis-ug22x) A direct call on the right of an
-                // arithmetic return is non-tail: its caller still has to add
-                // the result.  Preserve that completed left operand in the
-                // call transfer instead of nesting `call_function` on the
-                // Rust stack.  Each recurrence adds one small heap frame to
-                // the trampoline's Vec, which is released as results unwind.
-                //
-                // This intentionally covers the arithmetic forms first.  They
-                // are the recursive shape that exposed the 10x frame gap, and
-                // `eval_binop` applies their ordinary Lua number coercion when
-                // the deferred call returns.  Metamethod-bearing forms retain
-                // the existing evaluator path below until they have an equally
-                // complete continuation representation.
                 if let [Expr::BinOp(left, op, right)] = exprs.as_slice()
                     && matches!(right.as_ref(), Expr::Call(_, _))
                     && matches!(
@@ -7428,13 +7843,54 @@ impl<'a> LuaState<'a> {
                         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow
                     )
                 {
-                    let left_value = self.eval_expr(left, env, varargs)?;
+                    let left_value = match self.eval_expr(left, env, varargs) {
+                        Ok(v) => v,
+                        Err(err) if self.is_active_yield(&err) => {
+                            self.unwind_expr_binop_left(op, left, right);
+                            self.unwind_return_frame(Vec::new(), Vec::new(), true);
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if left_value.to_number().is_some() {
                         let Expr::Call(func_expr, call_args) = right.as_ref() else {
                             unreachable!("right is constrained by the pattern above");
                         };
-                        let func = self.eval_expr(func_expr, env, varargs)?;
-                        let arg_vals = self.eval_call_args(call_args, env, varargs)?;
+                        let func = match self.eval_expr(func_expr, env, varargs) {
+                            Ok(v) => v,
+                            Err(err) if self.is_active_yield(&err) => {
+                                self.unwind_expr_call_after_func(func_expr, call_args);
+                                self.unwind_expr_binop_right(left_value, op, left, right);
+                                self.unwind_return_frame(Vec::new(), Vec::new(), true);
+                                return Err(err);
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let arg_vals = if self.current_coroutine.is_some() && !call_args.is_empty()
+                        {
+                            match self.eval_expr_list_yieldable(call_args, env, varargs)? {
+                                ExprListYieldable::Values(v) => v,
+                                ExprListYieldable::Yielded {
+                                    prefix,
+                                    remaining,
+                                    yield_was_last,
+                                } => {
+                                    self.unwind_expr_call_after_arg(
+                                        func_expr,
+                                        func,
+                                        call_args,
+                                        prefix,
+                                        remaining,
+                                        yield_was_last,
+                                    );
+                                    self.unwind_expr_binop_right(left_value, op, left, right);
+                                    self.unwind_return_frame(Vec::new(), Vec::new(), true);
+                                    return Err(LUA_YIELD_SENTINEL.to_string());
+                                }
+                            }
+                        } else {
+                            self.eval_call_args(call_args, env, varargs)?
+                        };
                         if matches!(func, LuaValue::Function(_)) {
                             return Ok(ControlFlow::TailCall(Box::new(TailCall {
                                 callee: func,
@@ -7445,11 +7901,17 @@ impl<'a> LuaState<'a> {
                                 }],
                             })));
                         }
-                        let right_value = self
-                            .invoke_call_expr(func_expr, &func, arg_vals, call_args, env, varargs)?
-                            .into_iter()
-                            .next()
-                            .unwrap_or(LuaValue::Nil);
+                        let right_value = match self
+                            .invoke_call_expr(func_expr, &func, arg_vals, call_args, env, varargs)
+                        {
+                            Ok(r) => r.into_iter().next().unwrap_or(LuaValue::Nil),
+                            Err(err) if self.is_active_yield(&err) => {
+                                self.unwind_expr_binop_right(left_value, op, left, right);
+                                self.unwind_return_frame(Vec::new(), Vec::new(), true);
+                                return Err(err);
+                            }
+                            Err(err) => return Err(err),
+                        };
                         return Ok(ControlFlow::Return(vec![self.eval_binop(
                             &left_value,
                             op,
@@ -7457,55 +7919,66 @@ impl<'a> LuaState<'a> {
                         )?]));
                     }
                 }
-                let vals = self.eval_expr_list(exprs, env, varargs)?;
+                let vals = if self.current_coroutine.is_some() {
+                    match self.eval_expr_list_yieldable(exprs, env, varargs)? {
+                        ExprListYieldable::Values(v) => v,
+                        ExprListYieldable::Yielded {
+                            prefix,
+                            remaining,
+                            yield_was_last,
+                        } => {
+                            self.unwind_return_frame(prefix, remaining, yield_was_last);
+                            return Err(LUA_YIELD_SENTINEL.to_string());
+                        }
+                    }
+                } else {
+                    self.eval_expr_list(exprs, env, varargs)?
+                };
                 Ok(ControlFlow::Return(vals))
             }
             Stmt::Break => Ok(ControlFlow::Break),
             Stmt::Expression(expr) => {
-                // Mark the bare-expression-stmt scope so yield
-                // (called from inside this expr) can verify it's
-                // resumable. Save/restore in case Stmt::Expression
-                // is reached inside a nested function call where
-                // the flag was already true. (frankenredis-gdbca)
                 let prev = std::mem::replace(&mut self.inside_bare_expression_stmt, true);
                 let result = self
                     .eval_expr(expr, env, varargs)
                     .map(|_| ControlFlow::None);
                 self.inside_bare_expression_stmt = prev;
+                if let Err(ref err) = result
+                    && self.is_active_yield(err)
+                {
+                    self.unwind_discard_frame();
+                }
                 result
             }
             Stmt::LocalAssign(names, exprs) => {
-                // (CrimsonHawk) Fast path for the ubiquitous `local x = expr`
-                // (one name, one value, non-yield RHS): skip the whole-list
-                // yield scan and the eval_expr_list Vec allocation + per-slot
-                // clone. eval_expr adjusts a multi-return call to its first value
-                // (see Expr::Call arm), matching the general path's vals.get(0),
-                // so this is byte-identical.
-                if names.len() == 1
-                    && exprs.len() == 1
-                    && Self::direct_coroutine_yield_args(&exprs[0]).is_none()
-                {
-                    let val = self.eval_expr(&exprs[0], env, varargs)?;
-                    env.set_local(&names[0], val);
-                    return Ok(ControlFlow::None);
+                if names.len() == 1 && exprs.len() == 1 {
+                    match self.eval_expr(&exprs[0], env, varargs) {
+                        Ok(val) => {
+                            env.set_local(&names[0], val);
+                            return Ok(ControlFlow::None);
+                        }
+                        Err(err) if self.is_active_yield(&err) => {
+                            self.unwind_local_assign_frame(names, Vec::new(), Vec::new(), true);
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
-                if let Some((prefix, yield_args, remaining, yield_was_last)) =
-                    self.split_direct_yield_exprs(exprs, env, varargs)?
-                {
-                    return self.start_coroutine_yield(
-                        &yield_args,
-                        LuaCoroutineContinuation::LocalAssign {
-                            names: names.clone(),
+                let vals = if self.current_coroutine.is_some() {
+                    match self.eval_expr_list_yieldable(exprs, env, varargs)? {
+                        ExprListYieldable::Values(v) => v,
+                        ExprListYieldable::Yielded {
                             prefix,
                             remaining,
                             yield_was_last,
-                        },
-                        false,
-                        env,
-                        varargs,
-                    );
-                }
-                let vals = self.eval_expr_list(exprs, env, varargs)?;
+                        } => {
+                            self.unwind_local_assign_frame(names, prefix, remaining, yield_was_last);
+                            return Err(LUA_YIELD_SENTINEL.to_string());
+                        }
+                    }
+                } else {
+                    self.eval_expr_list(exprs, env, varargs)?
+                };
                 for (i, name) in names.iter().enumerate() {
                     let val = vals.get(i).cloned().unwrap_or(LuaValue::Nil);
                     env.set_local(name, val);
@@ -7513,37 +7986,34 @@ impl<'a> LuaState<'a> {
                 Ok(ControlFlow::None)
             }
             Stmt::Assign(lhs_list, rhs_list) => {
-                // (CrimsonHawk) Fast path for the ubiquitous `x = expr` (one
-                // target, one value, non-yield RHS): skip the whole-list yield
-                // scan and the eval_expr_list Vec allocation + per-slot clone.
-                // eval_expr adjusts a multi-return call to its first value (see
-                // Expr::Call arm), matching the general path's vals.get(0), so
-                // this is byte-identical.
-                if lhs_list.len() == 1
-                    && rhs_list.len() == 1
-                    && Self::direct_coroutine_yield_args(&rhs_list[0]).is_none()
-                {
-                    let val = self.eval_expr(&rhs_list[0], env, varargs)?;
-                    self.assign_to(&lhs_list[0], val, env, varargs)?;
-                    return Ok(ControlFlow::None);
+                if lhs_list.len() == 1 && rhs_list.len() == 1 {
+                    match self.eval_expr(&rhs_list[0], env, varargs) {
+                        Ok(val) => {
+                            self.assign_to(&lhs_list[0], val, env, varargs)?;
+                            return Ok(ControlFlow::None);
+                        }
+                        Err(err) if self.is_active_yield(&err) => {
+                            self.unwind_assign_frame(lhs_list, Vec::new(), Vec::new(), true);
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
-                if let Some((prefix, yield_args, remaining, yield_was_last)) =
-                    self.split_direct_yield_exprs(rhs_list, env, varargs)?
-                {
-                    return self.start_coroutine_yield(
-                        &yield_args,
-                        LuaCoroutineContinuation::Assign {
-                            lhs: lhs_list.clone(),
+                let vals = if self.current_coroutine.is_some() {
+                    match self.eval_expr_list_yieldable(rhs_list, env, varargs)? {
+                        ExprListYieldable::Values(v) => v,
+                        ExprListYieldable::Yielded {
                             prefix,
                             remaining,
                             yield_was_last,
-                        },
-                        false,
-                        env,
-                        varargs,
-                    );
-                }
-                let vals = self.eval_expr_list(rhs_list, env, varargs)?;
+                        } => {
+                            self.unwind_assign_frame(lhs_list, prefix, remaining, yield_was_last);
+                            return Err(LUA_YIELD_SENTINEL.to_string());
+                        }
+                    }
+                } else {
+                    self.eval_expr_list(rhs_list, env, varargs)?
+                };
                 for (i, lhs) in lhs_list.iter().enumerate() {
                     let val = vals.get(i).cloned().unwrap_or(LuaValue::Nil);
                     self.assign_to(lhs, val, env, varargs)?;
@@ -7551,34 +8021,7 @@ impl<'a> LuaState<'a> {
                 Ok(ControlFlow::None)
             }
             Stmt::If(branches, else_body) => {
-                for (idx, (cond, body)) in branches.iter().enumerate() {
-                    // (CrimsonHawk 7lmle) A branch condition that is a bare
-                    // `coroutine.yield(...)` suspends here; on resume the yielded
-                    // value is the condition result. Only the FIRST such condition
-                    // is handled per suspension (resume must not re-yield); a later
-                    // branch's bare-yield condition still errors as before.
-                    if let Some(yield_args) = Self::direct_coroutine_yield_args(cond) {
-                        return self.start_coroutine_yield(
-                            yield_args,
-                            LuaCoroutineContinuation::If {
-                                then_body: body.clone(),
-                                remaining: branches[idx + 1..].to_vec(),
-                                else_body: else_body.clone(),
-                            },
-                            false,
-                            env,
-                            varargs,
-                        );
-                    }
-                    let cv = self.eval_expr(cond, env, varargs)?;
-                    if cv.is_truthy() {
-                        return self.exec_block(body, env, varargs);
-                    }
-                }
-                if let Some(body) = else_body {
-                    return self.exec_block(body, env, varargs);
-                }
-                Ok(ControlFlow::None)
+                self.exec_if_branches(branches, else_body, env, varargs)
             }
             Stmt::While(cond, body) => self.exec_while_stmt(cond, body, env, varargs),
             Stmt::Repeat(body, cond) => self.exec_repeat_stmt(body, cond, env, varargs),
@@ -7866,7 +8309,7 @@ impl<'a> LuaState<'a> {
                 | LuaValue::Function(_)
                 | LuaValue::WrappedCoroutine(_)) => {
                     let mut args = vec![LuaValue::Table(current.clone()), key, value];
-                    self.call_function(&callable, &mut args, env, varargs)?;
+                    self.with_non_yieldable(|s| s.call_function(&callable, &mut args, env, varargs))?;
                     return Ok(());
                 }
                 other => {
@@ -7971,15 +8414,30 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<LuaValue, String> {
-        let val = self.eval_expr(inner, env, varargs)?;
+        let val = match self.eval_expr(inner, env, varargs) {
+            Ok(v) => v,
+            Err(err) if self.is_active_yield(&err) => {
+                self.push_unwind_frame(CoroutineFrame::ExprUnaryOp {
+                    op: op.clone(),
+                    inner_expr: inner.clone(),
+                });
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        self.apply_unary_op_value(op, inner, val, env, varargs)
+    }
+
+    fn apply_unary_op_value(
+        &mut self,
+        op: &UnaryOp,
+        inner: &Expr,
+        val: LuaValue,
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<LuaValue, String> {
         match op {
             UnaryOp::Neg => {
-                // (frankenredis-mdxsk) Try __unm before bailing
-                // when the operand isn't a coercible number.
-                // Lua 5.1 invokes __unm(value) and uses the first
-                // return value; non-callable handlers naturally
-                // produce "attempt to call a TYPE value" via
-                // call_function.
                 if val.to_number().is_none()
                     && let LuaValue::Table(t) = &val
                 {
@@ -7993,15 +8451,12 @@ impl<'a> LuaState<'a> {
                     };
                     if !matches!(handler, LuaValue::Nil) {
                         let mut args = vec![val.clone()];
-                        let results = self.call_function(&handler, &mut args, env, varargs)?;
+                        let results = self.with_non_yieldable(|s| {
+                            s.call_function(&handler, &mut args, env, varargs)
+                        })?;
                         return Ok(results.into_iter().next().unwrap_or(LuaValue::Nil));
                     }
                 }
-                // (frankenredis-7w22v) Use the operand's actual
-                // type name to match Lua 5.1's "a string value" /
-                // "a boolean value" wording.
-                // (frankenredis-9ckvq) Label the operand by its
-                // syntactic accessor when available.
                 let n = val.to_number().ok_or_else(|| {
                     self.type_error_with_label("perform arithmetic on", inner, &val, env)
                 })?;
@@ -8010,12 +8465,6 @@ impl<'a> LuaState<'a> {
             UnaryOp::Not => Ok(LuaValue::Bool(!val.is_truthy())),
             UnaryOp::Len => match &val {
                 LuaValue::Str(s) => Ok(LuaValue::Number(s.len() as f64)),
-                // (frankenredis-y0ri2) `#t` mirrors Lua 5.1
-                // luaH_getn which does a binary border search
-                // when the array part ends in nil (or extends
-                // the search into the hash part). t.len() only
-                // returns the raw array.len(), which diverges
-                // from vendored on sparse / nil-hole tables.
                 LuaValue::Table(t) => Ok(LuaValue::Number(t.inner.borrow().border_len() as f64)),
                 LuaValue::Userdata(LuaUserdata::Proxy(proxy)) => {
                     let handler = proxy
@@ -8026,22 +8475,12 @@ impl<'a> LuaState<'a> {
                     if matches!(handler, LuaValue::Nil) {
                         return Err(self.type_error_with_label("get length of", inner, &val, env));
                     }
-                    // Lua 5.1 OP_LEN calls call_binTM(value, nil, TM_LEN): the
-                    // dummy second argument is observable by vararg handlers.
-                    // callTMres requests one result, padding an empty return with nil.
                     let mut args = vec![val.clone(), LuaValue::Nil];
-                    // A surrounding bare call such as sink(#u) does not make the
-                    // metamethod yieldable. Restore the boundary before propagating
-                    // a runtime error or an accepted SCRIPT KILL.
-                    let previous_yield_depth = self.non_yieldable_depth;
-                    self.non_yieldable_depth = previous_yield_depth.saturating_add(1);
-                    let result = self.call_function(&handler, &mut args, env, varargs);
-                    self.non_yieldable_depth = previous_yield_depth;
-                    let results = result?;
+                    let results = self.with_non_yieldable(|s| {
+                        s.call_function(&handler, &mut args, env, varargs)
+                    })?;
                     Ok(results.into_iter().next().unwrap_or(LuaValue::Nil))
                 }
-                // (frankenredis-7w22v / frankenredis-9ckvq) Prepend
-                // user_script:1: prefix and label the bad operand.
                 _ => Err(self.type_error_with_label("get length of", inner, &val, env)),
             },
         }
@@ -8056,26 +8495,42 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<LuaValue, String> {
-        let table = self.eval_expr(table_expr, env, varargs)?;
-        let key = self.eval_expr(key_expr, env, varargs)?;
-        match &table {
-            // (frankenredis-vhbp3) Route through the full __index
-            // metamethod chain so function-valued __index is
-            // invoked rather than silently returning nil.
+        let table = match self.eval_expr(table_expr, env, varargs) {
+            Ok(v) => v,
+            Err(err) if self.is_active_yield(&err) => {
+                self.push_unwind_frame(CoroutineFrame::ExprIndexTable {
+                    table_expr: table_expr.clone(),
+                    key_expr: key_expr.clone(),
+                });
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        let key = match self.eval_expr(key_expr, env, varargs) {
+            Ok(v) => v,
+            Err(err) if self.is_active_yield(&err) => {
+                self.push_unwind_frame(CoroutineFrame::ExprIndexKey {
+                    table,
+                    table_expr: table_expr.clone(),
+                });
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        self.finish_index_lookup(table_expr, &table, &key, env, varargs)
+    }
+
+    fn finish_index_lookup(
+        &mut self,
+        table_expr: &Expr,
+        table: &LuaValue,
+        key: &LuaValue,
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<LuaValue, String> {
+        match table {
             LuaValue::Table(t) => {
-                // (frankenredis-lua-rediscall-loop-interpreter-bound-d3al0)
-                // Array-hit fast path. `KEYS[1]` is an integer index into
-                // the array part on every redis.call, and routing it
-                // through the generic lookup cost a call plus the
-                // metatable bookkeeping (table_lookup_with_index_meta was
-                // 4.82% of a cycles:u profile).
-                //
-                // Only a NON-Nil array hit short-circuits, mirroring the
-                // generic path's `!matches!(raw, Nil)` guard -- the array
-                // CAN hold Nil (it is padded on insert), and a Nil there
-                // must still fall through to the __index chain. Unlike
-                // the string-key case this guard is genuinely reachable.
-                if let LuaValue::Number(n) = &key {
+                if let LuaValue::Number(n) = key {
                     let index = *n as usize;
                     let inner = t.inner.borrow();
                     if index >= 1
@@ -8086,17 +8541,10 @@ impl<'a> LuaState<'a> {
                         return Ok(inner.array[index - 1].clone());
                     }
                 }
-                self.table_lookup_with_index_meta(t, &key, env, varargs)
+                self.table_lookup_with_index_meta(t, key, env, varargs)
             }
-            // (frankenredis-tbu4k) Lua 5.1 sets the string library
-            // as the metatable __index for strings, so indexing a
-            // string with a string key looks up that field in the
-            // 'string' table (unknown keys yield nil). Non-string
-            // keys (numeric, boolean, etc.) just return nil.
-            LuaValue::Str(_) => Ok(self.lookup_string_field(&key)),
-            // (frankenredis-9ckvq) Label the bad operand by the
-            // syntactic accessor that produced it.
-            _ => Err(self.type_error_with_label("index", table_expr, &table, env)),
+            LuaValue::Str(_) => Ok(self.lookup_string_field(key)),
+            _ => Err(self.type_error_with_label("index", table_expr, table, env)),
         }
     }
 
@@ -8109,26 +8557,30 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<LuaValue, String> {
-        let table = self.eval_expr(table_expr, env, varargs)?;
-        match &table {
+        let table = match self.eval_expr(table_expr, env, varargs) {
+            Ok(v) => v,
+            Err(err) if self.is_active_yield(&err) => {
+                self.push_unwind_frame(CoroutineFrame::ExprField {
+                    table_expr: table_expr.clone(),
+                    field: field.clone(),
+                });
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        self.finish_field_lookup(table_expr, &table, field, env, varargs)
+    }
+
+    fn finish_field_lookup(
+        &mut self,
+        table_expr: &Expr,
+        table: &LuaValue,
+        field: &Rc<str>,
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<LuaValue, String> {
+        match table {
             LuaValue::Table(t) => {
-                // Hit-only fast path: no key allocation. A miss takes
-                // the unchanged path below, so __index chains still
-                // resolve (pinned by
-                // field_fast_path_still_consults_index_metamethod).
-                //
-                // The non-Nil check mirrors the full lookup's
-                // `!matches!(raw, Nil)` guard. It is DEFENSIVE and
-                // currently unreachable: assigning nil to a string key
-                // does `string_hash.remove`, so a stored Nil cannot be
-                // observed here. Verified by mutation -- deleting the
-                // check does not fail any test today. Kept so this stays
-                // correct if Nil ever becomes storable.
-                // Memoised by (field-name address, table address, epoch).
-                // A hit skips the name's hash and the key memcmp
-                // entirely; anything that could change what `get_str`
-                // would return bumps the epoch and makes every entry
-                // unservable (see LUA_TABLE_FIELD_EPOCH).
                 let field_ptr = field.as_ptr();
                 let field_len = field.len();
                 let table_ptr = Rc::as_ptr(&t.inner).cast::<()>();
@@ -8147,8 +8599,6 @@ impl<'a> LuaState<'a> {
                 if let Some(value) = borrowed
                     && !matches!(value, LuaValue::Nil)
                 {
-                    // Only HITS are cached. A miss must keep taking the
-                    // full lookup so __index chains still resolve.
                     let slot = self.field_cache_next % self.field_cache.len();
                     self.field_cache[slot] =
                         Some((field_ptr, field_len, table_ptr, epoch, value.clone()));
@@ -8158,13 +8608,10 @@ impl<'a> LuaState<'a> {
                 let key = LuaValue::Str(field.as_bytes().to_vec());
                 self.table_lookup_with_index_meta(t, &key, env, varargs)
             }
-            // (frankenredis-tbu4k) Same string-as-metatable behavior
-            // as Expr::Index — `s.upper` returns string.upper,
-            // `s.fld` for unknown field returns nil.
             LuaValue::Str(_) => {
                 Ok(self.lookup_string_field(&LuaValue::Str(field.as_bytes().to_vec())))
             }
-            _ => Err(self.type_error_with_label("index", table_expr, &table, env)),
+            _ => Err(self.type_error_with_label("index", table_expr, table, env)),
         }
     }
 
@@ -8178,49 +8625,81 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<LuaValue, String> {
-        let obj = self.eval_expr(obj_expr, env, varargs)?;
+        let results = self.eval_method_call_multi(obj_expr, method, args, env, varargs)?;
+        Ok(results.into_iter().next().unwrap_or(LuaValue::Nil))
+    }
+
+    fn eval_method_call_multi(
+        &mut self,
+        obj_expr: &Expr,
+        method: &Rc<str>,
+        args: &[Expr],
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<Vec<LuaValue>, String> {
+        let obj = match self.eval_expr(obj_expr, env, varargs) {
+            Ok(v) => v,
+            Err(err) if self.is_active_yield(&err) => {
+                self.push_unwind_frame(CoroutineFrame::ExprMethodAfterObj {
+                    obj_expr: obj_expr.clone(),
+                    method: method.clone(),
+                    args: args.to_vec(),
+                });
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        self.finish_method_call_from_obj(obj_expr, obj, method, args, env, varargs)
+    }
+
+    fn finish_method_call_from_obj(
+        &mut self,
+        obj_expr: &Expr,
+        obj: LuaValue,
+        method: &Rc<str>,
+        args: &[Expr],
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<Vec<LuaValue>, String> {
         let func = match &obj {
             LuaValue::Table(t) => {
-                // (frankenredis-vhbp3) Method dispatch uses the
-                // same __index metamethod chain as field reads;
-                // function-valued __index can return the method
-                // dynamically.
                 let key = LuaValue::Str(method.as_bytes().to_vec());
                 self.table_lookup_with_index_meta(t, &key, env, varargs)?
             }
             LuaValue::Str(_) => {
-                // (frankenredis-tbu4k) Look up the method in the
-                // 'string' library so `s:upper()` / `s:len()` etc.
-                // resolve to the corresponding RustFunction;
-                // unknown methods still yield nil, which then
-                // reports "attempt to call method 'NAME'".
                 self.lookup_string_field(&LuaValue::Str(method.as_bytes().to_vec()))
             }
             _ => {
-                // (frankenredis-md71j) Mirror Lua 5.1's "attempt to
-                // index a TYPE value" wording for the receiver-side
-                // index failure of `obj:m()` against nil/bool/etc.
-                // (frankenredis-aaudb) Route through
-                // type_error_with_label so the receiver accessor
-                // (local 'x' / field 'f' / etc.) is preserved —
-                // upstream emits the indexing error here BEFORE
-                // attempting the call, with full accessor context.
                 return Err(self.type_error_with_label("index", obj_expr, &obj, env));
             }
         };
-        let mut arg_vals = vec![obj.clone()];
-        arg_vals.extend(self.eval_call_args(args, env, varargs)?);
-        // (frankenredis-md71j) method-call errors carry "method
-        // 'NAME'" context regardless of the receiver expression.
-        let results = self.call_function_with_callee(
-            obj_expr,
-            &func,
-            &mut arg_vals,
-            env,
-            varargs,
-            Some(method),
-        )?;
-        Ok(results.into_iter().next().unwrap_or(LuaValue::Nil))
+        let extra_args = if self.current_coroutine.is_some() && !args.is_empty() {
+            match self.eval_expr_list_yieldable(args, env, varargs)? {
+                ExprListYieldable::Values(v) => v,
+                ExprListYieldable::Yielded {
+                    prefix,
+                    remaining,
+                    yield_was_last,
+                } => {
+                    self.push_unwind_frame(CoroutineFrame::ExprMethodAfterArg {
+                        obj_expr: obj_expr.clone(),
+                        obj,
+                        func,
+                        method: method.clone(),
+                        prefix,
+                        remaining,
+                        yield_was_last,
+                    });
+                    return Err(LUA_YIELD_SENTINEL.to_string());
+                }
+            }
+        } else {
+            self.eval_call_args(args, env, varargs)?
+        };
+        let mut arg_vals = Vec::with_capacity(1 + extra_args.len());
+        arg_vals.push(obj);
+        arg_vals.extend(extra_args);
+        self.call_function_with_callee(obj_expr, &func, &mut arg_vals, env, varargs, Some(method))
     }
 
     /// (frankenredis-lua-call-depth-ug22x) See `eval_unary_op_expr`: same reason.
@@ -8233,86 +8712,155 @@ impl<'a> LuaState<'a> {
     ) -> Result<LuaValue, String> {
         self.charge_lua_memory(64 + fields.len().saturating_mul(32))?;
         let table = LuaTable::new();
-        let mut auto_idx = 1usize;
+        self.eval_table_fields_from(table, 1usize, fields, env, varargs)
+    }
+
+    fn eval_table_fields_from(
+        &mut self,
+        table: LuaTable,
+        mut auto_idx: usize,
+        fields: &[TableField],
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<LuaValue, String> {
         let last_idx = fields.len().checked_sub(1);
         for (i, field) in fields.iter().enumerate() {
             match field {
                 TableField::Positional(expr) => {
-                    // (frankenredis-d4vlx) Lua 5.1 expands the
-                    // LAST field of a table constructor to its
-                    // full multi-value if it's `...` or a function
-                    // call. Other positions take only the first
-                    // value. Mirrors the call-args expansion rule
-                    // in eval_call_args.
                     let is_last_field = Some(i) == last_idx;
                     if is_last_field {
-                        let values: Vec<LuaValue> = match expr {
-                            Expr::VarArgs => varargs.clone(),
-                            Expr::Call(func_expr, call_args) => {
-                                let func = self.eval_expr(func_expr, env, varargs)?;
-                                let mut arg_vals = self.eval_call_args(call_args, env, varargs)?;
-                                self.call_function_with_callee(
-                                    func_expr,
-                                    &func,
-                                    &mut arg_vals,
-                                    env,
-                                    varargs,
-                                    None,
-                                )?
+                        let values: Vec<LuaValue> = if self.current_coroutine.is_some() {
+                            match self.eval_expr_list_yieldable(
+                                std::slice::from_ref(expr),
+                                env,
+                                varargs,
+                            )? {
+                                ExprListYieldable::Values(v) => v,
+                                ExprListYieldable::Yielded { .. } => {
+                                    self.push_unwind_frame(CoroutineFrame::ExprTableField {
+                                        table,
+                                        auto_idx,
+                                        slot: TableConstructorResumeSlot::Positional {
+                                            is_last: true,
+                                        },
+                                        remaining_fields: fields[i + 1..].to_vec(),
+                                    });
+                                    return Err(LUA_YIELD_SENTINEL.to_string());
+                                }
                             }
-                            Expr::IntrinsicCall(intrinsic, fallback, call_args) => self
-                                .eval_intrinsic_call(
-                                    *intrinsic, fallback, call_args, env, varargs,
-                                )?,
-                            Expr::MethodCall(obj_expr, method, call_args) => {
-                                let obj = self.eval_expr(obj_expr, env, varargs)?;
-                                let func = match &obj {
-                                    // (frankenredis-vhbp3) Same __index
-                                    // metamethod chain handling as the
-                                    // single MethodCall arm.
-                                    LuaValue::Table(t) => {
-                                        let key = LuaValue::Str(method.as_bytes().to_vec());
-                                        self.table_lookup_with_index_meta(t, &key, env, varargs)?
-                                    }
-                                    LuaValue::Str(_) => self.lookup_string_field(&LuaValue::Str(
-                                        method.as_bytes().to_vec(),
-                                    )),
-                                    _ => LuaValue::Nil,
-                                };
-                                let mut arg_vals = vec![obj];
-                                arg_vals.extend(self.eval_call_args(call_args, env, varargs)?);
-                                self.call_function_with_callee(
-                                    obj_expr,
-                                    &func,
-                                    &mut arg_vals,
-                                    env,
-                                    varargs,
-                                    Some(method),
-                                )?
+                        } else {
+                            match expr {
+                                Expr::VarArgs => varargs.clone(),
+                                Expr::Call(func_expr, call_args) => {
+                                    let func = self.eval_expr(func_expr, env, varargs)?;
+                                    let mut arg_vals =
+                                        self.eval_call_args(call_args, env, varargs)?;
+                                    self.call_function_with_callee(
+                                        func_expr,
+                                        &func,
+                                        &mut arg_vals,
+                                        env,
+                                        varargs,
+                                        None,
+                                    )?
+                                }
+                                Expr::IntrinsicCall(intrinsic, fallback, call_args) => self
+                                    .eval_intrinsic_call(
+                                        *intrinsic, fallback, call_args, env, varargs,
+                                    )?,
+                                Expr::MethodCall(obj_expr, method, call_args) => {
+                                    let obj = self.eval_expr(obj_expr, env, varargs)?;
+                                    let func = match &obj {
+                                        LuaValue::Table(t) => {
+                                            let key = LuaValue::Str(method.as_bytes().to_vec());
+                                            self.table_lookup_with_index_meta(
+                                                t, &key, env, varargs,
+                                            )?
+                                        }
+                                        LuaValue::Str(_) => self.lookup_string_field(
+                                            &LuaValue::Str(method.as_bytes().to_vec()),
+                                        ),
+                                        _ => LuaValue::Nil,
+                                    };
+                                    let mut arg_vals = vec![obj];
+                                    arg_vals.extend(self.eval_call_args(call_args, env, varargs)?);
+                                    self.call_function_with_callee(
+                                        obj_expr,
+                                        &func,
+                                        &mut arg_vals,
+                                        env,
+                                        varargs,
+                                        Some(method),
+                                    )?
+                                }
+                                _ => vec![self.eval_expr(expr, env, varargs)?],
                             }
-                            _ => vec![self.eval_expr(expr, env, varargs)?],
                         };
                         for val in values {
                             set_positional_array_slot(&table, auto_idx, val);
                             auto_idx += 1;
                         }
                     } else {
-                        let val = self.eval_expr(expr, env, varargs)?;
+                        let val = match self.eval_expr(expr, env, varargs) {
+                            Ok(v) => v,
+                            Err(err) if self.is_active_yield(&err) => {
+                                self.push_unwind_frame(CoroutineFrame::ExprTableField {
+                                    table,
+                                    auto_idx,
+                                    slot: TableConstructorResumeSlot::Positional { is_last: false },
+                                    remaining_fields: fields[i + 1..].to_vec(),
+                                });
+                                return Err(err);
+                            }
+                            Err(err) => return Err(err),
+                        };
                         set_positional_array_slot(&table, auto_idx, val);
                         auto_idx += 1;
                     }
                 }
                 TableField::Named(name, expr) => {
-                    let val = self.eval_expr(expr, env, varargs)?;
+                    let val = match self.eval_expr(expr, env, varargs) {
+                        Ok(v) => v,
+                        Err(err) if self.is_active_yield(&err) => {
+                            self.push_unwind_frame(CoroutineFrame::ExprTableField {
+                                table,
+                                auto_idx,
+                                slot: TableConstructorResumeSlot::Named(name.clone()),
+                                remaining_fields: fields[i + 1..].to_vec(),
+                            });
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    };
                     table.set(LuaValue::Str(name.as_bytes().to_vec()), val);
                 }
                 TableField::Index(key_expr, val_expr) => {
-                    let key = self.eval_expr(key_expr, env, varargs)?;
-                    let val = self.eval_expr(val_expr, env, varargs)?;
-                    // (frankenredis-tb9vb) {[k]=v} constructors
-                    // funnel through the same luaV_settable as
-                    // assignment, so nil/NaN keys raise here
-                    // too — not at first lookup.
+                    let key = match self.eval_expr(key_expr, env, varargs) {
+                        Ok(v) => v,
+                        Err(err) if self.is_active_yield(&err) => {
+                            self.push_unwind_frame(CoroutineFrame::ExprTableField {
+                                table,
+                                auto_idx,
+                                slot: TableConstructorResumeSlot::IndexKey(val_expr.clone()),
+                                remaining_fields: fields[i + 1..].to_vec(),
+                            });
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let val = match self.eval_expr(val_expr, env, varargs) {
+                        Ok(v) => v,
+                        Err(err) if self.is_active_yield(&err) => {
+                            self.push_unwind_frame(CoroutineFrame::ExprTableField {
+                                table,
+                                auto_idx,
+                                slot: TableConstructorResumeSlot::IndexValue(key),
+                                remaining_fields: fields[i + 1..].to_vec(),
+                            });
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    };
                     lua_check_table_key(&key)?;
                     table.set(key, val);
                 }
@@ -8394,219 +8942,51 @@ impl<'a> LuaState<'a> {
                 // Short-circuit for and/or
                 match op {
                     BinOp::And => {
-                        let lv = self.eval_expr(left, env, varargs)?;
+                        let lv = match self.eval_expr(left, env, varargs) {
+                            Ok(v) => v,
+                            Err(err) if self.is_active_yield(&err) => {
+                                self.unwind_expr_binop_left(op, left, right);
+                                return Err(err);
+                            }
+                            Err(err) => return Err(err),
+                        };
                         if !lv.is_truthy() {
                             return Ok(lv);
                         }
                         self.eval_expr(right, env, varargs)
                     }
                     BinOp::Or => {
-                        let lv = self.eval_expr(left, env, varargs)?;
+                        let lv = match self.eval_expr(left, env, varargs) {
+                            Ok(v) => v,
+                            Err(err) if self.is_active_yield(&err) => {
+                                self.unwind_expr_binop_left(op, left, right);
+                                return Err(err);
+                            }
+                            Err(err) => return Err(err),
+                        };
                         if lv.is_truthy() {
                             return Ok(lv);
                         }
                         self.eval_expr(right, env, varargs)
                     }
                     _ => {
-                        let lv = self.eval_expr(left, env, varargs)?;
-                        let rv = self.eval_expr(right, env, varargs)?;
-                        // (frankenredis-hqevr) When `..` is applied to a
-                        // table (or any non-string-non-number) and either
-                        // operand has a `__concat` metamethod, dispatch
-                        // to it as Lua 5.1 does. Non-callable handlers
-                        // produce the standard "attempt to call a TYPE
-                        // value" error via call_function — that's the
-                        // wording vendored emits for e.g. __concat=42.
-                        if matches!(op, BinOp::Concat) {
-                            let lhs_simple = matches!(lv, LuaValue::Str(_) | LuaValue::Number(_));
-                            let rhs_simple = matches!(rv, LuaValue::Str(_) | LuaValue::Number(_));
-                            if !(lhs_simple && rhs_simple) {
-                                if let Some(handler) =
-                                    self.lookup_binop_metamethod(&lv, &rv, "__concat")
-                                {
-                                    let mut args = vec![lv, rv];
-                                    let results =
-                                        self.call_function(&handler, &mut args, env, varargs)?;
-                                    return Ok(results.into_iter().next().unwrap_or(LuaValue::Nil));
-                                }
-                                // (frankenredis-22c3u) No __concat handler:
-                                // emit Lua 5.1's accessor-aware wording.
-                                // The first non-string/non-number operand
-                                // (LHS preferred) supplies the
-                                // local/upvalue/field/method label.
-                                let (bad_val, bad_expr) = if !lhs_simple {
-                                    (&lv, &**left)
-                                } else {
-                                    (&rv, &**right)
-                                };
-                                let label = self.callee_label(bad_expr, env);
-                                return Err(match label {
-                                    Some(l) => format!(
-                                        "user_script:1: attempt to concatenate {l} (a {} value)",
-                                        bad_val.type_name()
-                                    ),
-                                    None => format!(
-                                        "user_script:1: attempt to concatenate a {} value",
-                                        bad_val.type_name()
-                                    ),
-                                });
+                        let lv = match self.eval_expr(left, env, varargs) {
+                            Ok(v) => v,
+                            Err(err) if self.is_active_yield(&err) => {
+                                self.unwind_expr_binop_left(op, left, right);
+                                return Err(err);
                             }
-                        }
-                        // (frankenredis-mdxsk) Arithmetic operators dispatch
-                        // to __add / __sub / __mul / __div / __mod / __pow
-                        // when at least one operand fails to coerce to a
-                        // number (matches Lua 5.1's `arith` C function:
-                        // tonumber both; if either fails, try metamethod).
-                        let is_arith = matches!(
-                            op,
-                            BinOp::Add
-                                | BinOp::Sub
-                                | BinOp::Mul
-                                | BinOp::Div
-                                | BinOp::Mod
-                                | BinOp::Pow
-                        );
-                        if is_arith {
-                            let name = match op {
-                                BinOp::Add => "__add",
-                                BinOp::Sub => "__sub",
-                                BinOp::Mul => "__mul",
-                                BinOp::Div => "__div",
-                                BinOp::Mod => "__mod",
-                                BinOp::Pow => "__pow",
-                                _ => unreachable!(),
-                            };
-                            if lv.to_number().is_none() || rv.to_number().is_none() {
-                                if let Some(handler) = self.lookup_binop_metamethod(&lv, &rv, name)
-                                {
-                                    let mut args = vec![lv, rv];
-                                    let results =
-                                        self.call_function(&handler, &mut args, env, varargs)?;
-                                    return Ok(results.into_iter().next().unwrap_or(LuaValue::Nil));
-                                }
-                                // (frankenredis-9ckvq) No metamethod; emit
-                                // the accessor-aware "attempt to perform
-                                // arithmetic on local/field/upvalue/global"
-                                // wording, labeling the first non-numeric
-                                // operand (LHS preferred to match Lua's
-                                // left-to-right tonumber probe order).
-                                let (bad_val, bad_expr) = if lv.to_number().is_none() {
-                                    (&lv, &**left)
-                                } else {
-                                    (&rv, &**right)
-                                };
-                                return Err(self.type_error_with_label(
-                                    "perform arithmetic on",
-                                    bad_expr,
-                                    bad_val,
-                                    env,
-                                ));
+                            Err(err) => return Err(err),
+                        };
+                        let rv = match self.eval_expr(right, env, varargs) {
+                            Ok(v) => v,
+                            Err(err) if self.is_active_yield(&err) => {
+                                self.unwind_expr_binop_right(lv, op, left, right);
+                                return Err(err);
                             }
-                        }
-                        // (frankenredis-ijlzv) Comparison metamethods.
-                        // For ==/~= on tables: if raw-equal is false and
-                        // both tables share a __eq metamethod by identity,
-                        // dispatch. For </>/<=/>= on tables: try __lt or
-                        // __le; > and >= swap args; <= falls back to
-                        // `not __lt(rhs, lhs)` when __le is missing.
-                        if matches!(op, BinOp::Eq | BinOp::Ne)
-                            && let (LuaValue::Table(la), LuaValue::Table(rb)) = (&lv, &rv)
-                            && !Rc::ptr_eq(&la.inner, &rb.inner)
-                        {
-                            // Lua 5.1 calls __eq only when both
-                            // tables share a __eq metamethod. fr
-                            // models that as: both tables point at
-                            // the SAME metatable LuaTable (Rc), or
-                            // both __eq slots are raw-equal (covers
-                            // RustFunction-by-name plus the
-                            // shared-metatable cases via
-                            // lua_raw_equal). A LuaValue::Function
-                            // lacks identity in fr, so two
-                            // syntactically-identical-but-separate
-                            // function literals are still treated
-                            // as distinct (matching upstream).
-                            let mt_a = la.inner.borrow().metatable.clone();
-                            let mt_b = rb.inner.borrow().metatable.clone();
-                            let shared_mt = match (&mt_a, &mt_b) {
-                                (Some(ma), Some(mb)) => Rc::ptr_eq(&ma.inner, &mb.inner),
-                                _ => false,
-                            };
-                            let eq_a = mt_a
-                                .as_ref()
-                                .map(|mt| mt.get(&LuaValue::Str(b"__eq".to_vec())))
-                                .unwrap_or(LuaValue::Nil);
-                            let eq_b = mt_b
-                                .as_ref()
-                                .map(|mt| mt.get(&LuaValue::Str(b"__eq".to_vec())))
-                                .unwrap_or(LuaValue::Nil);
-                            let same_eq = shared_mt
-                                || (!matches!(eq_a, LuaValue::Nil) && lua_raw_equal(&eq_a, &eq_b));
-                            if !matches!(eq_a, LuaValue::Nil) && same_eq {
-                                let mut args = vec![lv.clone(), rv.clone()];
-                                let results = self.call_function(&eq_a, &mut args, env, varargs)?;
-                                let raw = results.into_iter().next().unwrap_or(LuaValue::Nil);
-                                let is_eq = raw.is_truthy();
-                                return Ok(LuaValue::Bool(match op {
-                                    BinOp::Eq => is_eq,
-                                    BinOp::Ne => !is_eq,
-                                    _ => unreachable!(),
-                                }));
-                            }
-                        }
-                        if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) {
-                            let both_numbers =
-                                matches!((&lv, &rv), (LuaValue::Number(_), LuaValue::Number(_)));
-                            let both_strings =
-                                matches!((&lv, &rv), (LuaValue::Str(_), LuaValue::Str(_)));
-                            if !both_numbers
-                                && !both_strings
-                                && let (LuaValue::Table(_), LuaValue::Table(_)) = (&lv, &rv)
-                            {
-                                // __lt for </>; for <=/>= prefer __le but
-                                // fall back to `not __lt(swapped)`.
-                                let (primary, swap, invert) = match op {
-                                    BinOp::Lt => ("__lt", false, false),
-                                    BinOp::Gt => ("__lt", true, false),
-                                    BinOp::Le => ("__le", false, false),
-                                    BinOp::Ge => ("__le", true, false),
-                                    _ => unreachable!(),
-                                };
-                                if let Some(handler) =
-                                    self.lookup_binop_metamethod(&lv, &rv, primary)
-                                {
-                                    let mut args = if swap {
-                                        vec![rv.clone(), lv.clone()]
-                                    } else {
-                                        vec![lv.clone(), rv.clone()]
-                                    };
-                                    let results =
-                                        self.call_function(&handler, &mut args, env, varargs)?;
-                                    let raw = results.into_iter().next().unwrap_or(LuaValue::Nil);
-                                    let truthy = raw.is_truthy();
-                                    return Ok(LuaValue::Bool(if invert {
-                                        !truthy
-                                    } else {
-                                        truthy
-                                    }));
-                                }
-                                // __le fallback: `a <= b` => `not (b < a)`.
-                                if matches!(op, BinOp::Le | BinOp::Ge)
-                                    && let Some(handler) =
-                                        self.lookup_binop_metamethod(&lv, &rv, "__lt")
-                                {
-                                    let mut args = match op {
-                                        BinOp::Le => vec![rv.clone(), lv.clone()],
-                                        BinOp::Ge => vec![lv.clone(), rv.clone()],
-                                        _ => unreachable!(),
-                                    };
-                                    let results =
-                                        self.call_function(&handler, &mut args, env, varargs)?;
-                                    let raw = results.into_iter().next().unwrap_or(LuaValue::Nil);
-                                    return Ok(LuaValue::Bool(!raw.is_truthy()));
-                                }
-                            }
-                        }
-                        self.eval_binop(&lv, op, &rv)
+                            Err(err) => return Err(err),
+                        };
+                        self.finish_binop_values(left, right, lv, op, rv, env, varargs)
                     }
                 }
             }
@@ -8616,8 +8996,36 @@ impl<'a> LuaState<'a> {
             }
             Expr::Field(table_expr, field) => self.eval_field_expr(table_expr, field, env, varargs),
             Expr::Call(func_expr, args) => {
-                let func = self.eval_expr(func_expr, env, varargs)?;
-                let arg_vals = self.eval_call_args(args, env, varargs)?;
+                let func = match self.eval_expr(func_expr, env, varargs) {
+                    Ok(v) => v,
+                    Err(err) if self.is_active_yield(&err) => {
+                        self.unwind_expr_call_after_func(func_expr, args);
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
+                let arg_vals = if self.current_coroutine.is_some() && !args.is_empty() {
+                    match self.eval_expr_list_yieldable(args, env, varargs)? {
+                        ExprListYieldable::Values(v) => v,
+                        ExprListYieldable::Yielded {
+                            prefix,
+                            remaining,
+                            yield_was_last,
+                        } => {
+                            self.unwind_expr_call_after_arg(
+                                func_expr,
+                                func,
+                                args,
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            );
+                            return Err(LUA_YIELD_SENTINEL.to_string());
+                        }
+                    }
+                } else {
+                    self.eval_call_args(args, env, varargs)?
+                };
                 let results =
                     self.invoke_call_expr(func_expr, &func, arg_vals, args, env, varargs)?;
                 Ok(results.into_iter().next().unwrap_or(LuaValue::Nil))
@@ -8645,6 +9053,161 @@ impl<'a> LuaState<'a> {
 
     /// Look up a global, memoising the resolution by AST-name address and
     /// returning a reference into the cache slot without cloning the `LuaValue`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn finish_binop_values(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        lv: LuaValue,
+        op: &BinOp,
+        rv: LuaValue,
+        env: &mut Env,
+        varargs: &mut Vec<LuaValue>,
+    ) -> Result<LuaValue, String> {
+        if matches!(op, BinOp::Concat) {
+            let lhs_simple = matches!(lv, LuaValue::Str(_) | LuaValue::Number(_));
+            let rhs_simple = matches!(rv, LuaValue::Str(_) | LuaValue::Number(_));
+            if !(lhs_simple && rhs_simple) {
+                if let Some(handler) = self.lookup_binop_metamethod(&lv, &rv, "__concat") {
+                    let mut args = vec![lv, rv];
+                    let results = self.with_non_yieldable(|s| {
+                        s.call_function(&handler, &mut args, env, varargs)
+                    })?;
+                    return Ok(results.into_iter().next().unwrap_or(LuaValue::Nil));
+                }
+                let (bad_val, bad_expr) = if !lhs_simple {
+                    (&lv, left)
+                } else {
+                    (&rv, right)
+                };
+                let label = self.callee_label(bad_expr, env);
+                return Err(match label {
+                    Some(l) => format!(
+                        "user_script:1: attempt to concatenate {l} (a {} value)",
+                        bad_val.type_name()
+                    ),
+                    None => format!(
+                        "user_script:1: attempt to concatenate a {} value",
+                        bad_val.type_name()
+                    ),
+                });
+            }
+        }
+        let is_arith = matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow
+        );
+        if is_arith {
+            let name = match op {
+                BinOp::Add => "__add",
+                BinOp::Sub => "__sub",
+                BinOp::Mul => "__mul",
+                BinOp::Div => "__div",
+                BinOp::Mod => "__mod",
+                BinOp::Pow => "__pow",
+                _ => unreachable!(),
+            };
+            if lv.to_number().is_none() || rv.to_number().is_none() {
+                if let Some(handler) = self.lookup_binop_metamethod(&lv, &rv, name) {
+                    let mut args = vec![lv, rv];
+                    let results = self.with_non_yieldable(|s| {
+                        s.call_function(&handler, &mut args, env, varargs)
+                    })?;
+                    return Ok(results.into_iter().next().unwrap_or(LuaValue::Nil));
+                }
+                let (bad_val, bad_expr) = if lv.to_number().is_none() {
+                    (&lv, left)
+                } else {
+                    (&rv, right)
+                };
+                return Err(self.type_error_with_label(
+                    "perform arithmetic on",
+                    bad_expr,
+                    bad_val,
+                    env,
+                ));
+            }
+        }
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && let (LuaValue::Table(la), LuaValue::Table(rb)) = (&lv, &rv)
+            && !Rc::ptr_eq(&la.inner, &rb.inner)
+        {
+            let mt_a = la.inner.borrow().metatable.clone();
+            let mt_b = rb.inner.borrow().metatable.clone();
+            let shared_mt = match (&mt_a, &mt_b) {
+                (Some(ma), Some(mb)) => Rc::ptr_eq(&ma.inner, &mb.inner),
+                _ => false,
+            };
+            let eq_a = mt_a
+                .as_ref()
+                .map(|mt| mt.get(&LuaValue::Str(b"__eq".to_vec())))
+                .unwrap_or(LuaValue::Nil);
+            let eq_b = mt_b
+                .as_ref()
+                .map(|mt| mt.get(&LuaValue::Str(b"__eq".to_vec())))
+                .unwrap_or(LuaValue::Nil);
+            let same_eq =
+                shared_mt || (!matches!(eq_a, LuaValue::Nil) && lua_raw_equal(&eq_a, &eq_b));
+            if !matches!(eq_a, LuaValue::Nil) && same_eq {
+                let mut args = vec![lv.clone(), rv.clone()];
+                let results =
+                    self.with_non_yieldable(|s| s.call_function(&eq_a, &mut args, env, varargs))?;
+                let raw = results.into_iter().next().unwrap_or(LuaValue::Nil);
+                let is_eq = raw.is_truthy();
+                return Ok(LuaValue::Bool(match op {
+                    BinOp::Eq => is_eq,
+                    BinOp::Ne => !is_eq,
+                    _ => unreachable!(),
+                }));
+            }
+        }
+        if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) {
+            let both_numbers = matches!((&lv, &rv), (LuaValue::Number(_), LuaValue::Number(_)));
+            let both_strings = matches!((&lv, &rv), (LuaValue::Str(_), LuaValue::Str(_)));
+            if !both_numbers
+                && !both_strings
+                && let (LuaValue::Table(_), LuaValue::Table(_)) = (&lv, &rv)
+            {
+                let (primary, swap, invert) = match op {
+                    BinOp::Lt => ("__lt", false, false),
+                    BinOp::Gt => ("__lt", true, false),
+                    BinOp::Le => ("__le", false, false),
+                    BinOp::Ge => ("__le", true, false),
+                    _ => unreachable!(),
+                };
+                if let Some(handler) = self.lookup_binop_metamethod(&lv, &rv, primary) {
+                    let mut args = if swap {
+                        vec![rv.clone(), lv.clone()]
+                    } else {
+                        vec![lv.clone(), rv.clone()]
+                    };
+                    let results = self.with_non_yieldable(|s| {
+                        s.call_function(&handler, &mut args, env, varargs)
+                    })?;
+                    let raw = results.into_iter().next().unwrap_or(LuaValue::Nil);
+                    let truthy = raw.is_truthy();
+                    return Ok(LuaValue::Bool(if invert { !truthy } else { truthy }));
+                }
+                if matches!(op, BinOp::Le | BinOp::Ge)
+                    && let Some(handler) = self.lookup_binop_metamethod(&lv, &rv, "__lt")
+                {
+                    let mut args = match op {
+                        BinOp::Le => vec![rv.clone(), lv.clone()],
+                        BinOp::Ge => vec![lv.clone(), rv.clone()],
+                        _ => unreachable!(),
+                    };
+                    let results = self.with_non_yieldable(|s| {
+                        s.call_function(&handler, &mut args, env, varargs)
+                    })?;
+                    let raw = results.into_iter().next().unwrap_or(LuaValue::Nil);
+                    return Ok(LuaValue::Bool(!raw.is_truthy()));
+                }
+            }
+        }
+        self.eval_binop(&lv, op, &rv)
+    }
+
     fn resolve_global_cached_ref(&mut self, name: &str) -> Option<&LuaValue> {
         if let Some(value) = self.globals.get_fast(name) {
             return Some(value);
@@ -9474,387 +10037,1132 @@ impl<'a> LuaState<'a> {
         (new_env, func_varargs)
     }
 
-    fn exec_coroutine_stmts(
+    fn run_coroutine_frames(
         &mut self,
-        stmts: &[(u32, Stmt)],
-        start_pc: usize,
+        mut frames: VecDeque<CoroutineFrame>,
+        mut signal: ResumeSignal,
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<CoroutineRun, String> {
-        for (offset, (line, stmt)) in stmts.iter().enumerate().skip(start_pc) {
-            self.current_line = *line;
-            self.iterations += 1;
-            if self.iterations >= self.next_check_at && self.script_must_stop() {
-                return Err(self.stop_error.clone());
-            }
-            match self.exec_stmt(stmt, env, varargs) {
-                Ok(ControlFlow::None) => {}
-                Ok(ControlFlow::Return(vals)) => return Ok(CoroutineRun::Complete(vals)),
-                // (frankenredis-lua-tail-calls-ps0le) A coroutine body has no caller frame here to
-                // reuse, so the tail call is settled and its values complete the coroutine.
-                Ok(ControlFlow::TailCall(tc)) => {
-                    let vals = self.settle_tail_call(*tc, env, varargs)?;
-                    return Ok(CoroutineRun::Complete(vals));
+        let base_call_depth = self.call_depth;
+        let base_kind_len = self.lua_frame_kinds.len();
+        let outer_source_label = self.current_source_label.clone();
+
+        // Restore active Lua call frames on the call-depth / frame-kind stacks
+        // so `error(msg, level)` and `MAX_CALL_DEPTH` stay accurate across resume.
+        let mut active_callee_label: Option<String> = None;
+        for frame in frames.iter().rev() {
+            if let CoroutineFrame::LuaCallReturn {
+                callee_source_label,
+                call_line,
+                ..
+            } = frame
+            {
+                self.call_depth = self.call_depth.saturating_add(1);
+                self.lua_frame_kinds.push((true, *call_line));
+                if callee_source_label.is_some() {
+                    active_callee_label = callee_source_label.clone();
                 }
-                Ok(ControlFlow::Break) => return Ok(CoroutineRun::Complete(vec![LuaValue::Nil])),
-                Err(err) if is_lua_yield_signal(&err) && self.pending_yield.is_some() => {
-                    // (frankenredis-sjuu1) Real coroutine.yield always
-                    // sets pending_yield BEFORE returning the sentinel.
-                    // Gating on pending_yield.is_some() prevents a user
-                    // script from forging the yield via
-                    // error('__frankenredis_lua_coroutine_yield__'),
-                    // which would otherwise reach this arm with
-                    // pending_yield == None and produce a spoofed
-                    // empty yield.
-                    let values = self.pending_yield.take().unwrap_or_default();
-                    return Ok(CoroutineRun::Yield {
-                        values,
-                        next_pc: offset + 1,
-                    });
-                }
-                Err(err) => return Err(err),
             }
         }
-        Ok(CoroutineRun::Complete(Vec::new()))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn resume_numeric_for_continuation(
-        &mut self,
-        name: String,
-        stop: f64,
-        step: f64,
-        body: Block,
-        mut current: f64,
-        mut body_pc: usize,
-        outer_stmts: &[(u32, Stmt)],
-        outer_pc: usize,
-        env: &mut Env,
-        varargs: &mut Vec<LuaValue>,
-    ) -> Result<CoroutineRun, String> {
-        loop {
-            match self.exec_numeric_for_body_from(
-                &name, stop, step, &body, current, body_pc, env, varargs,
-            ) {
-                Ok(ControlFlow::None) => {}
-                Ok(ControlFlow::Break) => {
-                    env.pop_scope();
-                    break;
-                }
-                Ok(ControlFlow::Return(vals)) => {
-                    env.pop_scope();
-                    return Ok(CoroutineRun::Complete(vals));
-                }
-                // (frankenredis-lua-tail-calls-ps0le) Same scope discipline as the return arm.
-                Ok(ControlFlow::TailCall(tc)) => {
-                    env.pop_scope();
-                    let vals = self.settle_tail_call(*tc, env, varargs)?;
-                    return Ok(CoroutineRun::Complete(vals));
-                }
-                Err(err) if is_lua_yield_signal(&err) && self.pending_yield.is_some() => {
-                    let values = self.pending_yield.take().unwrap_or_default();
-                    return Ok(CoroutineRun::Yield {
-                        values,
-                        next_pc: outer_pc,
-                    });
-                }
-                Err(err) => {
-                    env.pop_scope();
-                    return Err(err);
-                }
-            }
-            env.pop_scope();
-            current += step;
-            if (step > 0.0 && current > stop) || (step < 0.0 && current < stop) {
-                break;
-            }
-            env.push_scope();
-            env.set_local(&name, LuaValue::Number(current));
-            body_pc = 0;
+        if let Some(label) = active_callee_label {
+            self.current_source_label = Some(label);
         }
-        self.exec_coroutine_stmts(outer_stmts, outer_pc, env, varargs)
-    }
 
-    fn resume_coroutine_continuation(
-        &mut self,
-        continuation: LuaCoroutineContinuation,
-        resume_args: &[LuaValue],
-        outer_stmts: &[(u32, Stmt)],
-        outer_pc: usize,
-        env: &mut Env,
-        varargs: &mut Vec<LuaValue>,
-    ) -> Result<CoroutineRun, String> {
-        match continuation {
-            LuaCoroutineContinuation::Assign {
-                lhs,
-                prefix,
-                remaining,
-                yield_was_last,
-            } => {
-                let vals = self.complete_exprs_after_yield(
-                    prefix,
-                    &remaining,
-                    yield_was_last,
-                    resume_args,
-                    env,
-                    varargs,
-                )?;
-                for (i, lhs_expr) in lhs.iter().enumerate() {
-                    let val = vals.get(i).cloned().unwrap_or(LuaValue::Nil);
-                    self.assign_to(lhs_expr, val, env, varargs)?;
-                }
-                self.exec_coroutine_stmts(outer_stmts, outer_pc, env, varargs)
+        let prepend_unwound = |state: &mut Self, frames: &mut VecDeque<CoroutineFrame>| {
+            for f in std::mem::take(&mut state.unwinding_frames).into_iter().rev() {
+                frames.push_front(f);
             }
-            LuaCoroutineContinuation::LocalAssign {
-                names,
-                prefix,
-                remaining,
-                yield_was_last,
-            } => {
-                let vals = self.complete_exprs_after_yield(
-                    prefix,
-                    &remaining,
-                    yield_was_last,
-                    resume_args,
-                    env,
-                    varargs,
-                )?;
-                for (i, name) in names.iter().enumerate() {
-                    let val = vals.get(i).cloned().unwrap_or(LuaValue::Nil);
-                    env.set_local(name, val);
+        };
+
+        let rewrite_and_restore_on_err = |state: &mut Self,
+                                          mut err: String,
+                                          remaining: &VecDeque<CoroutineFrame>|
+         -> String {
+            for frame in remaining {
+                if let CoroutineFrame::LuaCallReturn {
+                    callee_source_label: Some(label),
+                    ..
+                } = frame
+                    && let Some(rest) = err.strip_prefix("user_script:")
+                {
+                    err = format!("{label}:{rest}");
                 }
-                self.exec_coroutine_stmts(outer_stmts, outer_pc, env, varargs)
             }
-            LuaCoroutineContinuation::Return {
-                prefix,
-                remaining,
-                yield_was_last,
-            } => {
-                let vals = self.complete_exprs_after_yield(
-                    prefix,
-                    &remaining,
-                    yield_was_last,
-                    resume_args,
-                    env,
-                    varargs,
-                )?;
-                Ok(CoroutineRun::Complete(vals))
+            state.call_depth = base_call_depth;
+            state.lua_frame_kinds.truncate(base_kind_len);
+            state.current_source_label = outer_source_label.clone();
+            err
+        };
+
+        while let Some(frame) = frames.pop_front() {
+            if let Err(err) = self.check_script_abort() {
+                return Err(rewrite_and_restore_on_err(self, err, &frames));
             }
-            LuaCoroutineContinuation::NumericFor {
-                name,
-                stop,
-                step,
-                body,
-                current,
-                body_pc,
-            } => self.resume_numeric_for_continuation(
-                name,
-                stop,
-                step,
-                body,
-                current,
-                body_pc,
-                outer_stmts,
-                outer_pc,
-                env,
-                varargs,
-            ),
-            LuaCoroutineContinuation::NumericForLocalAssign {
-                names,
-                prefix,
-                remaining,
-                yield_was_last,
-                name,
-                stop,
-                step,
-                body,
-                current,
-                body_pc,
-            } => {
-                let vals = self.complete_exprs_after_yield(
-                    prefix,
-                    &remaining,
-                    yield_was_last,
-                    resume_args,
-                    env,
-                    varargs,
-                )?;
-                for (i, local_name) in names.iter().enumerate() {
-                    let value = vals.get(i).cloned().unwrap_or(LuaValue::Nil);
-                    env.set_local(local_name, value);
+            match frame {
+                CoroutineFrame::Block {
+                    stmts,
+                    next_pc,
+                    pop_scope,
+                } => {
+                    let cf = match signal {
+                        ResumeSignal::Flow(ControlFlow::None) => {
+                            match self.exec_stmts_with_scope_flag(
+                                &stmts,
+                                next_pc,
+                                pop_scope,
+                                env,
+                                varargs,
+                            ) {
+                                Ok(cf) => {
+                                    if pop_scope {
+                                        env.pop_scope();
+                                    }
+                                    cf
+                                }
+                                Err(err) if self.is_active_yield(&err) => {
+                                    let values = self.pending_yield.take().unwrap_or_default();
+                                    prepend_unwound(self, &mut frames);
+                                    self.call_depth = base_call_depth;
+                                    self.lua_frame_kinds.truncate(base_kind_len);
+                                    self.current_source_label = outer_source_label;
+                                    return Ok(CoroutineRun::Yield { values, frames });
+                                }
+                                Err(err) => {
+                                    if pop_scope {
+                                        env.pop_scope();
+                                    }
+                                    return Err(rewrite_and_restore_on_err(self, err, &frames));
+                                }
+                            }
+                        }
+                        ResumeSignal::Flow(other) => {
+                            if pop_scope {
+                                env.pop_scope();
+                            }
+                            other
+                        }
+                        ResumeSignal::Value(_) => {
+                            if pop_scope {
+                                env.pop_scope();
+                            }
+                            ControlFlow::None
+                        }
+                    };
+                    signal = ResumeSignal::Flow(cf);
                 }
-                self.resume_numeric_for_continuation(
+                CoroutineFrame::DiscardValue => {
+                    signal = ResumeSignal::Flow(ControlFlow::None);
+                }
+                CoroutineFrame::Assign {
+                    lhs,
+                    prefix,
+                    remaining,
+                    yield_was_last,
+                } => {
+                    let resume_vals = match signal {
+                        ResumeSignal::Value(v) => v,
+                        ResumeSignal::Flow(_) => Vec::new(),
+                    };
+                    let vals = match self.complete_exprs_after_yield_yieldable(
+                        prefix,
+                        &remaining,
+                        yield_was_last,
+                        &resume_vals,
+                        env,
+                        varargs,
+                    ) {
+                        Ok(ExprListYieldable::Values(v)) => v,
+                        Ok(ExprListYieldable::Yielded {
+                            prefix,
+                            remaining,
+                            yield_was_last,
+                        }) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            frames.push_front(CoroutineFrame::Assign {
+                                lhs,
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            });
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    };
+                    for (i, lhs_expr) in lhs.iter().enumerate() {
+                        let val = vals.get(i).cloned().unwrap_or(LuaValue::Nil);
+                        if let Err(err) = self.assign_to(lhs_expr, val, env, varargs) {
+                            return Err(rewrite_and_restore_on_err(self, err, &frames));
+                        }
+                    }
+                    signal = ResumeSignal::Flow(ControlFlow::None);
+                }
+                CoroutineFrame::LocalAssign {
+                    names,
+                    prefix,
+                    remaining,
+                    yield_was_last,
+                } => {
+                    let resume_vals = match signal {
+                        ResumeSignal::Value(v) => v,
+                        ResumeSignal::Flow(_) => Vec::new(),
+                    };
+                    let vals = match self.complete_exprs_after_yield_yieldable(
+                        prefix,
+                        &remaining,
+                        yield_was_last,
+                        &resume_vals,
+                        env,
+                        varargs,
+                    ) {
+                        Ok(ExprListYieldable::Values(v)) => v,
+                        Ok(ExprListYieldable::Yielded {
+                            prefix,
+                            remaining,
+                            yield_was_last,
+                        }) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            frames.push_front(CoroutineFrame::LocalAssign {
+                                names,
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            });
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    };
+                    for (i, name) in names.iter().enumerate() {
+                        let val = vals.get(i).cloned().unwrap_or(LuaValue::Nil);
+                        env.set_local(name, val);
+                    }
+                    signal = ResumeSignal::Flow(ControlFlow::None);
+                }
+                CoroutineFrame::Return {
+                    prefix,
+                    remaining,
+                    yield_was_last,
+                } => {
+                    let resume_vals = match signal {
+                        ResumeSignal::Value(v) => v,
+                        ResumeSignal::Flow(_) => Vec::new(),
+                    };
+                    let vals = match self.complete_exprs_after_yield_yieldable(
+                        prefix,
+                        &remaining,
+                        yield_was_last,
+                        &resume_vals,
+                        env,
+                        varargs,
+                    ) {
+                        Ok(ExprListYieldable::Values(v)) => v,
+                        Ok(ExprListYieldable::Yielded {
+                            prefix,
+                            remaining,
+                            yield_was_last,
+                        }) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            frames.push_front(CoroutineFrame::Return {
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            });
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    };
+                    signal = ResumeSignal::Flow(ControlFlow::Return(vals));
+                }
+                CoroutineFrame::TopLevelReturn => {
+                    let vals = match signal {
+                        ResumeSignal::Value(v) => v,
+                        ResumeSignal::Flow(ControlFlow::Return(v)) => v,
+                        ResumeSignal::Flow(_) => Vec::new(),
+                    };
+                    self.call_depth = base_call_depth;
+                    self.lua_frame_kinds.truncate(base_kind_len);
+                    self.current_source_label = outer_source_label;
+                    return Ok(CoroutineRun::Complete(vals));
+                }
+                CoroutineFrame::IfCond {
+                    then_body,
+                    remaining,
+                    else_body,
+                } => {
+                    let cond_val = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    let cf_res = if cond_val.is_truthy() {
+                        self.exec_block(&then_body, env, varargs)
+                    } else if !remaining.is_empty() || else_body.is_some() {
+                        self.exec_if_branches(&remaining, &else_body, env, varargs)
+                    } else {
+                        Ok(ControlFlow::None)
+                    };
+                    match cf_res {
+                        Ok(cf) => signal = ResumeSignal::Flow(cf),
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::WhileCond { cond, body } => {
+                    let cond_val = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    if !cond_val.is_truthy() {
+                        signal = ResumeSignal::Flow(ControlFlow::None);
+                    } else {
+                        match self.exec_block(&body, env, varargs) {
+                            Ok(ControlFlow::Break) => {
+                                signal = ResumeSignal::Flow(ControlFlow::None);
+                            }
+                            Ok(ControlFlow::Return(v)) => {
+                                signal = ResumeSignal::Flow(ControlFlow::Return(v));
+                            }
+                            Ok(ControlFlow::TailCall(tc)) => {
+                                signal = ResumeSignal::Flow(ControlFlow::TailCall(tc));
+                            }
+                            Ok(ControlFlow::None) => {
+                                match self.exec_while_stmt(&cond, &body, env, varargs) {
+                                    Ok(cf) => signal = ResumeSignal::Flow(cf),
+                                    Err(err) if self.is_active_yield(&err) => {
+                                        let values = self.pending_yield.take().unwrap_or_default();
+                                        prepend_unwound(self, &mut frames);
+                                        self.call_depth = base_call_depth;
+                                        self.lua_frame_kinds.truncate(base_kind_len);
+                                        self.current_source_label = outer_source_label;
+                                        return Ok(CoroutineRun::Yield { values, frames });
+                                    }
+                                    Err(err) => {
+                                        return Err(rewrite_and_restore_on_err(self, err, &frames));
+                                    }
+                                }
+                            }
+                            Err(err) if self.is_active_yield(&err) => {
+                                let values = self.pending_yield.take().unwrap_or_default();
+                                frames.push_front(CoroutineFrame::WhileAfterBody { cond, body });
+                                prepend_unwound(self, &mut frames);
+                                self.call_depth = base_call_depth;
+                                self.lua_frame_kinds.truncate(base_kind_len);
+                                self.current_source_label = outer_source_label;
+                                return Ok(CoroutineRun::Yield { values, frames });
+                            }
+                            Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                        }
+                    }
+                }
+                CoroutineFrame::WhileAfterBody { cond, body } => match signal {
+                    ResumeSignal::Flow(ControlFlow::Break) => {
+                        signal = ResumeSignal::Flow(ControlFlow::None);
+                    }
+                    ResumeSignal::Flow(ControlFlow::Return(v)) => {
+                        signal = ResumeSignal::Flow(ControlFlow::Return(v));
+                    }
+                    ResumeSignal::Flow(ControlFlow::TailCall(tc)) => {
+                        signal = ResumeSignal::Flow(ControlFlow::TailCall(tc));
+                    }
+                    ResumeSignal::Flow(ControlFlow::None) | ResumeSignal::Value(_) => {
+                        match self.exec_while_stmt(&cond, &body, env, varargs) {
+                            Ok(cf) => signal = ResumeSignal::Flow(cf),
+                            Err(err) if self.is_active_yield(&err) => {
+                                let values = self.pending_yield.take().unwrap_or_default();
+                                prepend_unwound(self, &mut frames);
+                                self.call_depth = base_call_depth;
+                                self.lua_frame_kinds.truncate(base_kind_len);
+                                self.current_source_label = outer_source_label;
+                                return Ok(CoroutineRun::Yield { values, frames });
+                            }
+                            Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                        }
+                    }
+                },
+                CoroutineFrame::RepeatCond { body, cond } => {
+                    let cond_val = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    env.pop_scope();
+                    if cond_val.is_truthy() {
+                        signal = ResumeSignal::Flow(ControlFlow::None);
+                    } else {
+                        match self.exec_repeat_stmt(&body, &cond, env, varargs) {
+                            Ok(cf) => signal = ResumeSignal::Flow(cf),
+                            Err(err) if self.is_active_yield(&err) => {
+                                let values = self.pending_yield.take().unwrap_or_default();
+                                prepend_unwound(self, &mut frames);
+                                self.call_depth = base_call_depth;
+                                self.lua_frame_kinds.truncate(base_kind_len);
+                                self.current_source_label = outer_source_label;
+                                return Ok(CoroutineRun::Yield { values, frames });
+                            }
+                            Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                        }
+                    }
+                }
+                CoroutineFrame::RepeatAfterBody { body, cond } => match signal {
+                    ResumeSignal::Flow(ControlFlow::Break) => {
+                        env.pop_scope();
+                        signal = ResumeSignal::Flow(ControlFlow::None);
+                    }
+                    ResumeSignal::Flow(ControlFlow::Return(v)) => {
+                        env.pop_scope();
+                        signal = ResumeSignal::Flow(ControlFlow::Return(v));
+                    }
+                    ResumeSignal::Flow(ControlFlow::TailCall(tc)) => {
+                        env.pop_scope();
+                        signal = ResumeSignal::Flow(ControlFlow::TailCall(tc));
+                    }
+                    ResumeSignal::Flow(ControlFlow::None) | ResumeSignal::Value(_) => {
+                        let cv = match self.eval_expr(&cond, env, varargs) {
+                            Ok(cv) => cv,
+                            Err(err) if self.is_active_yield(&err) => {
+                                let values = self.pending_yield.take().unwrap_or_default();
+                                frames.push_front(CoroutineFrame::RepeatCond { body, cond });
+                                prepend_unwound(self, &mut frames);
+                                self.call_depth = base_call_depth;
+                                self.lua_frame_kinds.truncate(base_kind_len);
+                                self.current_source_label = outer_source_label;
+                                return Ok(CoroutineRun::Yield { values, frames });
+                            }
+                            Err(err) => {
+                                env.pop_scope();
+                                return Err(rewrite_and_restore_on_err(self, err, &frames));
+                            }
+                        };
+                        env.pop_scope();
+                        if cv.is_truthy() {
+                            signal = ResumeSignal::Flow(ControlFlow::None);
+                        } else {
+                            match self.exec_repeat_stmt(&body, &cond, env, varargs) {
+                                Ok(cf) => signal = ResumeSignal::Flow(cf),
+                                Err(err) if self.is_active_yield(&err) => {
+                                    let values = self.pending_yield.take().unwrap_or_default();
+                                    prepend_unwound(self, &mut frames);
+                                    self.call_depth = base_call_depth;
+                                    self.lua_frame_kinds.truncate(base_kind_len);
+                                    self.current_source_label = outer_source_label;
+                                    return Ok(CoroutineRun::Yield { values, frames });
+                                }
+                                Err(err) => {
+                                    return Err(rewrite_and_restore_on_err(self, err, &frames));
+                                }
+                            }
+                        }
+                    }
+                },
+                CoroutineFrame::NumericForAfterBody {
                     name,
                     stop,
                     step,
                     body,
                     current,
-                    body_pc,
-                    outer_stmts,
-                    outer_pc,
-                    env,
-                    varargs,
-                )
-            }
-            LuaCoroutineContinuation::If {
-                then_body,
-                remaining,
-                else_body,
-            } => {
-                // The yielded value is the branch condition's result.
-                let cond_val = resume_args.first().cloned().unwrap_or(LuaValue::Nil);
-                let cf = if cond_val.is_truthy() {
-                    self.exec_block(&then_body, env, varargs)?
-                } else if !remaining.is_empty() || else_body.is_some() {
-                    // Fall through to the remaining branches / else, evaluated
-                    // normally via the Stmt::If arm — which itself detects a
-                    // bare-yield `elseif` condition and suspends again. Real
-                    // redis 7.2.4 supports such chained yields (each `elseif
-                    // coroutine.yield(...)` is a fresh suspension point), so
-                    // propagate the re-yield as another CoroutineRun::Yield
-                    // rather than erroring: start_coroutine_yield has already
-                    // stored the nested If continuation, and next_pc stays at
-                    // outer_pc so that once the chain resolves, execution
-                    // resumes right after the original `if`.
-                    match self.exec_stmt(&Stmt::If(remaining, else_body), env, varargs) {
-                        Ok(cf) => cf,
-                        Err(e) if is_lua_yield_signal(&e) && self.pending_yield.is_some() => {
-                            let values = self.pending_yield.take().unwrap_or_default();
-                            return Ok(CoroutineRun::Yield {
-                                values,
-                                next_pc: outer_pc,
-                            });
+                } => match signal {
+                    ResumeSignal::Flow(ControlFlow::Break) => {
+                        env.pop_scope();
+                        signal = ResumeSignal::Flow(ControlFlow::None);
+                    }
+                    ResumeSignal::Flow(ControlFlow::Return(v)) => {
+                        env.pop_scope();
+                        signal = ResumeSignal::Flow(ControlFlow::Return(v));
+                    }
+                    ResumeSignal::Flow(ControlFlow::TailCall(tc)) => {
+                        env.pop_scope();
+                        signal = ResumeSignal::Flow(ControlFlow::TailCall(tc));
+                    }
+                    ResumeSignal::Flow(ControlFlow::None) | ResumeSignal::Value(_) => {
+                        let next_val = current + step;
+                        match self.exec_numeric_for_loop_from(
+                            &name, stop, step, &body, next_val, true, env, varargs,
+                        ) {
+                            Ok(cf) => signal = ResumeSignal::Flow(cf),
+                            Err(err) if self.is_active_yield(&err) => {
+                                let values = self.pending_yield.take().unwrap_or_default();
+                                prepend_unwound(self, &mut frames);
+                                self.call_depth = base_call_depth;
+                                self.lua_frame_kinds.truncate(base_kind_len);
+                                self.current_source_label = outer_source_label;
+                                return Ok(CoroutineRun::Yield { values, frames });
+                            }
+                            Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                         }
-                        Err(e) => return Err(e),
                     }
-                } else {
-                    ControlFlow::None
-                };
-                match cf {
-                    ControlFlow::Return(vals) => Ok(CoroutineRun::Complete(vals)),
-                    // (frankenredis-lua-tail-calls-ps0le) Settled here; see `settle_tail_call`.
-                    ControlFlow::TailCall(tc) => {
-                        let vals = self.settle_tail_call(*tc, env, varargs)?;
-                        Ok(CoroutineRun::Complete(vals))
-                    }
-                    ControlFlow::Break => Ok(CoroutineRun::Complete(vec![LuaValue::Nil])),
-                    ControlFlow::None => {
-                        self.exec_coroutine_stmts(outer_stmts, outer_pc, env, varargs)
+                },
+                CoroutineFrame::GenericForIter {
+                    names,
+                    prefix,
+                    remaining,
+                    yield_was_last,
+                    body,
+                } => {
+                    let resume_vals = match signal {
+                        ResumeSignal::Value(v) => v,
+                        ResumeSignal::Flow(_) => Vec::new(),
+                    };
+                    let iter_vals = match self.complete_exprs_after_yield_yieldable(
+                        prefix,
+                        &remaining,
+                        yield_was_last,
+                        &resume_vals,
+                        env,
+                        varargs,
+                    ) {
+                        Ok(ExprListYieldable::Values(v)) => v,
+                        Ok(ExprListYieldable::Yielded {
+                            prefix,
+                            remaining,
+                            yield_was_last,
+                        }) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            frames.push_front(CoroutineFrame::GenericForIter {
+                                names,
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                                body,
+                            });
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    };
+                    match self.run_generic_for_from_iter_vals(&names, iter_vals, &body, env, varargs)
+                    {
+                        Ok(cf) => signal = ResumeSignal::Flow(cf),
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                     }
                 }
-            }
-            LuaCoroutineContinuation::While { cond, body } => {
-                // The yielded value is this iteration's loop-condition result.
-                let cond_val = resume_args.first().cloned().unwrap_or(LuaValue::Nil);
-                if cond_val.is_truthy() {
-                    match self.exec_block(&body, env, varargs)? {
-                        ControlFlow::Return(vals) => return Ok(CoroutineRun::Complete(vals)),
-                        // (frankenredis-lua-tail-calls-ps0le) Settled here; see `settle_tail_call`.
-                        ControlFlow::TailCall(tc) => {
-                            let vals = self.settle_tail_call(*tc, env, varargs)?;
-                            return Ok(CoroutineRun::Complete(vals));
+                CoroutineFrame::GenericForAfterIterCall {
+                    names,
+                    iter_fn,
+                    state,
+                    body,
+                } => {
+                    let results = match signal {
+                        ResumeSignal::Value(v) => v,
+                        ResumeSignal::Flow(_) => Vec::new(),
+                    };
+                    match self.run_generic_for_after_iter_results(
+                        &names, iter_fn, state, results, &body, env, varargs,
+                    ) {
+                        Ok(cf) => signal = ResumeSignal::Flow(cf),
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
                         }
-                        // `break` inside the body exits the loop; fall through
-                        // to the outer statements after the while.
-                        ControlFlow::Break => {}
-                        ControlFlow::None => {
-                            // Loop back: re-execute the while, which suspends
-                            // again at its bare-yield condition. Propagate that
-                            // re-yield as a fresh CoroutineRun::Yield (the nested
-                            // While continuation is already stored); next_pc
-                            // stays at outer_pc so the post-loop statements run
-                            // once the condition finally reads falsy.
-                            match self.exec_stmt(&Stmt::While(cond, body), env, varargs) {
-                                Ok(ControlFlow::Return(vals)) => {
-                                    return Ok(CoroutineRun::Complete(vals));
-                                }
-                                // (frankenredis-lua-tail-calls-ps0le) See `settle_tail_call`.
-                                Ok(ControlFlow::TailCall(tc)) => {
-                                    let vals = self.settle_tail_call(*tc, env, varargs)?;
-                                    return Ok(CoroutineRun::Complete(vals));
-                                }
-                                Ok(ControlFlow::Break | ControlFlow::None) => {}
-                                Err(e)
-                                    if is_lua_yield_signal(&e) && self.pending_yield.is_some() =>
-                                {
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::GenericForAfterBody {
+                    names,
+                    iter_fn,
+                    state,
+                    control,
+                    body,
+                } => {
+                    env.pop_scope();
+                    match signal {
+                        ResumeSignal::Flow(ControlFlow::Break) => {
+                            signal = ResumeSignal::Flow(ControlFlow::None);
+                        }
+                        ResumeSignal::Flow(ControlFlow::Return(v)) => {
+                            signal = ResumeSignal::Flow(ControlFlow::Return(v));
+                        }
+                        ResumeSignal::Flow(ControlFlow::TailCall(tc)) => {
+                            signal = ResumeSignal::Flow(ControlFlow::TailCall(tc));
+                        }
+                        ResumeSignal::Flow(ControlFlow::None) | ResumeSignal::Value(_) => {
+                            match self.run_generic_for_loop(
+                                &names, iter_fn, state, control, &body, env, varargs,
+                            ) {
+                                Ok(cf) => signal = ResumeSignal::Flow(cf),
+                                Err(err) if self.is_active_yield(&err) => {
                                     let values = self.pending_yield.take().unwrap_or_default();
-                                    return Ok(CoroutineRun::Yield {
-                                        values,
-                                        next_pc: outer_pc,
-                                    });
+                                    prepend_unwound(self, &mut frames);
+                                    self.call_depth = base_call_depth;
+                                    self.lua_frame_kinds.truncate(base_kind_len);
+                                    self.current_source_label = outer_source_label;
+                                    return Ok(CoroutineRun::Yield { values, frames });
                                 }
-                                Err(e) => return Err(e),
+                                Err(err) => {
+                                    return Err(rewrite_and_restore_on_err(self, err, &frames));
+                                }
                             }
                         }
                     }
                 }
-                // Condition read falsy (or the loop broke): continue with the
-                // statements following the while.
-                self.exec_coroutine_stmts(outer_stmts, outer_pc, env, varargs)
-            }
-            LuaCoroutineContinuation::Repeat { body, cond } => {
-                // We suspended at the until-condition with the just-run
-                // iteration's body scope still on the env; pop it now.
-                let cond_val = resume_args.first().cloned().unwrap_or(LuaValue::Nil);
-                env.pop_scope();
-                if cond_val.is_truthy() {
-                    // until-condition true → exit the loop.
-                    return self.exec_coroutine_stmts(outer_stmts, outer_pc, env, varargs);
+                CoroutineFrame::LuaCallReturn {
+                    caller_env,
+                    caller_varargs,
+                    prev_source_label,
+                    callee_source_label,
+                    mut non_tail_continuations,
+                    call_line,
+                } => {
+                    let mut return_vals = match signal {
+                        ResumeSignal::Flow(ControlFlow::Return(vals)) => vals,
+                        ResumeSignal::Flow(ControlFlow::None | ControlFlow::Break) => {
+                            vec![LuaValue::Nil]
+                        }
+                        ResumeSignal::Value(vals) => vals,
+                        ResumeSignal::Flow(ControlFlow::TailCall(tail)) => {
+                            let TailCall {
+                                callee,
+                                mut args,
+                                continuations: deferred,
+                            } = *tail;
+                            if non_tail_continuations
+                                .len()
+                                .saturating_add(deferred.len())
+                                > MAX_HEAP_CALL_CONTINUATIONS
+                            {
+                                return Err(rewrite_and_restore_on_err(
+                                    self,
+                                    "user_script:1: stack overflow".to_string(),
+                                    &frames,
+                                ));
+                            }
+                            non_tail_continuations.extend(deferred);
+                            let LuaValue::Function(ref tail_func) = callee else {
+                                unreachable!("TailCall callee is always LuaValue::Function");
+                            };
+                            match self.call_lua_closure_with_continuations(
+                                tail_func,
+                                &mut args,
+                                non_tail_continuations.clone(),
+                                false,
+                            ) {
+                                Ok(vals) => {
+                                    // `call_lua_closure_with_continuations` already applied
+                                    // `non_tail_continuations`.
+                                    non_tail_continuations.clear();
+                                    vals
+                                }
+                                Err(err) if self.is_active_yield(&err) => {
+                                    let values = self.pending_yield.take().unwrap_or_default();
+                                    if let Some(tail_state) = self.unwinding_callee_state.take() {
+                                        *env = tail_state.env;
+                                        *varargs = tail_state.varargs;
+                                        frames.push_front(CoroutineFrame::LuaCallReturn {
+                                            caller_env,
+                                            caller_varargs,
+                                            prev_source_label,
+                                            callee_source_label: tail_state.callee_source_label,
+                                            non_tail_continuations: tail_state
+                                                .non_tail_continuations,
+                                            call_line,
+                                        });
+                                    } else {
+                                        frames.push_front(CoroutineFrame::LuaCallReturn {
+                                            caller_env,
+                                            caller_varargs,
+                                            prev_source_label,
+                                            callee_source_label,
+                                            non_tail_continuations,
+                                            call_line,
+                                        });
+                                    }
+                                    prepend_unwound(self, &mut frames);
+                                    self.call_depth = base_call_depth;
+                                    self.lua_frame_kinds.truncate(base_kind_len);
+                                    self.current_source_label = outer_source_label;
+                                    return Ok(CoroutineRun::Yield { values, frames });
+                                }
+                                Err(err) => {
+                                    return Err(rewrite_and_restore_on_err(self, err, &frames));
+                                }
+                            }
+                        }
+                    };
+                    if callee_source_label.is_some() {
+                        self.current_source_label = prev_source_label;
+                    }
+                    self.call_depth = self.call_depth.saturating_sub(1);
+                    if self.lua_frame_kinds.len() > base_kind_len {
+                        self.lua_frame_kinds.pop();
+                    }
+                    *env = caller_env;
+                    *varargs = caller_varargs;
+                    while let Some(nt) = non_tail_continuations.pop() {
+                        let right = return_vals.into_iter().next().unwrap_or(LuaValue::Nil);
+                        match self.eval_binop(&nt.left, &nt.op, &right) {
+                            Ok(v) => return_vals = vec![v],
+                            Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                        }
+                    }
+                    signal = ResumeSignal::Value(return_vals);
                 }
-                // Falsy → run another iteration by re-executing the repeat,
-                // which suspends again at its bare-yield until-condition. Chain
-                // the re-yield as a fresh CoroutineRun::Yield; next_pc stays at
-                // outer_pc so post-loop statements run once it finally reads true.
-                match self.exec_stmt(&Stmt::Repeat(body, cond), env, varargs) {
-                    Ok(ControlFlow::Return(vals)) => Ok(CoroutineRun::Complete(vals)),
-                    // (frankenredis-lua-tail-calls-ps0le) See `settle_tail_call`.
-                    Ok(ControlFlow::TailCall(tc)) => {
-                        let vals = self.settle_tail_call(*tc, env, varargs)?;
-                        Ok(CoroutineRun::Complete(vals))
+                CoroutineFrame::ExprUnaryOp { op, inner_expr } => {
+                    let val = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    match self.apply_unary_op_value(&op, &inner_expr, val, env, varargs) {
+                        Ok(res) => signal = ResumeSignal::Value(vec![res]),
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                     }
-                    Ok(ControlFlow::Break | ControlFlow::None) => {
-                        self.exec_coroutine_stmts(outer_stmts, outer_pc, env, varargs)
-                    }
-                    Err(e) if is_lua_yield_signal(&e) && self.pending_yield.is_some() => {
-                        let values = self.pending_yield.take().unwrap_or_default();
-                        Ok(CoroutineRun::Yield {
-                            values,
-                            next_pc: outer_pc,
-                        })
-                    }
-                    Err(e) => Err(e),
                 }
-            }
-            LuaCoroutineContinuation::GenericFor {
-                names,
-                prefix,
-                remaining,
-                yield_was_last,
-                body,
-            } => {
-                // The yielded value(s) complete the iterator triple; then run
-                // the loop to completion and continue past it.
-                let iter_vals = self.complete_exprs_after_yield(
+                CoroutineFrame::ExprBinOpLeft {
+                    op,
+                    left_expr,
+                    right_expr,
+                } => {
+                    let lv = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    let res = match op {
+                        BinOp::And => {
+                            if !lv.is_truthy() {
+                                Ok(lv)
+                            } else {
+                                self.eval_expr(&right_expr, env, varargs)
+                            }
+                        }
+                        BinOp::Or => {
+                            if lv.is_truthy() {
+                                Ok(lv)
+                            } else {
+                                self.eval_expr(&right_expr, env, varargs)
+                            }
+                        }
+                        _ => match self.eval_expr(&right_expr, env, varargs) {
+                            Ok(rv) => self.finish_binop_values(
+                                &left_expr, &right_expr, lv, &op, rv, env, varargs,
+                            ),
+                            Err(err) if self.is_active_yield(&err) => {
+                                let values = self.pending_yield.take().unwrap_or_default();
+                                frames.push_front(CoroutineFrame::ExprBinOpRight {
+                                    left_val: lv,
+                                    op,
+                                    left_expr,
+                                    right_expr,
+                                });
+                                prepend_unwound(self, &mut frames);
+                                self.call_depth = base_call_depth;
+                                self.lua_frame_kinds.truncate(base_kind_len);
+                                self.current_source_label = outer_source_label;
+                                return Ok(CoroutineRun::Yield { values, frames });
+                            }
+                            Err(err) => Err(err),
+                        },
+                    };
+                    match res {
+                        Ok(v) => signal = ResumeSignal::Value(vec![v]),
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::ExprBinOpRight {
+                    left_val,
+                    op,
+                    left_expr,
+                    right_expr,
+                } => {
+                    let rv = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    match self.finish_binop_values(
+                        &left_expr, &right_expr, left_val, &op, rv, env, varargs,
+                    ) {
+                        Ok(v) => signal = ResumeSignal::Value(vec![v]),
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::ExprField { table_expr, field } => {
+                    let table = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    match self.finish_field_lookup(&table_expr, &table, &field, env, varargs) {
+                        Ok(v) => signal = ResumeSignal::Value(vec![v]),
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::ExprIndexTable {
+                    table_expr,
+                    key_expr,
+                } => {
+                    let table = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    let key = match self.eval_expr(&key_expr, env, varargs) {
+                        Ok(v) => v,
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            frames.push_front(CoroutineFrame::ExprIndexKey { table, table_expr });
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    };
+                    match self.finish_index_lookup(&table_expr, &table, &key, env, varargs) {
+                        Ok(v) => signal = ResumeSignal::Value(vec![v]),
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::ExprIndexKey { table, table_expr } => {
+                    let key = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    match self.finish_index_lookup(&table_expr, &table, &key, env, varargs) {
+                        Ok(v) => signal = ResumeSignal::Value(vec![v]),
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::ExprCallAfterFunc { func_expr, args } => {
+                    let func = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    let arg_vals = match self.eval_expr_list_yieldable(&args, env, varargs) {
+                        Ok(ExprListYieldable::Values(v)) => v,
+                        Ok(ExprListYieldable::Yielded {
+                            prefix,
+                            remaining,
+                            yield_was_last,
+                        }) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            frames.push_front(CoroutineFrame::ExprCallAfterArg {
+                                func_expr,
+                                func,
+                                args_exprs: args,
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            });
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    };
+                    match self.invoke_call_expr(&func_expr, &func, arg_vals, &args, env, varargs) {
+                        Ok(vals) => signal = ResumeSignal::Value(vals),
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::ExprCallAfterArg {
+                    func_expr,
+                    func,
+                    args_exprs,
                     prefix,
-                    &remaining,
+                    remaining,
                     yield_was_last,
-                    resume_args,
-                    env,
-                    varargs,
-                )?;
-                match self.run_generic_for_from_iter_vals(&names, iter_vals, &body, env, varargs)? {
-                    ControlFlow::Return(vals) => Ok(CoroutineRun::Complete(vals)),
-                    // (frankenredis-lua-tail-calls-ps0le) See `settle_tail_call`.
-                    ControlFlow::TailCall(tc) => {
-                        let vals = self.settle_tail_call(*tc, env, varargs)?;
-                        Ok(CoroutineRun::Complete(vals))
+                } => {
+                    let resume_vals = match signal {
+                        ResumeSignal::Value(v) => v,
+                        ResumeSignal::Flow(_) => Vec::new(),
+                    };
+                    let arg_vals = match self.complete_exprs_after_yield_yieldable(
+                        prefix,
+                        &remaining,
+                        yield_was_last,
+                        &resume_vals,
+                        env,
+                        varargs,
+                    ) {
+                        Ok(ExprListYieldable::Values(v)) => v,
+                        Ok(ExprListYieldable::Yielded {
+                            prefix,
+                            remaining,
+                            yield_was_last,
+                        }) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            frames.push_front(CoroutineFrame::ExprCallAfterArg {
+                                func_expr,
+                                func,
+                                args_exprs,
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            });
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    };
+                    match self
+                        .invoke_call_expr(&func_expr, &func, arg_vals, &args_exprs, env, varargs)
+                    {
+                        Ok(vals) => signal = ResumeSignal::Value(vals),
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                     }
-                    ControlFlow::Break | ControlFlow::None => {
-                        self.exec_coroutine_stmts(outer_stmts, outer_pc, env, varargs)
+                }
+                CoroutineFrame::ExprMethodAfterObj {
+                    obj_expr,
+                    method,
+                    args,
+                } => {
+                    let obj = match signal {
+                        ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
+                        ResumeSignal::Flow(_) => LuaValue::Nil,
+                    };
+                    match self
+                        .finish_method_call_from_obj(&obj_expr, obj, &method, &args, env, varargs)
+                    {
+                        Ok(vals) => signal = ResumeSignal::Value(vals),
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::ExprMethodAfterArg {
+                    obj_expr,
+                    obj,
+                    func,
+                    method,
+                    prefix,
+                    remaining,
+                    yield_was_last,
+                } => {
+                    let resume_vals = match signal {
+                        ResumeSignal::Value(v) => v,
+                        ResumeSignal::Flow(_) => Vec::new(),
+                    };
+                    let extra_args = match self.complete_exprs_after_yield_yieldable(
+                        prefix,
+                        &remaining,
+                        yield_was_last,
+                        &resume_vals,
+                        env,
+                        varargs,
+                    ) {
+                        Ok(ExprListYieldable::Values(v)) => v,
+                        Ok(ExprListYieldable::Yielded {
+                            prefix,
+                            remaining,
+                            yield_was_last,
+                        }) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            frames.push_front(CoroutineFrame::ExprMethodAfterArg {
+                                obj_expr,
+                                obj,
+                                func,
+                                method,
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            });
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    };
+                    let mut arg_vals = Vec::with_capacity(1 + extra_args.len());
+                    arg_vals.push(obj);
+                    arg_vals.extend(extra_args);
+                    match self.call_function_with_callee(
+                        &obj_expr,
+                        &func,
+                        &mut arg_vals,
+                        env,
+                        varargs,
+                        Some(&method),
+                    ) {
+                        Ok(vals) => signal = ResumeSignal::Value(vals),
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
+                    }
+                }
+                CoroutineFrame::ExprTableField {
+                    table,
+                    mut auto_idx,
+                    slot,
+                    remaining_fields,
+                } => {
+                    let resume_vals = match signal {
+                        ResumeSignal::Value(v) => v,
+                        ResumeSignal::Flow(_) => Vec::new(),
+                    };
+                    match slot {
+                        TableConstructorResumeSlot::Positional { is_last: true } => {
+                            for val in resume_vals {
+                                set_positional_array_slot(&table, auto_idx, val);
+                                auto_idx += 1;
+                            }
+                        }
+                        TableConstructorResumeSlot::Positional { is_last: false } => {
+                            let val = resume_vals.into_iter().next().unwrap_or(LuaValue::Nil);
+                            set_positional_array_slot(&table, auto_idx, val);
+                            auto_idx += 1;
+                        }
+                        TableConstructorResumeSlot::Named(name) => {
+                            let val = resume_vals.into_iter().next().unwrap_or(LuaValue::Nil);
+                            table.set(LuaValue::Str(name.as_bytes().to_vec()), val);
+                        }
+                        TableConstructorResumeSlot::IndexKey(val_expr) => {
+                            let key = resume_vals.into_iter().next().unwrap_or(LuaValue::Nil);
+                            let val = match self.eval_expr(&val_expr, env, varargs) {
+                                Ok(v) => v,
+                                Err(err) if self.is_active_yield(&err) => {
+                                    let values = self.pending_yield.take().unwrap_or_default();
+                                    frames.push_front(CoroutineFrame::ExprTableField {
+                                        table,
+                                        auto_idx,
+                                        slot: TableConstructorResumeSlot::IndexValue(key),
+                                        remaining_fields,
+                                    });
+                                    prepend_unwound(self, &mut frames);
+                                    self.call_depth = base_call_depth;
+                                    self.lua_frame_kinds.truncate(base_kind_len);
+                                    self.current_source_label = outer_source_label;
+                                    return Ok(CoroutineRun::Yield { values, frames });
+                                }
+                                Err(err) => {
+                                    return Err(rewrite_and_restore_on_err(self, err, &frames));
+                                }
+                            };
+                            if let Err(err) = lua_check_table_key(&key) {
+                                return Err(rewrite_and_restore_on_err(self, err, &frames));
+                            }
+                            table.set(key, val);
+                        }
+                        TableConstructorResumeSlot::IndexValue(key) => {
+                            let val = resume_vals.into_iter().next().unwrap_or(LuaValue::Nil);
+                            if let Err(err) = lua_check_table_key(&key) {
+                                return Err(rewrite_and_restore_on_err(self, err, &frames));
+                            }
+                            table.set(key, val);
+                        }
+                    }
+                    match self.eval_table_fields_from(
+                        table,
+                        auto_idx,
+                        &remaining_fields,
+                        env,
+                        varargs,
+                    ) {
+                        Ok(tbl_val) => signal = ResumeSignal::Value(vec![tbl_val]),
+                        Err(err) if self.is_active_yield(&err) => {
+                            let values = self.pending_yield.take().unwrap_or_default();
+                            prepend_unwound(self, &mut frames);
+                            self.call_depth = base_call_depth;
+                            self.lua_frame_kinds.truncate(base_kind_len);
+                            self.current_source_label = outer_source_label;
+                            return Ok(CoroutineRun::Yield { values, frames });
+                        }
+                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                     }
                 }
             }
         }
+
+        // All frames completed — settle top-level coroutine outcome.
+        let outcome = match signal {
+            ResumeSignal::Flow(ControlFlow::Return(vals)) => Ok(CoroutineRun::Complete(vals)),
+            ResumeSignal::Flow(ControlFlow::None | ControlFlow::Break) => {
+                Ok(CoroutineRun::Complete(Vec::new()))
+            }
+            ResumeSignal::Flow(ControlFlow::TailCall(tc)) => {
+                match self.settle_tail_call(*tc, env, varargs) {
+                    Ok(vals) => Ok(CoroutineRun::Complete(vals)),
+                    Err(err) if self.is_active_yield(&err) => {
+                        let values = self.pending_yield.take().unwrap_or_default();
+                        let mut new_frames = VecDeque::new();
+                        for f in std::mem::take(&mut self.unwinding_frames).into_iter().rev() {
+                            new_frames.push_front(f);
+                        }
+                        new_frames.push_back(CoroutineFrame::TopLevelReturn);
+                        Ok(CoroutineRun::Yield {
+                            values,
+                            frames: new_frames,
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            ResumeSignal::Value(vals) => Ok(CoroutineRun::Complete(vals)),
+        };
+        self.call_depth = base_call_depth;
+        self.lua_frame_kinds.truncate(base_kind_len);
+        self.current_source_label = outer_source_label;
+        outcome
     }
 
     fn resume_coroutine(
@@ -9863,10 +11171,10 @@ impl<'a> LuaState<'a> {
         args: &[LuaValue],
     ) -> Result<Vec<LuaValue>, String> {
         self.check_script_abort()?;
-        let (func, mut env, mut func_varargs, pc, continuation) = {
+        let (func, mut env, mut func_varargs, saved_frames, is_initial) = {
             let mut inner = coroutine.inner.borrow_mut();
             match inner.status {
-                LuaCoroutineStatus::Running => {
+                LuaCoroutineStatus::Running | LuaCoroutineStatus::Normal => {
                     return Ok(vec![
                         LuaValue::Bool(false),
                         LuaValue::Str(b"cannot resume non-suspended coroutine".to_vec()),
@@ -9882,80 +11190,103 @@ impl<'a> LuaState<'a> {
             }
             inner.status = LuaCoroutineStatus::Running;
             let func = inner.func.clone();
-            let pc = inner.pc;
-            let continuation = inner.continuation.take();
+            let frames = std::mem::take(&mut inner.frames);
             if let Some(env) = inner.env.take() {
-                (
-                    func,
-                    env,
-                    std::mem::take(&mut inner.varargs),
-                    pc,
-                    continuation,
-                )
+                (func, env, std::mem::take(&mut inner.varargs), frames, false)
             } else {
                 let (env, func_varargs) = Self::prepare_lua_function_env(&func, args);
-                (func, env, func_varargs, pc, continuation)
+                (func, env, func_varargs, frames, true)
             }
         };
 
+        self.coroutine_resume_count = self.coroutine_resume_count.saturating_add(1);
         let previous_coroutine = self.current_coroutine.replace(coroutine.clone());
+        if let Some(ref parent) = previous_coroutine {
+            parent.inner.borrow_mut().status = LuaCoroutineStatus::Normal;
+        }
         let previous_yield = self.pending_yield.take();
-        // Reset nested-exec depth at the coroutine boundary so a yield
-        // from the body's outer-stmt level reads as depth 0 (resumable
-        // by exec_coroutine_stmts' PC tracking) even though eval_script
-        // and any enclosing call_function bumped the outer counter.
-        // Yields from inside the body's nested control-flow blocks
-        // bump back to >= 1 and are correctly rejected by yield's
-        // depth check. (frankenredis-ztawj)
+        let previous_unwinding_frames = std::mem::take(&mut self.unwinding_frames);
+        let previous_unwinding_callee = self.unwinding_callee_state.take();
         let previous_nested_depth = std::mem::replace(&mut self.nested_exec_stmts_depth, 0);
         let previous_non_yieldable_depth = std::mem::replace(&mut self.non_yieldable_depth, 0);
-        // Reset the bare-stmt flag too — the coroutine body's outer
-        // stmts are dispatched by exec_coroutine_stmts (not by an
-        // outer Stmt::Expression), so the flag must start false and
-        // be set per-stmt by exec_stmt's Stmt::Expression arm.
-        // (frankenredis-gdbca)
         let previous_bare_stmt = std::mem::replace(&mut self.inside_bare_expression_stmt, false);
-        // (frankenredis-0k259) The coroutine body is a Lua function but it
-        // doesn't enter through call_function — push the kind frame here
-        // so error()/assert() inside the body see a Lua frame at level 1.
         self.lua_frame_kinds.push((true, self.current_line));
-        let run_result = if let Some(continuation) = continuation {
-            self.resume_coroutine_continuation(
-                continuation,
-                args,
-                &func.body,
-                pc,
+
+        let run_result = if is_initial {
+            let mut initial_frames = VecDeque::with_capacity(1);
+            initial_frames.push_back(CoroutineFrame::Block {
+                stmts: func.body.clone(),
+                next_pc: 0,
+                pop_scope: false,
+            });
+            self.run_coroutine_frames(
+                initial_frames,
+                ResumeSignal::Flow(ControlFlow::None),
                 &mut env,
                 &mut func_varargs,
             )
         } else {
-            self.exec_coroutine_stmts(&func.body, pc, &mut env, &mut func_varargs)
+            self.run_coroutine_frames(
+                saved_frames,
+                ResumeSignal::Value(args.to_vec()),
+                &mut env,
+                &mut func_varargs,
+            )
         };
+
         self.lua_frame_kinds.pop();
         self.inside_bare_expression_stmt = previous_bare_stmt;
         self.nested_exec_stmts_depth = previous_nested_depth;
         self.non_yieldable_depth = previous_non_yieldable_depth;
-        self.current_coroutine = previous_coroutine;
+        self.unwinding_frames = previous_unwinding_frames;
+        self.unwinding_callee_state = previous_unwinding_callee;
         self.pending_yield = previous_yield;
+        if let Some(ref parent) = previous_coroutine {
+            parent.inner.borrow_mut().status = LuaCoroutineStatus::Running;
+        }
+        self.current_coroutine = previous_coroutine;
 
         if let Err(err) = self.check_script_abort() {
-            coroutine.inner.borrow_mut().status = LuaCoroutineStatus::Dead;
+            let mut inner = coroutine.inner.borrow_mut();
+            inner.status = LuaCoroutineStatus::Dead;
+            inner.frames.clear();
+            inner.accounted_frame_bytes = 0;
             return Err(err);
         }
         match run_result {
             Ok(CoroutineRun::Complete(vals)) => {
-                coroutine.inner.borrow_mut().status = LuaCoroutineStatus::Dead;
+                let mut inner = coroutine.inner.borrow_mut();
+                inner.status = LuaCoroutineStatus::Dead;
+                inner.frames.clear();
+                inner.accounted_frame_bytes = 0;
+                drop(inner);
                 let mut out = Vec::with_capacity(vals.len() + 1);
                 out.push(LuaValue::Bool(true));
                 out.extend(vals);
                 Ok(out)
             }
-            Ok(CoroutineRun::Yield { values, next_pc }) => {
+            Ok(CoroutineRun::Yield { values, frames }) => {
+                self.coroutine_yield_count = self.coroutine_yield_count.saturating_add(1);
+                let frame_depth = frames.len();
+                let frame_bytes = frame_depth.saturating_mul(128);
+                self.coroutine_peak_frame_depth = self.coroutine_peak_frame_depth.max(frame_depth);
+                self.coroutine_peak_frame_bytes = self.coroutine_peak_frame_bytes.max(frame_bytes);
+                let prev_bytes = coroutine.inner.borrow().accounted_frame_bytes;
+                if frame_bytes > prev_bytes {
+                    if let Err(err) = self.charge_lua_memory(frame_bytes - prev_bytes) {
+                        let mut inner = coroutine.inner.borrow_mut();
+                        inner.status = LuaCoroutineStatus::Dead;
+                        inner.frames.clear();
+                        inner.accounted_frame_bytes = 0;
+                        return Err(err);
+                    }
+                }
                 let mut inner = coroutine.inner.borrow_mut();
                 inner.status = LuaCoroutineStatus::Suspended;
                 inner.env = Some(env);
                 inner.varargs = func_varargs;
-                inner.pc = next_pc;
+                inner.frames = frames;
+                inner.accounted_frame_bytes = frame_bytes;
                 drop(inner);
 
                 let mut out = Vec::with_capacity(values.len() + 1);
@@ -9964,11 +11295,17 @@ impl<'a> LuaState<'a> {
                 Ok(out)
             }
             Err(err) if self.is_uncatchable_abort() => {
-                coroutine.inner.borrow_mut().status = LuaCoroutineStatus::Dead;
+                let mut inner = coroutine.inner.borrow_mut();
+                inner.status = LuaCoroutineStatus::Dead;
+                inner.frames.clear();
+                inner.accounted_frame_bytes = 0;
                 Err(err)
             }
             Err(err) => {
-                coroutine.inner.borrow_mut().status = LuaCoroutineStatus::Dead;
+                let mut inner = coroutine.inner.borrow_mut();
+                inner.status = LuaCoroutineStatus::Dead;
+                inner.frames.clear();
+                inner.accounted_frame_bytes = 0;
                 Ok(vec![LuaValue::Bool(false), LuaValue::Str(err.into_bytes())])
             }
         }
@@ -10210,7 +11547,9 @@ impl<'a> LuaState<'a> {
                 | LuaValue::Function(_)
                 | LuaValue::WrappedCoroutine(_)) => {
                     let mut args = vec![LuaValue::Table(current.clone()), key.clone()];
-                    let results = self.call_function(&callable, &mut args, env, varargs)?;
+                    let results = self.with_non_yieldable(|s| {
+                        s.call_function(&callable, &mut args, env, varargs)
+                    })?;
                     return Ok(results.into_iter().next().unwrap_or(LuaValue::Nil));
                 }
                 _ => return Ok(LuaValue::Nil),
@@ -10659,6 +11998,31 @@ impl<'a> LuaState<'a> {
                 self.current_source_label.clone()
             };
             let result = self.exec_stmts(&lua_func.body, &mut new_env, &mut func_varargs);
+            if let Err(yield_err) = result {
+                if self.is_active_yield(&yield_err) {
+                    if label.is_some() {
+                        self.current_source_label = prev_label.clone();
+                    }
+                    self.unwinding_callee_state = Some(UnwindingCalleeState {
+                        env: new_env,
+                        varargs: func_varargs,
+                        prev_source_label: prev_label,
+                        callee_source_label: label,
+                        non_tail_continuations: continuations,
+                        call_line: self.current_line,
+                    });
+                    return Err(yield_err);
+                }
+                if label.is_some() {
+                    self.current_source_label = prev_label;
+                }
+                if let Some(label) = label.as_deref()
+                    && let Some(rest) = yield_err.strip_prefix("user_script:")
+                {
+                    return Err(format!("{label}:{rest}"));
+                }
+                return Err(yield_err);
+            }
             if label.is_some() {
                 self.current_source_label = prev_label;
             }
@@ -10801,7 +12165,18 @@ impl<'a> LuaState<'a> {
             // deep-copy params + body + captured env per level (see 6270a1ca7) and would hand the
             // saving straight back.
             LuaValue::Function(entry_func) => {
-                self.call_lua_closure_with_continuations(entry_func, args, continuations, false)
+                let res = self.call_lua_closure_with_continuations(
+                    entry_func,
+                    args,
+                    continuations,
+                    false,
+                );
+                if let Err(ref e) = res
+                    && self.is_active_yield(e)
+                {
+                    self.unwind_lua_call_boundary(env, varargs);
+                }
+                res
             }
             // (frankenredis-8w2ag) Prepend the standard
             // 'user_script:N: ' source-location prefix that upstream
@@ -10846,6 +12221,22 @@ impl<'a> LuaState<'a> {
     }
 
     fn call_builtin(
+        &mut self,
+        name: &str,
+        args: &mut [LuaValue],
+        env: &mut Env,
+    ) -> Result<Vec<LuaValue>, String> {
+        // Every C-builtin callback (`pcall`, `xpcall`, `string.gsub`,
+        // `table.sort`, `table.foreach`, `tostring`/`__tostring`, etc.) is a
+        // non-yieldable Lua 5.1 C-call boundary except `coroutine.yield` and
+        // `coroutine.resume`.
+        if name == "coroutine.yield" || name == "coroutine.resume" {
+            return self.call_builtin_inner(name, args, env);
+        }
+        self.with_non_yieldable(|s| s.call_builtin_inner(name, args, env))
+    }
+
+    fn call_builtin_inner(
         &mut self,
         name: &str,
         args: &mut [LuaValue],
@@ -12827,33 +14218,7 @@ impl<'a> LuaState<'a> {
                 )),
             },
             "coroutine.yield" => {
-                // (frankenredis-ztawj) Yield is only resumable when
-                // it fires from the coroutine's OUTER statement
-                // level. resume_coroutine + exec_coroutine_stmts
-                // track the next-pc at outer-stmt granularity, so a
-                // yield from inside any nested exec_stmts call
-                // (for / while / repeat / if-then bodies, function-
-                // call bodies, pcall / xpcall lambdas) cannot be
-                // resumed correctly — the outer for-loop / call /
-                // pcall would be skipped on the next resume,
-                // silently dropping iterations. Reject those cases
-                // with the upstream Lua 5.1 wording instead of
-                // letting the impl produce wrong results.
-                if self.current_coroutine.is_none()
-                    || self.non_yieldable_depth > 0
-                    || self.nested_exec_stmts_depth > 0
-                    || !self.inside_bare_expression_stmt
-                {
-                    // (frankenredis-gdbca) Reject yield as part of
-                    // LocalAssign / Assign / Return / function-arg
-                    // evaluation: bw15's PC tracking advances next_pc
-                    // past the whole containing stmt, so the bind /
-                    // assign / return step would be silently skipped
-                    // on resume — producing nil values where the
-                    // user expected resume args. Until the resume
-                    // mechanism captures yield-call return values,
-                    // the only safe yield site is a bare
-                    // Stmt::Expression at the body's outer level.
+                if self.current_coroutine.is_none() || self.non_yieldable_depth > 0 {
                     return Err("attempt to yield across metamethod/C-call boundary".to_string());
                 }
                 self.pending_yield = Some(args.to_vec());
