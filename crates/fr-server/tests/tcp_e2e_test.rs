@@ -12444,13 +12444,15 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
                 let mut stream = connect_client(port);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                let mut pipe_buf: Vec<u8> = Vec::new();
+                let mut tmp = vec![0u8; 65536];
                 let key = format!("fork:w:{worker_idx}");
                 let mut iter = 0usize;
                 while !stop_flag.load(Ordering::Relaxed) {
                     if worker_idx < 10 {
                         // Backpressure readers: pipeline 4x 64 KiB GETs then pause briefly
                         // before reading so mio WRITABLE partial-write draining is active
-                        // concurrently with fork().
+                        // concurrently with fork(). Retain trailing bytes across frames!
                         let req = encode_command(&[b"GET", b"big:payload"]);
                         for _ in 0..4 {
                             if stream.write_all(&req).is_err() {
@@ -12459,7 +12461,18 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
                         }
                         thread::sleep(Duration::from_millis(5));
                         for _ in 0..4 {
-                            match read_response(&mut stream) {
+                            let frame = loop {
+                                if let Ok(parsed) = parse_frame(&pipe_buf) {
+                                    pipe_buf.drain(..parsed.consumed);
+                                    break parsed.frame;
+                                }
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => panic!("backpressure client {worker_idx}: unexpected EOF"),
+                                    Ok(n) => pipe_buf.extend_from_slice(&tmp[..n]),
+                                    Err(e) => panic!("backpressure client {worker_idx}: read error: {e}"),
+                                }
+                            };
+                            match frame {
                                 RespFrame::BulkString(Some(val)) if val.len() == big.len() => {
                                     ops.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -12562,4 +12575,271 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
         let mut eof = [0u8; 1];
         let _ = verify.read(&mut eof);
     }
+}
+
+#[test]
+fn lua_script_kill_is_uncatchable_by_pcall_and_oom_bomb_aborts_cleanly() {
+    let dir = unique_temp_dir("fr-e2e-lua-hardening");
+    let conf = dir.join("redis.conf");
+    std::fs::write(
+        &conf,
+        format!("dir {}\nsave \"\"\nlua-time-limit 50\n", dir.display()),
+    )
+    .expect("write redis.conf");
+    let port = reserve_port();
+    let _server = spawn_frankenredis_with_config(port, conf.to_str().unwrap());
+
+    // 1. Memory-bomb script wrapped in pcall must abort cleanly without OOM-killing server.
+    let mut c1 = connect_client(port);
+    let oom_reply = send_command(
+        &mut c1,
+        &[
+            b"EVAL",
+            b"return pcall(function() local s = 'a'; for i = 1, 30 do s = s .. s end; return #s end)",
+            b"0",
+        ],
+    );
+    assert!(
+        matches!(oom_reply, RespFrame::Error(ref msg) if msg.contains("not enough memory")),
+        "Lua OOM bomb inside pcall must return uncatchable memory error, got: {oom_reply:?}"
+    );
+    assert_eq!(
+        send_command(&mut c1, &[b"PING"]),
+        RespFrame::SimpleString("PONG".to_string())
+    );
+
+    // 2. Runaway loop wrapped in pcall + xpcall killed via SCRIPT KILL from a second client
+    // must return -ERR ... Script killed by user with SCRIPT KILL... (never [false, ...]).
+    let runner = thread::spawn(move || {
+        let mut eval_client = connect_client(port);
+        let _ = eval_client.set_read_timeout(Some(Duration::from_secs(15)));
+        send_command(
+            &mut eval_client,
+            &[
+                b"EVAL",
+                b"return pcall(function() return xpcall(function() while true do end end, function() return 'swallowed' end) end)",
+                b"0",
+            ],
+        )
+    });
+
+    let mut killer = connect_client(port);
+    let _ = killer.set_read_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut killed_ok = false;
+    while Instant::now() < deadline {
+        match send_command(&mut killer, &[b"SCRIPT", b"KILL"]) {
+            RespFrame::SimpleString(ref s) if s == "OK" => {
+                killed_ok = true;
+                break;
+            }
+            RespFrame::Error(ref e) if e.contains("NOTBUSY") => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            other => panic!("unexpected SCRIPT KILL reply: {other:?}"),
+        }
+    }
+    assert!(killed_ok, "SCRIPT KILL did not intercept busy Lua script");
+
+    let eval_reply = runner.join().expect("eval runner panicked");
+    assert!(
+        matches!(eval_reply, RespFrame::Error(ref msg) if msg.contains("Script killed by user with SCRIPT KILL")),
+        "pcall/xpcall must NOT catch SCRIPT KILL; got: {eval_reply:?}"
+    );
+    assert_eq!(
+        send_command(&mut killer, &[b"PING"]),
+        RespFrame::SimpleString("PONG".to_string())
+    );
+}
+
+#[test]
+fn hardened_auth_backoff_redacted_ledger_and_fail_closed_tls_port() {
+    let dir = unique_temp_dir("fr-e2e-security-auth-tls");
+    let ledger_path = dir.join("threat-ledger.jsonl");
+    let conf = dir.join("redis.conf");
+    std::fs::write(
+        &conf,
+        format!("dir {}\nsave \"\"\nrequirepass supersecret_canary_99\n", dir.display()),
+    )
+    .expect("write redis.conf");
+
+    // 1. Boot with --tls-port 6380 must fail closed immediately with clear diagnostic.
+    let bad_tls_port = reserve_port();
+    let bad_tls_out = Command::new(env!("CARGO_BIN_EXE_frankenredis"))
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(bad_tls_port.to_string())
+        .arg("--tls-port")
+        .arg("6380")
+        .arg("--dir")
+        .arg(&dir)
+        .output()
+        .expect("run frankenredis with --tls-port 6380");
+    assert!(
+        !bad_tls_out.status.success(),
+        "--tls-port 6380 must exit non-zero (fail closed)"
+    );
+    let bad_tls_stderr = String::from_utf8_lossy(&bad_tls_out.stderr);
+    assert!(
+        bad_tls_stderr.contains("wire TLS is not supported") || bad_tls_stderr.contains("tls-port"),
+        "expected operational-TLS diagnostic on stderr, got:\n{bad_tls_stderr}"
+    );
+
+    // 2. Boot in hardened mode with threat-ledger-file and verify AUTH + HELLO AUTH
+    // brute-force backoff + zero plaintext password leakage in threat-ledger.jsonl.
+    let port = reserve_port();
+    let log_path = dir.join("stderr.log");
+    let log_file = std::fs::File::create(&log_path).expect("create stderr log");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+    cmd.arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--mode")
+        .arg("hardened")
+        .arg("--threat-ledger-file")
+        .arg(&ledger_path)
+        .arg("--config")
+        .arg(&conf)
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file));
+    let _server = ManagedChild::spawn_ready(cmd, Some(log_path), port);
+
+    let mut client = connect_client(port);
+    for _ in 0..5 {
+        let reply = send_command(&mut client, &[b"AUTH", b"wrong_canary_guess_42"]);
+        assert!(
+            matches!(reply, RespFrame::Error(ref e) if e.starts_with("WRONGPASS")),
+            "first 5 failures should return WRONGPASS, got: {reply:?}"
+        );
+    }
+    let throttled = send_command(&mut client, &[b"AUTH", b"wrong_canary_guess_42"]);
+    assert!(
+        matches!(throttled, RespFrame::Error(ref e) if e.contains("AUTH rate limited")),
+        "6th immediate attempt must be rate-limited in hardened mode, got: {throttled:?}"
+    );
+    let hello_throttled = send_command(
+        &mut client,
+        &[b"HELLO", b"3", b"AUTH", b"default", b"wrong_canary_guess_42"],
+    );
+    assert!(
+        matches!(hello_throttled, RespFrame::Error(ref e) if e.contains("AUTH rate limited")),
+        "HELLO AUTH during cooldown must also be rate-limited, got: {hello_throttled:?}"
+    );
+
+    // Wait past the 250ms initial backoff window, then authenticate cleanly and verify tls-port.
+    thread::sleep(Duration::from_millis(320));
+    assert_eq!(
+        send_command(&mut client, &[b"AUTH", b"supersecret_canary_99"]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"CONFIG", b"SET", b"tls-port", b"0"]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    let tls_err = send_command(&mut client, &[b"CONFIG", b"SET", b"tls-port", b"6380"]);
+    assert!(
+        matches!(tls_err, RespFrame::Error(ref e) if e.contains("wire TLS is not supported")),
+        "CONFIG SET tls-port 6380 must fail closed, got: {tls_err:?}"
+    );
+
+    let _ = client.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+    let mut eof = [0u8; 1];
+    let _ = client.read(&mut eof);
+
+    let ledger = std::fs::read_to_string(&ledger_path).expect("read threat-ledger.jsonl");
+    assert!(
+        ledger.contains("auth.bruteforce_backoff_active"),
+        "expected auth.bruteforce_backoff_active row in threat-ledger.jsonl:\n{ledger}"
+    );
+    assert!(
+        !ledger.contains("supersecret_canary_99") && !ledger.contains("wrong_canary_guess_42"),
+        "plaintext secret leaked into threat-ledger.jsonl!\n{ledger}"
+    );
+}
+
+#[test]
+fn large_fragmented_writes_and_dlrc_multi_client_fairness() {
+    let dir = unique_temp_dir("fr-e2e-bulk-and-dlrc");
+    let conf = dir.join("redis.conf");
+    std::fs::write(&conf, format!("dir {}\nsave \"\"\n", dir.display())).expect("write conf");
+    let port = reserve_port();
+    let _server = spawn_frankenredis_with_config(port, conf.to_str().unwrap());
+
+    // 1. Send 256 KiB plain SET, 256 KiB SET EX 60, and 256 KiB HSET fragmented across
+    // tiny 777-byte TCP chunks with pauses to force partial-read reassembly through both
+    // `continue_large_plain_set_read` and `switch_to_direct` (zero-re-zero-fill path).
+    let mut client = connect_client(port);
+    let payload_a: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let payload_b: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let payload_h: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+
+    for wire in [
+        encode_command(&[b"SET", b"frag:plain", &payload_a]),
+        encode_command(&[b"SET", b"frag:ex", &payload_b, b"EX", b"60"]),
+        encode_command(&[b"HSET", b"frag:hash", b"f1", &payload_h]),
+    ] {
+        for chunk in wire.chunks(777) {
+            client.write_all(chunk).expect("write fragmented chunk");
+        }
+        let reply = read_response(&mut client);
+        assert!(
+            matches!(reply, RespFrame::SimpleString(ref s) if s == "OK")
+                || matches!(reply, RespFrame::Integer(1)),
+            "fragmented large write failed: {reply:?}"
+        );
+    }
+    assert_eq!(
+        send_command(&mut client, &[b"GET", b"frag:plain"]),
+        RespFrame::BulkString(Some(payload_a))
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"GET", b"frag:ex"]),
+        RespFrame::BulkString(Some(payload_b))
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"HGET", b"frag:hash", b"f1"]),
+        RespFrame::BulkString(Some(payload_h))
+    );
+
+    // 2. DLRC multi-client fairness: a concurrent client pipelining 512 SETs must yield
+    // via TickBudget so an interactive peer PING/GET stays responsive and accurate.
+    let flood = thread::spawn(move || {
+        let mut flooder = connect_client(port);
+        let mut wire = Vec::new();
+        for i in 0..512 {
+            let k = format!("flood:{i}");
+            wire.extend_from_slice(&encode_command(&[b"SET", k.as_bytes(), b"v"]));
+        }
+        flooder.write_all(&wire).expect("write flood pipeline");
+        let mut buf = Vec::new();
+        let mut tmp = vec![0u8; 65536];
+        for _ in 0..512 {
+            let frame = loop {
+                if let Ok(parsed) = parse_frame(&buf) {
+                    buf.drain(..parsed.consumed);
+                    break parsed.frame;
+                }
+                let n = flooder.read(&mut tmp).expect("read flood reply");
+                assert!(n > 0, "unexpected EOF on flooder");
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            assert_eq!(frame, RespFrame::SimpleString("OK".to_string()));
+        }
+    });
+
+    for _ in 0..20 {
+        let start = Instant::now();
+        assert_eq!(
+            send_command(&mut client, &[b"PING"]),
+            RespFrame::SimpleString("PONG".to_string())
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "interactive PING stalled during concurrent pipeline flood"
+        );
+    }
+    flood.join().expect("flood client panicked");
 }
