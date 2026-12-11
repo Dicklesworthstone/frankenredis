@@ -118,6 +118,78 @@ pub fn has_pending_shutdown_signal() -> bool {
     PENDING_SHUTDOWN_SIGNAL.load(Ordering::Acquire) != 0
 }
 
+const AUTH_BACKOFF_MAX_PEERS: usize = 4096;
+const AUTH_BACKOFF_FREE_ATTEMPTS: u32 = 5;
+const AUTH_BACKOFF_BASE_MS: u64 = 250;
+const AUTH_BACKOFF_MAX_DELAY_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AuthBackoffKey {
+    Ip(std::net::IpAddr),
+    Client(u64),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AuthBackoffEntry {
+    consecutive_failures: u32,
+    blocked_until_ms: u64,
+    last_failure_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AuthBackoffTracker {
+    entries: HashMap<AuthBackoffKey, AuthBackoffEntry>,
+}
+
+impl AuthBackoffTracker {
+    fn remaining_backoff_ms(&mut self, key: AuthBackoffKey, now_ms: u64) -> Option<u64> {
+        let entry = self.entries.get(&key)?;
+        if now_ms < entry.blocked_until_ms {
+            Some(entry.blocked_until_ms.saturating_sub(now_ms))
+        } else {
+            None
+        }
+    }
+
+    fn record_failure(&mut self, key: AuthBackoffKey, now_ms: u64) -> (u32, u64) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= AUTH_BACKOFF_MAX_PEERS {
+            // Evict expired cooldown entries first; if still full, evict oldest failure.
+            self.entries
+                .retain(|_, entry| now_ms < entry.blocked_until_ms);
+            if self.entries.len() >= AUTH_BACKOFF_MAX_PEERS
+                && let Some((&oldest_key, _)) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_failure_ms)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let entry = self.entries.entry(key).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_failure_ms = now_ms;
+        let delay_ms = if entry.consecutive_failures >= AUTH_BACKOFF_FREE_ATTEMPTS {
+            let shift = (entry.consecutive_failures - AUTH_BACKOFF_FREE_ATTEMPTS).min(7);
+            AUTH_BACKOFF_BASE_MS
+                .saturating_mul(1u64 << shift)
+                .min(AUTH_BACKOFF_MAX_DELAY_MS)
+        } else {
+            0
+        };
+        entry.blocked_until_ms = now_ms.saturating_add(delay_ms);
+        (entry.consecutive_failures, delay_ms)
+    }
+
+    fn record_success(&mut self, key: AuthBackoffKey) {
+        self.entries.remove(&key);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Parse the Linux `/proc/self/status` `Threads:` count.
 /// Returns `None` on non-Linux systems or if the status file cannot be read/parsed.
 #[must_use]
@@ -5151,6 +5223,7 @@ pub struct ServerState {
     threat_ledger_path: Option<std::path::PathBuf>,
     threat_ledger_write_failures: u64,
     auth_state: AuthState,
+    auth_backoff: AuthBackoffTracker,
     tls_state: TlsRuntimeState,
     acllog_max_len: i64,
     acl_log: std::collections::VecDeque<AclLogEntry>,
@@ -5539,6 +5612,7 @@ impl Default for ServerState {
             threat_ledger_path: None,
             threat_ledger_write_failures: 0,
             auth_state: AuthState::default(),
+            auth_backoff: AuthBackoffTracker::default(),
             tls_state: TlsRuntimeState::default(),
             acllog_max_len: DEFAULT_ACLLOG_MAX_LEN,
             acl_log: std::collections::VecDeque::new(),
@@ -56180,6 +56254,87 @@ impl Runtime {
         Ok(outcome)
     }
 
+    fn auth_backoff_key(&self) -> AuthBackoffKey {
+        match self.session.peer_addr {
+            Some(addr) => AuthBackoffKey::Ip(addr.ip()),
+            None => AuthBackoffKey::Client(self.session.client_id),
+        }
+    }
+
+    fn check_hardened_auth_backoff(
+        &mut self,
+        username: &[u8],
+        command_label: &str,
+        now_ms: u64,
+    ) -> Option<RespFrame> {
+        if self.policy.mode != Mode::Hardened {
+            return None;
+        }
+        let key = self.auth_backoff_key();
+        let remaining_ms = self.server.auth_backoff.remaining_backoff_ms(key, now_ms)?;
+        let reply = RespFrame::Error(format!(
+            "ERR AUTH rate limited; retry after {remaining_ms} ms"
+        ));
+        self.record_threat_event(ThreatEventInput {
+            now_ms,
+            packet_id: next_packet_id(),
+            threat_class: ThreatClass::AuthPolicyConfusion,
+            preferred_deviation: None,
+            subsystem: "auth_backoff",
+            action: "throttle_auth_bruteforce",
+            reason_code: "auth.bruteforce_backoff_active",
+            reason: format!(
+                "throttled {command_label} brute-force attempt; retry_after_ms={remaining_ms}"
+            ),
+            // Digest username only — never include plaintext password bytes.
+            input_source: ThreatInputDigestSource::Bytes(username),
+            output: &reply,
+        });
+        Some(reply)
+    }
+
+    fn note_hardened_auth_failure(
+        &mut self,
+        username: &[u8],
+        command_label: &str,
+        now_ms: u64,
+        reply: &RespFrame,
+    ) {
+        if self.policy.mode != Mode::Hardened {
+            return;
+        }
+        let key = self.auth_backoff_key();
+        let (failures, delay_ms) = self.server.auth_backoff.record_failure(key, now_ms);
+        self.record_threat_event(ThreatEventInput {
+            now_ms,
+            packet_id: next_packet_id(),
+            threat_class: ThreatClass::AuthPolicyConfusion,
+            preferred_deviation: None,
+            subsystem: "auth_backoff",
+            action: if delay_ms > 0 {
+                "arm_auth_backoff"
+            } else {
+                "record_auth_failure"
+            },
+            reason_code: if delay_ms > 0 {
+                "auth.bruteforce_backoff_armed"
+            } else {
+                "auth.failed_credentials"
+            },
+            reason: format!(
+                "failed {command_label} attempt; consecutive_failures={failures}; next_backoff_ms={delay_ms}"
+            ),
+            // Digest username only — never include plaintext password bytes.
+            input_source: ThreatInputDigestSource::Bytes(username),
+            output: reply,
+        });
+    }
+
+    fn note_auth_success(&mut self) {
+        let key = self.auth_backoff_key();
+        self.server.auth_backoff.record_success(key);
+    }
+
     fn handle_auth_command(&mut self, argv: &[Vec<u8>], now_ms: u64) -> RespFrame {
         if argv.len() < 2 {
             return CommandError::WrongArity("AUTH").to_resp();
@@ -56197,6 +56352,11 @@ impl Runtime {
             (DEFAULT_AUTH_USER, argv[1].as_slice())
         };
 
+        if let Some(throttled) = self.check_hardened_auth_backoff(username, "AUTH", now_ms) {
+            self.record_acl_auth_denied();
+            return throttled;
+        }
+
         // Upstream server.c::authCommand:
         //   - 2-arg form: ACLGetUserByName + ACLAuthenticateUser
         //     regardless of whether requirepass is configured. An
@@ -56210,6 +56370,7 @@ impl Runtime {
         if two_arg_form {
             match self.authenticate_user_by_acl(username, password) {
                 Ok(()) => {
+                    self.note_auth_success();
                     self.session.authenticated_user = Some(Arc::from(username));
                     RespFrame::SimpleString("OK".to_string())
                 }
@@ -56221,7 +56382,9 @@ impl Runtime {
                         username.to_vec(),
                         now_ms,
                     );
-                    RespFrame::Error(WRONGPASS_ERROR.to_string())
+                    let reply = RespFrame::Error(WRONGPASS_ERROR.to_string());
+                    self.note_hardened_auth_failure(username, "AUTH", now_ms, &reply);
+                    reply
                 }
                 Err(AuthFailure::NotConfigured) => {
                     // unreachable in 2-arg path (authenticate_user_by_acl
@@ -56231,7 +56394,10 @@ impl Runtime {
             }
         } else {
             match self.authenticate_user(username, password) {
-                Ok(()) => RespFrame::SimpleString("OK".to_string()),
+                Ok(()) => {
+                    self.note_auth_success();
+                    RespFrame::SimpleString("OK".to_string())
+                }
                 Err(AuthFailure::NotConfigured) => {
                     RespFrame::Error(AUTH_NOT_CONFIGURED_ERROR.to_string())
                 }
@@ -56243,7 +56409,9 @@ impl Runtime {
                         username.to_vec(),
                         now_ms,
                     );
-                    RespFrame::Error(WRONGPASS_ERROR.to_string())
+                    let reply = RespFrame::Error(WRONGPASS_ERROR.to_string());
+                    self.note_hardened_auth_failure(username, "AUTH", now_ms, &reply);
+                    reply
                 }
             }
         }
@@ -56337,12 +56505,19 @@ impl Runtime {
         }
 
         if let Some((username, password)) = auth_credentials {
+            if let Some(throttled) =
+                self.check_hardened_auth_backoff(username, "HELLO AUTH", now_ms)
+            {
+                self.record_acl_auth_denied();
+                return throttled;
+            }
             // HELLO 3 AUTH <user> <pass> follows the same 2-arg
             // semantics as `AUTH <user> <pass>`: nopass-user accepts
             // any password regardless of requirepass state.
             // (br-frankenredis-authnopass)
             match self.authenticate_user_by_acl(username, password) {
                 Ok(()) => {
+                    self.note_auth_success();
                     self.session.authenticated_user = Some(Arc::from(username));
                 }
                 Err(AuthFailure::WrongPass) | Err(AuthFailure::NotConfigured) => {
@@ -56353,7 +56528,9 @@ impl Runtime {
                         username.to_vec(),
                         now_ms,
                     );
-                    return RespFrame::Error(WRONGPASS_ERROR.to_string());
+                    let reply = RespFrame::Error(WRONGPASS_ERROR.to_string());
+                    self.note_hardened_auth_failure(username, "HELLO AUTH", now_ms, &reply);
+                    return reply;
                 }
             }
         } else if self.session.requires_auth(&self.server.auth_state) {
@@ -60240,7 +60417,19 @@ impl Runtime {
                         | "tls-port"
                 ) {
                     match parse_i64_arg(value_bytes) {
-                        Ok(v) if (0..=65535).contains(&v) => {}
+                        Ok(v) if (0..=65535).contains(&v) => {
+                            if canonical == "tls-port" && v != 0 {
+                                // Wire-level TLS is explicitly delegated to the operational
+                                // layer (stunnel/spiped/reverse proxy; frankenredis-xzdbc).
+                                // Fail closed rather than silently accepting a non-zero
+                                // tls-port with +OK.
+                                return config_set_failed(
+                                    canonical,
+                                    "wire TLS is not supported; terminate TLS at the operational \
+                                     layer (stunnel/spiped/reverse proxy) or set tls-port 0",
+                                );
+                            }
+                        }
                         Ok(_) => {
                             return config_set_failed(
                                 canonical,
@@ -62070,6 +62259,12 @@ impl Runtime {
     #[must_use]
     pub fn fork_guard_fallbacks(&self) -> u64 {
         self.server.fork_guard_fallbacks
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn active_client_count(&self) -> usize {
+        self.server.client_sessions.len()
     }
 
     fn persist_rdb_synchronously_for_bgsave(
@@ -68775,19 +68970,6 @@ fn protocol_error_to_resp(error: RespParseError) -> RespFrame {
         // differently from `Display`, so collapsing the whole function would move three messages
         // at once. That reconciliation is its own decision.
         other => RespFrame::Error(format!("ERR Protocol error: {other}")),
-    }
-}
-
-pub mod ecosystem {
-    /// Adapter boundary for Asupersync integration.
-    /// This keeps `fr-runtime` decoupled while enabling project-level runtime wiring.
-    pub trait AsyncRuntimeAdapter {
-        fn spawn_named(&self, name: &str, task: Box<dyn FnOnce() + Send>);
-    }
-
-    /// Adapter boundary for FrankenTUI evidence and operator dashboards.
-    pub trait OperatorUiAdapter {
-        fn push_evidence_line(&self, line: &str);
     }
 }
 
@@ -124296,6 +124478,100 @@ mod rdb_key_integrity_tests {
         assert_eq!(
             reload_aof.execute_frame(command(&[b"GET", b"guard_k"]), 51),
             RespFrame::BulkString(Some(b"guard_v".to_vec()))
+        );
+    }
+
+    #[test]
+    fn hardened_auth_backoff_throttles_bounds_memory_and_tls_port_fails_closed() {
+        // 1. Hardened mode: 5 consecutive WRONGPASS failures arm exponential backoff;
+        // 6th immediate attempt is rate-limited; clock advance unlocks; valid AUTH resets;
+        // zero password plaintext appears in threat-ledger events.
+        let mut hardened = Runtime::new(RuntimePolicy::hardened());
+        hardened.set_requirepass("canary_secret_999".to_string());
+        hardened.session.peer_addr = Some("203.0.113.42:55555".parse().unwrap());
+
+        for attempt in 0..AUTH_BACKOFF_FREE_ATTEMPTS {
+            let reply = hardened.execute_frame(
+                command(&[b"AUTH", b"wrong_guess_canary"]),
+                1_000 + u64::from(attempt),
+            );
+            assert_eq!(reply, RespFrame::Error(WRONGPASS_ERROR.to_string()));
+        }
+        // Immediate next attempt inside the 250ms backoff window is throttled.
+        let throttled = hardened.execute_frame(command(&[b"AUTH", b"wrong_guess_canary"]), 1_010);
+        assert!(
+            matches!(throttled, RespFrame::Error(ref e) if e.contains("AUTH rate limited")),
+            "expected hardened AUTH backoff error, got: {throttled:?}"
+        );
+        // HELLO 3 AUTH from same peer is also throttled during backoff window.
+        let hello_throttled = hardened.execute_frame(
+            command(&[b"HELLO", b"3", b"AUTH", b"default", b"wrong_guess_canary"]),
+            1_020,
+        );
+        assert!(
+            matches!(hello_throttled, RespFrame::Error(ref e) if e.contains("AUTH rate limited")),
+            "expected hardened HELLO AUTH backoff error, got: {hello_throttled:?}"
+        );
+
+        // Advance past backoff window -> valid AUTH succeeds and clears backoff counter.
+        assert_eq!(
+            hardened.execute_frame(command(&[b"AUTH", b"canary_secret_999"]), 2_000),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(hardened.server.auth_backoff.len(), 0);
+
+        // Ledger must record AuthPolicyConfusion with zero plaintext secrets.
+        let ledger_json = hardened
+            .evidence()
+            .unflushed()
+            .iter()
+            .map(|e| e.to_json_line())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            ledger_json.contains("auth.bruteforce_backoff_active"),
+            "missing backoff threat event in ledger:\n{ledger_json}"
+        );
+        assert!(
+            !ledger_json.contains("canary_secret_999")
+                && !ledger_json.contains("wrong_guess_canary"),
+            "plaintext secret leaked into threat ledger!\n{ledger_json}"
+        );
+
+        // 2. Bounded memory: 10,000 distinct peer IPs never exceed AUTH_BACKOFF_MAX_PEERS.
+        for ip_idx in 0u32..10_000 {
+            let ip = std::net::Ipv4Addr::from(0x0a00_0000u32 + ip_idx);
+            hardened
+                .server
+                .auth_backoff
+                .record_failure(AuthBackoffKey::Ip(std::net::IpAddr::V4(ip)), 5_000 + u64::from(ip_idx));
+        }
+        assert!(
+            hardened.server.auth_backoff.len() <= AUTH_BACKOFF_MAX_PEERS,
+            "auth_backoff exceeded cap: {}",
+            hardened.server.auth_backoff.len()
+        );
+
+        // 3. Strict mode: 20 rapid WRONGPASS failures never throttle (100% Redis 7.2.4 parity).
+        let mut strict = Runtime::default_strict();
+        strict.set_requirepass("strict_pw".to_string());
+        for i in 0..20u64 {
+            assert_eq!(
+                strict.execute_frame(command(&[b"AUTH", b"bad"]), 1_000 + i),
+                RespFrame::Error(WRONGPASS_ERROR.to_string())
+            );
+        }
+
+        // 4. CONFIG SET tls-port 0 succeeds; non-zero fails closed clearly.
+        assert_eq!(
+            strict.execute_frame(command(&[b"CONFIG", b"SET", b"tls-port", b"0"]), 2_000),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let tls_err =
+            strict.execute_frame(command(&[b"CONFIG", b"SET", b"tls-port", b"6380"]), 2_001);
+        assert!(
+            matches!(tls_err, RespFrame::Error(ref e) if e.contains("wire TLS is not supported")),
+            "CONFIG SET tls-port 6380 must fail closed, got: {tls_err:?}"
         );
     }
 }
