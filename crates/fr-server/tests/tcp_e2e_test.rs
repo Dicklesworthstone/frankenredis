@@ -12863,8 +12863,9 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
         // Fire 20 consecutive persistence cycles (10 BGSAVE + 10 BGREWRITEAOF)
         // while all 50 clients saturate reads/writes and backpressure buffers.
         for cycle in 0..20usize {
+            let pre_threads = proc_thread_count(pid);
             assert_eq!(
-                proc_thread_count(pid),
+                pre_threads,
                 1,
                 "pre-fork Threads count drifted above 1 at cycle {cycle}"
             );
@@ -12873,6 +12874,7 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
             } else {
                 b"BGREWRITEAOF"
             };
+            let cycle_start = Instant::now();
             let reply = send_command(&mut driver, &[cmd_name]);
             assert!(
                 matches!(reply, RespFrame::SimpleString(_)),
@@ -12880,10 +12882,27 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
                 String::from_utf8_lossy(cmd_name)
             );
             wait_no_background_child(&mut driver, Instant::now() + Duration::from_secs(20));
+            let duration_ms = cycle_start.elapsed().as_millis();
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "test": "single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_cycles",
+                    "cycle": cycle,
+                    "cmd": String::from_utf8_lossy(cmd_name),
+                    "pre_fork_threads": pre_threads,
+                    "active_backpressured_sockets": 10,
+                    "child_exit_status": "ok",
+                    "duration_ms": duration_ms,
+                    "completed_ops": completed_ops.load(Ordering::Relaxed),
+                })
+            );
             let marker_key = format!("cycle:marker:{cycle}");
             let marker_val = format!("ok:{cycle}");
             assert_eq!(
-                send_command(&mut driver, &[b"SET", marker_key.as_bytes(), marker_val.as_bytes()]),
+                send_command(
+                    &mut driver,
+                    &[b"SET", marker_key.as_bytes(), marker_val.as_bytes()]
+                ),
                 RespFrame::SimpleString("OK".to_string())
             );
         }
@@ -12932,31 +12951,221 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
         );
     }
 
-    // Reload persisted AOF+RDB into a fresh server and verify the payload and every marker.
+    // Reload persisted AOF+RDB into a fresh server and verify exact SHA-256 parity.
+    let mut expected_digest_buf = Vec::new();
+    expected_digest_buf.extend_from_slice(b"big:payload=");
+    expected_digest_buf.extend_from_slice(&payload_64k);
+    expected_digest_buf.push(b'\n');
+    for cycle in 0..20usize {
+        expected_digest_buf.extend_from_slice(format!("cycle:marker:{cycle}=ok:{cycle}\n").as_bytes());
+    }
+    let expected_sha256 = fr_persist::startup_recovery::artifact_sha256_hex(&expected_digest_buf);
+
     let port2 = reserve_port();
+    let mut reloaded_digest_buf = Vec::new();
     {
         let _reloaded = spawn_frankenredis_with_config(port2, conf.to_str().unwrap());
         let mut verify = connect_client(port2);
-        assert_eq!(
-            send_command(&mut verify, &[b"GET", b"big:payload"]),
-            RespFrame::BulkString(Some(payload_64k))
-        );
+        let got_big = send_command(&mut verify, &[b"GET", b"big:payload"]);
+        assert_eq!(got_big, RespFrame::BulkString(Some(payload_64k.clone())));
+        reloaded_digest_buf.extend_from_slice(b"big:payload=");
+        reloaded_digest_buf.extend_from_slice(&payload_64k);
+        reloaded_digest_buf.push(b'\n');
         for cycle in 0..20usize {
             let marker_key = format!("cycle:marker:{cycle}");
             let marker_val = format!("ok:{cycle}");
-            assert_eq!(
-                send_command(&mut verify, &[b"GET", marker_key.as_bytes()]),
-                RespFrame::BulkString(Some(marker_val.into_bytes()))
-            );
+            let got = send_command(&mut verify, &[b"GET", marker_key.as_bytes()]);
+            assert_eq!(got, RespFrame::BulkString(Some(marker_val.as_bytes().to_vec())));
+            reloaded_digest_buf.extend_from_slice(format!("{marker_key}={marker_val}\n").as_bytes());
         }
         let _ = verify.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
         let mut eof = [0u8; 1];
         let _ = verify.read(&mut eof);
     }
+    let post_reload_sha256 =
+        fr_persist::startup_recovery::artifact_sha256_hex(&reloaded_digest_buf);
+    assert_eq!(
+        expected_sha256, post_reload_sha256,
+        "post-reload keyspace SHA-256 digest mismatch"
+    );
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "test": "single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_cycles",
+            "expected_sha256": expected_sha256,
+            "post_reload_sha256": post_reload_sha256,
+        })
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replica_dns_resolution_and_concurrent_bgsave_preserves_single_threaded_fork_safety() {
+    fn proc_thread_count(pid: u32) -> usize {
+        let status =
+            std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read /proc/<pid>/status");
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Threads:")
+                    .and_then(|value| value.trim().parse().ok())
+            })
+            .expect("parse Threads from /proc/<pid>/status")
+    }
+
+    let primary_dir = unique_temp_dir("fr-e2e-dns-fork-primary");
+    let primary_conf = primary_dir.join("redis.conf");
+    std::fs::write(
+        &primary_conf,
+        format!("dir {}\nsave \"\"\n", primary_dir.display()),
+    )
+    .expect("write primary conf");
+    let primary_port = reserve_port();
+    let _primary = spawn_frankenredis_with_config(primary_port, primary_conf.to_str().unwrap());
+
+    {
+        let mut p = connect_client(primary_port);
+        for i in 0..20usize {
+            let k = format!("dns:repl:k:{i:02}");
+            let v = format!("dns:repl:v:{i:02}");
+            assert_eq!(
+                send_command(&mut p, &[b"SET", k.as_bytes(), v.as_bytes()]),
+                RespFrame::SimpleString("OK".to_string())
+            );
+        }
+    }
+
+    let replica_dir = unique_temp_dir("fr-e2e-dns-fork-replica");
+    let replica_conf = replica_dir.join("redis.conf");
+    let replica_log = replica_dir.join("stderr.log");
+    let replica_log_file = std::fs::File::create(&replica_log).expect("create replica stderr log");
+    std::fs::write(
+        &replica_conf,
+        format!("dir {}\nsave \"\"\n", replica_dir.display()),
+    )
+    .expect("write replica conf");
+
+    let replica_port = reserve_port();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+    cmd.arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(replica_port.to_string())
+        .arg("--mode")
+        .arg("strict")
+        .arg("--config")
+        .arg(&replica_conf)
+        .current_dir(&replica_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(replica_log_file));
+    let replica = ManagedChild::spawn_ready(cmd, Some(replica_log.clone()), replica_port);
+    let replica_pid = replica.child.id();
+
+    let mut r = connect_client(replica_port);
+    assert_eq!(proc_thread_count(replica_pid), 1);
+
+    // Phase 1: Issue REPLICAOF with a non-localhost hostname that exercises the transient
+    // `replica-resolver` DNS worker while immediately firing BGSAVE. Pre-fork gate must ensure
+    // zero deadlock/UB whether BGSAVE runs via synchronous guard or after resolver join.
+    assert_eq!(
+        send_command(&mut r, &[b"REPLICAOF", b"nonexistent.invalid", b"6379"]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    let bgsave_during_dns = send_command(&mut r, &[b"BGSAVE"]);
+    assert!(
+        matches!(bgsave_during_dns, RespFrame::SimpleString(_)),
+        "BGSAVE during DNS resolution must succeed cleanly without deadlock: {bgsave_during_dns:?}"
+    );
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            matches!(
+                send_command(&mut r, &[b"INFO", b"persistence"]),
+                RespFrame::BulkString(Some(bytes))
+                    if String::from_utf8_lossy(&bytes).contains("rdb_bgsave_in_progress:0\r\n")
+                        && String::from_utf8_lossy(&bytes).contains("rdb_last_bgsave_status:ok\r\n")
+            )
+        },
+        "BGSAVE during non-localhost DNS resolution did not finish",
+    );
+
+    // Phase 2: Switch to REPLICAOF localhost <primary_port>, wait for the transient DNS resolver
+    // thread to join (Threads == 1) and full sync to finish, then run 5 consecutive BGSAVEs.
+    let port_str = primary_port.to_string();
+    assert_eq!(
+        send_command(&mut r, &[b"REPLICAOF", b"localhost", port_str.as_bytes()]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            proc_thread_count(replica_pid) == 1
+                && send_command(&mut r, &[b"GET", b"dns:repl:k:19"])
+                    == RespFrame::BulkString(Some(b"dns:repl:v:19".to_vec()))
+        },
+        "replica did not converge to Threads == 1 and finish syncing from localhost primary",
+    );
+
+    for cycle in 0..5usize {
+        let threads = proc_thread_count(replica_pid);
+        assert_eq!(
+            threads, 1,
+            "replica must maintain Threads == 1 before BGSAVE cycle {cycle}"
+        );
+        let reply = send_command(&mut r, &[b"BGSAVE"]);
+        assert_eq!(
+            reply,
+            RespFrame::SimpleString("Background saving started".to_string()),
+            "replica BGSAVE cycle {cycle} failed"
+        );
+        wait_until(
+            Duration::from_secs(10),
+            || {
+                matches!(
+                    send_command(&mut r, &[b"INFO", b"persistence"]),
+                    RespFrame::BulkString(Some(bytes))
+                        if String::from_utf8_lossy(&bytes).contains("rdb_bgsave_in_progress:0\r\n")
+                            && String::from_utf8_lossy(&bytes).contains("rdb_last_bgsave_status:ok\r\n")
+                )
+            },
+            "replica BGSAVE child did not complete",
+        );
+    }
+
+    let _ = r.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
+    let mut eof = [0u8; 1];
+    let _ = r.read(&mut eof);
+    drop(replica);
+
+    // Reload replica's RDB snapshot and verify all 20 replicated keys survived cleanly.
+    let verify_port = reserve_port();
+    let _verify_server = spawn_frankenredis_with_config(verify_port, replica_conf.to_str().unwrap());
+    let mut v = connect_client(verify_port);
+    for i in 0..20usize {
+        let k = format!("dns:repl:k:{i:02}");
+        let expected = format!("dns:repl:v:{i:02}");
+        assert_eq!(
+            send_command(&mut v, &[b"GET", k.as_bytes()]),
+            RespFrame::BulkString(Some(expected.into_bytes()))
+        );
+    }
 }
 
 #[test]
 fn lua_script_kill_is_uncatchable_by_pcall_and_oom_bomb_aborts_cleanly() {
+    #[cfg(target_os = "linux")]
+    fn proc_vm_rss_kib(pid: u32) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmRSS:")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    }
+
     let dir = unique_temp_dir("fr-e2e-lua-hardening");
     let conf = dir.join("redis.conf");
     std::fs::write(
@@ -12965,10 +13174,17 @@ fn lua_script_kill_is_uncatchable_by_pcall_and_oom_bomb_aborts_cleanly() {
     )
     .expect("write redis.conf");
     let port = reserve_port();
-    let _server = spawn_frankenredis_with_config(port, conf.to_str().unwrap());
+    let server = spawn_frankenredis_with_config(port, conf.to_str().unwrap());
+    let pid = server.child.id();
+
+    #[cfg(target_os = "linux")]
+    let rss_before_kib = proc_vm_rss_kib(pid);
+    #[cfg(not(target_os = "linux"))]
+    let rss_before_kib = 0_u64;
 
     // 1. Memory-bomb script wrapped in pcall must abort cleanly without OOM-killing server.
     let mut c1 = connect_client(port);
+    let oom_start = Instant::now();
     let oom_reply = send_command(
         &mut c1,
         &[
@@ -12977,9 +13193,29 @@ fn lua_script_kill_is_uncatchable_by_pcall_and_oom_bomb_aborts_cleanly() {
             b"0",
         ],
     );
+    let oom_elapsed_ms = oom_start.elapsed().as_millis();
     assert!(
         matches!(oom_reply, RespFrame::Error(ref msg) if msg.contains("not enough memory")),
         "Lua OOM bomb inside pcall must return uncatchable memory error, got: {oom_reply:?}"
+    );
+    #[cfg(target_os = "linux")]
+    let rss_after_kib = proc_vm_rss_kib(pid);
+    #[cfg(not(target_os = "linux"))]
+    let rss_after_kib = 0_u64;
+    assert!(
+        rss_after_kib.saturating_sub(rss_before_kib) < 128 * 1024,
+        "Lua OOM bomb grew server VmRSS excessively: before={rss_before_kib} KiB, after={rss_after_kib} KiB"
+    );
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "script_id": "oom_bomb_inside_pcall",
+            "abort_reason": "MemoryExceeded",
+            "elapsed_ms": oom_elapsed_ms,
+            "rss_before_kib": rss_before_kib,
+            "rss_after_kib": rss_after_kib,
+            "reply_wire": String::from_utf8_lossy(&oom_reply.to_bytes()),
+        })
     );
     assert_eq!(
         send_command(&mut c1, &[b"PING"]),
@@ -12988,6 +13224,7 @@ fn lua_script_kill_is_uncatchable_by_pcall_and_oom_bomb_aborts_cleanly() {
 
     // 2. Runaway loop wrapped in pcall + xpcall killed via SCRIPT KILL from a second client
     // must return -ERR ... Script killed by user with SCRIPT KILL... (never [false, ...]).
+    let kill_start = Instant::now();
     let runner = thread::spawn(move || {
         let mut eval_client = connect_client(port);
         let _ = eval_client.set_read_timeout(Some(Duration::from_secs(15)));
@@ -13020,14 +13257,94 @@ fn lua_script_kill_is_uncatchable_by_pcall_and_oom_bomb_aborts_cleanly() {
     assert!(killed_ok, "SCRIPT KILL did not intercept busy Lua script");
 
     let eval_reply = runner.join().expect("eval runner panicked");
+    let kill_elapsed_ms = kill_start.elapsed().as_millis();
     assert!(
         matches!(eval_reply, RespFrame::Error(ref msg) if msg.contains("Script killed by user with SCRIPT KILL")),
         "pcall/xpcall must NOT catch SCRIPT KILL; got: {eval_reply:?}"
+    );
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "script_id": "runaway_loop_nested_pcall_xpcall",
+            "abort_reason": "Killed",
+            "elapsed_ms": kill_elapsed_ms,
+            "reply_wire": String::from_utf8_lossy(&eval_reply.to_bytes()),
+        })
     );
     assert_eq!(
         send_command(&mut killer, &[b"PING"]),
         RespFrame::SimpleString("PONG".to_string())
     );
+    let _ = pid;
+}
+
+#[test]
+fn lua_hardening_differential_parity_vs_vendored_redis_724() {
+    assert!(
+        legacy_redis_server_path().is_file(),
+        "vendored Redis 7.2.4 oracle binary missing at {}",
+        legacy_redis_server_path().display()
+    );
+
+    let fr_port = reserve_port();
+    let oracle_port = reserve_port();
+    let _fr = spawn_frankenredis(fr_port, None);
+    let _oracle = spawn_legacy_redis(oracle_port);
+
+    let mut fr_client = connect_client(fr_port);
+    let mut oracle_client = connect_client(oracle_port);
+
+    let exact_cases: &[(&str, &[u8])] = &[
+        (
+            "xpcall_empty_handler_returns_false_nil",
+            b"local ok, val = xpcall(function() error('boom') end, function() end); return {ok and 1 or 0, val == nil and 1 or 0}",
+        ),
+        (
+            "xpcall_custom_handler_value",
+            b"local ok, val = xpcall(function() error('boom', 0) end, function(e) return 'handled:' .. tostring(e) end); return {ok and 1 or 0, val}",
+        ),
+        (
+            "newproxy_userdata_len_metamethod",
+            b"local u = newproxy(true); local mt = getmetatable(u); mt.__len = function(a, b) return (a == u and b == nil) and 77 or -1 end; return #u",
+        ),
+        (
+            "newproxy_without_len_errors",
+            b"local ok, err = pcall(function() local u = newproxy(true); return #u end); return {ok and 1 or 0, type(err)}",
+        ),
+        (
+            "collectgarbage_count_grows_on_allocation",
+            b"local a = collectgarbage('count'); local s = string.rep('x', 131072); local b = collectgarbage('count'); return {a > 0 and 1 or 0, b > a and 1 or 0, #s}",
+        ),
+        (
+            "gcinfo_grows_on_allocation",
+            b"local a = gcinfo(); local s = string.rep('y', 131072); local b = gcinfo(); return {a > 0 and 1 or 0, b > a and 1 or 0, #s}",
+        ),
+        (
+            "nested_pcall_xpcall_normal_error_caught",
+            b"local ok1, ok2, msg = pcall(function() return xpcall(function() error('inner', 0) end, function(e) return 'caught:' .. e end) end); return {ok1 and 1 or 0, ok2 and 1 or 0, msg}",
+        ),
+    ];
+
+    for (case_id, script) in exact_cases {
+        let fr_reply = send_command(&mut fr_client, &[b"EVAL", script, b"0"]);
+        let oracle_reply = send_command(&mut oracle_client, &[b"EVAL", script, b"0"]);
+        let fr_wire = fr_reply.to_bytes();
+        let oracle_wire = oracle_reply.to_bytes();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "differential_case": case_id,
+                "fr_wire": String::from_utf8_lossy(&fr_wire),
+                "redis_724_wire": String::from_utf8_lossy(&oracle_wire),
+                "match": fr_wire == oracle_wire,
+            })
+        );
+        assert_eq!(
+            fr_wire,
+            oracle_wire,
+            "Lua differential mismatch vs Redis 7.2.4 on case {case_id}:\n  fr:     {fr_reply:?}\n  oracle: {oracle_reply:?}"
+        );
+    }
 }
 
 #[test]

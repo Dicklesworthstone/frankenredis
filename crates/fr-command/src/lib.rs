@@ -62839,6 +62839,8 @@ mod tests {
             "table_index_out_of_range.lua",
             "long_concat.lua",
             "nested_function.lua",
+            "nested_pcall_xpcall_oom_bomb.lua",
+            "newproxy_userdata_len.lua",
         ];
         assert!(
             mode_prefixed.len() >= 14,
@@ -62872,6 +62874,7 @@ mod tests {
             ),
             ("ipairs_iter.lua", RespFrame::Integer(60)),
             ("nested_function.lua", RespFrame::Integer(11)),
+            ("newproxy_userdata_len.lua", RespFrame::Integer(77)),
         ];
         for (name, expected) in cases {
             let body = read_body(&corpus_root, name);
@@ -62883,6 +62886,16 @@ mod tests {
                 "seed {name} eval result drifted (got {result:?}, expected {expected:?})"
             );
         }
+
+        // OOM-bomb corpus seed must abort cleanly via uncatchable Lua memory limit, never panic.
+        let oom_body = read_body(&corpus_root, "nested_pcall_xpcall_oom_bomb.lua");
+        let mut oom_store = Store::new();
+        let oom_err = eval_script(&oom_body, &keys, &argv, &mut oom_store, 0)
+            .expect_err("OOM-bomb fuzz seed must fail closed with memory limit error");
+        assert!(
+            oom_err.contains("not enough memory"),
+            "expected uncatchable memory limit abort for nested_pcall_xpcall_oom_bomb.lua, got: {oom_err}"
+        );
     }
 
     #[test]
