@@ -225,7 +225,9 @@ pub(crate) fn sentinel_vote_leader(
 ) -> (Option<String>, u64) {
     if requested_epoch > state.current_epoch {
         state.current_epoch = requested_epoch;
-        state.record_pubsub_event("+new-epoch", &requested_epoch.to_string());
+        // Upstream sentinel.c:4753 emits LL_WARNING `+new-epoch` with `master`,
+        // firing both local Pub/Sub and master notification-script.
+        state.queue_notification_script(master_name, "+new-epoch", &requested_epoch.to_string());
         state.flush_config_if_configured();
     }
     let current_epoch = state.current_epoch;
@@ -246,7 +248,9 @@ pub(crate) fn sentinel_vote_leader(
 
     let result = (master.leader.clone(), master.leader_epoch);
     if voted {
-        state.record_pubsub_event(
+        // Upstream sentinel.c:4763 emits LL_WARNING `+vote-for-leader` with `master`.
+        state.queue_notification_script(
+            master_name,
             "+vote-for-leader",
             &format!("{requested_runid} {current_epoch}"),
         );
@@ -326,7 +330,8 @@ fn cmd_monitor(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
                 master.failover_timeout = default_failover_timeout;
             }
             let desc = format!("master {name} {announced_host} {master_port} quorum {quorum}");
-            state.record_pubsub_event("+monitor", &desc);
+            // Upstream sentinel.c:4081 emits LL_WARNING `+monitor`.
+            state.queue_notification_script(&name, "+monitor", &desc);
             cmd_flushconfig(state)
         }
         Err(e) => RespFrame::Error(e.into()),
@@ -412,7 +417,18 @@ fn cmd_set(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
         return RespFrame::Error("ERR wrong number of arguments for 'sentinel|set' command".into());
     }
     let name = String::from_utf8_lossy(args[0]);
+    let announce_hostnames = state.announce_hostnames;
     let deny_scripts_reconfig = state.deny_scripts_reconfig;
+    let master_desc = match state.get_master(&name) {
+        Some(m) => format!(
+            "master {} {} {}",
+            m.name,
+            m.addr.announced_host(announce_hostnames),
+            m.addr.port
+        ),
+        None => return missing_master_error(),
+    };
+    let mut set_events: Vec<String> = Vec::new();
     let master = match state.get_master_mut(&name) {
         Some(m) => m,
         None => return missing_master_error(),
@@ -422,6 +438,7 @@ fn cmd_set(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
     while i < args.len() {
         let option_raw = String::from_utf8_lossy(args[i]);
         let option = option_raw.to_ascii_lowercase();
+        let start_i = i;
 
         match option.as_str() {
             "down-after-milliseconds" => {
@@ -574,6 +591,29 @@ fn cmd_set(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
                 return unknown_sentinel_set_option(&option_raw);
             }
         }
+        // Upstream sentinel.c:4494-4503 emits LL_WARNING `+set` per directive,
+        // omitting secret values for `auth-pass` / `auth-user`.
+        let consumed = i.saturating_sub(start_i);
+        let event_desc = if matches!(option.as_str(), "auth-pass" | "auth-user") {
+            format!("{master_desc} {option_raw}")
+        } else if consumed == 3 {
+            format!(
+                "{master_desc} {option_raw} {} {}",
+                String::from_utf8_lossy(args[start_i + 1]),
+                String::from_utf8_lossy(args[start_i + 2]),
+            )
+        } else if consumed == 2 {
+            format!(
+                "{master_desc} {option_raw} {}",
+                String::from_utf8_lossy(args[start_i + 1]),
+            )
+        } else {
+            format!("{master_desc} {option_raw}")
+        };
+        set_events.push(event_desc);
+    }
+    for desc in set_events {
+        state.queue_notification_script(&name, "+set", &desc);
     }
     cmd_flushconfig(state)
 }
@@ -676,11 +716,24 @@ fn cmd_reset(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
         .cloned()
         .collect();
 
+    let announce_hostnames = state.announce_hostnames;
+    let mut reset_events: Vec<(String, String)> = Vec::new();
     for name in names_to_reset {
         if let Some(master) = state.masters.get_mut(&name) {
+            let desc = format!(
+                "master {} {} {}",
+                master.name,
+                master.addr.announced_host(announce_hostnames),
+                master.addr.port
+            );
             reset_master(master, now_ms);
+            reset_events.push((name, desc));
             count += 1;
         }
+    }
+    for (name, desc) in reset_events {
+        // Upstream sentinel.c:1563 emits LL_WARNING `+reset-master`.
+        state.queue_notification_script(&name, "+reset-master", &desc);
     }
     if count > 0 {
         state.flush_config_if_configured();
@@ -991,8 +1044,9 @@ fn cmd_failover(state: &mut SentinelState, args: &[&[u8]]) -> RespFrame {
     };
     if let Some(master_desc) = started_master_desc {
         state.current_epoch = new_epoch;
-        state.record_pubsub_event("+new-epoch", &new_epoch.to_string());
-        state.record_pubsub_event("+try-failover", &master_desc);
+        // Upstream sentinel.c:4954-4956 emits LL_WARNING `+new-epoch` and `+try-failover`.
+        state.queue_notification_script(&name, "+new-epoch", &new_epoch.to_string());
+        state.queue_notification_script(&name, "+try-failover", &master_desc);
         state.flush_config_if_configured();
     }
     reply

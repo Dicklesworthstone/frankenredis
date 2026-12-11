@@ -857,7 +857,10 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
         }
     }
     for (event_type, desc) in pubsub_events {
-        state.record_pubsub_event(event_type, &desc);
+        // Every event pushed here (`+new-epoch`, `+try-failover`,
+        // `+failover-end-for-timeout`, `+failover-end`) is LL_WARNING in
+        // upstream sentinel.c and fires both local Pub/Sub and notification-script.
+        state.queue_notification_script(master_name, event_type, &desc);
     }
     if let Some((abort_event, master_desc)) = timed_out {
         state.queue_notification_script(master_name, abort_event, &master_desc);
@@ -980,7 +983,9 @@ fn evaluate_wait_start(state: &mut SentinelState, master_name: &str, my_runid: &
         }
     }
     for (event_type, desc) in events {
-        state.record_pubsub_event(event_type, &desc);
+        // Upstream sentinel.c:5128-5138 emits LL_WARNING for `+elected-leader`,
+        // `+failover-state-select-slave`, and `-failover-abort-not-elected`.
+        state.queue_notification_script(master_name, event_type, &desc);
     }
 }
 
@@ -1504,13 +1509,15 @@ mod tests {
                 },
                 start,
             );
-            assert_eq!(observer.scripts_queue.len(), 2);
+            assert_eq!(observer.scripts_queue.len(), 4);
+            assert_eq!(observer.scripts_queue[0].args, vec!["+new-epoch", "3"]);
+            assert_eq!(observer.scripts_queue[1].args[0], "+config-update-from");
             assert_eq!(
-                observer.scripts_queue[0].args,
+                observer.scripts_queue[2].args,
                 vec!["+switch-master".to_string(), switch_description]
             );
             assert_eq!(
-                observer.scripts_queue[1].args,
+                observer.scripts_queue[3].args,
                 vec![
                     "m1", "observer", "start", from_host, "6379", to_host, "6379"
                 ]

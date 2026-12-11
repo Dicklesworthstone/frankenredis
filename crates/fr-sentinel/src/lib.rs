@@ -2761,4 +2761,140 @@ sentinel current-epoch 7
             250 + state.debug_config.script_retry_delay
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn sentinel_full_ll_warning_notification_script_catalog_executes_and_redacts_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fr-sentinel-notif-catalog-{unique}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let log_file = dir.join("events.log");
+        let script_path = dir.join("notify.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$1\" \"$2\" >> \"{}\"\n",
+                log_file.display()
+            ),
+        )
+        .expect("write notify script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod notify script");
+
+        let mut state = SentinelState::new();
+        state.deny_scripts_reconfig = false;
+        state.previous_time = 10_000;
+        let script_str = script_path.to_str().unwrap().to_string();
+        assert_eq!(
+            crate::commands::dispatch_sentinel_command(
+                &mut state,
+                &[b"MONITOR", b"mymaster", b"127.0.0.1", b"6379", b"1"],
+            ),
+            fr_protocol::RespFrame::SimpleString("OK".to_string())
+        );
+        // Set notification-script + down-after-milliseconds + auth-pass (secret must NOT leak).
+        assert_eq!(
+            crate::commands::dispatch_sentinel_command(
+                &mut state,
+                &[
+                    b"SET",
+                    b"mymaster",
+                    b"notification-script",
+                    script_str.as_bytes(),
+                    b"down-after-milliseconds",
+                    b"1500",
+                    b"auth-pass",
+                    b"super_secret_sentinel_pw",
+                ],
+            ),
+            fr_protocol::RespFrame::SimpleString("OK".to_string())
+        );
+
+        // Trigger leader vote (`+new-epoch` + `+vote-for-leader`), forced failover
+        // (`+new-epoch` + `+try-failover` + `+elected-leader` + `+failover-state-select-slave`
+        // + `+selected-slave`), `+reset-master`, and `-monitor`.
+        let mut replica = SentinelRedisInstance::new_master(
+            "127.0.0.1:6380",
+            SentinelAddr::new("127.0.0.1", 6380),
+            0,
+        );
+        replica.flags = InstanceFlags::SLAVE;
+        replica.role_reported = Role::Slave;
+        replica.slave_priority = 100;
+        replica.link.disconnected = false;
+        replica.link.last_avail_time = 10_000;
+        replica.info_refresh = 10_000;
+        state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .slaves
+            .insert("127.0.0.1:6380".to_string(), replica);
+
+        let _ = crate::commands::sentinel_vote_leader(
+            &mut state,
+            "mymaster",
+            1,
+            &"a".repeat(40),
+            10_000,
+        );
+        state.previous_time = 10_100;
+        assert_eq!(
+            crate::commands::dispatch_sentinel_command(&mut state, &[b"FAILOVER", b"mymaster"]),
+            fr_protocol::RespFrame::SimpleString("OK".to_string())
+        );
+        // WaitStart -> SelectSlave (`+elected-leader`, `+failover-state-select-slave`)
+        let _ = crate::failover::failover_step(&mut state, "mymaster", 10_200);
+        // SelectSlave -> SendSlaveofNoone (`+selected-slave`)
+        let _ = crate::failover::failover_step(&mut state, "mymaster", 10_300);
+        // Reset master (`+reset-master`) and remove (`-monitor`)
+        assert_eq!(
+            crate::commands::dispatch_sentinel_command(&mut state, &[b"RESET", b"mymaster"]),
+            fr_protocol::RespFrame::Integer(1)
+        );
+        assert_eq!(
+            crate::commands::dispatch_sentinel_command(&mut state, &[b"REMOVE", b"mymaster"]),
+            fr_protocol::RespFrame::SimpleString("OK".to_string())
+        );
+
+        // Execute every queued notification script to completion.
+        for tick in 0..100u64 {
+            state.run_pending_scripts(20_000 + tick * 20);
+            if state.scripts_queue.is_empty() && state.running_scripts == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            state.scripts_queue.is_empty() && state.running_scripts == 0,
+            "all notification scripts should finish cleanly"
+        );
+
+        let log = std::fs::read_to_string(&log_file).expect("read captured notification log");
+        for expected in [
+            "+set|master mymaster 127.0.0.1 6379 down-after-milliseconds 1500",
+            "+set|master mymaster 127.0.0.1 6379 auth-pass",
+            "+new-epoch|1",
+            "+vote-for-leader|",
+            "+try-failover|master mymaster 127.0.0.1 6379",
+            "+elected-leader|master mymaster 127.0.0.1 6379",
+            "+failover-state-select-slave|master mymaster 127.0.0.1 6379",
+            "+selected-slave|slave 127.0.0.1:6380",
+            "+reset-master|master mymaster 127.0.0.1 6379",
+            "-monitor|master mymaster 127.0.0.1 6379",
+        ] {
+            assert!(
+                log.contains(expected),
+                "missing expected notification event `{expected}` in:\n{log}"
+            );
+        }
+        assert!(
+            !log.contains("super_secret_sentinel_pw"),
+            "auth-pass secret leaked into notification script log!\n{log}"
+        );
+    }
 }

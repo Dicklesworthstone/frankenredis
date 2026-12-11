@@ -10322,7 +10322,13 @@ impl Store {
             }
         }
         for (event, desc) in failover_events {
-            self.sentinel_state.record_pubsub_event(event, &desc);
+            if matches!(event, "+promoted-slave" | "+failover-state-reconf-slaves") {
+                // Upstream sentinel.c:2693,2697 emit LL_WARNING for both events.
+                self.sentinel_state
+                    .queue_notification_script(master, event, &desc);
+            } else {
+                self.sentinel_state.record_pubsub_event(event, &desc);
+            }
         }
         if let Some((event, desc)) = sdown_transition {
             self.sentinel_state

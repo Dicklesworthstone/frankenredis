@@ -370,10 +370,16 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
                 state.record_pubsub_event(event_type, &desc);
             }
             if epoch_advanced {
-                state.record_pubsub_event("+new-epoch", &current_epoch.to_string());
+                // Upstream sentinel.c:2937 emits LL_WARNING `+new-epoch`.
+                state.queue_notification_script(
+                    &master_name,
+                    "+new-epoch",
+                    &current_epoch.to_string(),
+                );
             }
             if let Some(desc) = config_update_desc {
-                state.record_pubsub_event("+config-update-from", &desc);
+                // Upstream sentinel.c:2949 emits LL_WARNING `+config-update-from`.
+                state.queue_notification_script(&master_name, "+config-update-from", &desc);
             }
             queue_observer_reconfiguration(state, &master_name, switched_addrs);
             if should_update_runid_address {
@@ -421,10 +427,16 @@ pub fn apply_discovery_action(state: &mut SentinelState, action: DiscoveryAction
                 None
             };
             if epoch_advanced {
-                state.record_pubsub_event("+new-epoch", &current_epoch.to_string());
+                // Upstream sentinel.c:2937 emits LL_WARNING `+new-epoch`.
+                state.queue_notification_script(
+                    &master_name,
+                    "+new-epoch",
+                    &current_epoch.to_string(),
+                );
             }
             if let Some(desc) = config_update_desc {
-                state.record_pubsub_event("+config-update-from", &desc);
+                // Upstream sentinel.c:2949 emits LL_WARNING `+config-update-from`.
+                state.queue_notification_script(&master_name, "+config-update-from", &desc);
             }
             queue_observer_reconfiguration(state, &master_name, switched_addrs);
             if config_changed {
@@ -904,7 +916,10 @@ mod tests {
             if known_peer {
                 let action = process_hello_message(&state, &hello, 900);
                 apply_discovery_action(&mut state, action, 900);
-                assert!(state.scripts_queue.is_empty());
+                // Advancing current_epoch 0 -> 5 fires LL_WARNING `+new-epoch` (sentinel.c:2937).
+                assert_eq!(state.scripts_queue.len(), 1);
+                assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "5"]);
+                state.scripts_queue.clear();
             }
 
             hello.master_ip = "10.0.0.2".to_string();
@@ -920,15 +935,24 @@ mod tests {
             let master = state.get_master("mymaster").unwrap();
             assert_eq!(master.addr, SentinelAddr::new("10.0.0.2", 6380));
             assert_eq!(master.config_epoch, 5);
-            assert_eq!(state.scripts_queue.len(), 2);
-            assert_eq!(state.scripts_queue[0].path, "/notify");
+            let expected_len = if known_peer { 3 } else { 4 };
+            assert_eq!(state.scripts_queue.len(), expected_len);
+            let offset = if known_peer {
+                0
+            } else {
+                assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "5"]);
+                1
+            };
+            assert_eq!(state.scripts_queue[offset].path, "/notify");
+            assert_eq!(state.scripts_queue[offset].args[0], "+config-update-from");
+            assert_eq!(state.scripts_queue[offset + 1].path, "/notify");
             assert_eq!(
-                state.scripts_queue[0].args,
+                state.scripts_queue[offset + 1].args,
                 vec!["+switch-master", "mymaster 10.0.0.1 6379 10.0.0.2 6380"]
             );
-            assert_eq!(state.scripts_queue[1].path, "/reconfigure");
+            assert_eq!(state.scripts_queue[offset + 2].path, "/reconfigure");
             assert_eq!(
-                state.scripts_queue[1].args,
+                state.scripts_queue[offset + 2].args,
                 vec![
                     "mymaster", "observer", "start", "10.0.0.1", "6379", "10.0.0.2", "6380"
                 ]
@@ -940,14 +964,14 @@ mod tests {
                 hello.master_config_epoch = epoch;
                 let action = process_hello_message(&state, &hello, 1100);
                 apply_discovery_action(&mut state, action, 1100);
-                assert_eq!(state.scripts_queue.len(), 2);
+                assert_eq!(state.scripts_queue.len(), expected_len);
             }
             hello.master_config_epoch = 5;
             hello.master_ip = "10.0.0.9".to_string();
             hello.master_port = 6390;
             let action = process_hello_message(&state, &hello, 1200);
             apply_discovery_action(&mut state, action, 1200);
-            assert_eq!(state.scripts_queue.len(), 2);
+            assert_eq!(state.scripts_queue.len(), expected_len);
             assert_eq!(
                 state.get_master("mymaster").unwrap().addr,
                 SentinelAddr::new("10.0.0.2", 6380)
@@ -996,13 +1020,15 @@ mod tests {
         let action = process_hello_message(&state, &hello, 1001);
         apply_discovery_action(&mut state, action, 1001);
         assert!(crate::failover::failover_step(&mut state, "mymaster", 1002).is_empty());
-        assert_eq!(state.scripts_queue.len(), 2);
+        assert_eq!(state.scripts_queue.len(), 4);
+        assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "2"]);
+        assert_eq!(state.scripts_queue[1].args[0], "+config-update-from");
         assert_eq!(
-            state.scripts_queue[0].args,
+            state.scripts_queue[2].args,
             vec!["+switch-master", "mymaster 10.0.0.1 6379 10.0.0.3 6381"]
         );
         assert_eq!(
-            state.scripts_queue[1].args,
+            state.scripts_queue[3].args,
             vec![
                 "mymaster", "observer", "start", "10.0.0.1", "6379", "10.0.0.3", "6381"
             ]
