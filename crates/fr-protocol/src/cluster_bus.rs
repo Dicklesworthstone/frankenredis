@@ -23,6 +23,8 @@ pub const CLUSTER_SLOT_COUNT: usize = 16384;
 pub const CLUSTER_SLOT_BITMAP_LEN: usize = CLUSTER_SLOT_COUNT / 8;
 /// Hard cap checked before allocating or waiting for an advertised body.
 pub const MAX_CLUSTER_BUS_FRAME_LEN: usize = 8 * 1024 * 1024;
+const CLUSTER_BUS_FAIL_LEN: usize = 40;
+const CLUSTER_BUS_PUBLISH_HDR_LEN: usize = 8;
 const CLUSTER_BUS_UPDATE_LEN: usize = 8 + 40 + CLUSTER_SLOT_BITMAP_LEN;
 
 pub const NODE_PRIMARY: u16 = 1;
@@ -48,16 +50,46 @@ pub enum ClusterBusMessageKind {
     Ping,
     Pong,
     Meet,
+    Fail,
+    Publish,
+    FailoverAuthRequest,
+    FailoverAuthAck,
     Update,
+    MfStart,
+    PublishShard,
 }
 
 impl ClusterBusMessageKind {
+    #[must_use]
+    pub const fn is_gossip(self) -> bool {
+        matches!(self, Self::Ping | Self::Pong | Self::Meet)
+    }
+
+    #[must_use]
+    pub const fn is_header_only(self) -> bool {
+        matches!(
+            self,
+            Self::FailoverAuthRequest | Self::FailoverAuthAck | Self::MfStart
+        )
+    }
+
+    #[must_use]
+    pub const fn is_publish(self) -> bool {
+        matches!(self, Self::Publish | Self::PublishShard)
+    }
+
     fn wire_type(self) -> u16 {
         match self {
             Self::Ping => 0,
             Self::Pong => 1,
             Self::Meet => 2,
+            Self::Fail => 3,
+            Self::Publish => 4,
+            Self::FailoverAuthRequest => 5,
+            Self::FailoverAuthAck => 6,
             Self::Update => 7,
+            Self::MfStart => 8,
+            Self::PublishShard => 10,
         }
     }
 
@@ -66,7 +98,13 @@ impl ClusterBusMessageKind {
             0 => Ok(Self::Ping),
             1 => Ok(Self::Pong),
             2 => Ok(Self::Meet),
+            3 => Ok(Self::Fail),
+            4 => Ok(Self::Publish),
+            5 => Ok(Self::FailoverAuthRequest),
+            6 => Ok(Self::FailoverAuthAck),
             7 => Ok(Self::Update),
+            8 => Ok(Self::MfStart),
+            10 => Ok(Self::PublishShard),
             _ => Err(ClusterBusError::UnsupportedMessageType(value)),
         }
     }
@@ -108,6 +146,12 @@ pub struct ClusterBusUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterBusPublish {
+    pub channel: Vec<u8>,
+    pub message: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterBusMessage {
     pub kind: ClusterBusMessageKind,
     pub sender: String,
@@ -130,6 +174,10 @@ pub struct ClusterBusMessage {
     pub extensions: ClusterBusExtensions,
     /// Present only for UPDATE; gossip and extensions must then be empty.
     pub update: Option<ClusterBusUpdate>,
+    /// Present only for FAIL (40-byte target node ID).
+    pub fail_node_id: Option<String>,
+    /// Present only for PUBLISH and PUBLISHSHARD.
+    pub publish: Option<ClusterBusPublish>,
 }
 
 impl Default for ClusterBusMessage {
@@ -152,6 +200,8 @@ impl Default for ClusterBusMessage {
             gossip: Vec::new(),
             extensions: ClusterBusExtensions::default(),
             update: None,
+            fail_node_id: None,
+            publish: None,
         }
     }
 }
@@ -363,12 +413,34 @@ pub fn parse_cluster_bus_frame(
     let kind = ClusterBusMessageKind::from_wire(u16_at(bytes, 12))?;
     let count = usize::from(u16_at(bytes, 14));
     let gossip_end = CLUSTER_BUS_HEADER_LEN + count * CLUSTER_BUS_GOSSIP_LEN;
-    if kind == ClusterBusMessageKind::Update {
-        if count != 0 || frame_len != CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_UPDATE_LEN {
-            return Err(ClusterBusError::InvalidLength);
+    match kind {
+        ClusterBusMessageKind::Update => {
+            if count != 0 || frame_len != CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_UPDATE_LEN {
+                return Err(ClusterBusError::InvalidLength);
+            }
         }
-    } else if gossip_end > frame_len {
-        return Err(ClusterBusError::InvalidLength);
+        ClusterBusMessageKind::Fail => {
+            if count != 0 || frame_len != CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_FAIL_LEN {
+                return Err(ClusterBusError::InvalidLength);
+            }
+        }
+        ClusterBusMessageKind::FailoverAuthRequest
+        | ClusterBusMessageKind::FailoverAuthAck
+        | ClusterBusMessageKind::MfStart => {
+            if count != 0 || frame_len != CLUSTER_BUS_HEADER_LEN {
+                return Err(ClusterBusError::InvalidLength);
+            }
+        }
+        ClusterBusMessageKind::Publish | ClusterBusMessageKind::PublishShard => {
+            if count != 0 || frame_len < CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_PUBLISH_HDR_LEN {
+                return Err(ClusterBusError::InvalidLength);
+            }
+        }
+        ClusterBusMessageKind::Ping | ClusterBusMessageKind::Pong | ClusterBusMessageKind::Meet => {
+            if gossip_end > frame_len {
+                return Err(ClusterBusError::InvalidLength);
+            }
+        }
     }
     if bytes.len() < CLUSTER_BUS_HEADER_LEN {
         return Ok(None);
@@ -380,7 +452,7 @@ pub fn parse_cluster_bus_frame(
     if (message_flags[0] & MESSAGE_EXT_DATA != 0) != (extension_count > 0) {
         return Err(ClusterBusError::InvalidExtension);
     }
-    if kind == ClusterBusMessageKind::Update {
+    if !kind.is_gossip() {
         if extension_count != 0 || message_flags[0] & MESSAGE_EXT_DATA != 0 {
             return Err(ClusterBusError::InvalidExtension);
         }
@@ -428,6 +500,34 @@ pub fn parse_cluster_bus_frame(
             config_epoch: u64_at(frame, CLUSTER_BUS_HEADER_LEN),
             node_id: read_id(&frame[CLUSTER_BUS_HEADER_LEN + 8..CLUSTER_BUS_HEADER_LEN + 48])?,
             slots,
+        });
+        return Ok(Some((message, frame_len)));
+    }
+    if kind == ClusterBusMessageKind::Fail {
+        message.fail_node_id = Some(read_id(
+            &frame[CLUSTER_BUS_HEADER_LEN..CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_FAIL_LEN],
+        )?);
+        return Ok(Some((message, frame_len)));
+    }
+    if kind.is_header_only() {
+        return Ok(Some((message, frame_len)));
+    }
+    if kind.is_publish() {
+        let channel_len = u32_at(frame, CLUSTER_BUS_HEADER_LEN) as usize;
+        let message_len = u32_at(frame, CLUSTER_BUS_HEADER_LEN + 4) as usize;
+        let expected_len = CLUSTER_BUS_HEADER_LEN
+            .checked_add(CLUSTER_BUS_PUBLISH_HDR_LEN)
+            .and_then(|n| n.checked_add(channel_len))
+            .and_then(|n| n.checked_add(message_len))
+            .ok_or(ClusterBusError::InvalidLength)?;
+        if expected_len != frame_len {
+            return Err(ClusterBusError::InvalidLength);
+        }
+        let ch_start = CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_PUBLISH_HDR_LEN;
+        let msg_start = ch_start + channel_len;
+        message.publish = Some(ClusterBusPublish {
+            channel: frame[ch_start..msg_start].to_vec(),
+            message: frame[msg_start..frame_len].to_vec(),
         });
         return Ok(Some((message, frame_len)));
     }
@@ -546,11 +646,45 @@ pub fn encode_cluster_bus_frame(message: &ClusterBusMessage) -> Result<Vec<u8>, 
             .update
             .as_ref()
             .ok_or(ClusterBusError::InvalidPayload)?;
-        if !message.gossip.is_empty() || message.extensions != ClusterBusExtensions::default() {
+        if !message.gossip.is_empty()
+            || message.extensions != ClusterBusExtensions::default()
+            || message.fail_node_id.is_some()
+            || message.publish.is_some()
+        {
             return Err(ClusterBusError::InvalidPayload);
         }
         validate_id(update.node_id.as_bytes())?;
     } else if message.update.is_some() {
+        return Err(ClusterBusError::InvalidPayload);
+    }
+    if message.kind == ClusterBusMessageKind::Fail {
+        let fail_id = message
+            .fail_node_id
+            .as_ref()
+            .ok_or(ClusterBusError::InvalidPayload)?;
+        if !message.gossip.is_empty()
+            || message.extensions != ClusterBusExtensions::default()
+            || message.publish.is_some()
+        {
+            return Err(ClusterBusError::InvalidPayload);
+        }
+        validate_id(fail_id.as_bytes())?;
+    } else if message.fail_node_id.is_some() {
+        return Err(ClusterBusError::InvalidPayload);
+    }
+    if message.kind.is_publish() {
+        if message.publish.is_none()
+            || !message.gossip.is_empty()
+            || message.extensions != ClusterBusExtensions::default()
+        {
+            return Err(ClusterBusError::InvalidPayload);
+        }
+    } else if message.publish.is_some() {
+        return Err(ClusterBusError::InvalidPayload);
+    }
+    if message.kind.is_header_only()
+        && (!message.gossip.is_empty() || message.extensions != ClusterBusExtensions::default())
+    {
         return Err(ClusterBusError::InvalidPayload);
     }
     let gossip_count =
@@ -597,10 +731,28 @@ pub fn encode_cluster_bus_frame(message: &ClusterBusMessage) -> Result<Vec<u8>, 
     let discovery_len = (CLUSTER_BUS_HEADER_LEN + message.gossip.len() * CLUSTER_BUS_GOSSIP_LEN)
         .checked_add(extension_bytes)
         .ok_or(ClusterBusError::FrameTooLarge)?;
-    let frame_len = if message.kind == ClusterBusMessageKind::Update {
-        CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_UPDATE_LEN
-    } else {
-        discovery_len
+    let frame_len = match message.kind {
+        ClusterBusMessageKind::Update => CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_UPDATE_LEN,
+        ClusterBusMessageKind::Fail => CLUSTER_BUS_HEADER_LEN + CLUSTER_BUS_FAIL_LEN,
+        ClusterBusMessageKind::FailoverAuthRequest
+        | ClusterBusMessageKind::FailoverAuthAck
+        | ClusterBusMessageKind::MfStart => CLUSTER_BUS_HEADER_LEN,
+        ClusterBusMessageKind::Publish | ClusterBusMessageKind::PublishShard => {
+            let pub_data = message
+                .publish
+                .as_ref()
+                .ok_or(ClusterBusError::InvalidPayload)?;
+            u32::try_from(pub_data.channel.len()).map_err(|_| ClusterBusError::FrameTooLarge)?;
+            u32::try_from(pub_data.message.len()).map_err(|_| ClusterBusError::FrameTooLarge)?;
+            CLUSTER_BUS_HEADER_LEN
+                .checked_add(CLUSTER_BUS_PUBLISH_HDR_LEN)
+                .and_then(|n| n.checked_add(pub_data.channel.len()))
+                .and_then(|n| n.checked_add(pub_data.message.len()))
+                .ok_or(ClusterBusError::FrameTooLarge)?
+        }
+        ClusterBusMessageKind::Ping | ClusterBusMessageKind::Pong | ClusterBusMessageKind::Meet => {
+            discovery_len
+        }
     };
     if frame_len > MAX_CLUSTER_BUS_FRAME_LEN {
         return Err(ClusterBusError::FrameTooLarge);
@@ -636,6 +788,20 @@ pub fn encode_cluster_bus_frame(message: &ClusterBusMessage) -> Result<Vec<u8>, 
         out.extend_from_slice(&update.config_epoch.to_be_bytes());
         out.extend_from_slice(update.node_id.as_bytes());
         out.extend_from_slice(&update.slots);
+        return Ok(out);
+    }
+    if let Some(fail_node_id) = &message.fail_node_id {
+        out.extend_from_slice(fail_node_id.as_bytes());
+        return Ok(out);
+    }
+    if let Some(pub_data) = &message.publish {
+        out.extend_from_slice(&(pub_data.channel.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(pub_data.message.len() as u32).to_be_bytes());
+        out.extend_from_slice(&pub_data.channel);
+        out.extend_from_slice(&pub_data.message);
+        return Ok(out);
+    }
+    if message.kind.is_header_only() {
         return Ok(out);
     }
     for entry in &message.gossip {
@@ -851,10 +1017,10 @@ mod tests {
             Err(ClusterBusError::UnsupportedVersion(2))
         );
         let mut bad = good.clone();
-        bad[12..14].copy_from_slice(&5_u16.to_be_bytes());
+        bad[12..14].copy_from_slice(&9_u16.to_be_bytes());
         assert_eq!(
             parse_cluster_bus_frame(&bad),
-            Err(ClusterBusError::UnsupportedMessageType(5))
+            Err(ClusterBusError::UnsupportedMessageType(9))
         );
         let mut bad = good.clone();
         bad[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
@@ -1113,10 +1279,10 @@ mod tests {
             Err(ClusterBusError::UnsupportedVersion(2))
         );
         let mut prefix = bytes[..16].to_vec();
-        prefix[12..14].copy_from_slice(&5_u16.to_be_bytes());
+        prefix[12..14].copy_from_slice(&9_u16.to_be_bytes());
         assert_eq!(
             parse_cluster_bus_frame(&prefix),
-            Err(ClusterBusError::UnsupportedMessageType(5))
+            Err(ClusterBusError::UnsupportedMessageType(9))
         );
         let mut prefix = bytes[..16].to_vec();
         prefix[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
@@ -1209,6 +1375,58 @@ mod tests {
         });
         let bytes = encode_cluster_bus_frame(&message).unwrap();
         assert_eq!(parse_cluster_bus_frame(&bytes).unwrap().unwrap().0, message);
+    }
+
+    #[test]
+    fn fail_publish_failover_and_mfstart_roundtrip_wire_layouts() {
+        // FAIL (type 3): 2256 + 40 bytes
+        let mut fail_msg = message();
+        fail_msg.kind = ClusterBusMessageKind::Fail;
+        fail_msg.fail_node_id = Some(PEER.to_owned());
+        let encoded = encode_cluster_bus_frame(&fail_msg).unwrap();
+        assert_eq!(encoded.len(), CLUSTER_BUS_HEADER_LEN + 40);
+        assert_eq!(u16::from_be_bytes([encoded[12], encoded[13]]), 3);
+        assert_eq!(&encoded[CLUSTER_BUS_HEADER_LEN..], PEER.as_bytes());
+        assert_eq!(parse_cluster_bus_frame(&encoded).unwrap().unwrap().0, fail_msg);
+
+        // PUBLISH (type 4) & PUBLISHSHARD (type 10): 2256 + 8 + ch + msg
+        for (kind, wire_id) in [
+            (ClusterBusMessageKind::Publish, 4u16),
+            (ClusterBusMessageKind::PublishShard, 10u16),
+        ] {
+            let mut pub_msg = message();
+            pub_msg.kind = kind;
+            pub_msg.publish = Some(ClusterBusPublish {
+                channel: b"shard:chan:{42}".to_vec(),
+                message: b"hello cluster".to_vec(),
+            });
+            let encoded = encode_cluster_bus_frame(&pub_msg).unwrap();
+            assert_eq!(u16::from_be_bytes([encoded[12], encoded[13]]), wire_id);
+            assert_eq!(
+                encoded.len(),
+                CLUSTER_BUS_HEADER_LEN + 8 + b"shard:chan:{42}".len() + b"hello cluster".len()
+            );
+            assert_eq!(parse_cluster_bus_frame(&encoded).unwrap().unwrap().0, pub_msg);
+        }
+
+        // Header-only failover/handover frames: FAILOVER_AUTH_REQUEST (5), ACK (6), MFSTART (8)
+        for (kind, wire_id) in [
+            (ClusterBusMessageKind::FailoverAuthRequest, 5u16),
+            (ClusterBusMessageKind::FailoverAuthAck, 6u16),
+            (ClusterBusMessageKind::MfStart, 8u16),
+        ] {
+            let mut hdr_msg = message();
+            hdr_msg.kind = kind;
+            if kind == ClusterBusMessageKind::FailoverAuthRequest {
+                hdr_msg.flags = NODE_REPLICA | NODE_MYSELF;
+                hdr_msg.replica_of = Some(PEER.to_owned());
+                hdr_msg.message_flags[0] = MESSAGE_FORCEACK;
+            }
+            let encoded = encode_cluster_bus_frame(&hdr_msg).unwrap();
+            assert_eq!(encoded.len(), CLUSTER_BUS_HEADER_LEN);
+            assert_eq!(u16::from_be_bytes([encoded[12], encoded[13]]), wire_id);
+            assert_eq!(parse_cluster_bus_frame(&encoded).unwrap().unwrap().0, hdr_msg);
+        }
     }
 
     proptest::proptest! {

@@ -13398,16 +13398,26 @@ fn cluster_node_description(store: &Store, node: &ClusterNodeView<'_>) -> String
     if node.local && store.cluster_replica_no_failover {
         flags.push_str(",nofailover");
     }
-    // A configured peer and even an established replication socket do not
-    // constitute a cluster-bus link. Only the local node is connected here.
-    let link = if node.local {
+    if !node.local {
+        if store.cluster_bus.peer_is_fail(node.node_id) {
+            flags.push_str(",fail");
+        } else if store.cluster_bus.peer_is_pfail(node.node_id) {
+            flags.push_str(",fail?");
+        }
+    }
+    let (ping_sent, pong_received) = if node.local {
+        (0, 0)
+    } else {
+        store.cluster_bus.peer_ping_pong(node.node_id)
+    };
+    let link = if node.local || store.cluster_bus.is_peer_connected(node.node_id) {
         "connected"
     } else {
         "disconnected"
     };
     let _ = write!(
         description,
-        " {flags} {} 0 0 {} {link}",
+        " {flags} {} {ping_sent} {pong_received} {} {link}",
         node.replica_of.unwrap_or("-"),
         cluster_node_config_epoch(store, node),
     );
@@ -13477,7 +13487,9 @@ fn cluster_shard_node_reply(store: &Store, node: &ClusterNodeView<'_>) -> RespFr
     fields.push((
         hello_bulk("health"),
         hello_bulk(
-            if node.replica_of.is_some() && node.replication_offset == 0 {
+            if !node.local && store.cluster_bus.peer_is_fail(node.node_id) {
+                "fail"
+            } else if node.replica_of.is_some() && node.replication_offset == 0 {
                 "loading"
             } else {
                 "online"
@@ -13632,9 +13644,11 @@ fn cluster_cmd(
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
         }
-        // Static primary ownership is shared by discovery and admission. Bus
-        // traffic/failure counters stay zero until those protocols exist.
         let slots_assigned = store.cluster_assigned_slot_count();
+        let (slots_pfail, slots_fail) = store
+            .cluster_bus
+            .slots_pfail_and_fail(&store.cluster_peers);
+        let slots_ok = slots_assigned.saturating_sub(slots_pfail + slots_fail);
         let cluster_state = if store.cluster_is_down() {
             "fail"
         } else {
@@ -13648,19 +13662,60 @@ fn cluster_cmd(
             .map_or(store.cluster_my_config_epoch, |primary| {
                 primary.config_epoch
             });
-        let info = format!(
+        let stats = &store.cluster_bus.stats;
+        let mut info = format!(
             "cluster_state:{cluster_state}\r\n\
              cluster_slots_assigned:{slots_assigned}\r\n\
-             cluster_slots_ok:{slots_assigned}\r\n\
-             cluster_slots_pfail:0\r\n\
-             cluster_slots_fail:0\r\n\
+             cluster_slots_ok:{slots_ok}\r\n\
+             cluster_slots_pfail:{slots_pfail}\r\n\
+             cluster_slots_fail:{slots_fail}\r\n\
              cluster_known_nodes:{cluster_known_nodes}\r\n\
              cluster_size:{cluster_size}\r\n\
              cluster_current_epoch:{cluster_current_epoch}\r\n\
-             cluster_my_epoch:{cluster_my_epoch}\r\n\
-             cluster_stats_messages_sent:0\r\n\
-             cluster_stats_messages_received:0\r\n\
+             cluster_my_epoch:{cluster_my_epoch}\r\n",
+        );
+        for (name, count) in [
+            ("ping", stats.sent_ping),
+            ("pong", stats.sent_pong),
+            ("meet", stats.sent_meet),
+            ("fail", stats.sent_fail),
+            ("publish", stats.sent_publish),
+            ("auth-req", stats.sent_failover_auth_req),
+            ("auth-ack", stats.sent_failover_auth_ack),
+            ("update", stats.sent_update),
+            ("mfstart", stats.sent_mfstart),
+            ("publishshard", stats.sent_publishshard),
+        ] {
+            if count > 0 {
+                let _ = write!(info, "cluster_stats_messages_{name}_sent:{count}\r\n");
+            }
+        }
+        let _ = write!(
+            info,
+            "cluster_stats_messages_sent:{}\r\n",
+            stats.total_sent()
+        );
+        for (name, count) in [
+            ("ping", stats.recv_ping),
+            ("pong", stats.recv_pong),
+            ("meet", stats.recv_meet),
+            ("fail", stats.recv_fail),
+            ("publish", stats.recv_publish),
+            ("auth-req", stats.recv_failover_auth_req),
+            ("auth-ack", stats.recv_failover_auth_ack),
+            ("update", stats.recv_update),
+            ("mfstart", stats.recv_mfstart),
+            ("publishshard", stats.recv_publishshard),
+        ] {
+            if count > 0 {
+                let _ = write!(info, "cluster_stats_messages_{name}_received:{count}\r\n");
+            }
+        }
+        let _ = write!(
+            info,
+            "cluster_stats_messages_received:{}\r\n\
              total_cluster_links_buffer_limit_exceeded:0\r\n",
+            stats.total_received()
         );
         return Ok(RespFrame::BulkString(Some(info.into_bytes())));
     }
@@ -13722,7 +13777,41 @@ fn cluster_cmd(
         if !store.cluster_enabled {
             return Err(cluster_disabled_error());
         }
-        return Ok(RespFrame::Array(Some(vec![])));
+        let resp3 = store.dispatch_client_ctx.resp_protocol_version == 3;
+        let entries = store
+            .cluster_bus
+            .links
+            .iter()
+            .map(|link| {
+                cluster_map_reply(
+                    vec![
+                        (hello_bulk("direction"), hello_bulk(link.direction)),
+                        (hello_bulk("node"), hello_bulk(&link.node_id)),
+                        (
+                            hello_bulk("create-time"),
+                            RespFrame::Integer(
+                                i64::try_from(link.create_time_ms).unwrap_or(i64::MAX),
+                            ),
+                        ),
+                        (hello_bulk("events"), hello_bulk(&link.events)),
+                        (
+                            hello_bulk("send-buffer-allocated"),
+                            RespFrame::Integer(
+                                i64::try_from(link.send_buffer_allocated).unwrap_or(i64::MAX),
+                            ),
+                        ),
+                        (
+                            hello_bulk("send-buffer-used"),
+                            RespFrame::Integer(
+                                i64::try_from(link.send_buffer_used).unwrap_or(i64::MAX),
+                            ),
+                        ),
+                    ],
+                    resp3,
+                )
+            })
+            .collect();
+        return Ok(RespFrame::Array(Some(entries)));
     }
     if sub.eq_ignore_ascii_case("MYID") {
         if argv.len() != 2 {
@@ -13843,6 +13932,7 @@ fn cluster_cmd(
         store.cluster_peers.clear();
         store.cluster_migrating_slots_to.clear();
         store.cluster_importing_slots_from.clear();
+        store.cluster_bus.reset();
         if hard_reset {
             store.cluster_node_id = fr_store::generate_run_id_hex();
             store.cluster_shard_id = fr_store::generate_run_id_hex();
@@ -13877,7 +13967,8 @@ fn cluster_cmd(
         if !(1..=65535).contains(&parsed_port) || host.parse::<std::net::IpAddr>().is_err() {
             return Err(cluster_invalid_node_address(host, port));
         }
-        if let Some(bus_port) = argv.get(4) {
+        let parsed_port_u16 = parsed_port as u16;
+        let resolved_bus_port: u16 = if let Some(bus_port) = argv.get(4) {
             let bus_port_str =
                 std::str::from_utf8(bus_port).map_err(|_| CommandError::InvalidUtf8Argument)?;
             let Some(parsed_bus_port) = cluster_parse_port_arg(bus_port) else {
@@ -13886,10 +13977,21 @@ fn cluster_cmd(
             if !(1..=65535).contains(&parsed_bus_port) {
                 return Err(cluster_invalid_node_address(host, port));
             }
-        }
-        return Err(CommandError::Custom(
-            "ERR CLUSTER MEET requires cluster-bus discovery, which is not supported yet; configure peers in cluster-config-file".to_string(),
-        ));
+            parsed_bus_port as u16
+        } else {
+            let Some(default_bus) = parsed_port_u16.checked_add(10_000) else {
+                return Err(cluster_invalid_node_address(host, port));
+            };
+            default_bus
+        };
+        fr_store::cluster_bus_meet(
+            &mut store.cluster_bus_view(),
+            host.to_string(),
+            parsed_port_u16,
+            resolved_bus_port,
+            now_ms,
+        );
+        return Ok(RespFrame::SimpleString("OK".to_string()));
     }
     if sub.eq_ignore_ascii_case("FORGET") || sub.eq_ignore_ascii_case("REPLICATE") {
         // CLUSTER FORGET <node-id> / CLUSTER REPLICATE <node-id>
@@ -13929,6 +14031,7 @@ fn cluster_cmd(
                     ));
                 }
                 store.cluster_peers.remove(node_id);
+                store.cluster_bus.forget_node(node_id, now_ms);
                 store
                     .cluster_migrating_slots_to
                     .retain(|_, target| target.as_str() != node_id);
@@ -14025,23 +14128,22 @@ fn cluster_cmd(
         if argv.len() > 3 {
             return Err(cluster_subcommand_syntax_error(sub));
         }
-        if argv.len() == 3 {
+        let mode = if argv.len() == 3 {
             let flag_str =
                 std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-            if !flag_str.eq_ignore_ascii_case("FORCE") && !flag_str.eq_ignore_ascii_case("TAKEOVER")
-            {
+            if flag_str.eq_ignore_ascii_case("FORCE") {
+                fr_store::ClusterFailoverMode::Force
+            } else if flag_str.eq_ignore_ascii_case("TAKEOVER") {
+                fr_store::ClusterFailoverMode::Takeover
+            } else {
                 return Err(CommandError::SyntaxError);
             }
-        }
-        if store.cluster_replica_of.is_some() {
-            return Err(CommandError::Custom(
-                "ERR Cluster failover requires cluster-bus coordination, which is not supported yet"
-                    .to_string(),
-            ));
-        }
-        return Err(CommandError::Custom(
-            "ERR You should send CLUSTER FAILOVER to a replica".to_string(),
-        ));
+        } else {
+            fr_store::ClusterFailoverMode::Normal
+        };
+        fr_store::cluster_bus_start_manual_failover(&mut store.cluster_bus_view(), mode, now_ms)
+            .map_err(|msg| CommandError::Custom(msg.to_string()))?;
+        return Ok(RespFrame::SimpleString("OK".to_string()));
     }
     if sub.eq_ignore_ascii_case("ADDSLOTS") || sub.eq_ignore_ascii_case("DELSLOTS") {
         // CLUSTER ADDSLOTS <slot> [slot] ... / CLUSTER DELSLOTS ...
@@ -14333,7 +14435,12 @@ fn cluster_cmd(
         let node_id =
             std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
         if store.cluster_known_node(node_id) {
-            return Ok(RespFrame::Integer(0));
+            let reports = store.cluster_bus.count_failure_reports(
+                node_id,
+                now_ms,
+                store.cluster_node_timeout_ms,
+            );
+            return Ok(RespFrame::Integer(i64::try_from(reports).unwrap_or(i64::MAX)));
         }
         return Err(CommandError::Custom(format!("ERR Unknown node {node_id}")));
     }
@@ -30401,8 +30508,9 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         if argv.len() != 3 {
             return Err(debug_subcommand_envelope_error(sub));
         }
-        // Validate UTF-8 to mirror error handling for the rest of debug_cmd.
-        let _msg = std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
+        let msg = std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
+        eprintln!("debug-log: {msg}");
+        store.last_debug_log = Some(msg.to_string());
         Ok(RespFrame::SimpleString("OK".to_string()))
     } else if sub.eq_ignore_ascii_case("LEAK") {
         // Upstream debug.c::debugCommand:532-534 leaks an sdsdup of the
@@ -30414,11 +30522,14 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         Ok(RespFrame::SimpleString("OK".to_string()))
     } else if sub.eq_ignore_ascii_case("PAUSE-CRON") {
         // Upstream debug.c::debugCommand:997-1000 toggles server.pause_cron
-        // via atoi(). fr-command has no periodic cron, so accept-and-OK
-        // matches the wire contract. (frankenredis-r2l7c)
+        // via atoi(); runtime active-expire and server cron honour store.pause_cron.
         if argv.len() != 3 {
             return Err(debug_subcommand_envelope_error(sub));
         }
+        store.pause_cron = std::str::from_utf8(&argv[2])
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .is_some_and(|v| v != 0);
         Ok(RespFrame::SimpleString("OK".to_string()))
     } else if sub.eq_ignore_ascii_case("SET-DISABLE-DENY-SCRIPTS") {
         // Upstream debug.c::debugCommand:958-961 toggles
@@ -73453,7 +73564,7 @@ mod tests {
         let mut store = Store::new();
         store.cluster_enabled = true;
 
-        // Valid MEET syntax must not pretend a cluster-bus handshake occurred.
+        // Valid MEET syntax queues a live cluster-bus MEET handshake and returns OK.
         assert_eq!(
             dispatch_argv(
                 &[
@@ -73463,12 +73574,10 @@ mod tests {
                     b"6380".to_vec()
                 ],
                 &mut store,
-                0,
+                1_000,
             )
-            .unwrap_err(),
-            CommandError::Custom(
-                "ERR CLUSTER MEET requires cluster-bus discovery, which is not supported yet; configure peers in cluster-config-file".to_string()
-            )
+            .unwrap(),
+            RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(
             dispatch_argv(
@@ -73480,13 +73589,14 @@ mod tests {
                     b"16380".to_vec(),
                 ],
                 &mut store,
-                0,
+                1_000,
             )
-            .unwrap_err(),
-            CommandError::Custom(
-                "ERR CLUSTER MEET requires cluster-bus discovery, which is not supported yet; configure peers in cluster-config-file".to_string()
-            )
+            .unwrap(),
+            RespFrame::SimpleString("OK".to_string())
         );
+        assert_eq!(store.cluster_bus.pending_meets.len(), 1);
+        assert_eq!(store.cluster_bus.pending_meets[0].bus_port, 16380);
+        assert!(!store.cluster_bus.pending_actions.is_empty());
 
         assert_eq!(
             dispatch_argv(&[b"CLUSTER".to_vec(), b"LINKS".to_vec()], &mut store, 0).unwrap(),

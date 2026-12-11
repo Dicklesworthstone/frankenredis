@@ -19,6 +19,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
+[dev-dependencies]
+fr-sentinel = { version = "0.3.0", path = "../fr-sentinel" }
+tempfile = "3"
+
 [[bench]]
 name = "frame_match_exact"
 harness = false

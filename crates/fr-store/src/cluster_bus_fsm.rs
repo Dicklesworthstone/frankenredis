@@ -1,0 +1,1615 @@
+//! Pure, deterministic Redis 7.2.4 Cluster Bus state machine (`#![forbid(unsafe_code)]`).
+//!
+//! Zero sockets, zero threads, zero wall-clock calls: driven strictly by explicit
+//! `now_ms: u64` ticks and decoded `fr_protocol::cluster_bus::ClusterBusMessage`
+//! frames, returning explicit `ClusterBusAction` outputs for either the live
+//! single-threaded `mio` loop in `fr-server` or the FoundationDB-style
+//! Deterministic Simulation Testing (DST) harness in `fr-conformance`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+use fr_protocol::cluster_bus::{
+    CLUSTER_SLOT_BITMAP_LEN, CLUSTER_SLOT_COUNT, ClusterBusExtensions, ClusterBusForgottenNode,
+    ClusterBusGossip, ClusterBusMessage, ClusterBusMessageKind, ClusterBusPublish,
+    ClusterBusUpdate, MESSAGE_FORCEACK, MESSAGE_PAUSED, NODE_FAIL, NODE_MYSELF, NODE_NOFAILOVER,
+    NODE_PFAIL, NODE_PRIMARY, NODE_REPLICA,
+};
+
+use crate::ClusterPeer;
+
+/// Default blacklist lifetime for `CLUSTER FORGET <node-id>` (60 seconds, upstream Redis).
+pub const CLUSTER_FORGET_BAN_MS: u64 = 60_000;
+/// Maximum number of gossip entries attached to a single PING/PONG/MEET packet.
+const MAX_GOSSIP_PER_PACKET: usize = 3;
+/// Manual failover client-pause window on the primary (matches upstream 5s default).
+const MANUAL_FAILOVER_PAUSE_MS: u64 = 5_000;
+
+/// Mode requested by `CLUSTER FAILOVER [FORCE|TAKEOVER]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterFailoverMode {
+    Normal,
+    Force,
+    Takeover,
+}
+
+/// Snapshot of an active cluster-bus TCP link for `CLUSTER LINKS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterLinkSnapshot {
+    pub direction: &'static str,
+    pub node_id: String,
+    pub create_time_ms: u64,
+    pub events: String,
+    pub send_buffer_allocated: usize,
+    pub send_buffer_used: usize,
+}
+
+/// Per-peer runtime health, gossip timestamps, and failure reports (non-durable).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClusterPeerRuntime {
+    pub ping_sent_ms: u64,
+    pub pong_received_ms: u64,
+    pub last_data_received_ms: u64,
+    pub created_ms: u64,
+    pub pfail: bool,
+    pub fail: bool,
+    /// `reporter_node_id -> reported_at_ms`
+    pub fail_reports: BTreeMap<String, u64>,
+}
+
+/// Pending outbound handshake initiated by `CLUSTER MEET` or gossip discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingClusterMeet {
+    pub ip: String,
+    pub port: u16,
+    pub bus_port: u16,
+    pub last_sent_ms: u64,
+    pub created_ms: u64,
+}
+
+/// Live message counters surfaced in `CLUSTER INFO`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClusterBusStats {
+    pub sent_ping: u64,
+    pub sent_pong: u64,
+    pub sent_meet: u64,
+    pub sent_fail: u64,
+    pub sent_publish: u64,
+    pub sent_failover_auth_req: u64,
+    pub sent_failover_auth_ack: u64,
+    pub sent_update: u64,
+    pub sent_mfstart: u64,
+    pub sent_publishshard: u64,
+    pub recv_ping: u64,
+    pub recv_pong: u64,
+    pub recv_meet: u64,
+    pub recv_fail: u64,
+    pub recv_publish: u64,
+    pub recv_failover_auth_req: u64,
+    pub recv_failover_auth_ack: u64,
+    pub recv_update: u64,
+    pub recv_mfstart: u64,
+    pub recv_publishshard: u64,
+}
+
+impl ClusterBusStats {
+    #[must_use]
+    pub const fn total_sent(&self) -> u64 {
+        self.sent_ping
+            + self.sent_pong
+            + self.sent_meet
+            + self.sent_fail
+            + self.sent_publish
+            + self.sent_failover_auth_req
+            + self.sent_failover_auth_ack
+            + self.sent_update
+            + self.sent_mfstart
+            + self.sent_publishshard
+    }
+
+    #[must_use]
+    pub const fn total_received(&self) -> u64 {
+        self.recv_ping
+            + self.recv_pong
+            + self.recv_meet
+            + self.recv_fail
+            + self.recv_publish
+            + self.recv_failover_auth_req
+            + self.recv_failover_auth_ack
+            + self.recv_update
+            + self.recv_mfstart
+            + self.recv_publishshard
+    }
+
+    pub fn record_sent(&mut self, kind: ClusterBusMessageKind) {
+        match kind {
+            ClusterBusMessageKind::Ping => self.sent_ping += 1,
+            ClusterBusMessageKind::Pong => self.sent_pong += 1,
+            ClusterBusMessageKind::Meet => self.sent_meet += 1,
+            ClusterBusMessageKind::Fail => self.sent_fail += 1,
+            ClusterBusMessageKind::Publish => self.sent_publish += 1,
+            ClusterBusMessageKind::FailoverAuthRequest => self.sent_failover_auth_req += 1,
+            ClusterBusMessageKind::FailoverAuthAck => self.sent_failover_auth_ack += 1,
+            ClusterBusMessageKind::Update => self.sent_update += 1,
+            ClusterBusMessageKind::MfStart => self.sent_mfstart += 1,
+            ClusterBusMessageKind::PublishShard => self.sent_publishshard += 1,
+        }
+    }
+
+    pub fn record_received(&mut self, kind: ClusterBusMessageKind) {
+        match kind {
+            ClusterBusMessageKind::Ping => self.recv_ping += 1,
+            ClusterBusMessageKind::Pong => self.recv_pong += 1,
+            ClusterBusMessageKind::Meet => self.recv_meet += 1,
+            ClusterBusMessageKind::Fail => self.recv_fail += 1,
+            ClusterBusMessageKind::Publish => self.recv_publish += 1,
+            ClusterBusMessageKind::FailoverAuthRequest => self.recv_failover_auth_req += 1,
+            ClusterBusMessageKind::FailoverAuthAck => self.recv_failover_auth_ack += 1,
+            ClusterBusMessageKind::Update => self.recv_update += 1,
+            ClusterBusMessageKind::MfStart => self.recv_mfstart += 1,
+            ClusterBusMessageKind::PublishShard => self.recv_publishshard += 1,
+        }
+    }
+}
+
+/// Active failover election state on a replica.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailoverElectionState {
+    pub active: bool,
+    pub epoch: u64,
+    pub started_ms: u64,
+    pub next_retry_ms: u64,
+    pub force_ack: bool,
+    pub votes: BTreeSet<String>,
+    pub manual_waiting_pause: bool,
+    pub manual_target_offset: Option<u64>,
+    pub manual_deadline_ms: u64,
+}
+
+/// Side-effect actions emitted by `ClusterBusFsm` for the host transport/runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterBusAction {
+    /// Send a wire message to a specific peer endpoint `(ip, bus_port)`.
+    Send {
+        target_node_id: Option<String>,
+        ip: String,
+        bus_port: u16,
+        message: ClusterBusMessage,
+    },
+    /// Broadcast a wire message to every known peer with a valid bus endpoint.
+    Broadcast(ClusterBusMessage),
+    /// Deliver a cluster-bus PUBLISH or SPUBLISH locally.
+    DeliverPubSub {
+        sharded: bool,
+        channel: Vec<u8>,
+        message: Vec<u8>,
+    },
+    /// Local replica won failover and promoted to primary.
+    PromoteToPrimary {
+        old_primary_id: String,
+        new_config_epoch: u64,
+    },
+    /// Local node was superseded by a higher-epoch primary and should replicate it.
+    ReplicatePrimary {
+        primary_id: String,
+        ip: String,
+        port: u16,
+    },
+    /// Master received `MFSTART` and paused client writes until `until_ms`.
+    PauseWritesForManualFailover {
+        replica_id: String,
+        until_ms: u64,
+    },
+    /// Persist updated `nodes.conf`.
+    SaveConfig,
+}
+
+/// Ephemeral cluster-bus runtime state embedded directly inside `Store` (and
+/// standalone `ClusterBusNode` for DST).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClusterBusRuntimeState {
+    pub peer_runtime: BTreeMap<String, ClusterPeerRuntime>,
+    /// Fast-path cache of `(last_reconciled_bitmap, config_epoch)` per primary peer
+    /// so steady-state PING/PONG heartbeats skip O(slots) BTreeSet reconstruction.
+    pub peer_slot_bitmaps: BTreeMap<String, ([u8; CLUSTER_SLOT_BITMAP_LEN], u64)>,
+    /// `node_id -> ban_expires_at_ms` (`CLUSTER FORGET` 60s blacklist).
+    pub forgotten_nodes: BTreeMap<String, u64>,
+    pub pending_meets: Vec<PendingClusterMeet>,
+    pub last_vote_epoch: u64,
+    pub last_vote_time_ms: u64,
+    pub election: FailoverElectionState,
+    pub paused_for_mf_until_ms: u64,
+    pub gossip_cursor: usize,
+    pub stats: ClusterBusStats,
+    pub links: Vec<ClusterLinkSnapshot>,
+    pub pending_actions: Vec<ClusterBusAction>,
+}
+
+impl ClusterBusRuntimeState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[must_use]
+    pub fn is_forgotten(&self, node_id: &str, now_ms: u64) -> bool {
+        self.forgotten_nodes
+            .get(node_id)
+            .is_some_and(|&exp| exp > now_ms)
+    }
+
+    pub fn forget_node(&mut self, node_id: &str, now_ms: u64) {
+        self.forgotten_nodes
+            .insert(node_id.to_string(), now_ms.saturating_add(CLUSTER_FORGET_BAN_MS));
+        self.peer_runtime.remove(node_id);
+        self.peer_slot_bitmaps.remove(node_id);
+        self.election.votes.remove(node_id);
+    }
+
+    #[must_use]
+    pub fn count_failure_reports(&self, node_id: &str, now_ms: u64, node_timeout_ms: u64) -> usize {
+        let ttl = node_timeout_ms.saturating_mul(2).max(1);
+        self.peer_runtime
+            .get(node_id)
+            .map_or(0, |rt| {
+                rt.fail_reports
+                    .values()
+                    .filter(|&&ts| now_ms.saturating_sub(ts) <= ttl)
+                    .count()
+            })
+    }
+
+    #[must_use]
+    pub fn peer_is_pfail(&self, node_id: &str) -> bool {
+        self.peer_runtime
+            .get(node_id)
+            .is_some_and(|rt| rt.pfail && !rt.fail)
+    }
+
+    #[must_use]
+    pub fn peer_is_fail(&self, node_id: &str) -> bool {
+        self.peer_runtime.get(node_id).is_some_and(|rt| rt.fail)
+    }
+
+    #[must_use]
+    pub fn peer_ping_pong(&self, node_id: &str) -> (u64, u64) {
+        self.peer_runtime
+            .get(node_id)
+            .map_or((0, 0), |rt| (rt.ping_sent_ms, rt.pong_received_ms))
+    }
+
+    #[must_use]
+    pub fn is_peer_connected(&self, node_id: &str) -> bool {
+        self.links.iter().any(|l| l.node_id == node_id)
+    }
+
+    #[must_use]
+    pub fn has_peer_runtime(&self, node_id: &str) -> bool {
+        self.peer_runtime.contains_key(node_id)
+    }
+
+    #[must_use]
+    pub fn slots_pfail_and_fail(&self, peers: &BTreeMap<String, ClusterPeer>) -> (usize, usize) {
+        let mut pfail = 0usize;
+        let mut fail = 0usize;
+        for (id, peer) in peers {
+            if peer.replica_of.is_some() || peer.slots.is_empty() {
+                continue;
+            }
+            if let Some(rt) = self.peer_runtime.get(id) {
+                if rt.fail {
+                    fail += peer.slots.len();
+                } else if rt.pfail {
+                    pfail += peer.slots.len();
+                }
+            }
+        }
+        (pfail, fail)
+    }
+}
+
+/// Mutable view borrowing the exact cluster topology fields of `Store` (or a
+/// standalone DST `ClusterBusNode`) so one single FSM implementation drives both.
+pub struct ClusterBusView<'a> {
+    pub node_id: &'a str,
+    pub shard_id: &'a mut String,
+    pub ip: &'a str,
+    pub port: u16,
+    pub bus_port: u16,
+    pub hostname: Option<&'a str>,
+    pub replica_of: &'a mut Option<String>,
+    pub replication_offset: u64,
+    pub current_epoch: &'a mut u64,
+    pub my_config_epoch: &'a mut u64,
+    pub assigned_slots: &'a mut BTreeSet<u16>,
+    pub peers: &'a mut BTreeMap<String, ClusterPeer>,
+    pub migrating_slots_to: &'a mut BTreeMap<u16, String>,
+    pub importing_slots_from: &'a mut BTreeMap<u16, String>,
+    pub node_timeout_ms: u64,
+    pub replica_no_failover: bool,
+    pub cluster_down: bool,
+    pub runtime: &'a mut ClusterBusRuntimeState,
+}
+
+/// Standalone self-contained Cluster Bus node for unit tests & 10k-seed DST.
+#[derive(Debug, Clone)]
+pub struct ClusterBusNode {
+    pub node_id: String,
+    pub shard_id: String,
+    pub ip: String,
+    pub port: u16,
+    pub bus_port: u16,
+    pub replica_of: Option<String>,
+    pub replication_offset: u64,
+    pub current_epoch: u64,
+    pub my_config_epoch: u64,
+    pub assigned_slots: BTreeSet<u16>,
+    pub peers: BTreeMap<String, ClusterPeer>,
+    pub migrating_slots_to: BTreeMap<u16, String>,
+    pub importing_slots_from: BTreeMap<u16, String>,
+    pub node_timeout_ms: u64,
+    pub replica_no_failover: bool,
+    pub runtime: ClusterBusRuntimeState,
+}
+
+impl ClusterBusNode {
+    #[must_use]
+    pub fn new(node_id: String, shard_id: String, ip: String, port: u16, bus_port: u16) -> Self {
+        Self {
+            node_id,
+            shard_id,
+            ip,
+            port,
+            bus_port,
+            replica_of: None,
+            replication_offset: 0,
+            current_epoch: 0,
+            my_config_epoch: 0,
+            assigned_slots: BTreeSet::new(),
+            peers: BTreeMap::new(),
+            migrating_slots_to: BTreeMap::new(),
+            importing_slots_from: BTreeMap::new(),
+            node_timeout_ms: 2_000,
+            replica_no_failover: false,
+            runtime: ClusterBusRuntimeState::default(),
+        }
+    }
+
+    pub fn as_view(&mut self) -> ClusterBusView<'_> {
+        ClusterBusView {
+            node_id: &self.node_id,
+            shard_id: &mut self.shard_id,
+            ip: &self.ip,
+            port: self.port,
+            bus_port: self.bus_port,
+            hostname: None,
+            replica_of: &mut self.replica_of,
+            replication_offset: self.replication_offset,
+            current_epoch: &mut self.current_epoch,
+            my_config_epoch: &mut self.my_config_epoch,
+            assigned_slots: &mut self.assigned_slots,
+            peers: &mut self.peers,
+            migrating_slots_to: &mut self.migrating_slots_to,
+            importing_slots_from: &mut self.importing_slots_from,
+            node_timeout_ms: self.node_timeout_ms,
+            replica_no_failover: self.replica_no_failover,
+            cluster_down: false,
+            runtime: &mut self.runtime,
+        }
+    }
+}
+
+// ── Bitmap Helpers ───────────────────────────────────────────────────────────
+
+#[must_use]
+pub fn slots_to_bitmap(slots: &BTreeSet<u16>) -> [u8; CLUSTER_SLOT_BITMAP_LEN] {
+    let mut bitmap = [0u8; CLUSTER_SLOT_BITMAP_LEN];
+    for &slot in slots {
+        let idx = usize::from(slot);
+        if idx < CLUSTER_SLOT_COUNT {
+            bitmap[idx / 8] |= 1 << (idx % 8);
+        }
+    }
+    bitmap
+}
+
+#[must_use]
+pub fn bitmap_to_slots(bitmap: &[u8; CLUSTER_SLOT_BITMAP_LEN]) -> BTreeSet<u16> {
+    let mut out = BTreeSet::new();
+    for (byte_idx, &byte) in bitmap.iter().enumerate() {
+        if byte == 0 {
+            continue;
+        }
+        for bit in 0..8 {
+            if byte & (1 << bit) != 0 {
+                let slot = (byte_idx * 8 + bit) as u16;
+                out.insert(slot);
+            }
+        }
+    }
+    out
+}
+
+fn parse_ip_opt(ip: &str) -> Option<IpAddr> {
+    if ip.is_empty() {
+        None
+    } else {
+        ip.parse().ok()
+    }
+}
+
+fn self_flags(view: &ClusterBusView<'_>) -> u16 {
+    let mut flags = NODE_MYSELF
+        | if view.replica_of.is_some() {
+            NODE_REPLICA
+        } else {
+            NODE_PRIMARY
+        };
+    if view.replica_no_failover {
+        flags |= NODE_NOFAILOVER;
+    }
+    flags
+}
+
+fn advertised_slots_bitmap(view: &ClusterBusView<'_>) -> [u8; CLUSTER_SLOT_BITMAP_LEN] {
+    if let Some(primary_id) = view.replica_of.as_deref() {
+        view.peers
+            .get(primary_id)
+            .map_or([0; CLUSTER_SLOT_BITMAP_LEN], |p| slots_to_bitmap(&p.slots))
+    } else {
+        slots_to_bitmap(view.assigned_slots)
+    }
+}
+
+fn peer_wire_flags(peer: &ClusterPeer, rt: Option<&ClusterPeerRuntime>) -> u16 {
+    let mut flags = if peer.replica_of.is_some() {
+        NODE_REPLICA
+    } else {
+        NODE_PRIMARY
+    };
+    if let Some(rt) = rt {
+        if rt.fail {
+            flags |= NODE_FAIL;
+        } else if rt.pfail {
+            flags |= NODE_PFAIL;
+        }
+    }
+    flags
+}
+
+fn build_base_message(view: &ClusterBusView<'_>, kind: ClusterBusMessageKind) -> ClusterBusMessage {
+    // Upstream cluster.c::clusterBuildMessageHdr: a replica advertises its
+    // master's configEpoch (not its own 0) so FAILOVER_AUTH_REQUEST passes
+    // voting primaries' epoch freshness check (`msg.config_epoch >= master.config_epoch`).
+    let advertised_config_epoch = if let Some(primary_id) = view.replica_of.as_deref() {
+        view.peers
+            .get(primary_id)
+            .map_or(*view.my_config_epoch, |p| p.config_epoch)
+    } else {
+        *view.my_config_epoch
+    };
+    ClusterBusMessage {
+        kind,
+        sender: view.node_id.to_string(),
+        replica_of: view.replica_of.clone(),
+        ip: parse_ip_opt(view.ip),
+        port: view.port,
+        bus_port: view.bus_port,
+        secondary_port: 0,
+        current_epoch: *view.current_epoch,
+        config_epoch: advertised_config_epoch,
+        replication_offset: view.replication_offset,
+        slots: advertised_slots_bitmap(view),
+        flags: self_flags(view),
+        cluster_down: view.cluster_down,
+        message_flags: [0; 3],
+        gossip: Vec::new(),
+        extensions: ClusterBusExtensions::default(),
+        update: None,
+        fail_node_id: None,
+        publish: None,
+    }
+}
+
+fn build_gossip_message(
+    view: &mut ClusterBusView<'_>,
+    kind: ClusterBusMessageKind,
+    exclude_peer_id: Option<&str>,
+    now_ms: u64,
+    extra_mflag0: u8,
+) -> ClusterBusMessage {
+    let mut msg = build_base_message(view, kind);
+    msg.message_flags[0] |= extra_mflag0;
+
+    // Attach up to MAX_GOSSIP_PER_PACKET peers, rotating deterministically and
+    // prioritizing any peer currently in PFAIL or FAIL so failure reports propagate rapidly.
+    let mut candidates: Vec<&ClusterPeer> = view
+        .peers
+        .values()
+        .filter(|p| exclude_peer_id != Some(p.node_id.as_str()))
+        .collect();
+    let total = candidates.len();
+    if total > 0 {
+        let mut selected: Vec<&ClusterPeer> = Vec::with_capacity(MAX_GOSSIP_PER_PACKET);
+        // First pick any PFAIL/FAIL peers.
+        for peer in &candidates {
+            if selected.len() >= MAX_GOSSIP_PER_PACKET {
+                break;
+            }
+            if view
+                .runtime
+                .peer_runtime
+                .get(&peer.node_id)
+                .is_some_and(|rt| rt.pfail || rt.fail)
+            {
+                selected.push(*peer);
+            }
+        }
+        // Fill remaining slots round-robin.
+        let start = view.runtime.gossip_cursor % total;
+        for offset in 0..total {
+            if selected.len() >= MAX_GOSSIP_PER_PACKET {
+                break;
+            }
+            let peer = candidates[(start + offset) % total];
+            if !selected.iter().any(|s| s.node_id == peer.node_id) {
+                selected.push(peer);
+            }
+        }
+        view.runtime.gossip_cursor = (start + 1) % total;
+        candidates = selected;
+    }
+
+    for peer in candidates {
+        let rt = view.runtime.peer_runtime.get(&peer.node_id);
+        msg.gossip.push(ClusterBusGossip {
+            node_id: peer.node_id.clone(),
+            ip: parse_ip_opt(&peer.ip),
+            port: peer.port,
+            bus_port: peer.bus_port,
+            secondary_port: 0,
+            flags: peer_wire_flags(peer, rt),
+            ping_sent: (rt.map_or(0, |r| r.ping_sent_ms) / 1000) as u32,
+            pong_received: (rt.map_or(0, |r| r.pong_received_ms) / 1000) as u32,
+        });
+    }
+
+    // Attach Redis 7.2 extensions: shard_id, optional hostname, and active forgotten_nodes.
+    if view.shard_id.len() == 40 {
+        msg.extensions.shard_id = Some(view.shard_id.clone());
+    }
+    if let Some(host) = view.hostname
+        && !host.is_empty()
+    {
+        msg.extensions.hostname = Some(host.to_string());
+    }
+    for (fid, &expires_at) in &view.runtime.forgotten_nodes {
+        if expires_at > now_ms && fid.len() == 40 {
+            let rem_secs = (expires_at - now_ms).div_ceil(1000);
+            msg.extensions
+                .forgotten_nodes
+                .push(ClusterBusForgottenNode {
+                    node_id: fid.clone(),
+                    ttl: rem_secs,
+                });
+        }
+    }
+    msg
+}
+
+fn build_update_message(
+    view: &ClusterBusView<'_>,
+    owner_id: &str,
+    owner_epoch: u64,
+    owner_slots: &BTreeSet<u16>,
+) -> ClusterBusMessage {
+    let mut msg = build_base_message(view, ClusterBusMessageKind::Update);
+    msg.update = Some(ClusterBusUpdate {
+        config_epoch: owner_epoch,
+        node_id: owner_id.to_string(),
+        slots: slots_to_bitmap(owner_slots),
+    });
+    msg
+}
+
+fn voting_primary_count(view: &ClusterBusView<'_>) -> usize {
+    let self_primary = usize::from(view.replica_of.is_none() && !view.assigned_slots.is_empty());
+    let peer_primaries = view
+        .peers
+        .values()
+        .filter(|p| p.replica_of.is_none() && !p.slots.is_empty())
+        .count();
+    self_primary + peer_primaries
+}
+
+fn emit_send(
+    view: &mut ClusterBusView<'_>,
+    target_node_id: Option<String>,
+    ip: String,
+    bus_port: u16,
+    message: ClusterBusMessage,
+) {
+    view.runtime.stats.record_sent(message.kind);
+    view.runtime.pending_actions.push(ClusterBusAction::Send {
+        target_node_id,
+        ip,
+        bus_port,
+        message,
+    });
+}
+
+fn emit_broadcast(view: &mut ClusterBusView<'_>, message: ClusterBusMessage) {
+    let peer_count = view.peers.len() as u64;
+    for _ in 0..peer_count {
+        view.runtime.stats.record_sent(message.kind);
+    }
+    view.runtime
+        .pending_actions
+        .push(ClusterBusAction::Broadcast(message));
+}
+
+/// Apply slot ownership claimed by `claimant_id` at `claimant_epoch`.
+/// Returns `true` if local topology changed (requiring `SaveConfig`).
+fn reconcile_slots_for_primary(
+    view: &mut ClusterBusView<'_>,
+    claimant_id: &str,
+    claimant_epoch: u64,
+    claimed_slots: &BTreeSet<u16>,
+    sender_endpoint: Option<(&str, u16)>,
+) -> bool {
+    if claimed_slots.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    let mut stale_self_slots = false;
+    let mut stale_peer_owners: BTreeSet<String> = BTreeSet::new();
+    let had_local_slots = !view.assigned_slots.is_empty();
+
+    let mut accepted_slots = BTreeSet::new();
+    for &slot in claimed_slots {
+        if view.assigned_slots.contains(&slot) {
+            if claimant_epoch > *view.my_config_epoch {
+                view.assigned_slots.remove(&slot);
+                view.migrating_slots_to.remove(&slot);
+                view.importing_slots_from.remove(&slot);
+                accepted_slots.insert(slot);
+                changed = true;
+            } else {
+                stale_self_slots = true;
+            }
+            continue;
+        }
+        // Check if another peer currently owns this slot.
+        let existing_owner = view
+            .peers
+            .values()
+            .find(|p| p.node_id != claimant_id && p.replica_of.is_none() && p.slots.contains(&slot))
+            .map(|p| (p.node_id.clone(), p.config_epoch));
+        match existing_owner {
+            Some((owner_id, owner_epoch)) => {
+                if claimant_epoch > owner_epoch {
+                    if let Some(old_owner) = view.peers.get_mut(&owner_id) {
+                        old_owner.slots.remove(&slot);
+                    }
+                    view.runtime.peer_slot_bitmaps.remove(&owner_id);
+                    accepted_slots.insert(slot);
+                    changed = true;
+                } else {
+                    stale_peer_owners.insert(owner_id);
+                }
+            }
+            None => {
+                accepted_slots.insert(slot);
+            }
+        }
+    }
+
+    if let Some(claimant) = view.peers.get_mut(claimant_id) {
+        if claimant_epoch > claimant.config_epoch {
+            claimant.config_epoch = claimant_epoch;
+            changed = true;
+        }
+        if claimant.replica_of.is_some() && !accepted_slots.is_empty() {
+            claimant.replica_of = None;
+            changed = true;
+        }
+        // Only remove slots claimant no longer advertises when claimant's epoch is authoritative.
+        if claimant_epoch >= claimant.config_epoch {
+            let before_len = claimant.slots.len();
+            claimant.slots.retain(|s| claimed_slots.contains(s));
+            if claimant.slots.len() != before_len {
+                changed = true;
+            }
+        }
+        for slot in accepted_slots {
+            if claimant.slots.insert(slot) {
+                changed = true;
+            }
+        }
+    }
+
+    // If I was a primary and ALL my slots were superseded by a higher-epoch primary,
+    // demote myself to replicate the new primary (Redis former-primary rejoin semantics!).
+    if had_local_slots && view.assigned_slots.is_empty() && view.replica_of.is_none() {
+        if let Some(winner) = view.peers.get(claimant_id).cloned() {
+            *view.replica_of = Some(winner.node_id.clone());
+            *view.shard_id = winner.shard_id.clone();
+            view.runtime.pending_actions.push(ClusterBusAction::ReplicatePrimary {
+                primary_id: winner.node_id,
+                ip: winner.ip,
+                port: winner.port,
+            });
+            changed = true;
+        }
+    }
+
+    // Push authoritative UPDATE back to sender if it advertised stale ownership.
+    if let Some((sip, sbus)) = sender_endpoint {
+        if stale_self_slots && !view.assigned_slots.is_empty() {
+            let upd = build_update_message(
+                view,
+                view.node_id,
+                *view.my_config_epoch,
+                view.assigned_slots,
+            );
+            emit_send(view, Some(claimant_id.to_string()), sip.to_string(), sbus, upd);
+        }
+        for owner_id in stale_peer_owners {
+            if let Some(owner) = view.peers.get(&owner_id).cloned()
+                && !owner.slots.is_empty()
+            {
+                let upd = build_update_message(view, &owner.node_id, owner.config_epoch, &owner.slots);
+                emit_send(view, Some(claimant_id.to_string()), sip.to_string(), sbus, upd);
+            }
+        }
+    }
+
+    changed
+}
+
+fn check_promote_peer_to_fail(view: &mut ClusterBusView<'_>, target_id: &str, now_ms: u64) {
+    let Some(rt) = view.runtime.peer_runtime.get(target_id) else {
+        return;
+    };
+    if !rt.pfail || rt.fail {
+        return;
+    }
+    let ttl = view.node_timeout_ms.saturating_mul(2).max(1);
+    let primary_reporters = rt
+        .fail_reports
+        .iter()
+        .filter(|(rep_id, ts)| {
+            now_ms.saturating_sub(**ts) <= ttl
+                && view
+                    .peers
+                    .get(*rep_id)
+                    .is_some_and(|p| p.replica_of.is_none() && !p.slots.is_empty())
+        })
+        .count();
+    let self_primary = usize::from(view.replica_of.is_none() && !view.assigned_slots.is_empty());
+    let total_votes = primary_reporters + self_primary;
+    let total_primaries = voting_primary_count(view);
+    if total_primaries > 0 && total_votes > total_primaries / 2 {
+        if let Some(rt_mut) = view.runtime.peer_runtime.get_mut(target_id) {
+            rt_mut.fail = true;
+            rt_mut.pfail = false;
+        }
+        let mut fail_msg = build_base_message(view, ClusterBusMessageKind::Fail);
+        fail_msg.fail_node_id = Some(target_id.to_string());
+        emit_broadcast(view, fail_msg);
+        view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+    }
+}
+
+fn promote_self_to_primary(view: &mut ClusterBusView<'_>, new_epoch: u64, now_ms: u64) {
+    let Some(old_primary_id) = view.replica_of.take() else {
+        return;
+    };
+    *view.current_epoch = (*view.current_epoch).max(new_epoch);
+    *view.my_config_epoch = new_epoch;
+
+    // Claim all slots owned by the old primary and point old primary (plus sibling replicas) to us.
+    let old_slots = view
+        .peers
+        .get_mut(&old_primary_id)
+        .map(|old| {
+            let taken = std::mem::take(&mut old.slots);
+            old.replica_of = Some(view.node_id.to_string());
+            taken
+        })
+        .unwrap_or_default();
+    for slot in old_slots {
+        view.assigned_slots.insert(slot);
+    }
+    for peer in view.peers.values_mut() {
+        if peer.replica_of.as_deref() == Some(old_primary_id.as_str()) {
+            peer.replica_of = Some(view.node_id.to_string());
+        }
+    }
+
+    view.runtime.peer_slot_bitmaps.clear();
+    view.runtime.election = FailoverElectionState::default();
+
+    // Broadcast PONG + UPDATE announcing our new epoch and slot ownership.
+    let pong = build_gossip_message(view, ClusterBusMessageKind::Pong, None, now_ms, 0);
+    emit_broadcast(view, pong);
+    if !view.assigned_slots.is_empty() {
+        let upd = build_update_message(
+            view,
+            view.node_id,
+            *view.my_config_epoch,
+            view.assigned_slots,
+        );
+        emit_broadcast(view, upd);
+    }
+    view.runtime
+        .pending_actions
+        .push(ClusterBusAction::PromoteToPrimary {
+            old_primary_id,
+            new_config_epoch: new_epoch,
+        });
+    view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+}
+
+fn begin_failover_election(view: &mut ClusterBusView<'_>, now_ms: u64, force_ack: bool) {
+    *view.current_epoch = view.current_epoch.saturating_add(1);
+    let epoch = *view.current_epoch;
+    view.runtime.election.active = true;
+    view.runtime.election.epoch = epoch;
+    view.runtime.election.started_ms = now_ms;
+    view.runtime.election.next_retry_ms =
+        now_ms.saturating_add(view.node_timeout_ms.saturating_mul(2).max(1_000));
+    view.runtime.election.force_ack = force_ack;
+    view.runtime.election.votes.clear();
+    view.runtime.election.manual_waiting_pause = false;
+
+    let mut req = build_base_message(view, ClusterBusMessageKind::FailoverAuthRequest);
+    if force_ack {
+        req.message_flags[0] |= MESSAGE_FORCEACK;
+    }
+    emit_broadcast(view, req);
+}
+
+// ── Public FSM Entrypoints ───────────────────────────────────────────────────
+
+/// Initiate `CLUSTER MEET <ip> <port> <bus_port>`.
+pub fn cluster_bus_meet(
+    view: &mut ClusterBusView<'_>,
+    ip: String,
+    port: u16,
+    bus_port: u16,
+    now_ms: u64,
+) {
+    // Ignore self-meet (same ip+port).
+    if ip == view.ip && port == view.port {
+        return;
+    }
+    let already_known = view
+        .peers
+        .values()
+        .find(|p| p.ip == ip && p.port == port)
+        .map(|p| p.node_id.clone());
+    if let Some(peer_id) = already_known {
+        let msg = build_gossip_message(view, ClusterBusMessageKind::Meet, Some(&peer_id), now_ms, 0);
+        emit_send(view, Some(peer_id), ip, bus_port, msg);
+        return;
+    }
+    if !view
+        .runtime
+        .pending_meets
+        .iter()
+        .any(|m| m.ip == ip && m.port == port && m.bus_port == bus_port)
+    {
+        view.runtime.pending_meets.push(PendingClusterMeet {
+            ip: ip.clone(),
+            port,
+            bus_port,
+            last_sent_ms: now_ms,
+            created_ms: now_ms,
+        });
+    }
+    let msg = build_gossip_message(view, ClusterBusMessageKind::Meet, None, now_ms, 0);
+    emit_send(view, None, ip, bus_port, msg);
+}
+
+/// Start manual `CLUSTER FAILOVER [FORCE|TAKEOVER]` on a replica.
+pub fn cluster_bus_start_manual_failover(
+    view: &mut ClusterBusView<'_>,
+    mode: ClusterFailoverMode,
+    now_ms: u64,
+) -> Result<(), &'static str> {
+    let Some(master_id) = view.replica_of.clone() else {
+        return Err("ERR You should send CLUSTER FAILOVER to a replica");
+    };
+    match mode {
+        ClusterFailoverMode::Takeover => {
+            let next_epoch = view.current_epoch.saturating_add(1);
+            promote_self_to_primary(view, next_epoch, now_ms);
+            Ok(())
+        }
+        ClusterFailoverMode::Force => {
+            begin_failover_election(view, now_ms, true);
+            Ok(())
+        }
+        ClusterFailoverMode::Normal => {
+            let Some(master) = view.peers.get(&master_id).cloned() else {
+                return Err("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE");
+            };
+            if view.runtime.peer_is_fail(&master_id) || view.runtime.peer_is_pfail(&master_id) {
+                return Err("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE");
+            }
+            view.runtime.election.manual_waiting_pause = true;
+            view.runtime.election.manual_target_offset = None;
+            view.runtime.election.manual_deadline_ms =
+                now_ms.saturating_add(MANUAL_FAILOVER_PAUSE_MS);
+            let mf = build_base_message(view, ClusterBusMessageKind::MfStart);
+            emit_send(view, Some(master_id), master.ip, master.bus_port, mf);
+            Ok(())
+        }
+    }
+}
+
+/// Queue a cross-node `SPUBLISH` (`PublishShard`) or `PUBLISH` (`Publish`) onto the cluster bus.
+pub fn cluster_bus_propagate_publish(
+    view: &mut ClusterBusView<'_>,
+    sharded: bool,
+    channel: Vec<u8>,
+    message: Vec<u8>,
+) {
+    let kind = if sharded {
+        ClusterBusMessageKind::PublishShard
+    } else {
+        ClusterBusMessageKind::Publish
+    };
+    let mut msg = build_base_message(view, kind);
+    msg.publish = Some(ClusterBusPublish { channel, message });
+    if sharded {
+        // Send to all live peers in our shard (primary <-> replicas).
+        let targets: Vec<(String, String, u16)> = view
+            .peers
+            .values()
+            .filter(|p| {
+                !view.runtime.peer_is_fail(&p.node_id)
+                    && (p.shard_id == *view.shard_id
+                        || p.replica_of.as_deref() == Some(view.node_id)
+                        || view.replica_of.as_deref() == Some(p.node_id.as_str()))
+            })
+            .map(|p| (p.node_id.clone(), p.ip.clone(), p.bus_port))
+            .collect();
+        for (id, ip, bus_port) in targets {
+            emit_send(view, Some(id), ip, bus_port, msg.clone());
+        }
+    } else {
+        emit_broadcast(view, msg);
+    }
+}
+
+/// Process one decoded inbound `ClusterBusMessage` from `transport_peer_ip`.
+pub fn cluster_bus_on_message(
+    view: &mut ClusterBusView<'_>,
+    transport_peer_ip: &str,
+    msg: ClusterBusMessage,
+    now_ms: u64,
+) {
+    if msg.sender == view.node_id {
+        return;
+    }
+    view.runtime.stats.record_received(msg.kind);
+
+    // Monotonic cluster currentEpoch.
+    if msg.current_epoch > *view.current_epoch {
+        *view.current_epoch = msg.current_epoch;
+    }
+
+    let sender_ip = msg
+        .ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| transport_peer_ip.to_string());
+    let sender_bus_port = if msg.bus_port != 0 {
+        msg.bus_port
+    } else {
+        msg.port.saturating_add(10_000)
+    };
+
+    // Enforce CLUSTER FORGET 60-second blacklist (except explicit inbound MEET if unbanned).
+    if view.runtime.is_forgotten(&msg.sender, now_ms) {
+        return;
+    }
+
+    // Clear any matching pending MEET once we hear from that endpoint.
+    view.runtime
+        .pending_meets
+        .retain(|m| !(m.ip == sender_ip && (m.port == msg.port || m.bus_port == sender_bus_port)));
+
+    // Upsert known peer on MEET, PING, PONG (or update existing peer on any message).
+    let mut topology_changed = false;
+    let should_learn = matches!(
+        msg.kind,
+        ClusterBusMessageKind::Meet | ClusterBusMessageKind::Ping | ClusterBusMessageKind::Pong
+    );
+    if should_learn && !view.peers.contains_key(&msg.sender) {
+        let shard_id = msg
+            .extensions
+            .shard_id
+            .clone()
+            .unwrap_or_else(|| msg.sender.clone());
+        view.peers.insert(
+            msg.sender.clone(),
+            ClusterPeer {
+                node_id: msg.sender.clone(),
+                shard_id,
+                replica_of: msg.replica_of.clone(),
+                ip: sender_ip.clone(),
+                port: msg.port,
+                bus_port: sender_bus_port,
+                hostname: msg.extensions.hostname.clone(),
+                config_epoch: msg.config_epoch,
+                replication_offset: msg.replication_offset,
+                slots: BTreeSet::new(),
+                auxiliary: BTreeMap::new(),
+            },
+        );
+        view.runtime.peer_runtime.insert(
+            msg.sender.clone(),
+            ClusterPeerRuntime {
+                created_ms: now_ms,
+                pong_received_ms: now_ms,
+                last_data_received_ms: now_ms,
+                ..ClusterPeerRuntime::default()
+            },
+        );
+        topology_changed = true;
+    }
+
+    // Update live peer metadata & liveness.
+    if let Some(peer) = view.peers.get_mut(&msg.sender) {
+        if !sender_ip.is_empty() && peer.ip != sender_ip {
+            peer.ip = sender_ip.clone();
+            topology_changed = true;
+        }
+        if msg.port != 0 && peer.port != msg.port {
+            peer.port = msg.port;
+            topology_changed = true;
+        }
+        if sender_bus_port != 0 && peer.bus_port != sender_bus_port {
+            peer.bus_port = sender_bus_port;
+            topology_changed = true;
+        }
+        if let Some(ref sid) = msg.extensions.shard_id
+            && &peer.shard_id != sid
+        {
+            peer.shard_id = sid.clone();
+            topology_changed = true;
+        }
+        if let Some(ref host) = msg.extensions.hostname {
+            peer.hostname = Some(host.clone());
+        }
+        peer.replication_offset = msg.replication_offset;
+        if msg.replica_of.is_none() && msg.config_epoch > peer.config_epoch {
+            peer.config_epoch = msg.config_epoch;
+            topology_changed = true;
+        }
+        // Only adopt replica_of changes from the sender itself when sender isn't claiming stale primaryship.
+        if msg.replica_of != peer.replica_of && msg.replica_of.is_some() {
+            peer.replica_of = msg.replica_of.clone();
+            peer.slots.clear();
+            topology_changed = true;
+        }
+    }
+
+    if let Some(rt) = view.runtime.peer_runtime.get_mut(&msg.sender) {
+        rt.last_data_received_ms = now_ms;
+        if msg.kind == ClusterBusMessageKind::Pong
+            || msg.kind == ClusterBusMessageKind::Ping
+            || msg.kind == ClusterBusMessageKind::Meet
+        {
+            rt.pong_received_ms = now_ms;
+            if rt.pfail || rt.fail {
+                rt.pfail = false;
+                rt.fail = false;
+                rt.fail_reports.clear();
+                topology_changed = true;
+            }
+        }
+    }
+
+    match msg.kind {
+        ClusterBusMessageKind::Ping
+        | ClusterBusMessageKind::Pong
+        | ClusterBusMessageKind::Meet => {
+            // Reconcile primary slot bitmap (skip O(slots) work when cached bitmap + epoch match).
+            if msg.replica_of.is_none() {
+                let cache_hit = view
+                    .runtime
+                    .peer_slot_bitmaps
+                    .get(&msg.sender)
+                    .is_some_and(|(bm, ep)| *ep == msg.config_epoch && *bm == msg.slots)
+                    && view
+                        .peers
+                        .get(&msg.sender)
+                        .is_some_and(|p| p.replica_of.is_none() && !p.slots.is_empty());
+                if !cache_hit {
+                    let claimed_slots = bitmap_to_slots(&msg.slots);
+                    if reconcile_slots_for_primary(
+                        view,
+                        &msg.sender,
+                        msg.config_epoch,
+                        &claimed_slots,
+                        Some((&sender_ip, sender_bus_port)),
+                    ) {
+                        topology_changed = true;
+                    }
+                    if view
+                        .peers
+                        .get(&msg.sender)
+                        .is_some_and(|p| p.replica_of.is_none() && p.slots == claimed_slots)
+                    {
+                        view.runtime
+                            .peer_slot_bitmaps
+                            .insert(msg.sender.clone(), (msg.slots, msg.config_epoch));
+                    } else {
+                        view.runtime.peer_slot_bitmaps.remove(&msg.sender);
+                    }
+                }
+            }
+
+            // If we are waiting for master MFSTART pause ACK, inspect MESSAGE_PAUSED on PONG.
+            if msg.kind == ClusterBusMessageKind::Pong
+                && view.runtime.election.manual_waiting_pause
+                && view.replica_of.as_deref() == Some(msg.sender.as_str())
+                && (msg.message_flags[0] & MESSAGE_PAUSED) != 0
+            {
+                view.runtime.election.manual_target_offset = Some(msg.replication_offset);
+                if view.replication_offset >= msg.replication_offset {
+                    begin_failover_election(view, now_ms, true);
+                }
+            }
+
+            // Merge forgotten_nodes extension.
+            for forgotten in &msg.extensions.forgotten_nodes {
+                if forgotten.node_id == view.node_id || forgotten.ttl == 0 {
+                    continue;
+                }
+                let exp = now_ms.saturating_add(forgotten.ttl.saturating_mul(1000));
+                view.runtime
+                    .forgotten_nodes
+                    .entry(forgotten.node_id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(exp))
+                    .or_insert(exp);
+                if view.peers.remove(&forgotten.node_id).is_some() {
+                    view.runtime.peer_runtime.remove(&forgotten.node_id);
+                    topology_changed = true;
+                }
+            }
+
+            // Process gossip entries: record PFAIL/FAIL failure reports & MEET unknown peers.
+            let sender_is_primary = view
+                .peers
+                .get(&msg.sender)
+                .is_some_and(|p| p.replica_of.is_none() && !p.slots.is_empty());
+            for g in &msg.gossip {
+                if g.node_id == view.node_id || view.runtime.is_forgotten(&g.node_id, now_ms) {
+                    continue;
+                }
+                if view.peers.contains_key(&g.node_id) {
+                    if (g.flags & (NODE_PFAIL | NODE_FAIL)) != 0 && sender_is_primary {
+                        let rt = view
+                            .runtime
+                            .peer_runtime
+                            .entry(g.node_id.clone())
+                            .or_default();
+                        rt.fail_reports.insert(msg.sender.clone(), now_ms);
+                        // Objective NODE_FAIL gossip from a live voting primary promotes
+                        // our local PFAIL even if the earlier FAIL broadcast was dropped.
+                        if (g.flags & NODE_FAIL) != 0 && rt.pfail && !rt.fail {
+                            rt.fail = true;
+                            rt.pfail = false;
+                            topology_changed = true;
+                        } else {
+                            check_promote_peer_to_fail(view, &g.node_id, now_ms);
+                        }
+                    }
+                } else if let Some(gip) = g.ip
+                    && g.port != 0
+                {
+                    let gbus = if g.bus_port != 0 {
+                        g.bus_port
+                    } else {
+                        g.port.saturating_add(10_000)
+                    };
+                    cluster_bus_meet(view, gip.to_string(), g.port, gbus, now_ms);
+                }
+            }
+
+            // Reply with PONG on PING or MEET.
+            if matches!(msg.kind, ClusterBusMessageKind::Ping | ClusterBusMessageKind::Meet) {
+                let extra = if view.runtime.paused_for_mf_until_ms > now_ms {
+                    MESSAGE_PAUSED
+                } else {
+                    0
+                };
+                let pong = build_gossip_message(
+                    view,
+                    ClusterBusMessageKind::Pong,
+                    Some(&msg.sender),
+                    now_ms,
+                    extra,
+                );
+                emit_send(
+                    view,
+                    Some(msg.sender.clone()),
+                    sender_ip,
+                    sender_bus_port,
+                    pong,
+                );
+            }
+        }
+        ClusterBusMessageKind::Update => {
+            if let Some(upd) = msg.update
+                && upd.node_id != view.node_id
+                && !view.runtime.is_forgotten(&upd.node_id, now_ms)
+            {
+                if upd.config_epoch > *view.current_epoch {
+                    *view.current_epoch = upd.config_epoch;
+                }
+                let slots = bitmap_to_slots(&upd.slots);
+                if reconcile_slots_for_primary(
+                    view,
+                    &upd.node_id,
+                    upd.config_epoch,
+                    &slots,
+                    None,
+                ) {
+                    topology_changed = true;
+                }
+            }
+        }
+        ClusterBusMessageKind::Fail => {
+            if let Some(target_id) = msg.fail_node_id
+                && target_id != view.node_id
+                && view.peers.contains_key(&target_id)
+            {
+                let rt = view.runtime.peer_runtime.entry(target_id).or_default();
+                if !rt.fail {
+                    rt.fail = true;
+                    rt.pfail = false;
+                    rt.fail_reports.insert(msg.sender, now_ms);
+                    topology_changed = true;
+                }
+            }
+        }
+        ClusterBusMessageKind::FailoverAuthRequest => {
+            // Only primaries owning >= 1 slot may vote.
+            if view.replica_of.is_some() || view.assigned_slots.is_empty() {
+                return;
+            }
+            // Candidate must be a replica of a known primary.
+            let Some(ref cand_master_id) = msg.replica_of else {
+                return;
+            };
+            let force_ack = (msg.message_flags[0] & MESSAGE_FORCEACK) != 0;
+            // Safety check 1: never vote twice in the same epoch!
+            if view.runtime.last_vote_epoch >= msg.current_epoch {
+                return;
+            }
+            // Safety check 2: request epoch must be >= our current_epoch.
+            if msg.current_epoch < *view.current_epoch {
+                return;
+            }
+            // Safety check 3: candidate's primary must be marked FAIL (unless FORCEACK).
+            if !force_ack {
+                if cand_master_id == view.node_id {
+                    // I am the primary and I am alive!
+                    return;
+                }
+                if !view.runtime.peer_is_fail(cand_master_id) {
+                    return;
+                }
+                if let Some(master) = view.peers.get(cand_master_id)
+                    && msg.config_epoch < master.config_epoch
+                {
+                    return;
+                }
+            }
+            // Grant vote!
+            *view.current_epoch = (*view.current_epoch).max(msg.current_epoch);
+            view.runtime.last_vote_epoch = msg.current_epoch;
+            view.runtime.last_vote_time_ms = now_ms;
+            let mut ack = build_base_message(view, ClusterBusMessageKind::FailoverAuthAck);
+            ack.current_epoch = msg.current_epoch;
+            emit_send(view, Some(msg.sender), sender_ip, sender_bus_port, ack);
+        }
+        ClusterBusMessageKind::FailoverAuthAck => {
+            if !view.runtime.election.active {
+                return;
+            }
+            if msg.current_epoch != view.runtime.election.epoch {
+                return;
+            }
+            // Count vote only from known voting primaries (owning >= 1 slot).
+            let sender_is_voting_primary = view
+                .peers
+                .get(&msg.sender)
+                .is_some_and(|p| p.replica_of.is_none() && !p.slots.is_empty());
+            if !sender_is_voting_primary {
+                return;
+            }
+            view.runtime.election.votes.insert(msg.sender);
+            let total_voting_primaries = voting_primary_count(view);
+            let quorum = total_voting_primaries / 2 + 1;
+            if total_voting_primaries > 0 && view.runtime.election.votes.len() >= quorum {
+                let winning_epoch = view.runtime.election.epoch;
+                promote_self_to_primary(view, winning_epoch, now_ms);
+            }
+        }
+        ClusterBusMessageKind::MfStart => {
+            if view.replica_of.is_none()
+                && msg.replica_of.as_deref() == Some(view.node_id)
+            {
+                let until_ms = now_ms.saturating_add(MANUAL_FAILOVER_PAUSE_MS);
+                view.runtime.paused_for_mf_until_ms = until_ms;
+                view.runtime
+                    .pending_actions
+                    .push(ClusterBusAction::PauseWritesForManualFailover {
+                        replica_id: msg.sender.clone(),
+                        until_ms,
+                    });
+                let pong = build_gossip_message(
+                    view,
+                    ClusterBusMessageKind::Pong,
+                    Some(&msg.sender),
+                    now_ms,
+                    MESSAGE_PAUSED,
+                );
+                emit_send(view, Some(msg.sender), sender_ip, sender_bus_port, pong);
+            }
+        }
+        ClusterBusMessageKind::Publish | ClusterBusMessageKind::PublishShard => {
+            if let Some(p) = msg.publish {
+                view.runtime
+                    .pending_actions
+                    .push(ClusterBusAction::DeliverPubSub {
+                        sharded: msg.kind == ClusterBusMessageKind::PublishShard,
+                        channel: p.channel,
+                        message: p.message,
+                    });
+            }
+        }
+    }
+
+    if topology_changed {
+        view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+    }
+}
+
+/// Periodic deterministic cluster cron tick (called every ~100ms in live server
+/// and every simulated tick in DST).
+pub fn cluster_bus_tick(view: &mut ClusterBusView<'_>, now_ms: u64) {
+    // 1. Expire completed CLUSTER FORGET bans.
+    view.runtime
+        .forgotten_nodes
+        .retain(|_, &mut exp| exp > now_ms);
+
+    // 2. Retry pending MEET handshakes (bounded to 60s lifetime).
+    let pending_meets: Vec<PendingClusterMeet> = view.runtime.pending_meets.clone();
+    let mut keep_meets = Vec::with_capacity(pending_meets.len());
+    for mut m in pending_meets {
+        if now_ms.saturating_sub(m.created_ms) > CLUSTER_FORGET_BAN_MS {
+            continue;
+        }
+        if now_ms.saturating_sub(m.last_sent_ms) >= 250 {
+            m.last_sent_ms = now_ms;
+            let msg = build_gossip_message(view, ClusterBusMessageKind::Meet, None, now_ms, 0);
+            emit_send(view, None, m.ip.clone(), m.bus_port, msg);
+        }
+        keep_meets.push(m);
+    }
+    view.runtime.pending_meets = keep_meets;
+
+    // 3. Periodic PING and PFAIL -> FAIL detection for every known peer.
+    let node_timeout = view.node_timeout_ms.max(200);
+    let ping_interval = (node_timeout / 2).clamp(200, 1_000);
+    let fail_report_ttl = node_timeout.saturating_mul(2);
+    let peer_snapshot: Vec<(String, String, u16)> = view
+        .peers
+        .values()
+        .map(|p| (p.node_id.clone(), p.ip.clone(), p.bus_port))
+        .collect();
+
+    for (peer_id, peer_ip, peer_bus_port) in peer_snapshot {
+        let rt = view
+            .runtime
+            .peer_runtime
+            .entry(peer_id.clone())
+            .or_insert_with(|| ClusterPeerRuntime {
+                created_ms: now_ms,
+                pong_received_ms: now_ms,
+                last_data_received_ms: now_ms,
+                ..ClusterPeerRuntime::default()
+            });
+        // Prune expired failure reports.
+        rt.fail_reports
+            .retain(|_, &mut ts| now_ms.saturating_sub(ts) <= fail_report_ttl);
+
+        // Mark PFAIL if an outstanding PING has gone unanswered past node_timeout.
+        let unanswered_ms = if rt.ping_sent_ms > rt.pong_received_ms {
+            now_ms.saturating_sub(rt.ping_sent_ms)
+        } else {
+            0
+        };
+        let mut newly_pfail = false;
+        if unanswered_ms > node_timeout && !rt.pfail && !rt.fail {
+            rt.pfail = true;
+            newly_pfail = true;
+        }
+
+        // Send periodic PING if due (and record first ping_sent_ms if no reply yet so timeout advances!).
+        let should_ping = rt.ping_sent_ms == 0
+            || (rt.pong_received_ms >= rt.ping_sent_ms
+                && now_ms.saturating_sub(rt.pong_received_ms) >= ping_interval)
+            || (rt.ping_sent_ms > rt.pong_received_ms
+                && now_ms.saturating_sub(rt.ping_sent_ms) >= ping_interval
+                && now_ms.saturating_sub(rt.last_data_received_ms) >= ping_interval);
+        if should_ping {
+            if rt.ping_sent_ms <= rt.pong_received_ms {
+                rt.ping_sent_ms = now_ms;
+            }
+            let msg = build_gossip_message(
+                view,
+                ClusterBusMessageKind::Ping,
+                Some(&peer_id),
+                now_ms,
+                0,
+            );
+            emit_send(view, Some(peer_id.clone()), peer_ip, peer_bus_port, msg);
+        }
+
+        if newly_pfail || view.runtime.peer_is_pfail(&peer_id) {
+            check_promote_peer_to_fail(view, &peer_id, now_ms);
+        }
+    }
+
+    // 4. Manual failover waiting on master pause + offset catch-up.
+    if view.runtime.election.manual_waiting_pause {
+        if let Some(target_off) = view.runtime.election.manual_target_offset
+            && view.replication_offset >= target_off
+        {
+            begin_failover_election(view, now_ms, true);
+        } else if now_ms >= view.runtime.election.manual_deadline_ms {
+            view.runtime.election.manual_waiting_pause = false;
+        }
+    }
+
+    // 5. Automatic failover on replicas when their primary is marked NODE_FAIL.
+    if let Some(ref master_id) = view.replica_of.clone()
+        && !view.replica_no_failover
+        && view.runtime.peer_is_fail(master_id)
+    {
+        // Only trigger if the failed primary actually owns slots.
+        let master_has_slots = view
+            .peers
+            .get(master_id)
+            .is_some_and(|m| !m.slots.is_empty());
+        if master_has_slots {
+            if !view.runtime.election.active {
+                if view.runtime.election.next_retry_ms == 0 {
+                    // Deterministic rank-based election stagger by replication offset (higher offset starts earlier!).
+                    let rank = view
+                        .peers
+                        .values()
+                        .filter(|p| {
+                            p.replica_of.as_deref() == Some(master_id.as_str())
+                                && p.replication_offset > view.replication_offset
+                        })
+                        .count() as u64;
+                    let delay = 200u64.saturating_add(rank.saturating_mul(250));
+                    view.runtime.election.next_retry_ms = now_ms.saturating_add(delay);
+                } else if now_ms >= view.runtime.election.next_retry_ms {
+                    begin_failover_election(view, now_ms, false);
+                }
+            } else if now_ms >= view.runtime.election.next_retry_ms {
+                // Previous election timed out (e.g. split vote or dropped ACKs): retry at higher epoch!
+                begin_failover_election(view, now_ms, view.runtime.election.force_ack);
+            }
+        }
+    }
+}
+
+/// Broadcast an immediate `PONG` carrying updated topology/slots/forgotten-nodes
+/// to all known peers (called after live admin topology mutations when links are active).
+pub fn cluster_bus_broadcast_pong(view: &mut ClusterBusView<'_>, now_ms: u64) {
+    if view.peers.is_empty() {
+        return;
+    }
+    let pong = build_gossip_message(view, ClusterBusMessageKind::Pong, None, now_ms, 0);
+    emit_broadcast(view, pong);
+}
+
+/// Drain all queued outbound actions from the FSM.
+pub fn cluster_bus_drain_actions(view: &mut ClusterBusView<'_>) -> Vec<ClusterBusAction> {
+    std::mem::take(&mut view.runtime.pending_actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fr_protocol::cluster_bus::{encode_cluster_bus_frame, parse_cluster_bus_frame};
+
+    fn id(n: u8) -> String {
+        format!("{n:040x}")
+    }
+
+    #[test]
+    fn meet_gossip_converges_and_roundtrips_wire_codec() {
+        let mut a = ClusterBusNode::new(id(1), id(101), "127.0.0.1".into(), 7001, 17001);
+        let mut b = ClusterBusNode::new(id(2), id(102), "127.0.0.1".into(), 7002, 17002);
+        let mut c = ClusterBusNode::new(id(3), id(103), "127.0.0.1".into(), 7003, 17003);
+        a.assigned_slots.insert(0);
+        a.my_config_epoch = 1;
+        a.current_epoch = 1;
+        b.assigned_slots.insert(1);
+        b.my_config_epoch = 2;
+        b.current_epoch = 2;
+        c.assigned_slots.insert(2);
+        c.my_config_epoch = 3;
+        c.current_epoch = 3;
+
+        // A meets B, B meets C -> gossip should converge all 3 into full mesh!
+        cluster_bus_meet(&mut a.as_view(), "127.0.0.1".into(), 7002, 17002, 1_000);
+        cluster_bus_meet(&mut b.as_view(), "127.0.0.1".into(), 7003, 17003, 1_000);
+
+        let mut nodes = [a, b, c];
+        for tick in 0..20u64 {
+            let now = 1_000 + tick * 200;
+            let mut in_flight: Vec<(usize, String, Vec<u8>)> = Vec::new();
+            for idx in 0..3 {
+                cluster_bus_tick(&mut nodes[idx].as_view(), now);
+                let actions = cluster_bus_drain_actions(&mut nodes[idx].as_view());
+                for act in actions {
+                    match act {
+                        ClusterBusAction::Send {
+                            bus_port, message, ..
+                        } => {
+                            let wire = encode_cluster_bus_frame(&message).expect("encode bus frame");
+                            if let Some(dst) = nodes.iter().position(|n| n.bus_port == bus_port) {
+                                in_flight.push((dst, nodes[idx].ip.clone(), wire));
+                            }
+                        }
+                        ClusterBusAction::Broadcast(message) => {
+                            let wire = encode_cluster_bus_frame(&message).expect("encode broadcast");
+                            for dst in 0..3 {
+                                if dst != idx {
+                                    in_flight.push((dst, nodes[idx].ip.clone(), wire.clone()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (dst, src_ip, wire) in in_flight {
+                let (decoded, consumed) = parse_cluster_bus_frame(&wire)
+                    .expect("valid wire frame")
+                    .expect("complete wire frame");
+                assert_eq!(consumed, wire.len());
+                cluster_bus_on_message(&mut nodes[dst].as_view(), &src_ip, decoded, now + 10);
+            }
+        }
+
+        for n in &nodes {
+            assert_eq!(n.peers.len(), 2, "node {} did not converge full mesh", n.node_id);
+            assert!(n.runtime.stats.total_sent() > 0);
+            assert!(n.runtime.stats.total_received() > 0);
+        }
+    }
+
+    #[test]
+    fn forget_blacklist_prevents_gossip_reintroduction_for_60s() {
+        let mut a = ClusterBusNode::new(id(1), id(101), "127.0.0.1".into(), 7001, 17001);
+        a.runtime.forget_node(&id(9), 1_000);
+        assert!(a.runtime.is_forgotten(&id(9), 1_000));
+        assert!(a.runtime.is_forgotten(&id(9), 60_999));
+        assert!(!a.runtime.is_forgotten(&id(9), 61_000));
+    }
+}

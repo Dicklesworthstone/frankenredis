@@ -13484,3 +13484,392 @@ fn three_fr_sentinels_quorum_two_execute_notification_and_reconfig_scripts() {
     }
     drop(sentinels);
 }
+
+fn resp_bulk_text(frame: &RespFrame) -> Option<String> {
+    match frame {
+        RespFrame::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        RespFrame::SimpleString(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn try_send_cluster_cmd(port: u16, parts: &[&[u8]]) -> Option<RespFrame> {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    stream.write_all(&encode_command(parts)).ok()?;
+    let mut buf = vec![0u8; 65536];
+    let mut acc = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => {
+                acc.extend_from_slice(&buf[..n]);
+                if let Ok(parsed) = parse_frame(&acc) {
+                    return Some(parsed.frame);
+                }
+            }
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn cluster_info_field(info: &str, key: &str) -> Option<String> {
+    info.lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .find_map(|l| l.strip_prefix(&format!("{key}:")).map(str::to_string))
+}
+
+/// Companion live 6-node (3 primary + 3 replica) TCP E2E cluster test (`ri7xn.3`):
+/// bootstraps solely via live `CLUSTER MEET`, `ADDSLOTSRANGE`, and `REPLICATE`,
+/// verifies `CLUSTER INFO`/`NODES`/`SLOTS`/`SHARDS`/`LINKS` convergence, `MOVED`
+/// routing, cross-node `PUBLISH` + `SPUBLISH`, primary `SIGKILL` -> automatic
+/// `PFAIL`/`FAIL` failover + former-primary rejoin demotion, manual
+/// `CLUSTER FAILOVER FORCE`, and `CLUSTER FORGET` 60-second ghost-ban enforcement.
+#[cfg(unix)]
+#[test]
+fn six_node_live_tcp_cluster_meet_gossip_failover_forget_and_spublish() {
+    let base_dir = unique_temp_dir("fr-e2e-6node-cluster");
+    let ports: [u16; 6] = [
+        reserve_cluster_port(),
+        reserve_cluster_port(),
+        reserve_cluster_port(),
+        reserve_cluster_port(),
+        reserve_cluster_port(),
+        reserve_cluster_port(),
+    ];
+    let mut conf_paths = Vec::with_capacity(6);
+    let mut procs = Vec::with_capacity(6);
+
+    for (idx, &port) in ports.iter().enumerate() {
+        let ndir = base_dir.join(format!("node-{idx}"));
+        std::fs::create_dir_all(&ndir).expect("mkdir node dir");
+        let conf = ndir.join("redis.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "dir {}\n\
+                 save \"\"\n\
+                 cluster-enabled yes\n\
+                 cluster-config-file nodes.conf\n\
+                 cluster-node-timeout 1500\n",
+                ndir.display()
+            ),
+        )
+        .expect("write cluster node conf");
+        let proc = spawn_frankenredis_with_config(port, conf.to_str().unwrap());
+        conf_paths.push(conf);
+        procs.push(Some(proc));
+    }
+
+    // Collect each node's generated 40-char cluster node ID.
+    let mut node_ids = Vec::with_capacity(6);
+    for &port in &ports {
+        let mut c = connect_client(port);
+        let id = resp_bulk_text(&send_command(&mut c, &[b"CLUSTER", b"MYID"]))
+            .expect("CLUSTER MYID bulk string");
+        assert_eq!(id.len(), 40, "expected 40-char hex node ID, got {id:?}");
+        node_ids.push(id);
+    }
+
+    // 1. Bootstrap 6-node mesh purely via chain CLUSTER MEET (0->1->2->3->4->5)
+    //    so transitive gossip MUST discover all 6 nodes across every peer!
+    for i in 0..5 {
+        let mut c = connect_client(ports[i]);
+        let target_port = ports[i + 1].to_string();
+        let reply = send_command(
+            &mut c,
+            &[b"CLUSTER", b"MEET", b"127.0.0.1", target_port.as_bytes()],
+        );
+        assert_eq!(reply, RespFrame::SimpleString("OK".to_string()));
+    }
+
+    wait_until(
+        Duration::from_secs(15),
+        || {
+            ports.iter().all(|&p| {
+                try_send_cluster_cmd(p, &[b"CLUSTER", b"INFO"])
+                    .and_then(|f| resp_bulk_text(&f))
+                    .and_then(|info| cluster_info_field(&info, "cluster_known_nodes"))
+                    .as_deref()
+                    == Some("6")
+            })
+        },
+        "all 6 nodes did not converge to cluster_known_nodes:6 via live CLUSTER MEET gossip",
+    );
+
+    // 2. Assign all 16,384 hash slots across primaries 0, 1, 2 and attach replicas 3->0, 4->1, 5->2.
+    let slot_ranges: [(&[u8], &[u8]); 3] = [
+        (b"0", b"5460"),
+        (b"5461", b"10922"),
+        (b"10923", b"16383"),
+    ];
+    for (p_idx, (start, end)) in slot_ranges.iter().enumerate() {
+        let mut c = connect_client(ports[p_idx]);
+        let r = send_command(&mut c, &[b"CLUSTER", b"ADDSLOTSRANGE", start, end]);
+        assert_eq!(r, RespFrame::SimpleString("OK".to_string()));
+    }
+
+    // Wait for replicas to learn primaries before CLUSTER REPLICATE.
+    for shard in 0..3 {
+        let mut c = connect_client(ports[shard + 3]);
+        let r = send_command(
+            &mut c,
+            &[b"CLUSTER", b"REPLICATE", node_ids[shard].as_bytes()],
+        );
+        assert_eq!(r, RespFrame::SimpleString("OK".to_string()));
+    }
+
+    // Wait for all 6 nodes to converge: cluster_state:ok, 16384 slots ok, size 3, live links & counters.
+    wait_until(
+        Duration::from_secs(15),
+        || {
+            ports.iter().all(|&p| {
+                try_send_cluster_cmd(p, &[b"CLUSTER", b"INFO"])
+                    .and_then(|f| resp_bulk_text(&f))
+                    .is_some_and(|info| {
+                        cluster_info_field(&info, "cluster_state").as_deref() == Some("ok")
+                            && cluster_info_field(&info, "cluster_slots_assigned").as_deref()
+                                == Some("16384")
+                            && cluster_info_field(&info, "cluster_slots_ok").as_deref()
+                                == Some("16384")
+                            && cluster_info_field(&info, "cluster_size").as_deref() == Some("3")
+                            && cluster_info_field(&info, "cluster_stats_messages_sent")
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .unwrap_or(0)
+                                > 0
+                            && cluster_info_field(&info, "cluster_stats_messages_received")
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .unwrap_or(0)
+                                > 0
+                    })
+            })
+        },
+        "6-node cluster did not converge to cluster_state:ok with 16384 slots and bus counters",
+    );
+
+    // Wait for replica 3 (of primary 0) to establish replication link so writes sync before failover!
+    wait_for_replica_sync(ports[3], Duration::from_secs(10));
+
+    // Verify CLUSTER LINKS reports live bus links, CLUSTER SLOTS & SHARDS return 3 shards.
+    {
+        let mut c = connect_client(ports[0]);
+        let links = send_command(&mut c, &[b"CLUSTER", b"LINKS"]);
+        match links {
+            RespFrame::Array(Some(items)) => {
+                assert!(
+                    items.len() >= 5,
+                    "expected live cluster bus links on node 0, got {}",
+                    items.len()
+                );
+            }
+            other => panic!("expected array from CLUSTER LINKS, got {other:?}"),
+        }
+        let slots = send_command(&mut c, &[b"CLUSTER", b"SLOTS"]);
+        match slots {
+            RespFrame::Array(Some(items)) => assert_eq!(items.len(), 3, "expected 3 slot ranges"),
+            other => panic!("expected array from CLUSTER SLOTS, got {other:?}"),
+        }
+        let shards = send_command(&mut c, &[b"CLUSTER", b"SHARDS"]);
+        match shards {
+            RespFrame::Array(Some(items)) => assert_eq!(items.len(), 3, "expected 3 shards"),
+            other => panic!("expected array from CLUSTER SHARDS, got {other:?}"),
+        }
+    }
+
+    // 3. Write a key owned by Primary 0 (slot <= 5460) and verify MOVED redirect from Primary 1!
+    // Find a key hashing to slot <= 5460.
+    let key_slot0 = (0..1000)
+        .map(|n| format!("cluster_key_{n}"))
+        .find(|k| fr_store::crc16_slot(k.as_bytes()) <= 5460)
+        .expect("key in shard 0");
+    {
+        let mut c1 = connect_client(ports[1]);
+        let moved = send_command(&mut c1, &[b"SET", key_slot0.as_bytes(), b"v1"]);
+        match moved {
+            RespFrame::Error(msg) => assert!(
+                msg.starts_with("MOVED ") && msg.ends_with(&format!(":{}", ports[0])),
+                "expected MOVED to primary 0 ({}), got {msg:?}",
+                ports[0]
+            ),
+            other => panic!("expected MOVED error from non-owner primary 1, got {other:?}"),
+        }
+        let mut c0 = connect_client(ports[0]);
+        assert_eq!(
+            send_command(&mut c0, &[b"SET", key_slot0.as_bytes(), b"before_failover"]),
+            RespFrame::SimpleString("OK".to_string())
+        );
+    }
+
+    // Wait for replica 3 to replicate key_slot0 before killing primary 0.
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            let mut r = connect_client(ports[3]);
+            let _ = send_command(&mut r, &[b"READONLY"]);
+            send_command(&mut r, &[b"GET", key_slot0.as_bytes()])
+                == RespFrame::BulkString(Some(b"before_failover".to_vec()))
+        },
+        "replica 3 did not replicate key_slot0 before failover",
+    );
+
+    // 4. Cross-node cluster-bus PUBLISH (subscriber on node 2, publisher on node 0).
+    {
+        let mut sub = BufferedTcpClient::connect(ports[2]);
+        let sub_ack = sub.send_command(&[b"SUBSCRIBE", b"cluster:global:ch"]);
+        assert!(matches!(sub_ack, RespFrame::Array(Some(_))));
+
+        let mut pub_client = connect_client(ports[0]);
+        let _ = send_command(&mut pub_client, &[b"PUBLISH", b"cluster:global:ch", b"hello_bus"]);
+
+        let pushed = sub.read_response();
+        assert_eq!(
+            pushed,
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"message".to_vec())),
+                RespFrame::BulkString(Some(b"cluster:global:ch".to_vec())),
+                RespFrame::BulkString(Some(b"hello_bus".to_vec())),
+            ])),
+            "cross-node CLUSTERMSG_TYPE_PUBLISH did not reach subscriber on node 2"
+        );
+    }
+
+    // 5. Kill Primary 0 (SIGKILL) -> verify automatic PFAIL -> FAIL -> Replica 3 promotes to primary!
+    let failover_start = Instant::now();
+    if let Some(mut p0) = procs[0].take() {
+        let _ = p0.child.kill();
+        let _ = p0.child.wait();
+    }
+
+    wait_until(
+        Duration::from_secs(20),
+        || {
+            try_send_cluster_cmd(ports[3], &[b"CLUSTER", b"NODES"])
+                .and_then(|f| resp_bulk_text(&f))
+                .is_some_and(|nodes| {
+                    nodes.lines().any(|l| {
+                        l.starts_with(&node_ids[3])
+                            && l.contains("myself,master")
+                            && l.contains("0-5460")
+                    })
+                })
+        },
+        "replica 3 did not automatically promote to primary owning 0-5460 after primary 0 SIGKILL",
+    );
+    let failover_ms = failover_start.elapsed().as_millis();
+    eprintln!("cluster-e2e: automatic failover completed in {failover_ms}ms (new primary={})", node_ids[3]);
+
+    // Verify all 5 surviving nodes converge cluster_state:ok and new writes work on promoted node 3!
+    wait_until(
+        Duration::from_secs(15),
+        || {
+            ports[1..].iter().all(|&p| {
+                try_send_cluster_cmd(p, &[b"CLUSTER", b"INFO"])
+                    .and_then(|f| resp_bulk_text(&f))
+                    .is_some_and(|info| {
+                        cluster_info_field(&info, "cluster_state").as_deref() == Some("ok")
+                            && cluster_info_field(&info, "cluster_slots_ok").as_deref()
+                                == Some("16384")
+                    })
+            })
+        },
+        "surviving 5 nodes did not converge to cluster_state:ok after automatic failover",
+    );
+    {
+        let mut c3 = connect_client(ports[3]);
+        assert_eq!(
+            send_command(&mut c3, &[b"GET", key_slot0.as_bytes()]),
+            RespFrame::BulkString(Some(b"before_failover".to_vec()))
+        );
+        assert_eq!(
+            send_command(&mut c3, &[b"SET", key_slot0.as_bytes(), b"after_failover"]),
+            RespFrame::SimpleString("OK".to_string())
+        );
+    }
+
+    // 6. Restart former primary 0 -> verify it automatically demotes to replica of node 3 and catches up!
+    procs[0] = Some(spawn_frankenredis_with_config(
+        ports[0],
+        conf_paths[0].to_str().unwrap(),
+    ));
+    wait_until(
+        Duration::from_secs(15),
+        || {
+            try_send_cluster_cmd(ports[0], &[b"CLUSTER", b"NODES"])
+                .and_then(|f| resp_bulk_text(&f))
+                .is_some_and(|nodes| {
+                    nodes.lines().any(|l| {
+                        l.starts_with(&node_ids[0])
+                            && l.contains("myself,slave")
+                            && l.contains(&node_ids[3])
+                    })
+                })
+        },
+        "restarted former primary 0 did not demote to replica of promoted primary 3",
+    );
+
+    // 7. Manual CLUSTER FAILOVER FORCE on replica 4 (promoting over primary 1).
+    {
+        let mut c4 = connect_client(ports[4]);
+        assert_eq!(
+            send_command(&mut c4, &[b"CLUSTER", b"FAILOVER", b"FORCE"]),
+            RespFrame::SimpleString("OK".to_string())
+        );
+    }
+    wait_until(
+        Duration::from_secs(15),
+        || {
+            try_send_cluster_cmd(ports[4], &[b"CLUSTER", b"NODES"])
+                .and_then(|f| resp_bulk_text(&f))
+                .is_some_and(|nodes| {
+                    nodes.lines().any(|l| {
+                        l.starts_with(&node_ids[4])
+                            && l.contains("myself,master")
+                            && l.contains("5461-10922")
+                    })
+                })
+        },
+        "manual CLUSTER FAILOVER FORCE on replica 4 did not promote it to master of 5461-10922",
+    );
+
+    // 8. CLUSTER FORGET 60-second ban enforcement: kill spare replica 5 and FORGET it on all surviving nodes.
+    if let Some(mut p5) = procs[5].take() {
+        let _ = p5.child.kill();
+        let _ = p5.child.wait();
+    }
+    for &p in &ports[..5] {
+        let mut c = connect_client(p);
+        let r = send_command(&mut c, &[b"CLUSTER", b"FORGET", node_ids[5].as_bytes()]);
+        assert!(
+            r == RespFrame::SimpleString("OK".to_string())
+                || matches!(&r, RespFrame::Error(e) if e.contains("Unknown node")),
+            "unexpected CLUSTER FORGET reply on port {p}: {r:?}"
+        );
+    }
+    thread::sleep(Duration::from_millis(800));
+    for &p in &ports[..5] {
+        let mut c = connect_client(p);
+        let info = resp_bulk_text(&send_command(&mut c, &[b"CLUSTER", b"INFO"]))
+            .expect("CLUSTER INFO");
+        assert_eq!(
+            cluster_info_field(&info, "cluster_known_nodes").as_deref(),
+            Some("5"),
+            "forgotten node 5 resurrected via gossip on port {p}!\n{info}"
+        );
+    }
+
+    for &p in &ports[..5] {
+        send_shutdown_nosave(p);
+    }
+    drop(procs);
+}

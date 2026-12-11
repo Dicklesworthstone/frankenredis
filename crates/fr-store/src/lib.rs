@@ -9,6 +9,13 @@ mod packed_set;
 // (frankenredis-uhthd step 2); it serves SCAN and RANDOMKEY itself, which is what
 // let `ordered_keys` and `random_key_slots` be deleted.
 mod keyspace_dict;
+pub mod cluster_bus_fsm;
+pub use cluster_bus_fsm::{
+    ClusterBusAction, ClusterBusNode, ClusterBusRuntimeState, ClusterBusStats, ClusterBusView,
+    ClusterFailoverMode, ClusterLinkSnapshot, ClusterPeerRuntime, cluster_bus_broadcast_pong,
+    cluster_bus_drain_actions, cluster_bus_meet, cluster_bus_on_message,
+    cluster_bus_propagate_publish, cluster_bus_start_manual_failover, cluster_bus_tick,
+};
 pub use fr_sentinel::consensus::{PeerAsk as SentinelPeerAsk, PeerReply as SentinelPeerReply};
 /// (frankenredis-rc-sentinel-failover) The `SLAVEOF` writes the sentinel
 /// failover machine asks fr-server to perform; re-exported so fr-runtime and
@@ -8527,6 +8534,10 @@ pub struct Store {
     /// CLUSTER epoch admin paths need both even before a peer registry exists.
     pub cluster_current_epoch: u64,
     pub cluster_my_config_epoch: u64,
+    /// Configured `cluster-node-timeout` in ms, mirrored from Runtime config for ClusterBusFsm.
+    pub cluster_node_timeout_ms: u64,
+    /// Ephemeral live Cluster Bus runtime state (gossip, PFAIL/FAIL, failover elections, links, stats).
+    pub cluster_bus: ClusterBusRuntimeState,
     // (perf) foldhash, not SipHash: keyed by the stream KEY (already foldhash-hashed in the main
     // `entries` keyspace + expiry/HLL/DUMP side-maps), so this adds no DoS surface but makes every
     // XADD/XGROUP/XACK/XREAD + cleanup lookup a fast hash. See RENAME ledger (ywfk6).
@@ -9034,6 +9045,10 @@ pub struct Store {
     pending_acl_log_events: Vec<PendingAclLogEvent>,
     /// Controls whether runtime active-expire cycles are allowed to run.
     pub active_expire_enabled: bool,
+    /// Set by `DEBUG PAUSE-CRON <0|1>`: suppresses periodic cron active-expire/eviction when true.
+    pub pause_cron: bool,
+    /// Last message emitted by `DEBUG LOG <message>`.
+    pub last_debug_log: Option<String>,
     /// Set by DEBUG RELOAD; runtime consumes it after command dispatch.
     pub debug_reload_requested: Option<DebugReloadOptions>,
     /// Set by BGREWRITEAOF in delegated dispatch paths; runtime consumes it after dispatch.
@@ -9361,6 +9376,8 @@ impl Default for Store {
             cluster_allow_pubsubshard_when_down: true,
             cluster_current_epoch: 0,
             cluster_my_config_epoch: 0,
+            cluster_node_timeout_ms: 15_000,
+            cluster_bus: ClusterBusRuntimeState::default(),
             stream_groups: HashMap::default(),
             stream_pel_summary_cache: HashMap::default(),
             stream_last_ids: HashMap::default(),
@@ -9524,6 +9541,8 @@ impl Default for Store {
             lua_random_state: [0x330E, 0xABCD, 0x1234],
             pending_acl_log_events: Vec::new(),
             active_expire_enabled: true,
+            pause_cron: false,
+            last_debug_log: None,
             debug_reload_requested: None,
             bgrewriteaof_requested: false,
             stat_used_memory_rss: 0,
@@ -9640,7 +9659,41 @@ impl Store {
     #[must_use]
     pub fn cluster_is_down(&self) -> bool {
         let assigned = self.cluster_assigned_slot_count();
-        assigned == 0 || (self.cluster_require_full_coverage && assigned < 16384)
+        let (_, fail_slots) = self.cluster_bus.slots_pfail_and_fail(&self.cluster_peers);
+        let ok_slots = assigned.saturating_sub(fail_slots);
+        assigned == 0 || (self.cluster_require_full_coverage && ok_slots < 16384)
+    }
+
+    pub fn cluster_bus_view(&mut self) -> ClusterBusView<'_> {
+        let cluster_down = self.cluster_is_down();
+        let port = self
+            .cluster_announce_port
+            .filter(|&p| p != 0)
+            .unwrap_or(self.server_port);
+        let bus_port = self
+            .cluster_bus_port
+            .filter(|&p| p != 0)
+            .unwrap_or_else(|| self.server_port.saturating_add(10_000));
+        ClusterBusView {
+            node_id: &self.cluster_node_id,
+            shard_id: &mut self.cluster_shard_id,
+            ip: &self.cluster_node_ip,
+            port,
+            bus_port,
+            hostname: self.cluster_node_hostname.as_deref(),
+            replica_of: &mut self.cluster_replica_of,
+            replication_offset: self.cluster_replication_offset,
+            current_epoch: &mut self.cluster_current_epoch,
+            my_config_epoch: &mut self.cluster_my_config_epoch,
+            assigned_slots: &mut self.cluster_assigned_slots,
+            peers: &mut self.cluster_peers,
+            migrating_slots_to: &mut self.cluster_migrating_slots_to,
+            importing_slots_from: &mut self.cluster_importing_slots_from,
+            node_timeout_ms: self.cluster_node_timeout_ms,
+            replica_no_failover: self.cluster_replica_no_failover,
+            cluster_down,
+            runtime: &mut self.cluster_bus,
+        }
     }
 
     #[must_use]

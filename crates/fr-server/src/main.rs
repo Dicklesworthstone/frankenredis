@@ -103,6 +103,16 @@ const MAX_TCP_LISTENERS: usize = MAX_LISTENERS - 1;
 const BACKGROUND_WAKE_TOKEN: Token = Token(usize::MAX);
 const URING_WRITER_WAKE_TOKEN: Token = Token(usize::MAX - 1);
 const REPLICA_PRIMARY_TOKEN: Token = Token(usize::MAX - 2);
+/// Reserved mio token space for single-threaded Cluster Bus listeners and peer links
+/// (`CLUSTER_BUS_CONN_MIN..=CLUSTER_BUS_CONN_MAX` for peer TCP links,
+/// `CLUSTER_BUS_LISTENER_BASE..REPLICA_PRIMARY_TOKEN.0` for bus listeners).
+const CLUSTER_BUS_TOKEN_MIN: usize = usize::MAX - 65_536;
+const CLUSTER_BUS_LISTENER_BASE: usize = usize::MAX - 1_024;
+const CLUSTER_BUS_CONN_MIN: usize = CLUSTER_BUS_TOKEN_MIN;
+const CLUSTER_BUS_CONN_MAX: usize = CLUSTER_BUS_LISTENER_BASE - 1;
+const CLUSTER_BUS_MAX_READ_BUF: usize = 16 * 1024 * 1024;
+const CLUSTER_BUS_MAX_WRITE_BUF: usize = 8 * 1024 * 1024;
+const CLUSTER_BUS_TICK_INTERVAL_MS: u64 = 100;
 #[cfg_attr(not(test), allow(dead_code))]
 const WRITER_POOL_WORKERS: usize = 2;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -6802,6 +6812,28 @@ fn main() -> ExitCode {
             }
         };
 
+    let mut cluster_bus_io = if runtime.cluster_enabled() && cur_listen_port != 0 {
+        let bus_port = match runtime.cluster_bus_listen_port() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("error: cluster bus port: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match bind_and_register_cluster_bus(&poll, &cur_binds, bus_port) {
+            Ok(bus_listeners) => {
+                eprintln!("info: cluster bus listening on port {bus_port}");
+                ClusterBusIoState::new(bus_listeners)
+            }
+            Err(e) => {
+                eprintln!("error: cluster bus bind failed on port {bus_port}: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        ClusterBusIoState::disabled()
+    };
+
     // (frankenredis-w1djx) The Unix domain socket listener, if `unixsocket` is configured. Held
     // SEPARATELY from `listeners` on purpose: `rebind_listeners` clears that vector on a
     // `CONFIG SET bind`, which would silently close this socket and leave the file behind with
@@ -7173,6 +7205,12 @@ fn main() -> ExitCode {
                     // Upstream primary socket readiness wakes the event loop immediately;
                     // `drive_replica_sync` drains it below in the same tick.
                 }
+                token
+                    if token.0 >= CLUSTER_BUS_TOKEN_MIN
+                        && token.0 < REPLICA_PRIMARY_TOKEN.0 =>
+                {
+                    cluster_bus_io.handle_event(token, event, &mut poll, &mut runtime, ts);
+                }
                 token if token == BACKGROUND_WAKE_TOKEN => {
                     drain_writer_completions(
                         writer_pool.as_ref(),
@@ -7306,16 +7344,19 @@ fn main() -> ExitCode {
         let cron_started_us = now_unix_time().us;
 
         // Run active expiry: Slow cycle at configured `hz` cron cadence
-        // (`1000 / hz` ms), Fast on intermediate ticks.
+        // (`1000 / hz` ms), Fast on intermediate ticks (suppressed under `DEBUG PAUSE-CRON 1`).
         let cron_interval_ms = (1000u64 / runtime.server_hz().max(1)).max(1);
-        if ts.saturating_sub(last_slow_expire_ms) >= cron_interval_ms {
-            let _ = runtime.run_server_cron_active_expire_cycle(ts);
-            last_slow_expire_ms = ts;
-        } else {
-            let _ = runtime.run_active_expire_cycle(ts, fr_eventloop::ActiveExpireCycleKind::Fast);
+        if !runtime.is_cron_paused() {
+            if ts.saturating_sub(last_slow_expire_ms) >= cron_interval_ms {
+                let _ = runtime.run_server_cron_active_expire_cycle(ts);
+                last_slow_expire_ms = ts;
+            } else {
+                let _ = runtime
+                    .run_active_expire_cycle(ts, fr_eventloop::ActiveExpireCycleKind::Fast);
+            }
+            // Evict after a maxmemory change without waiting for a write.
+            runtime.run_background_eviction(ts);
         }
-        // Evict after a maxmemory change without waiting for a write.
-        runtime.run_background_eviction(ts);
 
         // Sample instantaneous ops/sec and throughput on upstream's fixed 100ms
         // `run_with_period(100)` window (`server.c:1290-1305`) regardless of `hz`,
@@ -7330,6 +7371,12 @@ fn main() -> ExitCode {
         runtime.check_child_processes(ts);
 
         let cron_duration_us = now_unix_time().us.saturating_sub(cron_started_us);
+
+        // Drive the pure ClusterBusFsm and non-blocking single-threaded Cluster Bus
+        // TCP links BEFORE `drive_replica_sync` and `deliver_pubsub_messages` so role
+        // transitions (PromoteToPrimary / ReplicatePrimary) and cross-node PUBLISH/SPUBLISH
+        // take effect in the same event-loop tick.
+        cluster_bus_io.drive_tick(&mut poll, &mut runtime, ts);
 
         // Drive the primary link from the main loop so replicas can sustain
         // online deltas, ACK traffic, and reconnect after link loss, and keep
@@ -7868,6 +7915,455 @@ fn bind_and_register(poll: &Poll, addrs: &[String], port: u16) -> Result<Vec<Tcp
     Ok(listeners)
 }
 
+fn bind_and_register_cluster_bus(
+    poll: &Poll,
+    addrs: &[String],
+    bus_port: u16,
+) -> Result<Vec<TcpListener>, String> {
+    let mut listeners: Vec<TcpListener> = Vec::with_capacity(addrs.len());
+    for raw in addrs {
+        if raw.is_empty() || raw == "-" {
+            continue;
+        }
+        let (sa, optional) = parse_bind_token(raw, bus_port)?;
+        match TcpListener::bind(sa) {
+            Ok(listener) => listeners.push(listener),
+            Err(e) if is_skippable_bind_error(&e, optional) => {
+                eprintln!("warning: Could not create cluster bus listening socket {sa}: {e}");
+                continue;
+            }
+            Err(e) => return Err(format!("failed to bind cluster bus to {sa}: {e}")),
+        }
+    }
+    for (i, listener) in listeners.iter_mut().enumerate() {
+        let token = Token(CLUSTER_BUS_LISTENER_BASE + i);
+        if let Err(e) = poll
+            .registry()
+            .register(listener, token, Interest::READABLE)
+        {
+            for prev in listeners.iter_mut().take(i) {
+                let _ = poll.registry().deregister(prev);
+            }
+            return Err(format!("failed to register cluster bus listener {i}: {e}"));
+        }
+    }
+    Ok(listeners)
+}
+
+struct ClusterBusLink {
+    stream: TcpStream,
+    direction: &'static str,
+    peer_ip: String,
+    endpoint_key: Option<(String, u16)>,
+    node_id: Option<String>,
+    created_ms: u64,
+    read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+    write_offset: usize,
+    registered_writable: bool,
+}
+
+impl ClusterBusLink {
+    fn pending_write_bytes(&self) -> usize {
+        self.write_buf.len().saturating_sub(self.write_offset)
+    }
+
+    fn flush_writes(&mut self) -> Result<bool, std::io::Error> {
+        while self.write_offset < self.write_buf.len() {
+            match self.stream.write(&self.write_buf[self.write_offset..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::WriteZero,
+                        "cluster bus peer closed during write",
+                    ));
+                }
+                Ok(n) => {
+                    self.write_offset += n;
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    break;
+                }
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if self.write_offset >= self.write_buf.len() {
+            self.write_buf.clear();
+            self.write_offset = 0;
+            Ok(true)
+        } else {
+            if self.write_offset > 64 * 1024 {
+                self.write_buf.drain(..self.write_offset);
+                self.write_offset = 0;
+            }
+            Ok(false)
+        }
+    }
+}
+
+struct ClusterBusIoState {
+    enabled: bool,
+    listeners: Vec<TcpListener>,
+    links: HashMap<Token, ClusterBusLink>,
+    outbound_by_endpoint: HashMap<(String, u16), Token>,
+    next_conn_token: usize,
+    last_tick_ms: u64,
+}
+
+impl ClusterBusIoState {
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            listeners: Vec::new(),
+            links: HashMap::new(),
+            outbound_by_endpoint: HashMap::new(),
+            next_conn_token: CLUSTER_BUS_CONN_MIN,
+            last_tick_ms: 0,
+        }
+    }
+
+    fn new(listeners: Vec<TcpListener>) -> Self {
+        Self {
+            enabled: true,
+            listeners,
+            links: HashMap::new(),
+            outbound_by_endpoint: HashMap::new(),
+            next_conn_token: CLUSTER_BUS_CONN_MIN,
+            last_tick_ms: 0,
+        }
+    }
+
+    fn allocate_token(&mut self) -> Option<Token> {
+        let span = CLUSTER_BUS_CONN_MAX - CLUSTER_BUS_CONN_MIN + 1;
+        for _ in 0..span {
+            let tok = Token(self.next_conn_token);
+            self.next_conn_token = if self.next_conn_token >= CLUSTER_BUS_CONN_MAX {
+                CLUSTER_BUS_CONN_MIN
+            } else {
+                self.next_conn_token + 1
+            };
+            if !self.links.contains_key(&tok) {
+                return Some(tok);
+            }
+        }
+        None
+    }
+
+    fn close_link(&mut self, token: Token, poll: &mut Poll) {
+        if let Some(mut link) = self.links.remove(&token) {
+            let _ = poll.registry().deregister(&mut link.stream);
+            if let Some(key) = link.endpoint_key.as_ref()
+                && self.outbound_by_endpoint.get(key) == Some(&token)
+            {
+                self.outbound_by_endpoint.remove(key);
+            }
+        }
+    }
+
+    fn sync_link_interest(&mut self, token: Token, poll: &mut Poll) {
+        if let Some(link) = self.links.get_mut(&token) {
+            let want_writable = link.pending_write_bytes() > 0;
+            if want_writable != link.registered_writable {
+                let interest = if want_writable {
+                    Interest::READABLE | Interest::WRITABLE
+                } else {
+                    Interest::READABLE
+                };
+                if poll
+                    .registry()
+                    .reregister(&mut link.stream, token, interest)
+                    .is_ok()
+                {
+                    link.registered_writable = want_writable;
+                }
+            }
+        }
+    }
+
+    fn accept_inbound(&mut self, listener_idx: usize, poll: &mut Poll, now_ms: u64) {
+        for _ in 0..128 {
+            let accepted = match self.listeners[listener_idx].accept() {
+                Ok(pair) => pair,
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let (mut stream, peer_addr) = accepted;
+            let _ = stream.set_nodelay(true);
+            let Some(token) = self.allocate_token() else {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                break;
+            };
+            if poll
+                .registry()
+                .register(&mut stream, token, Interest::READABLE)
+                .is_err()
+            {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                continue;
+            }
+            self.links.insert(
+                token,
+                ClusterBusLink {
+                    stream,
+                    direction: "from",
+                    peer_ip: peer_addr.ip().to_string(),
+                    endpoint_key: None,
+                    node_id: None,
+                    created_ms: now_ms,
+                    read_buf: Vec::with_capacity(4096),
+                    write_buf: Vec::new(),
+                    write_offset: 0,
+                    registered_writable: false,
+                },
+            );
+        }
+    }
+
+    fn ensure_outbound_and_enqueue(
+        &mut self,
+        target_node_id: Option<&str>,
+        ip: &str,
+        bus_port: u16,
+        wire_bytes: &[u8],
+        poll: &mut Poll,
+        now_ms: u64,
+    ) {
+        if bus_port == 0 || ip.is_empty() {
+            return;
+        }
+        let key = (ip.to_string(), bus_port);
+        let token = if let Some(&existing) = self.outbound_by_endpoint.get(&key)
+            && self.links.contains_key(&existing)
+        {
+            if let (Some(nid), Some(link)) = (target_node_id, self.links.get_mut(&existing)) {
+                link.node_id = Some(nid.to_string());
+            }
+            existing
+        } else {
+            let Ok(parsed_ip) = ip.parse::<std::net::IpAddr>() else {
+                return;
+            };
+            let addr = SocketAddr::new(parsed_ip, bus_port);
+            let Ok(mut stream) = TcpStream::connect(addr) else {
+                return;
+            };
+            let _ = stream.set_nodelay(true);
+            let Some(tok) = self.allocate_token() else {
+                return;
+            };
+            if poll
+                .registry()
+                .register(&mut stream, tok, Interest::READABLE | Interest::WRITABLE)
+                .is_err()
+            {
+                return;
+            }
+            self.links.insert(
+                tok,
+                ClusterBusLink {
+                    stream,
+                    direction: "to",
+                    peer_ip: ip.to_string(),
+                    endpoint_key: Some(key.clone()),
+                    node_id: target_node_id.map(str::to_string),
+                    created_ms: now_ms,
+                    read_buf: Vec::with_capacity(4096),
+                    write_buf: Vec::with_capacity(wire_bytes.len().max(4096)),
+                    write_offset: 0,
+                    registered_writable: true,
+                },
+            );
+            self.outbound_by_endpoint.insert(key, tok);
+            tok
+        };
+
+        let mut close_now = false;
+        if let Some(link) = self.links.get_mut(&token) {
+            if link.pending_write_bytes() + wire_bytes.len() > CLUSTER_BUS_MAX_WRITE_BUF {
+                close_now = true;
+            } else {
+                link.write_buf.extend_from_slice(wire_bytes);
+                if link.flush_writes().is_err() {
+                    close_now = true;
+                }
+            }
+        }
+        if close_now {
+            self.close_link(token, poll);
+        } else {
+            self.sync_link_interest(token, poll);
+        }
+    }
+
+    fn handle_event(
+        &mut self,
+        token: Token,
+        event: &mio::event::Event,
+        poll: &mut Poll,
+        runtime: &mut Runtime,
+        now_ms: u64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if token.0 >= CLUSTER_BUS_LISTENER_BASE {
+            let idx = token.0 - CLUSTER_BUS_LISTENER_BASE;
+            if idx < self.listeners.len() {
+                self.accept_inbound(idx, poll, now_ms);
+            }
+            return;
+        }
+        if !self.links.contains_key(&token) {
+            return;
+        }
+        let mut should_close = event.is_error() || event.is_write_closed();
+        let mut decoded_messages = Vec::new();
+        let mut peer_ip = String::new();
+        if let Some(link) = self.links.get_mut(&token) {
+            peer_ip = link.peer_ip.clone();
+            if event.is_readable() || event.is_read_closed() {
+                let mut scratch = [0u8; 8192];
+                loop {
+                    match link.stream.read(&mut scratch) {
+                        Ok(0) => {
+                            should_close = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            if link.read_buf.len() + n > CLUSTER_BUS_MAX_READ_BUF {
+                                should_close = true;
+                                break;
+                            }
+                            link.read_buf.extend_from_slice(&scratch[..n]);
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            should_close = true;
+                            break;
+                        }
+                    }
+                }
+                while !should_close && !link.read_buf.is_empty() {
+                    match fr_protocol::cluster_bus::parse_cluster_bus_frame(&link.read_buf) {
+                        Ok(Some((msg, consumed))) => {
+                            link.node_id = Some(msg.sender.clone());
+                            link.read_buf.drain(..consumed);
+                            decoded_messages.push(msg);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            should_close = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !should_close && event.is_writable() && link.flush_writes().is_err() {
+                should_close = true;
+            }
+        }
+        if should_close {
+            self.close_link(token, poll);
+        } else {
+            self.sync_link_interest(token, poll);
+        }
+        for msg in decoded_messages {
+            // Backfill node_id on outbound link if we first connected via MEET without knowing node_id.
+            let sender_ip = msg
+                .ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| peer_ip.clone());
+            let sender_bus = if msg.bus_port != 0 {
+                msg.bus_port
+            } else {
+                msg.port.saturating_add(10_000)
+            };
+            if let Some(&out_tok) = self.outbound_by_endpoint.get(&(sender_ip, sender_bus))
+                && let Some(out_link) = self.links.get_mut(&out_tok)
+                && out_link.node_id.is_none()
+            {
+                out_link.node_id = Some(msg.sender.clone());
+            }
+            runtime.cluster_bus_on_message(&peer_ip, msg, now_ms);
+        }
+    }
+
+    fn publish_link_snapshots(&self, runtime: &mut Runtime) {
+        let mut snapshots = Vec::with_capacity(self.links.len());
+        for link in self.links.values() {
+            snapshots.push(fr_store::ClusterLinkSnapshot {
+                direction: link.direction,
+                node_id: link.node_id.clone().unwrap_or_default(),
+                create_time_ms: link.created_ms,
+                events: if link.registered_writable {
+                    "rw".to_string()
+                } else {
+                    "r".to_string()
+                },
+                send_buffer_allocated: link.write_buf.capacity(),
+                send_buffer_used: link.pending_write_bytes(),
+            });
+        }
+        runtime.cluster_bus_set_links(snapshots);
+    }
+
+    fn drive_tick(&mut self, poll: &mut Poll, runtime: &mut Runtime, now_ms: u64) {
+        if !self.enabled {
+            return;
+        }
+        self.publish_link_snapshots(runtime);
+        if now_ms.saturating_sub(self.last_tick_ms) >= CLUSTER_BUS_TICK_INTERVAL_MS {
+            self.last_tick_ms = now_ms;
+            runtime.cluster_bus_tick(now_ms);
+        }
+        let actions = runtime.cluster_bus_drain_and_apply_actions(now_ms);
+        if !actions.is_empty() {
+            let peers = runtime.cluster_bus_peer_endpoints();
+            for action in actions {
+                match action {
+                    fr_store::ClusterBusAction::Send {
+                        target_node_id,
+                        ip,
+                        bus_port,
+                        message,
+                    } => {
+                        if let Ok(wire) = fr_protocol::cluster_bus::encode_cluster_bus_frame(&message)
+                        {
+                            self.ensure_outbound_and_enqueue(
+                                target_node_id.as_deref(),
+                                &ip,
+                                bus_port,
+                                &wire,
+                                poll,
+                                now_ms,
+                            );
+                        }
+                    }
+                    fr_store::ClusterBusAction::Broadcast(message) => {
+                        if let Ok(wire) = fr_protocol::cluster_bus::encode_cluster_bus_frame(&message)
+                        {
+                            for (peer_id, ip, bus_port) in &peers {
+                                self.ensure_outbound_and_enqueue(
+                                    Some(peer_id.as_str()),
+                                    ip,
+                                    *bus_port,
+                                    &wire,
+                                    poll,
+                                    now_ms,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.publish_link_snapshots(runtime);
+        }
+    }
+}
+
 /// (frankenredis-jd75g) Apply a CONFIG SET port/bind change by rebinding the
 /// whole listener set to `new_binds` x `new_port`, mirroring redis
 /// changeListener: deregister + close the OLD listeners first (so a retained
@@ -8044,18 +8540,14 @@ fn accept_unix_connections(
                 // per-client information -- every client on this listener shares the one path -- so
                 // it is dropped and `session.unix_path` records the path instead.
                 if *next_handle < MAX_LISTENERS
-                    || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
-                    || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
-                    || Token(*next_handle) == REPLICA_PRIMARY_TOKEN
+                    || *next_handle >= CLUSTER_BUS_TOKEN_MIN
                 {
                     *next_handle = MAX_LISTENERS;
                 }
                 let conn_handle = Token(*next_handle);
                 *next_handle = next_handle.wrapping_add(1);
                 if *next_handle < MAX_LISTENERS
-                    || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
-                    || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
-                    || Token(*next_handle) == REPLICA_PRIMARY_TOKEN
+                    || *next_handle >= CLUSTER_BUS_TOKEN_MIN
                 {
                     *next_handle = MAX_LISTENERS;
                 }
@@ -8134,20 +8626,16 @@ fn accept_connections(
         match listener.accept() {
             Ok((mut stream, peer_addr)) => {
                 if *next_handle < MAX_LISTENERS
-                    || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
-                    || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
-                    || Token(*next_handle) == REPLICA_PRIMARY_TOKEN
+                    || *next_handle >= CLUSTER_BUS_TOKEN_MIN
                 {
                     *next_handle = MAX_LISTENERS;
                 }
                 let conn_handle = Token(*next_handle);
                 *next_handle = next_handle.wrapping_add(1);
                 // Avoid colliding with the reserved listener token range
-                // (0..MAX_LISTENERS) or internal wake tokens. (frankenredis-jd75g)
+                // (0..MAX_LISTENERS) or internal wake/cluster-bus tokens. (frankenredis-jd75g)
                 if *next_handle < MAX_LISTENERS
-                    || Token(*next_handle) == BACKGROUND_WAKE_TOKEN
-                    || Token(*next_handle) == URING_WRITER_WAKE_TOKEN
-                    || Token(*next_handle) == REPLICA_PRIMARY_TOKEN
+                    || *next_handle >= CLUSTER_BUS_TOKEN_MIN
                 {
                     *next_handle = MAX_LISTENERS;
                 }

@@ -675,6 +675,15 @@ pub fn apply_tls_accept_rate_limit(
     }
 }
 
+/// Offline trace-replay and model-checking validators kept explicitly distinct
+/// from the live `fr-server` amortized `TickBudget` / accept-path runtime hooks.
+pub mod offline_validators {
+    pub use super::{
+        EVENT_LOOP_PHASE_ORDER, EventLoopPhase, PhaseReplayError, apply_tls_accept_rate_limit,
+        replay_phase_trace, validate_ae_barrier_order, validate_pending_write_delivery,
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

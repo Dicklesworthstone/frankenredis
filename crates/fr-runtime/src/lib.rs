@@ -6132,7 +6132,10 @@ impl ServerState {
     ) -> ActiveExpireCycleStats {
         self.aof_current_clock_sec = now_ms / 1_000;
         self.refresh_expiry_deletion_pause(now_ms);
-        if !self.store.active_expire_enabled || self.store.expiry_deletion_paused() {
+        if !self.store.active_expire_enabled
+            || self.store.pause_cron
+            || self.store.expiry_deletion_paused()
+        {
             // (frankenredis-getexgate) CONST-FOLDED, and it really is a constant. On BOTH
             // early-return paths the planner is called with `pending_expirable_keys = 0` and
             // `db_count = 1`, and under those two arguments its result does not depend on the
@@ -8469,6 +8472,8 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
         .clone_from(&original.cluster_node_id);
     replacement.cluster_current_epoch = original.cluster_current_epoch;
     replacement.cluster_my_config_epoch = original.cluster_my_config_epoch;
+    replacement.cluster_node_timeout_ms = original.cluster_node_timeout_ms;
+    replacement.cluster_bus = original.cluster_bus.clone();
     replacement.cluster_require_full_coverage = original.cluster_require_full_coverage;
     replacement.cluster_allow_reads_when_down = original.cluster_allow_reads_when_down;
     replacement.cluster_allow_pubsubshard_when_down = original.cluster_allow_pubsubshard_when_down;
@@ -8508,6 +8513,8 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement.maxmemory_bytes_live = original.maxmemory_bytes_live;
     replacement.forward_hash_field_ttl_enabled = original.forward_hash_field_ttl_enabled;
     replacement.active_expire_enabled = original.active_expire_enabled;
+    replacement.pause_cron = original.pause_cron;
+    replacement.last_debug_log.clone_from(&original.last_debug_log);
     replacement.track_del_removed = original.track_del_removed;
     replacement
         .cluster_preferred_endpoint_type
@@ -8936,7 +8943,9 @@ impl Runtime {
             file.publish(updated.encode(port, bus_port).as_bytes())?;
         }
         self.server.store.cluster_bus_port = self.effective_cluster_bus_port_override();
+        self.server.store.cluster_node_timeout_ms = self.server.cluster_node_timeout;
         self.server.cluster_last_vote_epoch = state.last_vote_epoch;
+        self.server.store.cluster_bus.last_vote_epoch = state.last_vote_epoch;
         self.server.cluster_config = Some(file);
         self.sync_cluster_replication_role();
         self.server.pending_cluster_topology_change = true;
@@ -8998,12 +9007,15 @@ impl Runtime {
                 ReplicationRoleState::Replica { .. } => 0,
             };
         for peer in self.server.store.cluster_peers.values_mut() {
-            peer.replication_offset = 0;
+            let has_bus_runtime = self.server.store.cluster_bus.has_peer_runtime(&peer.node_id);
             if peer.replica_of.as_deref() != Some(self.server.store.cluster_node_id.as_str()) {
+                if !has_bus_runtime {
+                    peer.replication_offset = 0;
+                }
                 continue;
             }
             let peer_ip = peer.ip.parse::<std::net::IpAddr>().ok();
-            peer.replication_offset = self
+            let direct_ack = self
                 .server
                 .replication_runtime_state
                 .replicas
@@ -9021,6 +9033,11 @@ impl Runtime {
                 .map(|replica| replica.ack_offset.0)
                 .max()
                 .unwrap_or(0);
+            peer.replication_offset = if has_bus_runtime {
+                direct_ack.max(peer.replication_offset)
+            } else {
+                direct_ack
+            };
         }
     }
 
@@ -9177,6 +9194,188 @@ impl Runtime {
             )
         })?;
         file.publish(state.encode(port, bus_port).as_bytes())
+    }
+
+    #[must_use]
+    pub fn cluster_enabled(&self) -> bool {
+        self.server.store.cluster_enabled
+    }
+
+    #[must_use]
+    pub fn cluster_bus_my_node_id(&self) -> &str {
+        &self.server.store.cluster_node_id
+    }
+
+    /// TCP port to bind for the Cluster Bus listener (`cluster-port`, else `server_port + 10000`).
+    pub fn cluster_bus_listen_port(&self) -> std::io::Result<u16> {
+        let listen_port = self.server.store.server_port;
+        let configured = self
+            .server
+            .config_overrides
+            .get("cluster-port")
+            .map(String::as_str)
+            .unwrap_or("0")
+            .parse::<u16>()
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid cluster-port")
+            })?;
+        if configured != 0 {
+            Ok(configured)
+        } else {
+            listen_port.checked_add(10_000).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "port exceeds 55535; set cluster-port explicitly",
+                )
+            })
+        }
+    }
+
+    /// All currently known cluster peers as `(node_id, ip, bus_port)`.
+    #[must_use]
+    pub fn cluster_bus_peer_endpoints(&self) -> Vec<(String, String, u16)> {
+        self.server
+            .store
+            .cluster_peers
+            .values()
+            .filter(|p| !p.ip.is_empty() && p.bus_port != 0)
+            .map(|p| (p.node_id.clone(), p.ip.clone(), p.bus_port))
+            .collect()
+    }
+
+    /// Refresh live `CLUSTER LINKS` snapshots reported by the `mio` cluster-bus I/O layer.
+    pub fn cluster_bus_set_links(&mut self, links: Vec<fr_store::ClusterLinkSnapshot>) {
+        self.server.store.cluster_bus.links = links;
+    }
+
+    /// Advance the pure `ClusterBusFsm` periodic cron tick.
+    pub fn cluster_bus_tick(&mut self, now_ms: u64) {
+        if !self.server.store.cluster_enabled {
+            return;
+        }
+        self.server.store.cluster_node_timeout_ms = self.server.cluster_node_timeout;
+        self.refresh_cluster_replication_offsets();
+        fr_store::cluster_bus_tick(&mut self.server.store.cluster_bus_view(), now_ms);
+        self.server.cluster_last_vote_epoch = self
+            .server
+            .cluster_last_vote_epoch
+            .max(self.server.store.cluster_bus.last_vote_epoch);
+    }
+
+    /// Feed a decoded inbound `ClusterBusMessage` into `ClusterBusFsm`.
+    pub fn cluster_bus_on_message(
+        &mut self,
+        peer_ip: &str,
+        msg: fr_protocol::cluster_bus::ClusterBusMessage,
+        now_ms: u64,
+    ) {
+        if !self.server.store.cluster_enabled {
+            return;
+        }
+        self.server.store.cluster_node_timeout_ms = self.server.cluster_node_timeout;
+        self.refresh_cluster_replication_offsets();
+        fr_store::cluster_bus_on_message(
+            &mut self.server.store.cluster_bus_view(),
+            peer_ip,
+            msg,
+            now_ms,
+        );
+        self.server.cluster_last_vote_epoch = self
+            .server
+            .cluster_last_vote_epoch
+            .max(self.server.store.cluster_bus.last_vote_epoch);
+    }
+
+    /// Drain all queued `ClusterBusAction`s, apply runtime-internal side effects
+    /// (pubsub delivery, failover promotion/demotion, write pause, `nodes.conf` save),
+    /// and return only the network actions (`Send` / `Broadcast`) for `fr-server`.
+    pub fn cluster_bus_drain_and_apply_actions(
+        &mut self,
+        now_ms: u64,
+    ) -> Vec<fr_store::ClusterBusAction> {
+        let actions =
+            fr_store::cluster_bus_drain_actions(&mut self.server.store.cluster_bus_view());
+        self.server.cluster_last_vote_epoch = self
+            .server
+            .cluster_last_vote_epoch
+            .max(self.server.store.cluster_bus.last_vote_epoch);
+        let mut net_actions = Vec::new();
+        let mut need_save = false;
+        let mut need_role_sync = false;
+        for action in actions {
+            match action {
+                fr_store::ClusterBusAction::Send { .. }
+                | fr_store::ClusterBusAction::Broadcast(_) => {
+                    net_actions.push(action);
+                }
+                fr_store::ClusterBusAction::DeliverPubSub {
+                    sharded,
+                    channel,
+                    message,
+                } => {
+                    if sharded {
+                        let _ = self.pubsub_spublish(&channel, &message);
+                    } else {
+                        let _ = self.pubsub_publish(&channel, &message);
+                    }
+                }
+                fr_store::ClusterBusAction::PromoteToPrimary {
+                    old_primary_id,
+                    new_config_epoch,
+                } => {
+                    eprintln!(
+                        "cluster-bus: promoted to primary node_id={} old_primary={} config_epoch={} slots={}",
+                        self.server.store.cluster_node_id,
+                        old_primary_id,
+                        new_config_epoch,
+                        self.server.store.cluster_assigned_slots.len()
+                    );
+                    need_role_sync = true;
+                    need_save = true;
+                }
+                fr_store::ClusterBusAction::ReplicatePrimary {
+                    primary_id,
+                    ip,
+                    port,
+                } => {
+                    eprintln!(
+                        "cluster-bus: demoted to replica node_id={} primary_id={} primary={}:{}",
+                        self.server.store.cluster_node_id, primary_id, ip, port
+                    );
+                    need_role_sync = true;
+                    need_save = true;
+                }
+                fr_store::ClusterBusAction::PauseWritesForManualFailover {
+                    replica_id,
+                    until_ms,
+                } => {
+                    eprintln!(
+                        "cluster-bus: pausing writes for manual failover replica_id={} until_ms={}",
+                        replica_id, until_ms
+                    );
+                    self.server.refresh_expiry_deletion_pause(now_ms);
+                    self.server.client_pause_deadline_ms =
+                        self.server.client_pause_deadline_ms.max(until_ms);
+                    self.server.refresh_expiry_deletion_pause(now_ms);
+                }
+                fr_store::ClusterBusAction::SaveConfig => {
+                    need_save = true;
+                }
+            }
+        }
+        if need_role_sync {
+            self.sync_cluster_replication_role();
+            self.server.pending_cluster_topology_change = true;
+        }
+        if need_save {
+            self.server.pending_cluster_topology_change = true;
+            if self.server.cluster_config.is_some()
+                && let Err(err) = self.save_cluster_config()
+            {
+                eprintln!("warn: failed to save cluster nodes.conf: {err}");
+            }
+        }
+        net_actions
     }
 
     /// Number of logical databases this runtime tracks. Fixed at construction,
@@ -10463,6 +10662,11 @@ impl Runtime {
     #[must_use]
     pub fn run_server_cron_active_expire_cycle(&mut self, now_ms: u64) -> ActiveExpireCycleStats {
         self.run_active_expire_cycle(now_ms, ActiveExpireCycleKind::Slow)
+    }
+
+    #[must_use]
+    pub fn is_cron_paused(&self) -> bool {
+        self.server.store.pause_cron
     }
 
     #[must_use]
@@ -60917,6 +61121,7 @@ impl Runtime {
         }
         if let Some(node_timeout) = next_cluster_node_timeout {
             self.server.cluster_node_timeout = node_timeout;
+            self.server.store.cluster_node_timeout_ms = node_timeout;
         }
         if let Some(migration_barrier) = next_cluster_migration_barrier {
             self.server.cluster_migration_barrier = migration_barrier;
@@ -63509,13 +63714,16 @@ impl Runtime {
             return RespFrame::Integer(1);
         }
         let receivers = self.pubsub_publish(&argv[1], &argv[2]);
-        // Propagate to replicas (repl-only, never AOF) regardless of the local
-        // receiver count: a subscriber may be attached to a replica, so the
-        // message must travel down the replication stream. Mirrors upstream
-        // publishCommand's forceCommandPropagation(c, PROPAGATE_REPL).
-        // Inside EXEC, handle_exec_command collects PUBLISH into transaction_aof
-        // so MULTI/EXEC boundaries stay intact without double-propagating.
-        if !self.session.transaction_state.executing_exec {
+        // In cluster mode, propagate over the Cluster Bus (`CLUSTERMSG_TYPE_PUBLISH`)
+        // instead of duplicating through the replication stream (upstream pubsub.c:614-616).
+        if self.server.store.cluster_enabled {
+            fr_store::cluster_bus_propagate_publish(
+                &mut self.server.store.cluster_bus_view(),
+                false,
+                argv[1].clone(),
+                argv[2].clone(),
+            );
+        } else if !self.session.transaction_state.executing_exec {
             self.capture_replication_record_in_db(self.session.selected_db, argv);
         }
         RespFrame::Integer(receivers as i64)
@@ -63753,8 +63961,16 @@ impl Runtime {
             return CommandError::WrongArity("SPUBLISH").to_resp();
         }
         let receivers = self.pubsub_spublish(&argv[1], &argv[2]);
-        // Sharded pub/sub propagates to replicas only, exactly like PUBLISH.
-        if !self.session.transaction_state.executing_exec {
+        // In cluster mode, propagate over the Cluster Bus (`CLUSTERMSG_TYPE_PUBLISHSHARD`)
+        // to peers in our shard instead of duplicating through replication (upstream pubsub.c:704-706).
+        if self.server.store.cluster_enabled {
+            fr_store::cluster_bus_propagate_publish(
+                &mut self.server.store.cluster_bus_view(),
+                true,
+                argv[1].clone(),
+                argv[2].clone(),
+            );
+        } else if !self.session.transaction_state.executing_exec {
             self.capture_replication_record_in_db(self.session.selected_db, argv);
         }
         RespFrame::Integer(receivers as i64)
@@ -64895,6 +65111,7 @@ replica_announced:{replica_announced}\r\n",
                 b"RESET".as_slice(),
                 b"FORGET".as_slice(),
                 b"REPLICATE".as_slice(),
+                b"FAILOVER".as_slice(),
             ]
             .iter()
             .any(|name| subcommand.eq_ignore_ascii_case(name))
@@ -64933,6 +65150,8 @@ replica_announced:{replica_announced}\r\n",
         };
         if subcommand.eq_ignore_ascii_case(b"REPLICATE")
             || subcommand.eq_ignore_ascii_case(b"RESET")
+            || (subcommand.eq_ignore_ascii_case(b"FAILOVER")
+                && previous_replica_of != self.server.store.cluster_replica_of)
         {
             self.sync_cluster_replication_role();
             if subcommand.eq_ignore_ascii_case(b"RESET") && previous_replica_of.is_some() {
@@ -64980,6 +65199,15 @@ replica_announced:{replica_announced}\r\n",
             // The command has already changed live ownership. Even if file
             // publication fails, blocked clients must follow that live state.
             self.server.pending_cluster_topology_change = true;
+            if !self.server.store.cluster_bus.links.is_empty()
+                && !subcommand.eq_ignore_ascii_case(b"FAILOVER")
+                && !subcommand.eq_ignore_ascii_case(b"RESET")
+            {
+                fr_store::cluster_bus_broadcast_pong(
+                    &mut self.server.store.cluster_bus_view(),
+                    now_ms,
+                );
+            }
         }
         // In-memory embedders may leave the file unbound; the standalone server
         // always initializes it before accepting clients. SAVECONFIG must never
@@ -124824,6 +125052,47 @@ mod rdb_key_integrity_tests {
         assert!(
             matches!(tls_err, RespFrame::Error(ref e) if e.contains("wire TLS is delegated")),
             "CONFIG SET tls-port 6380 must fail closed, got: {tls_err:?}"
+        );
+    }
+
+    #[test]
+    fn debug_pause_cron_suppresses_active_expire_and_debug_log_records_message() {
+        let mut rt = Runtime::default_strict();
+        rt.set_enable_debug_command("yes");
+
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"k_cron", b"v", b"PX", b"100"]), 1_000),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"PAUSE-CRON", b"1"]), 1_010),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(rt.is_cron_paused());
+
+        // Active-expire cycle MUST skip deletion while PAUSE-CRON=1.
+        let paused_stats = rt.run_server_cron_active_expire_cycle(2_000);
+        assert_eq!(paused_stats.evicted_keys, 0);
+        assert_eq!(rt.server.store.dbsize_in_db(0), 1);
+
+        // Resuming PAUSE-CRON=0 lets active-expire sweep the expired key cleanly.
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"PAUSE-CRON", b"0"]), 2_010),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert!(!rt.is_cron_paused());
+        let resumed_stats = rt.run_server_cron_active_expire_cycle(2_020);
+        assert_eq!(resumed_stats.evicted_keys, 1);
+        assert_eq!(rt.server.store.dbsize_in_db(0), 0);
+
+        // DEBUG LOG records the structured message cleanly.
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"LOG", b"dlrc-parity-probe"]), 2_030),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.server.store.last_debug_log.as_deref(),
+            Some("dlrc-parity-probe")
         );
     }
 }
