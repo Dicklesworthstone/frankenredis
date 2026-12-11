@@ -3864,6 +3864,16 @@ enum CoroutineRun {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LuaAbortReason {
+    Killed,
+    TimedOut,
+    MemoryExceeded,
+}
+
+const LUA_BASELINE_MEMORY_BYTES: usize = 32 * 1024;
+const DEFAULT_LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 pub struct LuaState<'a> {
     pub store: &'a mut Store,
     pub now_ms: u64,
@@ -3947,6 +3957,13 @@ pub struct LuaState<'a> {
     /// A KILL was accepted. Every later statement fails, so `pcall` cannot swallow the kill
     /// (upstream re-arms its count hook to fire on every line for the same reason).
     killed: bool,
+    /// Structurally uncatchable VM abort reason (`Killed`, `TimedOut`, `MemoryExceeded`).
+    /// `pcall`, `xpcall`, and `coroutine.resume` must propagate any error when set.
+    abort_reason: Option<LuaAbortReason>,
+    /// Incremental tracked Lua heap bytes (starts at `LUA_BASELINE_MEMORY_BYTES`).
+    memory_bytes: usize,
+    /// Hard upper bound on `memory_bytes` before raising uncatchable OOM abort.
+    memory_limit_bytes: usize,
     /// What the failing stop check reports.
     stop_error: String,
     /// EVAL-family script (killable by SCRIPT KILL) vs FUNCTION (FUNCTION KILL).
@@ -6185,6 +6202,43 @@ impl<'a> LuaState<'a> {
         self.busy_command = command;
     }
 
+    /// Override the per-script Lua memory cap (used by unit/security tests and config wiring).
+    pub fn set_memory_limit_bytes(&mut self, limit_bytes: usize) {
+        self.memory_limit_bytes = limit_bytes;
+    }
+
+    #[must_use]
+    pub fn tracked_memory_bytes(&self) -> usize {
+        self.memory_bytes
+    }
+
+    #[inline]
+    fn is_uncatchable_abort(&self) -> bool {
+        self.killed || self.abort_reason.is_some()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn abort_with_reason(&mut self, reason: LuaAbortReason, message: &str) -> String {
+        self.killed = true;
+        self.abort_reason = Some(reason);
+        self.next_check_at = 0;
+        self.stop_error = message.to_string();
+        self.stop_error.clone()
+    }
+
+    #[inline]
+    fn charge_lua_memory(&mut self, bytes: usize) -> Result<(), String> {
+        self.memory_bytes = self.memory_bytes.saturating_add(bytes);
+        if self.memory_bytes > self.memory_limit_bytes {
+            return Err(self.abort_with_reason(
+                LuaAbortReason::MemoryExceeded,
+                "not enough memory",
+            ));
+        }
+        Ok(())
+    }
+
     /// The periodic stop test behind every interpreter iteration check: the iteration cap
     /// (only without a busy hook), FUNCTION LOAD's 500 ms limit, and -- once the script has
     /// run past `busy-reply-threshold` -- the server's busy hook, which answers other clients
@@ -6192,19 +6246,20 @@ impl<'a> LuaState<'a> {
     #[cold]
     #[inline(never)]
     fn script_must_stop(&mut self) -> bool {
-        if self.killed {
+        if self.is_uncatchable_abort() {
             return true;
         }
         if self.iterations > self.iteration_limit {
-            self.stop_error = "script exceeded maximum iteration count".to_string();
+            let _ = self.abort_with_reason(
+                LuaAbortReason::TimedOut,
+                "script exceeded maximum iteration count",
+            );
             return true;
         }
         self.next_check_at = self.iterations.saturating_add(SCRIPT_STOP_CHECK_INTERVAL);
         if let Some(deadline) = self.load_deadline {
             if Instant::now() >= deadline {
-                self.killed = true;
-                self.next_check_at = 0;
-                self.stop_error = "FUNCTION LOAD timeout".to_string();
+                let _ = self.abort_with_reason(LuaAbortReason::TimedOut, "FUNCTION LOAD timeout");
                 return true;
             }
             return false;
@@ -6239,9 +6294,10 @@ impl<'a> LuaState<'a> {
         hook(&mut busy);
         self.busy_last_hook_at = Some(Instant::now());
         if busy.killed {
-            self.killed = true;
-            self.next_check_at = 0;
-            self.stop_error = "Script killed by user with SCRIPT KILL...".to_string();
+            let _ = self.abort_with_reason(
+                LuaAbortReason::Killed,
+                "Script killed by user with SCRIPT KILL...",
+            );
             return true;
         }
         false
@@ -6357,6 +6413,9 @@ impl<'a> LuaState<'a> {
             busy_started_at: None,
             busy_last_hook_at: None,
             killed: false,
+            abort_reason: None,
+            memory_bytes: LUA_BASELINE_MEMORY_BYTES,
+            memory_limit_bytes: DEFAULT_LUA_MEMORY_LIMIT_BYTES,
             stop_error: String::new(),
             is_eval_script: true,
             busy_function_name: &[],
@@ -7760,6 +7819,9 @@ impl<'a> LuaState<'a> {
             };
             match handler {
                 LuaValue::Nil => {
+                    if !matches!(value, LuaValue::Nil) {
+                        self.charge_lua_memory(64)?;
+                    }
                     current.set(key, value);
                     return Ok(());
                 }
@@ -7922,6 +7984,22 @@ impl<'a> LuaState<'a> {
                 // returns the raw array.len(), which diverges
                 // from vendored on sparse / nil-hole tables.
                 LuaValue::Table(t) => Ok(LuaValue::Number(t.inner.borrow().border_len() as f64)),
+                // Lua 5.1 lvm.c::OP_LEN dispatches `__len` on userdata (including
+                // `newproxy(true)` proxies), passing `(u, u)` to the metamethod.
+                LuaValue::Userdata(LuaUserdata::Proxy(proxy)) => {
+                    let handler = proxy
+                        .metatable
+                        .as_ref()
+                        .map(|mt| mt.get(&LuaValue::Str(b"__len".to_vec())))
+                        .filter(|v| !matches!(v, LuaValue::Nil));
+                    if let Some(handler) = handler {
+                        let mut args = vec![val.clone(), val.clone()];
+                        let results = self.call_function(&handler, &mut args, env, varargs)?;
+                        Ok(results.into_iter().next().unwrap_or(LuaValue::Nil))
+                    } else {
+                        Err(self.type_error_with_label("get length of", inner, &val, env))
+                    }
+                }
                 // (frankenredis-7w22v / frankenredis-9ckvq) Prepend
                 // user_script:1: prefix and label the bad operand.
                 _ => Err(self.type_error_with_label("get length of", inner, &val, env)),
@@ -8113,6 +8191,7 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<LuaValue, String> {
+        self.charge_lua_memory(64 + fields.len().saturating_mul(32))?;
         let table = LuaTable::new();
         let mut auto_idx = 1usize;
         let last_idx = fields.len().checked_sub(1);
@@ -9837,6 +9916,10 @@ impl<'a> LuaState<'a> {
                 out.extend(values);
                 Ok(out)
             }
+            Err(err) if self.is_uncatchable_abort() => {
+                coroutine.inner.borrow_mut().status = LuaCoroutineStatus::Dead;
+                Err(err)
+            }
             Err(err) => {
                 coroutine.inner.borrow_mut().status = LuaCoroutineStatus::Dead;
                 Ok(vec![LuaValue::Bool(false), LuaValue::Str(err.into_bytes())])
@@ -9844,7 +9927,12 @@ impl<'a> LuaState<'a> {
         }
     }
 
-    fn eval_binop(&self, lv: &LuaValue, op: &BinOp, rv: &LuaValue) -> Result<LuaValue, String> {
+    fn eval_binop(
+        &mut self,
+        lv: &LuaValue,
+        op: &BinOp,
+        rv: &LuaValue,
+    ) -> Result<LuaValue, String> {
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
                 // (frankenredis-4hhz5) Mirror Lua 5.1's
@@ -9890,8 +9978,18 @@ impl<'a> LuaState<'a> {
                         )),
                     }
                 }
-                let mut a = concat_bytes(lv)?;
-                a.extend_from_slice(&concat_bytes(rv)?);
+                let a_bytes = concat_bytes(lv)?;
+                let b_bytes = concat_bytes(rv)?;
+                let combined_len = a_bytes
+                    .len()
+                    .checked_add(b_bytes.len())
+                    .ok_or_else(|| {
+                        self.abort_with_reason(LuaAbortReason::MemoryExceeded, "not enough memory")
+                    })?;
+                self.charge_lua_memory(combined_len)?;
+                let mut a = Vec::with_capacity(combined_len);
+                a.extend_from_slice(&a_bytes);
+                a.extend_from_slice(&b_bytes);
                 Ok(LuaValue::Str(a))
             }
             BinOp::Eq => Ok(LuaValue::Bool(lua_raw_equal(lv, rv))),
@@ -11584,6 +11682,7 @@ impl<'a> LuaState<'a> {
                         new_vals.extend(vals);
                         Ok(new_vals)
                     }
+                    Err(msg) if self.is_uncatchable_abort() => Err(msg),
                     // (frankenredis-sjuu1) Re-raise only a REAL yield —
                     // pending_yield must be set by an actual call to
                     // coroutine.yield. A user script that forges the
@@ -11654,6 +11753,7 @@ impl<'a> LuaState<'a> {
                         new_vals.extend(vals);
                         Ok(new_vals)
                     }
+                    Err(msg) if self.is_uncatchable_abort() => Err(msg),
                     // (frankenredis-sjuu1) Same gating as pcall — only
                     // re-raise a real yield signaled by coroutine.yield.
                     Err(msg) if is_lua_yield_signal(&msg) && self.pending_yield.is_some() => {
@@ -11690,10 +11790,14 @@ impl<'a> LuaState<'a> {
                             &mut Vec::new(),
                         ) {
                             Ok(handler_results) => {
+                                // Lua 5.1 lbaselib.c::luaB_xpcall: if the error handler
+                                // returns nothing, the second return value is `nil`, NOT
+                                // the original error value.
                                 let transformed =
-                                    handler_results.into_iter().next().unwrap_or(err_val);
+                                    handler_results.into_iter().next().unwrap_or(LuaValue::Nil);
                                 Ok(vec![LuaValue::Bool(false), transformed])
                             }
+                            Err(handler_err) if self.is_uncatchable_abort() => Err(handler_err),
                             Err(_) => {
                                 // (frankenredis-l4k9y) Upstream's
                                 // lua_pcall returns LUA_ERRERR when the
@@ -12779,6 +12883,7 @@ impl<'a> LuaState<'a> {
                 if target_len > 512 * 1024 * 1024 {
                     return Err("string length overflow".to_string());
                 }
+                self.charge_lua_memory(target_len)?;
 
                 let mut result = Vec::with_capacity(target_len);
                 for _ in 0..n {
@@ -13315,11 +13420,13 @@ impl<'a> LuaState<'a> {
                     return Err("Attempt to modify a readonly table".to_string());
                 }
                 if args.len() == 2 {
+                    self.charge_lua_memory(32)?;
                     let val = args[1].clone();
                     if let LuaValue::Table(ref mut t) = args[0] {
                         t.inner.borrow_mut().array.push(val);
                     }
                 } else {
+                    self.charge_lua_memory(32)?;
                     // (frankenredis-jwkhc) Redis's vendored Lua has the bounds
                     // check stripped from ltablib.c::tinsert:
                     //   if (pos > e) e = pos;  /* `grow' array if necessary */
@@ -13457,9 +13564,16 @@ impl<'a> LuaState<'a> {
                             result.extend_from_slice(&sep);
                         }
                         result.extend_from_slice(&bytes);
+                        if result.len() > self.memory_limit_bytes {
+                            return Err(self.abort_with_reason(
+                                LuaAbortReason::MemoryExceeded,
+                                "not enough memory",
+                            ));
+                        }
                         first = false;
                     }
                 }
+                self.charge_lua_memory(result.len())?;
                 Ok(vec![LuaValue::Str(result)])
             }
             "table.sort" => {
@@ -13668,11 +13782,8 @@ impl<'a> LuaState<'a> {
                 Ok(vec![LuaValue::Bool(eq)])
             }
             "gcinfo" => {
-                // Upstream LuaJIT/Lua 5.1 returns the Lua heap usage in
-                // kilobytes as an integer. fr has no Lua-side GC so a
-                // stable placeholder keeps scripts that only branch on
-                // "is the value finite?" working.
-                Ok(vec![LuaValue::Number(32.0)])
+                // Lua 5.1 returns tracked VM heap usage in KiB as an integer.
+                Ok(vec![LuaValue::Number((self.memory_bytes / 1024) as f64)])
             }
             "collectgarbage" => {
                 // (frankenredis-uyj7c) Upstream luaB_collectgarbage accepts
@@ -13711,7 +13822,11 @@ impl<'a> LuaState<'a> {
                         &format!("invalid option '{opt}'"),
                     ));
                 }
-                let n = if opt == "count" { 32.0 } else { 0.0 };
+                let n = if opt == "count" {
+                    self.memory_bytes as f64 / 1024.0
+                } else {
+                    0.0
+                };
                 Ok(vec![LuaValue::Number(n)])
             }
             // ── bit library (LuaJIT 32-bit semantics) ─────────────────
@@ -35000,6 +35115,110 @@ end
             )
             .expect("call A again"),
             RespFrame::Integer(11)
+        );
+    }
+
+    #[test]
+    fn lua_hardening_uncatchable_abort_memory_limit_xpcall_len_and_gcinfo() {
+        // 1. xpcall with an error handler that returns nothing yields (false, nil), NOT err_val.
+        let mut store = Store::new();
+        let res = eval_script(
+            &mut store,
+            b"local ok, val = xpcall(function() error('boom') end, function() end); return {ok and 1 or 0, val == nil and 1 or 0}",
+            &[],
+            &[],
+            1,
+        )
+        .expect("xpcall empty handler");
+        assert_eq!(
+            res,
+            RespFrame::Array(Some(vec![RespFrame::Integer(0), RespFrame::Integer(1)])),
+            "xpcall with empty-return handler must return (false, nil)"
+        );
+
+        // 2. newproxy(true) userdata dispatches `__len` metamethod on `#u`.
+        let res = eval_script(
+            &mut store,
+            b"local u = newproxy(true); local mt = getmetatable(u); mt.__len = function(a, b) return (a == u and b == u) and 77 or -1 end; return #u",
+            &[],
+            &[],
+            2,
+        )
+        .expect("newproxy __len");
+        assert_eq!(res, RespFrame::Integer(77));
+
+        // Userdata without `__len` still errors cleanly.
+        let err = eval_script(&mut store, b"local u = newproxy(true); return #u", &[], &[], 3)
+            .expect_err("userdata without __len must error");
+        assert!(err.contains("attempt to get length of"), "unexpected err: {err}");
+
+        // 3. collectgarbage("count") & gcinfo() reflect real growing allocations (not hardcoded 32.0).
+        let res = eval_script(
+            &mut store,
+            b"local a = collectgarbage('count'); local g1 = gcinfo(); local s = string.rep('x', 131072); local b = collectgarbage('count'); local g2 = gcinfo(); return {b > a and 1 or 0, g2 > g1 and 1 or 0, #s}",
+            &[],
+            &[],
+            4,
+        )
+        .expect("gcinfo growth");
+        assert_eq!(
+            res,
+            RespFrame::Array(Some(vec![
+                RespFrame::Integer(1),
+                RespFrame::Integer(1),
+                RespFrame::Integer(131072),
+            ]))
+        );
+
+        // 4. Uncatchable memory-limit abort: exponential string bomb inside pcall/xpcall/coroutine
+        // cannot be caught by any Lua error handler.
+        let mut state = LuaState::new(&mut store, 5);
+        state.set_memory_limit_bytes(512 * 1024);
+        let oom_pcall = state.execute(
+            b"return pcall(function() local s = 'a'; for i = 1, 30 do s = s .. s end; return #s end)",
+        );
+        assert!(
+            matches!(oom_pcall, Err(ref e) if e.contains("not enough memory")),
+            "pcall must NOT swallow Lua memory limit abort: {oom_pcall:?}"
+        );
+
+        let mut state2 = LuaState::new(&mut store, 6);
+        state2.set_memory_limit_bytes(512 * 1024);
+        let oom_xpcall = state2.execute(
+            b"return xpcall(function() return string.rep('z', 2 * 1024 * 1024) end, function() return 'swallowed' end)",
+        );
+        assert!(
+            matches!(oom_xpcall, Err(ref e) if e.contains("not enough memory")),
+            "xpcall must NOT swallow Lua memory limit abort: {oom_xpcall:?}"
+        );
+
+        let mut state3 = LuaState::new(&mut store, 7);
+        state3.set_memory_limit_bytes(512 * 1024);
+        let oom_coro = state3.execute(
+            b"local co = coroutine.create(function() return string.rep('z', 2 * 1024 * 1024) end); return coroutine.resume(co)",
+        );
+        assert!(
+            matches!(oom_coro, Err(ref e) if e.contains("not enough memory")),
+            "coroutine.resume must NOT swallow Lua memory limit abort: {oom_coro:?}"
+        );
+
+        // 5. Uncatchable timeout/iteration abort across pcall & xpcall.
+        let mut state4 = LuaState::new(&mut store, 8);
+        let iter_pcall = state4.execute(
+            b"return pcall(function() while true do end end)",
+        );
+        assert!(
+            matches!(iter_pcall, Err(ref e) if e.contains("maximum iteration count")),
+            "pcall must NOT swallow script timeout/kill abort: {iter_pcall:?}"
+        );
+
+        let mut state5 = LuaState::new(&mut store, 9);
+        let iter_xpcall_handler = state5.execute(
+            b"return xpcall(function() error('trigger') end, function() while true do end end)",
+        );
+        assert!(
+            matches!(iter_xpcall_handler, Err(ref e) if e.contains("maximum iteration count")),
+            "xpcall error handler abort must NOT be swallowed as 'error in error handling': {iter_xpcall_handler:?}"
         );
     }
 }
