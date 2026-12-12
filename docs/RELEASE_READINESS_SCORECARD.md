@@ -5,6 +5,14 @@ a live Redis 7.2.4 arm running beside FrankenRedis in the same invocation.
 FrankenRedis candidate/control improvements are `SELF-SPEEDUP` maintenance
 evidence and do not count as campaign output.
 
+> **Provenance audit notice (2026-12-12, `j6rnr.5`):** Historical pre-2026-07-27
+> entries below that predate Policy 2 and lack same-invocation live Redis 7.2.4
+> ELF SHA-256 + dual A/A null CI provenance (see `docs/CLAIM_COVERAGE_AUDIT.md`)
+> are **retired as reader-facing competitive claims** and retained solely as
+> `HISTORICAL / SELF-SPEEDUP` readiness notes. Current verified `release-perf`
+> measurements are recorded in the `2026-12-12` addendum at the bottom of this
+> document.
+
 **Date:** 2026-06-19 · **Agent:** cc · **Build:** `cargo build --release` (rch-offloaded) at
 origin/main `4cf73ebef` · **Harness:** `fr-bench --pipeline 16 --requests 300000 --trials 5`
 (8 for lpush) head-to-head, fr-release vs vendored `redis-server` 7.2.4, both on loopback.
@@ -1455,3 +1463,13 @@ not a blanket bitmap-family domination claim.
 Gates: focused runtime parity test, focused server parser test, scoped fmt,
 scoped RCH check/clippy with `-D warnings`, scoped RCH release build, filtered
 Redis 7.2.4 Criterion rows on `hz2`, and RCH `fr-conformance` all green.
+
+## 2026-12-12 RC2 release-perf readiness addendum (`j6rnr.3`, `j6rnr.5`, `j6rnr.8`, `6je5y.4`)
+
+- **Verdict:** **KEEP** — live paired `release-perf` verification against vendored Redis 7.2.4 in the same invocation (active host `loadavg 8.77–13.74`, `host_quiet=false`; quiet-host publication run remains tracked on `frankenredis-vibu6`).
+- **ELF SHA-256s:** `frankenredis` `5e99e0e8c125a754088ff8e94795b7551554e7250c3273c8af45730c40116ae8`, `redis-server` `e837dbb2556cff6b777245f944c5f5601c144859ad9ea926d89c6596b6e32ec7`, `fr-bench` `3de46bbdcabd7f7c612933b115a093c068d896aee2adaf5a512ed435b5f298c7`.
+- **Dual A/A null controls:** SLO-3 P=16 FR A/A null `1.0486` CI `[0.9763, 1.0795]` (Redis `0.9598` CI `[0.9309, 1.0306]`); SLO-5 AOF FR A/A null `1.0182` CI `[0.8590, 1.1107]`; SLO-6 repl-lag FR A/A null `1.0036` CI `[0.8310, 1.1560]`.
+- **Paired 18-cell matrix:** **14W / 2L / 2N**, **FrankenRedis/Redis geomean `1.3697x`** (14/14 wins at P=16; `hgetall@p16` `2.899x`, `dump@p16` `2.909x`, `smembers@p16` `2.569x`, `zrange-withscores@p16` `1.940x`, `lrange@p16` `1.892x`, `mixed@p16` `1.193x`).
+- **Memory & calibration (`scripts/memory_calibration_gate.py --enforce`):** PASS across all 6 workloads (`delta_RssAnon` `0.3639x–0.9169x` vs Redis 7.2.4, `used_memory / RssAnon` `0.9856–0.9930`, `maxmemory 64mb` `peak_anon 0.9798x` vs Redis, 0 OOM).
+- **Spec §17 SLOs:** SLO-3 `742,958 ops/s` (`1.153x` vs Redis), SLO-4 `857,812 ops/s` (`1.206x` vs Redis), SLO-5 AOF `830,747 ops/s` (`1.428x` vs Redis, up `9.61x` from `86.5k`), SLO-6 repl-lag `1.570 ms` p95 (PASS <= 250 ms), Gate G5 `scripts/benchmark_gate.sh` PASS.
+- **Whole-system 7-stage chaos qualification (`scripts/rc2_whole_system_qualification.py`):** PASS (`92.213s`, 3/3 consecutive zero-flake runs, covering hardened primary+replica+3 Sentinels quorum-2 with `Threads==1`, AUTH backoff + redacted `fr_threat_ledger_v1` + fail-closed `tls-port`, DLRC fairness + 256 KiB SET/RESTORE + 10x BGSAVE/BGREWRITEAOF, `pcall`-wrapped Lua `SCRIPT KILL` + OOM bomb, primary SIGKILL failover + `WAIT` zero-loss, RDB + sealed incremental AOF corruption repaired by RaptorQ 2.x with `committed` v2 receipts and exact SHA-256 parity, and all 7 static/differential parity scripts).

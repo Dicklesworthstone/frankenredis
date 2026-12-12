@@ -5,6 +5,14 @@ beside FrankenRedis in the same invocation is a competitive result. A
 FrankenRedis candidate/control improvement is a `SELF-SPEEDUP` maintenance
 result and is excluded from campaign-output counts.
 
+> **Provenance audit notice (2026-12-12, `j6rnr.5`):** Historical pre-2026-07-27
+> entries below that predate Policy 2 and lack same-invocation live Redis 7.2.4
+> ELF SHA-256 + dual A/A null CI provenance (see `docs/CLAIM_COVERAGE_AUDIT.md`)
+> are **retired as reader-facing competitive claims** and retained solely as
+> `HISTORICAL / SELF-SPEEDUP` engineering notes. Authoritative current-tree
+> measurements begin with the `2026-12-12` `release-perf` section at the bottom
+> of this scorecard.
+
 ## Focused cod-b quicklist2 RESTORE span-decode rejection (`frankenredis-uhthd`, 2026-06-21)
 
 - Bench: `restore_quicklist_vs_redis -- quicklist2_packed_restore` with
@@ -1511,3 +1519,44 @@ Measured RSS ratios:
 `keyspace=1.401x`, `string_1k=1.103x`, `list=0.994x`,
 `hash=1.010x`, `set=0.994x`, `zset=1.097x`, `stream=1.031x`.
 RCH `fr-conformance` stayed green after the pass.
+
+## 2026-12-12 RC2 release-perf live-vs-Redis 7.2.4 matrix, memory calibration & Spec §17 SLOs (`j6rnr.3`, `j6rnr.5`, `j6rnr.8`, `g3z6n`)
+
+- **Decision:** **KEEP** (paired live incumbent in the same invocation; host-load caveat stated explicitly below).
+- **ELF SHA-256s:** `frankenredis` `5e99e0e8c125a754088ff8e94795b7551554e7250c3273c8af45730c40116ae8`, `redis-server` (Redis 7.2.4) `e837dbb2556cff6b777245f944c5f5601c144859ad9ea926d89c6596b6e32ec7`, `fr-bench` `3de46bbdcabd7f7c612933b115a093c068d896aee2adaf5a512ed435b5f298c7`.
+- **Host quiescence (honesty note):** Measured on an active 16-CPU host (`loadavg 8.77–13.74`, `max_cpu_busy 42.9%–54.2%`, `host_quiet=false`); NOT claimed as a quiet-host publication baseline (`frankenredis-vibu6` remains open for quiet-host sign-off).
+- **Dual A/A null controls:** SLO-3 P=1 FR A/A null `0.9891` CI `[0.8819, 1.0306]`, Redis `1.0087` CI `[0.9620, 1.0758]`; SLO-3 P=16 FR A/A null `1.0486` CI `[0.9763, 1.0795]`, Redis `0.9598` CI `[0.9309, 1.0306]`; SLO-5 AOF FR A/A null `1.0182` CI `[0.8590, 1.1107]`, Redis `0.9634` CI `[0.8094, 1.1279]`; SLO-6 repl-lag FR A/A null `1.0036` CI `[0.8310, 1.1560]`, Redis `0.9562` CI `[0.7445, 1.2252]`.
+
+### Paired Live 18-Cell Throughput & p99 Matrix (`scripts/rc2_slo_and_rebaseline.py`, `--trials 5 --client-threads 4`)
+
+Summary: **14W / 2L / 2N**, **FrankenRedis/Redis geomean `1.3697x`** (14/14 wins across every P=16 cell; lower p99 than Redis 7.2.4 across all 18 cells):
+
+| Workload | FrankenRedis ops/s | Redis 7.2.4 ops/s | FrankenRedis/Redis | FR p99 (us) | Redis p99 (us) |
+|---|---:|---:|---:|---:|---:|
+| `set@p1` | `77,384` | `80,430` | `0.962x` | `855` | `1,238` |
+| `set@p16` | `980,563` | `847,217` | `1.157x` | `1,131` | `1,775` |
+| `get@p1` | `81,014` | `81,752` | `0.991x` | `857` | `1,205` |
+| `get@p16` | `945,140` | `817,352` | `1.156x` | `1,313` | `2,259` |
+| `incr@p1` | `76,602` | `81,315` | `0.942x` | `891` | `1,219` |
+| `incr@p16` | `981,680` | `870,053` | `1.128x` | `1,052` | `1,699` |
+| `hset@p16` | `851,492` | `755,184` | `1.128x` | `1,356` | `2,169` |
+| `hget@p16` | `933,726` | `801,620` | `1.165x` | `1,247` | `1,891` |
+| `lpush@p16` | `844,574` | `758,052` | `1.114x` | `1,261` | `2,439` |
+| `lpop@p16` | `1,068,077` | `1,005,891` | `1.062x` | `962` | `1,487` |
+| `mixed@p1` | `78,290` | `78,616` | `0.996x` | `784` | `1,246` |
+| `mixed@p16` | `987,101` | `827,326` | `1.193x` | `1,340` | `1,780` |
+| `xadd-maxlen@p16` | `797,901` | `551,842` | `1.446x` | `1,174` | `2,611` |
+| `zrange-withscores@p16` | `364,407` | `187,837` | `1.940x` | `3,195` | `6,423` |
+| `lrange@p16` | `571,532` | `302,011` | `1.892x` | `2,039` | `3,849` |
+| `hgetall@p16` | `447,785` | `154,456` | `2.899x` | `3,053` | `9,767` |
+| `smembers@p16` | `599,805` | `233,437` | `2.569x` | `1,748` | `5,247` |
+| `dump@p16` | `680,843` | `234,043` | `2.909x` | `1,640` | `6,143` |
+
+### Spec §17 SLOs #3–#6 & Memory Calibration (`scripts/memory_calibration_gate.py --enforce`)
+
+- **SLO-3 / `g3z6n` (`command-mix`):** P=16 FR `742,958 ops/s` vs Redis `644,638 ops/s` (**FrankenRedis/Redis `1.153x`**); P=1 FR `74,031 ops/s` vs Redis `76,450 ops/s` (`0.968x`).
+- **SLO-4 (`ttl-regression`):** FR `857,812 ops/s`, `624 -> 792 us` (`+26.92%` contended) vs Redis `711,273 ops/s`, `965 -> 1,048 us` (`+8.60%`); **FrankenRedis/Redis `1.206x` throughput**, treatment p95 lower than Redis non-TTL baseline.
+- **SLO-5 (`aof-regression`, `everysec`):** After eliminating the `O(N^2)` `trim_replication_backlog` drain and wiring `aof_fast_buf`, FR jumped **9.61x** (`86,474 -> 830,747 ops/s`, `6,479 -> 813 us`), `+19.73%` vs Redis `581,663 ops/s`, `856 -> 1,334 us` (`+55.84%`); **FrankenRedis/Redis `1.428x` throughput** with AOF.
+- **SLO-6 (`repl-lag`):** FR `1.570 ms` p95 (PASS, 159x under `250 ms` limit) vs Redis `1.059 ms`.
+- **Memory calibration (`fr_memory_calibration_gate/v2`, PASS):** Every workload uses less `delta_RssAnon` than live Redis 7.2.4 — `strings_1m` `0.8915x` (`u/Anon 0.9911`), `hashes_100k` `0.9169x` (`0.9912`), `zsets_20k` `0.6963x` (`0.9856`), `sets_20k` `0.8512x` (`0.9856`), `lists_20k` `0.9086x` (`0.9903`), `streams_20k` `0.3639x` (`0.9915`); `maxmemory 64mb` `peak_anon 64.50 MiB` vs Redis `65.83 MiB` (**`0.9798x`**), `u/Anon 0.9930`, `71,589` evictions, 0 OOM in `4.171s`.
+- **Gate G5 (`scripts/benchmark_gate.sh --skip-build`):** PASS (`set/get/mixed/incr`, all RaptorQ baseline sidecars verified).
