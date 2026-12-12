@@ -6692,6 +6692,15 @@ fn main() -> ExitCode {
         }
     }
 
+    // Capture pre-persistence anonymous RSS right after server/runtime init
+    // (matching Redis's `server.stat_used_memory_startup = zmalloc_used_memory()`
+    // before `loadDataFromDisk()`). If RDB/AOF/FEC recovery loads data from disk,
+    // mimalloc retains freed parser/decode arena pages in RssAnon, so sampling
+    // after disk load would permanently inflate `used_memory_startup` even after
+    // `FLUSHALL`.
+    let pre_load_startup_anon = fr_store::read_rss_anon_bytes().unwrap_or(0);
+    let mut loaded_from_disk = false;
+
     // Configure and load AOF persistence if requested.
     // `aof_path` was already resolved above with exact precedence:
     // explicit `--aof` > CLI `--appendonly`/`--dir`/`--appenddirname`/`--appendfilename`
@@ -6701,6 +6710,9 @@ fn main() -> ExitCode {
         runtime.set_aof_path(aof);
         match runtime.preflight_startup_aof_recovery(now_ms()) {
             Ok(proofs) => {
+                if !proofs.is_empty() {
+                    loaded_from_disk = true;
+                }
                 for proof in proofs {
                     eprintln!(
                         "AOF: recovered protected artifact {} via RaptorQ FEC (receipt: {})",
@@ -6715,7 +6727,10 @@ fn main() -> ExitCode {
         }
         match runtime.load_aof(now_ms()) {
             Ok(0) => eprintln!("AOF: no existing file or empty (will create on first write)"),
-            Ok(n) => eprintln!("AOF: replayed {n} records from {path}"),
+            Ok(n) => {
+                loaded_from_disk = true;
+                eprintln!("AOF: replayed {n} records from {path}");
+            }
             Err(e) => {
                 // An absent AOF is already Ok(0). Continuing after a real load
                 // error would serve an empty or partially replayed dataset and
@@ -6734,6 +6749,9 @@ fn main() -> ExitCode {
         if aof_path.is_none() {
             match runtime.preflight_startup_rdb_recovery(now_ms()) {
                 Ok(proofs) => {
+                    if !proofs.is_empty() {
+                        loaded_from_disk = true;
+                    }
                     for proof in proofs {
                         eprintln!(
                             "RDB: recovered protected artifact {} via RaptorQ FEC (receipt: {})",
@@ -6750,7 +6768,10 @@ fn main() -> ExitCode {
             }
             match runtime.load_rdb(now_ms()) {
                 Ok(0) => eprintln!("RDB: no existing file or empty (will create on SAVE/BGSAVE)"),
-                Ok(n) => eprintln!("RDB: loaded {n} entries from {path}"),
+                Ok(n) => {
+                    loaded_from_disk = true;
+                    eprintln!("RDB: loaded {n} entries from {path}");
+                }
                 Err(e) => {
                     // Missing snapshots are handled by the loader. Corruption
                     // and I/O failures must stop startup before accepting writes
@@ -7017,13 +7038,19 @@ fn main() -> ExitCode {
     let mut last_soft_limit_scan_ms: u64 = now_ms();
     let mut sentinel_io = SentinelIoState::default();
     // Capture anonymous RSS once server init, listeners, and event-loop buffers
-    // are resident (subtracting any RDB/AOF-loaded store heap so startup memory
-    // never double-counts restored dataset bytes), matching Redis's
-    // `server.stat_used_memory_startup = zmalloc_used_memory()` after initServer.
-    let preloaded_heap = runtime.server.store().actual_memory_usage_bytes_exact();
-    let startup_anon = fr_store::read_rss_anon_bytes()
-        .unwrap_or(0)
-        .saturating_sub(preloaded_heap);
+    // are resident, matching Redis's `server.stat_used_memory_startup` after
+    // `initServer()` (before `loadDataFromDisk()`). When persistence data was
+    // loaded from disk, use the pre-load anonymous RSS baseline so retained
+    // mimalloc arenas from transient RDB/AOF/FEC decode buffers never inflate
+    // `used_memory_startup`.
+    let startup_anon = if loaded_from_disk {
+        pre_load_startup_anon
+    } else {
+        let preloaded_heap = runtime.server.store().actual_memory_usage_bytes_exact();
+        fr_store::read_rss_anon_bytes()
+            .unwrap_or(0)
+            .saturating_sub(preloaded_heap)
+    };
     runtime.enable_calibrated_memory(startup_anon);
     runtime.enable_aof_fast_buf();
 
