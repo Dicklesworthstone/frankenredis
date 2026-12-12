@@ -10070,9 +10070,10 @@ pub struct Store {
     /// Cached memory usage to avoid O(N) calculation on every command.
     pub cached_memory_usage_bytes: std::cell::Cell<usize>,
     pub cached_memory_usage_dirty: std::cell::Cell<u64>,
-    /// Cached sum of `entry.value.actual_heap_bytes()` across `self.entries`
-    /// for O(1) incremental eviction and fast calibrated `used_memory`.
-    cached_actual_value_bytes: std::cell::Cell<usize>,
+    /// Cached calibrated total live heap bytes (`KeyDict` + values + side maps +
+    /// startup + clients + scripts + functions) for O(1) steady-state `maxmemory`
+    /// pressure checks and O(1) incremental eviction decrements.
+    cached_actual_total_bytes: std::cell::Cell<usize>,
     cached_actual_memory_dirty: std::cell::Cell<u64>,
     /// (CrimsonHawk) Per-db cache of the raw deadline-sum for INFO's `avg_ttl`,
     /// so a large expiry keyspace is not fully scanned on EVERY INFO. Entry is
@@ -10762,7 +10763,7 @@ impl Default for Store {
             expires_count: 0,
             cached_memory_usage_bytes: std::cell::Cell::new(0),
             cached_memory_usage_dirty: std::cell::Cell::new(0),
-            cached_actual_value_bytes: std::cell::Cell::new(0),
+            cached_actual_total_bytes: std::cell::Cell::new(0),
             cached_actual_memory_dirty: std::cell::Cell::new(0),
             avg_ttl_deadline_sum_cache: std::cell::RefCell::new(Vec::new()),
             notify_keyspace_events: 0,
@@ -20698,7 +20699,7 @@ impl Store {
         // on EVERY evicted key without rescanning or stalling on stale snapshots.
         if self.use_calibrated_maxmemory {
             if self.cached_actual_memory_dirty.get() != self.dirty {
-                self.refresh_actual_value_heap_cache();
+                self.refresh_actual_memory_cache();
                 initial_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
                 if initial_state.bytes_to_free == 0 {
                     return (
@@ -21060,7 +21061,7 @@ impl Store {
         // over the now-empty keyspace on the next query.
         self.cached_memory_usage_bytes.set(0);
         self.cached_memory_usage_dirty.set(0);
-        self.cached_actual_value_bytes.set(0);
+        self.cached_actual_total_bytes.set(0);
         self.cached_actual_memory_dirty.set(0);
         self.hash_field_expires.clear();
         self.hash_field_expired_counts.clear();
@@ -44108,14 +44109,17 @@ impl Store {
         usage
     }
 
-    fn refresh_actual_value_heap_cache(&self) -> usize {
+    fn refresh_actual_memory_cache(&self) -> usize {
         let mut value_bytes = 0usize;
         for (_, entry) in self.entries.iter() {
             value_bytes = value_bytes.saturating_add(entry.value.actual_heap_bytes());
         }
-        self.cached_actual_value_bytes.set(value_bytes);
+        let total = self
+            .actual_non_value_memory_bytes(false)
+            .saturating_add(value_bytes);
+        self.cached_actual_total_bytes.set(total);
         self.cached_actual_memory_dirty.set(self.dirty);
-        value_bytes
+        total
     }
 
     fn side_structures_heap_bytes(&self) -> usize {
@@ -44202,53 +44206,42 @@ impl Store {
     /// to within mimalloc page granularity), used by `INFO memory` and `MEMORY STATS`.
     #[must_use]
     pub fn actual_memory_usage_bytes_exact(&self) -> usize {
-        let value_bytes = if self.cached_actual_memory_dirty.get() == self.dirty
-            && (self.entries.is_empty()
-                || self.cached_actual_value_bytes.get() > 0
-                || self.dirty > 0)
+        let total_no_repl = if self.cached_actual_total_bytes.get() > 0
+            && self.cached_actual_memory_dirty.get() == self.dirty
         {
-            self.cached_actual_value_bytes.get()
+            self.cached_actual_total_bytes.get()
         } else {
-            self.refresh_actual_value_heap_cache()
+            self.refresh_actual_memory_cache()
         };
-        self.actual_non_value_memory_bytes(true)
-            .saturating_add(value_bytes)
+        total_no_repl.saturating_add(self.stat_clients_replica_mem_bytes)
     }
 
     /// Fast calibrated heap memory usage for per-write `maxmemory` pressure
-    /// checks. Uses exact O(1) `KeyDict` live allocation + headroom-tight
-    /// cached value-heap summation (rescanning every `16..=128` mutations, and
-    /// immediately once `estimated >= maxmemory_bytes` or during eviction).
+    /// checks. Caches the full calibrated total (`KeyDict` + values + overhead)
+    /// and rescans every `64..=512` mutations (amortizing O(N) scans to ~1%
+    /// overhead while bounding per-window drift to ~64 KiB, with O(1) exact
+    /// per-eviction decrements inside `run_bounded_eviction_loop_with_deletions`).
     #[must_use]
     pub fn actual_memory_usage_bytes_for_maxmemory(&self, maxmemory_bytes: usize) -> usize {
-        let base = self.actual_non_value_memory_bytes(false);
         if self.entries.is_empty() {
-            return base;
+            return self.actual_non_value_memory_bytes(false);
         }
         let mutations = self.dirty;
         let cached_dirty = self.cached_actual_memory_dirty.get();
-        let cached_values = self.cached_actual_value_bytes.get();
-        let est_total = base.saturating_add(cached_values);
-        let needs_refresh = if cached_dirty == mutations && (cached_values > 0 || mutations > 0) {
-            false
-        } else if maxmemory_bytes == 0 {
-            mutations.saturating_sub(cached_dirty) >= 64
-        } else if est_total >= maxmemory_bytes {
-            mutations != cached_dirty
+        let cached_total = self.cached_actual_total_bytes.get();
+        let threshold = if maxmemory_bytes != 0
+            && cached_total > 0
+            && cached_total < maxmemory_bytes
+        {
+            let headroom = maxmemory_bytes - cached_total;
+            (headroom / 8192).clamp(64, 512) as u64
         } else {
-            let headroom = maxmemory_bytes - est_total;
-            // Tight byte-aware window: at most 128 mutations when plenty of
-            // headroom remains, tightening down to 16 mutations near the cap
-            // so even 1-4 KiB writes cannot overshoot by more than ~16-64 KiB.
-            let threshold = (headroom / 8192).clamp(16, 128) as u64;
-            mutations.saturating_sub(cached_dirty) >= threshold
+            64
         };
-        let value_bytes = if needs_refresh {
-            self.refresh_actual_value_heap_cache()
-        } else {
-            cached_values
-        };
-        base.saturating_add(value_bytes)
+        if cached_total > 0 && mutations.saturating_sub(cached_dirty) < threshold {
+            return cached_total;
+        }
+        self.refresh_actual_memory_cache()
     }
 
     /// Capture an exact cache update while the key's expiry and memoized value
@@ -44268,15 +44261,17 @@ impl Store {
                 None
             }
         };
-        let actual_next = if self.cached_actual_memory_dirty.get() == self.dirty {
-            let removed_actual = entry.value.actual_heap_bytes();
-            Some(
-                self.cached_actual_value_bytes
-                    .get()
-                    .saturating_sub(removed_actual),
-            )
-        } else {
-            None
+        let actual_next = {
+            let cached_actual = self.cached_actual_total_bytes.get();
+            if cached_actual > 0 && self.cached_actual_memory_dirty.get() == self.dirty {
+                let removed_actual = self
+                    .entries
+                    .per_live_entry_bytes(key.len())
+                    .saturating_add(entry.value.actual_heap_bytes());
+                Some(cached_actual.saturating_sub(removed_actual))
+            } else {
+                None
+            }
         };
         if est_next.is_none() && actual_next.is_none() {
             return None;
@@ -44296,7 +44291,7 @@ impl Store {
                 self.cached_memory_usage_dirty.set(self.dirty);
             }
             if let Some(remaining_actual) = actual_remaining {
-                self.cached_actual_value_bytes.set(remaining_actual);
+                self.cached_actual_total_bytes.set(remaining_actual);
                 self.cached_actual_memory_dirty.set(self.dirty);
             }
         }

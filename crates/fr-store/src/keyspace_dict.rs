@@ -686,25 +686,25 @@ impl<V> KeyDict<V> {
         self.count == 0
     }
 
-    /// Exact mimalloc-rounded heap bytes attributable to live entries and the
-    /// hash table index of this `KeyDict` (excluding `V`'s own external heap).
+    /// Exact resident heap bytes attributable to live entries and the hash table
+    /// index of this `KeyDict` (excluding `V`'s own external heap).
     ///
-    /// Uses exact chunk bytes when no freed slots sit on the freelist, and exact
-    /// per-live-slot chunk amortization (`count * chunk_alloc / ARENA_CHUNK_LEN`)
-    /// when recycled freelist slots exist so `maxmemory` eviction immediately
-    /// observes freed slots that the next insert reuses without allocating chunks.
+    /// Uses the demand-paged chunk footprint (`ARENA_CHUNK_LEN * size_of::<Option<Node<V>>>()`,
+    /// 73,728 B = 18 OS pages for `Node<Entry>`) rather than the virtual bin ceiling
+    /// (81,920 B) because the untouched 8 KiB tail of each chunk is never faulted
+    /// into kernel `RssAnon`. When recycled freelist slots exist (`!free.is_empty()`),
+    /// scales by live `count` so `maxmemory` eviction immediately observes freed slots.
     #[must_use]
     #[inline]
     pub fn live_allocated_bytes(&self) -> usize {
-        let chunk_alloc = crate::packed_set::mimalloc_size_class(
-            ARENA_CHUNK_LEN.saturating_mul(std::mem::size_of::<Option<Node<V>>>()),
-        );
+        let node_size = std::mem::size_of::<Option<Node<V>>>();
+        let chunk_resident = ARENA_CHUNK_LEN.saturating_mul(node_size);
         let nodes_bytes = if self.count == 0 {
             0
         } else if self.free.is_empty() {
-            self.nodes.chunks.len().saturating_mul(chunk_alloc)
+            self.nodes.chunks.len().saturating_mul(chunk_resident)
         } else {
-            self.count.saturating_mul(chunk_alloc) / ARENA_CHUNK_LEN
+            self.count.saturating_mul(node_size)
         };
         let buckets_bytes = crate::packed_set::mimalloc_size_class(
             self.buckets
@@ -733,6 +733,20 @@ impl<V> KeyDict<V> {
             .saturating_add(free_bytes)
             .saturating_add(chunks_vec_bytes)
             .saturating_add(self.heap_key_bytes)
+    }
+
+    /// Exact resident `KeyDict` bytes freed when one live key of length `key_len`
+    /// is removed (used for O(1) incremental eviction accounting).
+    #[must_use]
+    #[inline]
+    pub fn per_live_entry_bytes(&self, key_len: usize) -> usize {
+        let node_size = std::mem::size_of::<Option<Node<V>>>();
+        let key_heap = if key_len <= NODE_KEY_INLINE_CAP {
+            0
+        } else {
+            crate::packed_set::mimalloc_size_class(key_len)
+        };
+        node_size.saturating_add(key_heap)
     }
 
     /// Number of buckets (power of two). Exposed for tests / sizing.

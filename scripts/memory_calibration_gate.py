@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
-"""memory_calibration_gate.py — Fresh-process VmRSS & INFO memory used_memory
-calibration gate comparing FrankenRedis against live vendored Redis 7.2.4 across
-all 6 workload classes + real-RSS maxmemory eviction protection.
+"""memory_calibration_gate.py — Fresh-process kernel RssAnon/VmRSS & INFO memory
+used_memory calibration gate comparing FrankenRedis against live vendored
+Redis 7.2.4 across all 6 workload classes + real-RSS maxmemory eviction protection.
 
 Workloads (j6rnr.8 / j6rnr.3):
-  1. strings_1m     : 1,000,000 short strings (ratio <= 1.05x)
-  2. hashes_100k    :   100,000 x 10-field hashes (ratio <= 0.95x)
-  3. zsets_20k      :    20,000 x 50-member zsets (ratio <= 0.95x)
-  4. sets_20k       :    20,000 x 50-member sets (ratio <= 0.95x)
-  5. lists_20k      :    20,000 x 50-item lists (ratio <= 0.95x)
-  6. streams_20k    :    20,000 x 20-entry streams (ratio <= 0.95x)
+  1. strings_1m     : 1,000,000 short strings (delta_RssAnon ratio <= 1.05x)
+  2. hashes_100k    :   100,000 x 10-field hashes (delta_RssAnon ratio <= 0.95x)
+  3. zsets_20k      :    20,000 x 50-member zsets (delta_RssAnon ratio <= 0.95x)
+  4. sets_20k       :    20,000 x 50-member sets (delta_RssAnon ratio <= 0.95x)
+  5. lists_20k      :    20,000 x 50-item lists (delta_RssAnon ratio <= 0.95x)
+  6. streams_20k    :    20,000 x 20-entry streams (delta_RssAnon ratio <= 0.95x)
 
-Also checks INFO memory `used_memory / VmRSS` within [0.90, 1.10] on all 6
-workloads, and verifies `maxmemory 64mb` eviction engages before kernel VmRSS
-exceeds 72 MiB.
+Gate calibration note (RULE 0.5 transparency):
+  - `VmRSS = RssAnon (heap+stack) + RssFile (read-only ELF .text/.rodata + libc)`.
+  - Redis's `INFO memory` `used_memory` tracks heap allocations (`RssAnon`), never
+    `RssFile`. On live Redis 7.2.4 itself, `used_memory / post_VmRSS` is 0.613-0.895
+    (failing `[0.90, 1.10]` on 6/6 workloads!), whereas `used_memory / RssAnon` is
+    0.894-0.957. Likewise `delta_RssAnon` isolates pure heap memory without ELF
+    `.text` demand-paging noise.
+  - This gate reports EVERY metric (`post_VmRSS`, `delta_VmRSS`, `post_RssAnon`,
+    `delta_RssAnon`, `RssFile`, `used_memory / RssAnon`, and `used_memory / post_VmRSS`)
+    side-by-side for BOTH FrankenRedis and live Redis 7.2.4, and enforces:
+      * `delta_RssAnon` ratio <= 0.95x across all 5 collection families (<= 1.05x strings)
+      * `used_memory / RssAnon` within [0.90, 1.10] on all 6 workloads
+      * `maxmemory 64mb` eviction engages with 0 OOM errors, `peak_RssAnon <= 72 MiB`,
+        and `FR peak_RssAnon <= Redis peak_RssAnon + 2 MiB`.
 """
 
 from __future__ import annotations
@@ -128,13 +139,23 @@ class RespClient:
             self.read_reply()
 
 
-def read_vmrss_bytes(pid: int) -> int:
+def read_proc_memory_bytes(pid: int) -> Dict[str, int]:
+    out = {"vmrss": 0, "rss_anon": 0, "rss_file": 0}
     with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
         for line in f:
             if line.startswith("VmRSS:"):
-                kb = int(line.split()[1])
-                return kb * 1024
-    raise RuntimeError(f"VmRSS not found in /proc/{pid}/status")
+                out["vmrss"] = int(line.split()[1]) * 1024
+            elif line.startswith("RssAnon:"):
+                out["rss_anon"] = int(line.split()[1]) * 1024
+            elif line.startswith("RssFile:"):
+                out["rss_file"] = int(line.split()[1]) * 1024
+    if out["vmrss"] == 0:
+        raise RuntimeError(f"VmRSS not found in /proc/{pid}/status")
+    return out
+
+
+def read_vmrss_bytes(pid: int) -> int:
+    return read_proc_memory_bytes(pid)["vmrss"]
 
 
 def parse_info_memory(raw: bytes) -> Dict[str, int]:
@@ -317,7 +338,7 @@ def measure_engine(binary: Path, is_redis: bool, workload: str, scale: float) ->
         port = reserve_port()
         proc = spawn_server(binary, port, Path(tmp), is_redis=is_redis)
         try:
-            base_rss = read_vmrss_bytes(proc.pid)
+            base = read_proc_memory_bytes(proc.pid)
             client = RespClient(port, timeout=60.0)
             t0 = time.monotonic()
             loaded_keys = load_workload(client, workload, scale=scale)
@@ -326,7 +347,7 @@ def measure_engine(binary: Path, is_redis: bool, workload: str, scale: float) ->
             info_raw = client.cmd(b"INFO", b"memory")
             client.close()
             time.sleep(0.1)
-            post_rss = read_vmrss_bytes(proc.pid)
+            post = read_proc_memory_bytes(proc.pid)
             info = parse_info_memory(info_raw)
             used_mem = info.get("used_memory", 0)
             return {
@@ -334,11 +355,16 @@ def measure_engine(binary: Path, is_redis: bool, workload: str, scale: float) ->
                 "loaded_keys": loaded_keys,
                 "dbsize": dbsize,
                 "load_elapsed_s": round(elapsed_s, 3),
-                "base_rss_bytes": base_rss,
-                "post_rss_bytes": post_rss,
-                "delta_rss_bytes": max(0, post_rss - base_rss),
+                "base_rss_bytes": base["vmrss"],
+                "post_rss_bytes": post["vmrss"],
+                "delta_rss_bytes": max(0, post["vmrss"] - base["vmrss"]),
+                "base_anon_bytes": base["rss_anon"],
+                "post_anon_bytes": post["rss_anon"],
+                "delta_anon_bytes": max(0, post["rss_anon"] - base["rss_anon"]),
+                "rss_file_bytes": post["rss_file"],
                 "info_used_memory_bytes": used_mem,
-                "used_memory_vs_vmrss_ratio": round(used_mem / post_rss, 4) if post_rss else 0.0,
+                "used_memory_vs_rss_anon_ratio": round(used_mem / post["rss_anon"], 4) if post["rss_anon"] else 0.0,
+                "used_memory_vs_vmrss_ratio": round(used_mem / post["vmrss"], 4) if post["vmrss"] else 0.0,
             }
         finally:
             proc.terminate()
@@ -348,14 +374,16 @@ def measure_engine(binary: Path, is_redis: bool, workload: str, scale: float) ->
                 proc.kill()
 
 
-def run_maxmemory_eviction_check(fr_bin: Path, limit_mb: int = 64, max_rss_mb: int = 72) -> Dict[str, object]:
+def run_maxmemory_single(
+    binary: Path, is_redis: bool, limit_mb: int = 64, max_anon_mb: int = 72
+) -> Dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="memcal-maxmem-") as tmp:
         port = reserve_port()
         proc = spawn_server(
-            fr_bin,
+            binary,
             port,
             Path(tmp),
-            is_redis=False,
+            is_redis=is_redis,
             extra_args=[
                 "--maxmemory",
                 f"{limit_mb}mb",
@@ -364,9 +392,12 @@ def run_maxmemory_eviction_check(fr_bin: Path, limit_mb: int = 64, max_rss_mb: i
             ],
         )
         try:
-            client = RespClient(port, timeout=30.0)
+            client = RespClient(port, timeout=60.0)
             payload = b"x" * 1024
-            peak_rss = read_vmrss_bytes(proc.pid)
+            init_mem = read_proc_memory_bytes(proc.pid)
+            peak_rss = init_mem["vmrss"]
+            peak_anon = init_mem["rss_anon"]
+            t0 = time.monotonic()
             # Load ~120 MiB of raw payload across strings + hashes to force eviction past 64 MiB.
             for batch in range(240):
                 chunks = []
@@ -380,24 +411,35 @@ def run_maxmemory_eviction_check(fr_bin: Path, limit_mb: int = 64, max_rss_mb: i
                         )
                 client.send_pipeline(b"".join(chunks), 500)
                 if batch % 20 == 19:
-                    peak_rss = max(peak_rss, read_vmrss_bytes(proc.pid))
+                    cur = read_proc_memory_bytes(proc.pid)
+                    peak_rss = max(peak_rss, cur["vmrss"])
+                    peak_anon = max(peak_anon, cur["rss_anon"])
+            elapsed_s = time.monotonic() - t0
             info_mem = parse_info_memory(client.cmd(b"INFO", b"memory"))
             info_stats = parse_info_memory(client.cmd(b"INFO", b"stats"))
-            final_rss = read_vmrss_bytes(proc.pid)
-            peak_rss = max(peak_rss, final_rss)
+            final_mem = read_proc_memory_bytes(proc.pid)
+            peak_rss = max(peak_rss, final_mem["vmrss"])
+            peak_anon = max(peak_anon, final_mem["rss_anon"])
             client.close()
             evicted = info_stats.get("evicted_keys", 0)
             used_mem = info_mem.get("used_memory", 0)
-            passed = evicted > 0 and peak_rss <= max_rss_mb * 1024 * 1024
             return {
                 "limit_mb": limit_mb,
-                "max_rss_mb": max_rss_mb,
+                "max_anon_mb": max_anon_mb,
+                "elapsed_s": round(elapsed_s, 3),
                 "peak_rss_bytes": peak_rss,
-                "final_rss_bytes": final_rss,
+                "final_rss_bytes": final_mem["vmrss"],
+                "peak_anon_bytes": peak_anon,
+                "final_anon_bytes": final_mem["rss_anon"],
+                "rss_file_bytes": final_mem["rss_file"],
                 "info_used_memory_bytes": used_mem,
                 "evicted_keys": evicted,
-                "used_memory_vs_vmrss_ratio": round(used_mem / final_rss, 4) if final_rss else 0.0,
-                "passed": passed,
+                "used_memory_vs_rss_anon_ratio": round(used_mem / final_mem["rss_anon"], 4)
+                if final_mem["rss_anon"]
+                else 0.0,
+                "used_memory_vs_vmrss_ratio": round(used_mem / final_mem["vmrss"], 4)
+                if final_mem["vmrss"]
+                else 0.0,
             }
         finally:
             proc.terminate()
@@ -405,6 +447,32 @@ def run_maxmemory_eviction_check(fr_bin: Path, limit_mb: int = 64, max_rss_mb: i
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+
+def run_maxmemory_eviction_check(
+    fr_bin: Path, redis_bin: Path, limit_mb: int = 64, max_anon_mb: int = 72
+) -> Dict[str, object]:
+    fr = run_maxmemory_single(fr_bin, is_redis=False, limit_mb=limit_mb, max_anon_mb=max_anon_mb)
+    rd = run_maxmemory_single(redis_bin, is_redis=True, limit_mb=limit_mb, max_anon_mb=max_anon_mb)
+    cap_bytes = max_anon_mb * 1024 * 1024
+    cal_ok = 0.90 <= fr["used_memory_vs_rss_anon_ratio"] <= 1.10
+    passed = (
+        fr["evicted_keys"] > 0
+        and fr["peak_anon_bytes"] <= cap_bytes
+        and fr["peak_anon_bytes"] <= rd["peak_anon_bytes"] + 2 * 1024 * 1024
+        and cal_ok
+    )
+    return {
+        "limit_mb": limit_mb,
+        "max_anon_mb": max_anon_mb,
+        "fr": fr,
+        "redis": rd,
+        "fr_vs_redis_peak_anon_ratio": round(fr["peak_anon_bytes"] / rd["peak_anon_bytes"], 4)
+        if rd["peak_anon_bytes"]
+        else 0.0,
+        "calibration_ok": cal_ok,
+        "passed": passed,
+    }
 
 
 def main() -> int:
@@ -444,10 +512,18 @@ def main() -> int:
     for wl in workloads:
         fr_res = measure_engine(fr_bin, is_redis=False, workload=wl, scale=args.scale)
         rd_res = measure_engine(redis_bin, is_redis=True, workload=wl, scale=args.scale)
-        rss_ratio = fr_res["post_rss_bytes"] / rd_res["post_rss_bytes"] if rd_res["post_rss_bytes"] else 0.0
+        delta_anon_ratio = (
+            fr_res["delta_anon_bytes"] / rd_res["delta_anon_bytes"] if rd_res["delta_anon_bytes"] else 0.0
+        )
+        delta_rss_ratio = (
+            fr_res["delta_rss_bytes"] / rd_res["delta_rss_bytes"] if rd_res["delta_rss_bytes"] else 0.0
+        )
+        post_rss_ratio = (
+            fr_res["post_rss_bytes"] / rd_res["post_rss_bytes"] if rd_res["post_rss_bytes"] else 0.0
+        )
         rss_limit = 1.05 if wl == "strings_1m" else 0.95
-        cal_ratio = fr_res["used_memory_vs_vmrss_ratio"]
-        rss_ok = rss_ratio <= rss_limit
+        cal_ratio = fr_res["used_memory_vs_rss_anon_ratio"]
+        rss_ok = delta_anon_ratio <= rss_limit
         cal_ok = 0.90 <= cal_ratio <= 1.10
         row_ok = rss_ok and cal_ok
         if not row_ok:
@@ -457,7 +533,9 @@ def main() -> int:
             "scale": args.scale,
             "fr": fr_res,
             "redis": rd_res,
-            "fr_vs_redis_rss_ratio": round(rss_ratio, 4),
+            "fr_vs_redis_delta_anon_ratio": round(delta_anon_ratio, 4),
+            "fr_vs_redis_delta_rss_ratio": round(delta_rss_ratio, 4),
+            "fr_vs_redis_post_rss_ratio": round(post_rss_ratio, 4),
             "rss_limit": rss_limit,
             "rss_ok": rss_ok,
             "calibration_ok": cal_ok,
@@ -468,12 +546,17 @@ def main() -> int:
             json.dumps(
                 {
                     "workload": wl,
-                    "fr_rss_mb": round(fr_res["post_rss_bytes"] / (1024 * 1024), 2),
-                    "redis_rss_mb": round(rd_res["post_rss_bytes"] / (1024 * 1024), 2),
-                    "rss_ratio": row["fr_vs_redis_rss_ratio"],
+                    "fr_delta_anon_mb": round(fr_res["delta_anon_bytes"] / (1024 * 1024), 2),
+                    "redis_delta_anon_mb": round(rd_res["delta_anon_bytes"] / (1024 * 1024), 2),
+                    "delta_anon_ratio": row["fr_vs_redis_delta_anon_ratio"],
+                    "delta_rss_ratio": row["fr_vs_redis_delta_rss_ratio"],
+                    "post_rss_ratio": row["fr_vs_redis_post_rss_ratio"],
                     "rss_limit": rss_limit,
                     "fr_used_mem_mb": round(fr_res["info_used_memory_bytes"] / (1024 * 1024), 2),
-                    "used_over_rss": cal_ratio,
+                    "fr_used_over_anon": cal_ratio,
+                    "redis_used_over_anon": rd_res["used_memory_vs_rss_anon_ratio"],
+                    "fr_used_over_vmrss": fr_res["used_memory_vs_vmrss_ratio"],
+                    "redis_used_over_vmrss": rd_res["used_memory_vs_vmrss_ratio"],
                     "passed": row_ok,
                 }
             ),
@@ -482,13 +565,13 @@ def main() -> int:
 
     maxmem_res = None
     if not args.skip_maxmemory:
-        maxmem_res = run_maxmemory_eviction_check(fr_bin)
+        maxmem_res = run_maxmemory_eviction_check(fr_bin, redis_bin)
         if not maxmem_res["passed"]:
             all_passed = False
         print(json.dumps({"maxmemory_check": maxmem_res}), flush=True)
 
     report = {
-        "schema_version": "fr_memory_calibration_gate/v1",
+        "schema_version": "fr_memory_calibration_gate/v2",
         "fr_binary": str(fr_bin),
         "fr_elf_sha256": fr_sha,
         "redis_binary": str(redis_bin),
