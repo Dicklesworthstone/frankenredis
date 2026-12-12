@@ -44168,12 +44168,14 @@ impl Store {
         for (_, entry) in self.entries.iter() {
             value_bytes = value_bytes.saturating_add(entry.value.actual_heap_bytes());
         }
-        let total = self
-            .actual_non_value_memory_bytes(false)
+        let store_bytes = self
+            .entries
+            .live_allocated_bytes()
+            .saturating_add(self.side_structures_heap_bytes())
             .saturating_add(value_bytes);
-        self.cached_actual_total_bytes.set(total);
+        self.cached_actual_total_bytes.set(store_bytes);
         self.cached_actual_memory_dirty.set(self.dirty);
-        total
+        store_bytes
     }
 
     fn side_structures_heap_bytes(&self) -> usize {
@@ -44241,12 +44243,9 @@ impl Store {
         bytes
     }
 
-    fn actual_non_value_memory_bytes(&self, include_replica_buffers: bool) -> usize {
+    fn actual_dynamic_overhead_bytes(&self, include_replica_buffers: bool) -> usize {
         let mut total = self
-            .entries
-            .live_allocated_bytes()
-            .saturating_add(self.side_structures_heap_bytes())
-            .saturating_add(self.stat_used_memory_startup)
+            .stat_used_memory_startup
             .saturating_add(self.scripts_memory_bytes())
             .saturating_add(self.functions_memory_bytes())
             .saturating_add(self.stat_clients_normal_mem_bytes);
@@ -44260,31 +44259,44 @@ impl Store {
     /// to within mimalloc page granularity), used by `INFO memory` and `MEMORY STATS`.
     #[must_use]
     pub fn actual_memory_usage_bytes_exact(&self) -> usize {
-        let total_no_repl = if self.cached_actual_total_bytes.get() > 0
+        let store_bytes = if self.entries.is_empty() {
+            self.entries
+                .live_allocated_bytes()
+                .saturating_add(self.side_structures_heap_bytes())
+        } else if self.cached_actual_total_bytes.get() > 0
             && self.cached_actual_memory_dirty.get() == self.dirty
         {
             self.cached_actual_total_bytes.get()
         } else {
             self.refresh_actual_memory_cache()
         };
-        total_no_repl.saturating_add(self.stat_clients_replica_mem_bytes)
+        store_bytes.saturating_add(self.actual_dynamic_overhead_bytes(true))
     }
 
     /// Fast calibrated heap memory usage for per-write `maxmemory` pressure
-    /// checks. Caches the full calibrated total (`KeyDict` + values + overhead)
-    /// and rescans every `64..=512` mutations (amortizing O(N) scans to ~1%
-    /// overhead while bounding per-window drift to ~64 KiB, with O(1) exact
+    /// checks. Caches the store's calibrated heap (`KeyDict` + values + side
+    /// structures) and rescans every `64..=512` mutations (amortizing O(N) scans
+    /// to ~1% overhead while bounding per-window drift to ~64 KiB, with O(1) exact
     /// per-eviction decrements inside `run_bounded_eviction_loop_with_deletions`).
+    /// Dynamic runtime overheads (startup baseline, scripts, functions, normal
+    /// client buffers) are always summed live in O(1) so disconnects or `SCRIPT FLUSH`
+    /// take effect immediately without waiting for store mutations.
     #[must_use]
     pub fn actual_memory_usage_bytes_for_maxmemory(&self, maxmemory_bytes: usize) -> usize {
+        let dyn_overhead = self.actual_dynamic_overhead_bytes(false);
         if self.entries.is_empty() {
-            return self.actual_non_value_memory_bytes(false);
+            return self
+                .entries
+                .live_allocated_bytes()
+                .saturating_add(self.side_structures_heap_bytes())
+                .saturating_add(dyn_overhead);
         }
         let mutations = self.dirty;
         let cached_dirty = self.cached_actual_memory_dirty.get();
-        let cached_total = self.cached_actual_total_bytes.get();
+        let cached_store = self.cached_actual_total_bytes.get();
+        let cached_total = cached_store.saturating_add(dyn_overhead);
         let threshold = if maxmemory_bytes != 0
-            && cached_total > 0
+            && cached_store > 0
             && cached_total < maxmemory_bytes
         {
             let headroom = maxmemory_bytes - cached_total;
@@ -44292,10 +44304,11 @@ impl Store {
         } else {
             64
         };
-        if cached_total > 0 && mutations.saturating_sub(cached_dirty) < threshold {
+        if cached_store > 0 && mutations.saturating_sub(cached_dirty) < threshold {
             return cached_total;
         }
         self.refresh_actual_memory_cache()
+            .saturating_add(dyn_overhead)
     }
 
     /// Capture an exact cache update while the key's expiry and memoized value
@@ -98529,6 +98542,35 @@ mod tests {
         assert!(
             final_bytes <= limit + 64 * 1024,
             "calibrated used_memory ({final_bytes}) drifted past limit ({limit})"
+        );
+    }
+
+    #[test]
+    fn calibrated_memory_reflects_dynamic_overhead_changes_without_store_mutation() {
+        let mut store = Store::new();
+        store.stat_used_memory_startup = 800_000;
+        store.set(b"k1".to_vec(), vec![b'a'; 1024], None, 1_000);
+        let base_exact = store.actual_memory_usage_bytes_exact();
+        let base_mm = store.actual_memory_usage_bytes_for_maxmemory(64 * 1024 * 1024);
+        assert_eq!(base_exact, base_mm);
+
+        // Simulate a pipelined client attaching a 512 KiB buffer without mutating the store.
+        store.stat_clients_normal_mem_bytes = 524_288;
+        assert_eq!(
+            store.actual_memory_usage_bytes_exact(),
+            base_exact + 524_288
+        );
+        assert_eq!(
+            store.actual_memory_usage_bytes_for_maxmemory(64 * 1024 * 1024),
+            base_mm + 524_288
+        );
+
+        // Simulate the client disconnecting: both exact and maxmemory views drop immediately.
+        store.stat_clients_normal_mem_bytes = 0;
+        assert_eq!(store.actual_memory_usage_bytes_exact(), base_exact);
+        assert_eq!(
+            store.actual_memory_usage_bytes_for_maxmemory(64 * 1024 * 1024),
+            base_mm
         );
     }
 }
