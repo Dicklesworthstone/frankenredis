@@ -686,14 +686,6 @@ impl<V> KeyDict<V> {
         self.count == 0
     }
 
-    /// Exact mimalloc-rounded heap bytes owned by live heap-allocated keys
-    /// (`NodeKey::Heap`), excluding inline keys (`<= 15 B`).
-    #[must_use]
-    #[inline]
-    pub fn heap_key_bytes(&self) -> usize {
-        self.heap_key_bytes
-    }
-
     /// Exact mimalloc-rounded heap bytes attributable to live entries and the
     /// hash table index of this `KeyDict` (excluding `V`'s own external heap).
     ///

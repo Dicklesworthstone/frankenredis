@@ -800,7 +800,7 @@ enum GenericSetViewMut<'a> {
     Pending,
 }
 
-trait GenericSetStorage: std::fmt::Debug {
+trait GenericSetStorage: std::fmt::Debug + Send {
     fn view(&self) -> GenericSetView<'_>;
     fn view_mut(&mut self) -> GenericSetViewMut<'_>;
     fn clone_boxed(&self) -> Box<dyn GenericSetStorage>;
@@ -1988,7 +1988,7 @@ enum HashViewMut<'a> {
     Listpack,
 }
 
-trait HashStorage: std::fmt::Debug {
+trait HashStorage: std::fmt::Debug + Send {
     fn view(&self) -> HashView<'_>;
     fn view_mut(&mut self) -> HashViewMut<'_>;
     fn clone_boxed(&self) -> Box<dyn HashStorage>;
@@ -9552,7 +9552,7 @@ enum ListViewMut<'a> {
     Full(&'a mut ListValueFull),
 }
 
-trait ListStorage: std::fmt::Debug {
+trait ListStorage: std::fmt::Debug + Send {
     fn view(&self) -> ListView<'_>;
     fn view_mut(&mut self) -> ListViewMut<'_>;
     fn clone_boxed(&self) -> Box<dyn ListStorage>;

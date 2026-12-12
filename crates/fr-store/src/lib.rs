@@ -1243,7 +1243,7 @@ enum SortedSetViewMut<'a> {
     Pending,
 }
 
-trait SortedSetStorage: std::fmt::Debug {
+trait SortedSetStorage: std::fmt::Debug + Send {
     fn view(&self) -> SortedSetView<'_>;
     fn view_mut(&mut self) -> SortedSetViewMut<'_>;
     fn clone_boxed(&self) -> Box<dyn SortedSetStorage>;
@@ -5827,7 +5827,7 @@ enum SetViewMut<'a> {
     Pending,
 }
 
-trait SetStorage: std::fmt::Debug {
+trait SetStorage: std::fmt::Debug + Send {
     fn view(&self) -> SetView<'_>;
     fn view_mut(&mut self) -> SetViewMut<'_>;
     fn clone_boxed(&self) -> Box<dyn SetStorage>;
