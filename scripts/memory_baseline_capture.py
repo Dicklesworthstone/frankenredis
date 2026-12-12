@@ -166,38 +166,47 @@ def _checked_executable(path, label):
 
 def measure_type(redis_bin, fr_bin, kind, scale, port_base):
     op, fp = _free_port_pair(port_base)
-    procs = [
-        subprocess.Popen([redis_bin, "--port", str(op), "--save", "", "--appendonly", "no"],
-                         cwd=TMPDIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen([fr_bin, "--port", str(fp)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-    ]
-    try:
-        if not (_wait_up(op) and _wait_up(fp)):
-            return None
-        load_dataset(op, kind, scale)
-        load_dataset(fp, kind, scale)
-        with Client(op) as redis_client, Client(fp) as fr_client:
-            rm, fm = redis_client.info_mem(), fr_client.info_mem()
-        if not rm.get("used_memory_rss") or not fm.get("used_memory_rss"):
-            return None
-        return {
-            "redis_rss": rm["used_memory_rss"],
-            "fr_rss": fm["used_memory_rss"],
-            "rss_ratio": round(fm["used_memory_rss"] / rm["used_memory_rss"], 3),
-            "redis_used": rm.get("used_memory"),
-            "fr_used": fm.get("used_memory"),
-            "used_ratio": round(fm.get("used_memory", 0) / max(rm.get("used_memory", 1), 1), 3),
-        }
-    finally:
-        for p in procs:
-            p.terminate()
-        for p in procs:
-            try:
-                p.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=2)
+    with tempfile.TemporaryDirectory(prefix=f"fr-mem-baseline-{kind}-") as workdir:
+        procs = [
+            subprocess.Popen(
+                [redis_bin, "--port", str(op), "--save", "", "--appendonly", "no", "--dir", workdir],
+                cwd=workdir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+            subprocess.Popen(
+                [fr_bin, "--port", str(fp), "--save", "", "--appendonly", "no", "--dir", workdir],
+                cwd=workdir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+        ]
+        try:
+            if not (_wait_up(op) and _wait_up(fp)):
+                return None
+            load_dataset(op, kind, scale)
+            load_dataset(fp, kind, scale)
+            with Client(op) as redis_client, Client(fp) as fr_client:
+                rm, fm = redis_client.info_mem(), fr_client.info_mem()
+            if not rm.get("used_memory_rss") or not fm.get("used_memory_rss"):
+                return None
+            return {
+                "redis_rss": rm["used_memory_rss"],
+                "fr_rss": fm["used_memory_rss"],
+                "rss_ratio": round(fm["used_memory_rss"] / rm["used_memory_rss"], 3),
+                "redis_used": rm.get("used_memory"),
+                "fr_used": fm.get("used_memory"),
+                "used_ratio": round(fm.get("used_memory", 0) / max(rm.get("used_memory", 1), 1), 3),
+            }
+        finally:
+            for p in procs:
+                p.terminate()
+            for p in procs:
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=2)
 
 
 def main():
