@@ -9648,6 +9648,22 @@ pub struct SnapshotRawEntryRef<'a> {
     entry: &'a Entry,
 }
 
+const RECYCLABLE_LARGE_BUF_MIN_CAP: usize = 16 * 1024;
+const RECYCLABLE_LARGE_BUF_MAX_CAP: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn extract_recyclable_large_buf(value: Value) -> Option<Vec<u8>> {
+    match value {
+        Value::String(SmallStr::Heap(buf))
+            if (RECYCLABLE_LARGE_BUF_MIN_CAP..=RECYCLABLE_LARGE_BUF_MAX_CAP)
+                .contains(&buf.capacity()) =>
+        {
+            Some(buf)
+        }
+        _ => None,
+    }
+}
+
 impl Store {
     #[must_use]
     pub fn new() -> Self {
@@ -13548,6 +13564,19 @@ impl Store {
     }
 
     pub fn set_plain_owned(&mut self, key: Vec<u8>, value: Vec<u8>, now_ms: u64) {
+        let _ = self.set_plain_owned_recycling(key, value, now_ms);
+    }
+
+    /// Plain owned `SET` that returns the displaced large heap `Vec<u8>` (16 KiB..=4 MiB)
+    /// when overwriting an existing string value so the transport layer can read the next
+    /// large bulk directly into the already-initialized buffer with zero allocation, zero
+    /// zero-fill, and zero user-space memcpy (`#![forbid(unsafe_code)]`).
+    pub fn set_plain_owned_recycling(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        now_ms: u64,
+    ) -> Option<Vec<u8>> {
         let old_expiry = if self.expires_count != 0 {
             self.expiry_ms(key.as_slice())
         } else {
@@ -13560,7 +13589,7 @@ impl Store {
         let db = decode_db_key(key.as_slice()).map(|(db, _)| db).unwrap_or(0);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay_time = self.lfu_decay_time;
-        let (old_expiry, old_was_stream, old_was_hash) = {
+        let (old_expiry, old_was_stream, old_was_hash, recycled) = {
             let Some(entry) = self.entries.get_mut(key.as_slice()) else {
                 let mut entry = Entry::new(canonical_string_value(value), now_ms);
                 let lfu_tracking_enabled = self.lfu_tracking_enabled();
@@ -13575,7 +13604,7 @@ impl Store {
                 }
                 self.internal_entries_insert(&key, entry);
                 self.dirty = self.dirty.saturating_add(1);
-                return;
+                return None;
             };
             let old_was_stream = matches!(&entry.value, Value::Stream(_));
             let old_was_hash = matches!(&entry.value, Value::Hash(_));
@@ -13586,7 +13615,8 @@ impl Store {
             } else {
                 0
             };
-            entry.value = canonical_string_value(value);
+            let prev = std::mem::replace(&mut entry.value, canonical_string_value(value));
+            let recycled = extract_recyclable_large_buf(prev);
             entry.last_access_ms = lru_access_millis(now_ms);
             entry.lfu_freq = next_lfu_freq;
             entry.lfu_last_touch_min = lfu_access_minutes(now_ms);
@@ -13595,7 +13625,7 @@ impl Store {
             if lfu_tracking_enabled {
                 entry.mark_redis_lfu_clock_field();
             }
-            (old_expiry, old_was_stream, old_was_hash)
+            (old_expiry, old_was_stream, old_was_hash, recycled)
         };
 
         if old_was_hash {
@@ -13623,6 +13653,7 @@ impl Store {
             }
         }
         self.dirty = self.dirty.saturating_add(1);
+        recycled
     }
 
     /// SET variant that takes an absolute expiry timestamp (for EXAT/PXAT/KEEPTTL).
@@ -13633,6 +13664,18 @@ impl Store {
         expires_at_ms: Option<u64>,
         now_ms: u64,
     ) {
+        let _ = self.set_with_abs_expiry_recycling(key, value, expires_at_ms, now_ms);
+    }
+
+    /// Owned `SET` with absolute expiry that returns the displaced large heap `Vec<u8>`
+    /// (16 KiB..=4 MiB) for safe-Rust zero-copy / zero-zero-fill socket read reuse.
+    pub fn set_with_abs_expiry_recycling(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        expires_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Option<Vec<u8>> {
         if self.expires_count != 0
             && evaluate_expiry(now_ms, self.expiry_ms(key.as_slice())).should_evict
         {
@@ -13667,8 +13710,9 @@ impl Store {
         if lfu_tracking_enabled {
             entry.mark_redis_lfu_clock_field();
         }
-        self.internal_entries_insert_with_expiry(&key, entry, expires_at_ms);
+        let prev = self.internal_entries_insert_with_expiry(&key, entry, expires_at_ms);
         self.dirty = self.dirty.saturating_add(1);
+        prev.and_then(|old| extract_recyclable_large_buf(old.value))
     }
 
     pub fn set_with_abs_expiry_borrowed(

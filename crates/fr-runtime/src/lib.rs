@@ -8145,6 +8145,10 @@ pub struct Runtime {
     /// the server resets it to `None` at the start of each buffered-frame batch
     /// so an idle gap between batches never inflates a command's measured time.
     last_command_end: Option<(Instant, u64)>,
+    /// Single-slot reusable initialized `Vec<u8>` (16 KiB..=4 MiB) returned when an owned
+    /// large `SET`/`SET EX` overwrites an existing string value. Handed back to the transport
+    /// layer so subsequent large bulk reads bypass allocation, zero-fill, and user-space memcpy.
+    recycled_large_buf: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8699,6 +8703,7 @@ impl Runtime {
             dispatch_acl_snapshot_generation: 0,
             exec_reply_protocols: None,
             last_command_end: None,
+            recycled_large_buf: None,
         }
     }
 
@@ -17129,6 +17134,14 @@ impl Runtime {
             .ok()
     }
 
+    /// Take the most recently displaced large heap buffer (16 KiB..=4 MiB) from an
+    /// owned `SET` overwrite so the transport reader can reuse its already-initialized
+    /// storage with zero allocation, zero zero-fill, and zero memcpy.
+    #[inline]
+    pub fn take_recycled_large_buf(&mut self) -> Option<Vec<u8>> {
+        self.recycled_large_buf.take()
+    }
+
     pub fn execute_plain_set_owned_or_return(
         &mut self,
         key: Vec<u8>,
@@ -17155,17 +17168,42 @@ impl Runtime {
         self.server.last_eviction_loop = None;
         let _ = self.run_active_expire_cycle(now_ms, ActiveExpireCycleKind::Fast);
 
-        let key_for_metrics = key.clone();
+        let need_slowlog_snapshot = self.server.store.slowlog_log_slower_than_us >= 0;
         let value_len = value.len();
-        let value_prefix = value[..value.len().min(SLOWLOG_ENTRY_MAX_STRING)].to_vec();
+        let mut value_prefix_stack = [0u8; SLOWLOG_ENTRY_MAX_STRING];
+        let value_prefix_len = if need_slowlog_snapshot {
+            let n = value_len.min(SLOWLOG_ENTRY_MAX_STRING);
+            value_prefix_stack[..n].copy_from_slice(&value[..n]);
+            n
+        } else {
+            0
+        };
+        let mut key_stack = [0u8; 64];
+        let (key_stack_len, key_overflow) = if need_slowlog_snapshot {
+            if key.len() <= key_stack.len() {
+                key_stack[..key.len()].copy_from_slice(&key);
+                (key.len(), None)
+            } else {
+                (0, Some(key.clone()))
+            }
+        } else {
+            (0, None)
+        };
 
         let start = self.chained_command_start();
-        self.server.store.set_plain_owned(key, value, now_ms);
+        let recycled = self.server.store.set_plain_owned_recycling(key, value, now_ms);
         let elapsed_us = self.finish_chained_command(start);
+        if recycled.is_some() {
+            self.recycled_large_buf = recycled;
+        }
 
+        let key_for_metrics: &[u8] = match &key_overflow {
+            Some(k) => k.as_slice(),
+            None => &key_stack[..key_stack_len],
+        };
         self.record_plain_set_owned_metrics(
-            &key_for_metrics,
-            &value_prefix,
+            key_for_metrics,
+            &value_prefix_stack[..value_prefix_len],
             value_len,
             elapsed_us,
             now_ms,
@@ -17256,21 +17294,52 @@ impl Runtime {
         self.server.last_eviction_loop = None;
         let _ = self.run_active_expire_cycle(now_ms, ActiveExpireCycleKind::Fast);
 
-        let key_for_metrics = key.clone();
+        let need_slowlog_snapshot = self.server.store.slowlog_log_slower_than_us >= 0;
         let value_len = value.len();
-        let value_prefix = value[..value.len().min(SLOWLOG_ENTRY_MAX_STRING)].to_vec();
+        let mut value_prefix_stack = [0u8; SLOWLOG_ENTRY_MAX_STRING];
+        let value_prefix_len = if need_slowlog_snapshot {
+            let n = value_len.min(SLOWLOG_ENTRY_MAX_STRING);
+            value_prefix_stack[..n].copy_from_slice(&value[..n]);
+            n
+        } else {
+            0
+        };
+        let mut key_stack = [0u8; 64];
+        let (key_stack_len, key_overflow) = if need_slowlog_snapshot {
+            if key.len() <= key_stack.len() {
+                key_stack[..key.len()].copy_from_slice(&key);
+                (key.len(), None)
+            } else {
+                (0, Some(key.clone()))
+            }
+        } else {
+            (0, None)
+        };
 
         let start = self.chained_command_start();
-        self.server
-            .store
-            .set_with_abs_expiry(key, value, Some(expires_at_ms), now_ms);
+        let recycled = self.server.store.set_with_abs_expiry_recycling(
+            key,
+            value,
+            Some(expires_at_ms),
+            now_ms,
+        );
         let elapsed_us = self.finish_chained_command(start);
+        if recycled.is_some() {
+            self.recycled_large_buf = recycled;
+        }
 
-        if self.server.store.slowlog_log_slower_than_us >= 0
+        if need_slowlog_snapshot
             && (elapsed_us as i64) >= self.server.store.slowlog_log_slower_than_us
         {
-            let mut argv =
-                plain_set_slowlog_argv_from_prefix(&key_for_metrics, &value_prefix, value_len);
+            let key_for_metrics: &[u8] = match &key_overflow {
+                Some(k) => k.as_slice(),
+                None => &key_stack[..key_stack_len],
+            };
+            let mut argv = plain_set_slowlog_argv_from_prefix(
+                key_for_metrics,
+                &value_prefix_stack[..value_prefix_len],
+                value_len,
+            );
             argv.push(ttl_flag.to_vec());
             argv.push(ttl_raw.to_vec());
             self.record_prebuilt_slowlog(argv, elapsed_us, now_ms);

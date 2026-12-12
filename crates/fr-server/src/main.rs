@@ -630,6 +630,13 @@ impl std::io::Read for ClientStream {
             Self::Unix(s) => s.read(buf),
         }
     }
+
+    fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read_vectored(bufs),
+            Self::Unix(s) => s.read_vectored(bufs),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -711,6 +718,10 @@ struct ClientConnection {
     owned_plain_sets: VecDeque<OwnedPlainSetCommand>,
     direct_bulk_read: Option<DirectBulkAccumulator>,
     owned_direct_argvs: VecDeque<Vec<Vec<u8>>>,
+    /// Single-slot recycled initialized `Vec<u8>` (16 KiB..=4 MiB) returned by
+    /// large `SET`/`SET EX` overwrites so subsequent socket reads bypass heap
+    /// allocation, zero-fill, and user-space memcpy (`#![forbid(unsafe_code)]`).
+    reusable_large_buf: Option<Vec<u8>>,
     write_buf: Vec<u8>,
     /// Bytes at the FRONT of `write_buf` already written to the socket but not
     /// yet reclaimed. `try_flush` sends from `write_buf[write_pos..]` and, on a
@@ -959,6 +970,8 @@ struct OwnedPlainSetCommand {
 struct LargeSetReadState {
     key: Vec<u8>,
     value: Vec<u8>,
+    written: usize,
+    target_len: usize,
     remaining_value: usize,
     trailer: [u8; 2],
     trailer_len: usize,
@@ -967,6 +980,8 @@ struct LargeSetReadState {
 
 struct ActiveLargeBulk {
     data: Vec<u8>,
+    written: usize,
+    target_len: usize,
     remaining: usize,
     trailer: [u8; 2],
     trailer_len: usize,
@@ -1179,6 +1194,7 @@ impl ClientConnection {
             owned_plain_sets: VecDeque::new(),
             direct_bulk_read: None,
             owned_direct_argvs: VecDeque::new(),
+            reusable_large_buf: None,
             // Redis gives every client a 16 KiB static reply buffer.  Keep the same initial
             // allocation and publish its actual capacity through CLIENT INFO rbs/rbp.
             write_buf: Vec::with_capacity(16_384),
@@ -1273,6 +1289,9 @@ impl ClientConnection {
             for arg in argv {
                 bytes = bytes.saturating_add(arg.capacity());
             }
+        }
+        if let Some(buf) = &self.reusable_large_buf {
+            bytes = bytes.saturating_add(buf.capacity());
         }
         if let Some((argv, _)) = &self.blocked_command {
             bytes = bytes.saturating_add(
@@ -9098,9 +9117,42 @@ fn parse_complete_bulk_at(
     Some((input.get(payload_start..payload_end)?, payload_end + 2))
 }
 
+const DIRECT_ZERO_FILL_STEP: usize = 64 * 1024;
+
+/// Acquire a destination `Vec<u8>` for a large bulk payload (`bulk_len`), preferring an
+/// already-initialized recycled buffer of compatible capacity (`bulk_len..=bulk_len*2`) so
+/// safe-Rust socket reads incur zero allocation, zero zero-fill, and zero user-space memcpy.
+fn take_or_alloc_large_buf(
+    recycled: &mut Option<Vec<u8>>,
+    bulk_len: usize,
+    prefix: &[u8],
+) -> (Vec<u8>, usize) {
+    if let Some(mut buf) = recycled.take() {
+        if buf.capacity() >= bulk_len && buf.capacity() <= bulk_len.saturating_mul(2) {
+            if buf.len() < prefix.len() {
+                buf.resize(prefix.len(), 0);
+            }
+            buf[..prefix.len()].copy_from_slice(prefix);
+            return (buf, prefix.len());
+        }
+        *recycled = Some(buf);
+    }
+    let mut buf = Vec::with_capacity(bulk_len);
+    buf.extend_from_slice(prefix);
+    (buf, prefix.len())
+}
+
 fn parse_large_plain_set_read_start(
     input: &[u8],
     config: &ParserConfig,
+) -> Option<LargeSetReadState> {
+    parse_large_plain_set_read_start_with_recycled(input, config, &mut None)
+}
+
+fn parse_large_plain_set_read_start_with_recycled(
+    input: &[u8],
+    config: &ParserConfig,
+    recycled: &mut Option<Vec<u8>>,
 ) -> Option<LargeSetReadState> {
     let (argc, cursor) = parse_array_header_at(input, 0, config.max_array_len)?;
     if argc != 3 {
@@ -9122,8 +9174,7 @@ fn parse_large_plain_set_read_start(
     }
 
     let payload_available = input.len().saturating_sub(value_start).min(value_len);
-    let mut value = Vec::with_capacity(value_len);
-    value.extend_from_slice(input.get(value_start..value_start + payload_available)?);
+    let prefix = input.get(value_start..value_start + payload_available)?;
     let mut trailer = [0u8; 2];
     let trailer_len = input.len().saturating_sub(value_end).min(2);
     if trailer_len > 0 {
@@ -9133,10 +9184,13 @@ fn parse_large_plain_set_read_start(
         }
         trailer[..trailer_len].copy_from_slice(trailer_prefix);
     }
+    let (value, written) = take_or_alloc_large_buf(recycled, value_len, prefix);
 
     Some(LargeSetReadState {
         key: key.to_vec(),
         value,
+        written,
+        target_len: value_len,
         remaining_value: value_len - payload_available,
         trailer,
         trailer_len,
@@ -9159,6 +9213,14 @@ fn is_direct_bulk_write_command(cmd: &[u8]) -> bool {
 fn parse_direct_bulk_start(
     input: &[u8],
     config: &ParserConfig,
+) -> Option<DirectBulkAccumulator> {
+    parse_direct_bulk_start_with_recycled(input, config, &mut None)
+}
+
+fn parse_direct_bulk_start_with_recycled(
+    input: &[u8],
+    config: &ParserConfig,
+    recycled: &mut Option<Vec<u8>>,
 ) -> Option<DirectBulkAccumulator> {
     let (argc, mut cursor) = parse_array_header_at(input, 0, config.max_array_len)?;
     if argc < 3 {
@@ -9188,22 +9250,24 @@ fn parse_direct_bulk_start(
             return None;
         }
         let payload_available = input.len().saturating_sub(payload_start).min(bulk_len);
-        let mut data = Vec::with_capacity(bulk_len);
-        data.extend_from_slice(input.get(payload_start..payload_start + payload_available)?);
+        let prefix = input.get(payload_start..payload_start + payload_available)?;
         let mut trailer = [0u8; 2];
         let trailer_len = input.len().saturating_sub(payload_end).min(2);
         if trailer_len > 0 {
-            let prefix = input.get(payload_end..payload_end + trailer_len)?;
-            if prefix != &b"\r\n"[..trailer_len] {
+            let trailer_prefix = input.get(payload_end..payload_end + trailer_len)?;
+            if trailer_prefix != &b"\r\n"[..trailer_len] {
                 return None;
             }
-            trailer[..trailer_len].copy_from_slice(prefix);
+            trailer[..trailer_len].copy_from_slice(trailer_prefix);
         }
+        let (data, written) = take_or_alloc_large_buf(recycled, bulk_len, prefix);
         return Some(DirectBulkAccumulator {
             argc,
             completed_args,
             active_bulk: Some(ActiveLargeBulk {
                 data,
+                written,
+                target_len: bulk_len,
                 remaining: bulk_len - payload_available,
                 trailer,
                 trailer_len,
@@ -9219,9 +9283,9 @@ fn parse_direct_bulk_start(
 }
 
 impl DirectBulkAccumulator {
-    /// Advance accumulation from any `Read` source using a caller-owned reusable scratch buffer.
-    /// Guarantees zero `Vec::resize(0)` re-zero-filling across fragmented TCP segments and always
-    /// drains to `WouldBlock` / completion so edge-triggered `EPOLLET` never strands queued bytes.
+    /// Advance accumulation directly into the final destination `Vec<u8>` via tracked
+    /// initialized length + vectored `readv` (`IoSliceMut`), eliminating both user-space
+    /// scratch-to-vec `memcpy` and O(chunks^2) re-zero-fill on fragmented TCP segments.
     fn drive_from_reader<R: Read>(
         &mut self,
         reader: &mut R,
@@ -9233,22 +9297,73 @@ impl DirectBulkAccumulator {
         loop {
             if let Some(active) = self.active_bulk.as_mut() {
                 if active.remaining > 0 {
+                    // Track initialized prefix (`active.data.len()`) separately from
+                    // `active.written` and NEVER truncate on short reads so each payload
+                    // byte is zero-initialized at most once (0 times on recycled buffers).
+                    let init_cap = active.data.len().min(active.target_len);
+                    if active.written >= init_cap {
+                        let next_init = active
+                            .written
+                            .saturating_add(DIRECT_ZERO_FILL_STEP)
+                            .min(active.target_len);
+                        if next_init > active.data.len() {
+                            let added = next_init - active.data.len();
+                            active.data.resize(next_init, 0);
+                            self.zero_fill_bytes = self.zero_fill_bytes.saturating_add(added);
+                        }
+                    }
+                    let init_end = active.data.len().min(active.target_len);
+                    let payload_avail = init_end - active.written;
                     let has_more_args = self.completed_args.len() + 1 < self.argc;
-                    let base_need = active.remaining.saturating_add(2 - active.trailer_len);
-                    let raw_want = if has_more_args {
-                        base_need.saturating_add(4096).min(scratch.len())
+                    let read_res = if init_end == active.target_len {
+                        let trailer_need = 2 - active.trailer_len;
+                        if has_more_args {
+                            let mut tail_want = 64.min(scratch.len());
+                            if query_buffer_limit > 0 {
+                                let room = query_buffer_limit
+                                    .saturating_sub(self.query_bytes_seen)
+                                    .saturating_add(1);
+                                let mandatory = payload_avail.saturating_add(trailer_need);
+                                tail_want = tail_want.min(room.saturating_sub(mandatory));
+                            }
+                            if tail_want > 0 {
+                                let mut iovs = [
+                                    std::io::IoSliceMut::new(
+                                        &mut active.data[active.written..active.target_len],
+                                    ),
+                                    std::io::IoSliceMut::new(
+                                        &mut active.trailer[active.trailer_len..],
+                                    ),
+                                    std::io::IoSliceMut::new(&mut scratch[..tail_want]),
+                                ];
+                                reader.read_vectored(&mut iovs)
+                            } else {
+                                let mut iovs = [
+                                    std::io::IoSliceMut::new(
+                                        &mut active.data[active.written..active.target_len],
+                                    ),
+                                    std::io::IoSliceMut::new(
+                                        &mut active.trailer[active.trailer_len..],
+                                    ),
+                                ];
+                                reader.read_vectored(&mut iovs)
+                            }
+                        } else {
+                            let mut iovs = [
+                                std::io::IoSliceMut::new(
+                                    &mut active.data[active.written..active.target_len],
+                                ),
+                                std::io::IoSliceMut::new(
+                                    &mut active.trailer[active.trailer_len..],
+                                ),
+                            ];
+                            reader.read_vectored(&mut iovs)
+                        }
                     } else {
-                        base_need.min(scratch.len())
+                        reader.read(&mut active.data[active.written..init_end])
                     };
-                    let want = if query_buffer_limit > 0 {
-                        let room = query_buffer_limit
-                            .saturating_sub(self.query_bytes_seen)
-                            .saturating_add(1);
-                        raw_want.min(room.max(base_need.min(scratch.len())))
-                    } else {
-                        raw_want
-                    };
-                    match reader.read(&mut scratch[..want]) {
+
+                    match read_res {
                         Ok(0) => return DirectBulkProgress::Closed,
                         Ok(n) => {
                             if let Err(e) = validate_read_path(
@@ -9260,28 +9375,20 @@ impl DirectBulkAccumulator {
                                 eprintln!("warn: client disconnected: {}", e.reason_code());
                                 return DirectBulkProgress::Closed;
                             }
-                            let payload_take = n.min(active.remaining);
-                            if payload_take > 0 {
-                                active.data.extend_from_slice(&scratch[..payload_take]);
-                                active.remaining -= payload_take;
-                            }
-                            let after_payload = payload_take;
-                            if active.remaining == 0 && after_payload < n {
-                                let trailer_need = 2 - active.trailer_len;
-                                let trailer_take = (n - after_payload).min(trailer_need);
-                                active.trailer
-                                    [active.trailer_len..active.trailer_len + trailer_take]
-                                    .copy_from_slice(
-                                        &scratch[after_payload..after_payload + trailer_take],
-                                    );
+                            let payload_take = n.min(payload_avail);
+                            active.written += payload_take;
+                            active.remaining -= payload_take;
+                            let mut rem = n - payload_take;
+                            if rem > 0 {
+                                let trailer_take = rem.min(2 - active.trailer_len);
                                 active.trailer_len += trailer_take;
+                                rem -= trailer_take;
                                 if active.trailer_len == 2 && active.trailer != *b"\r\n" {
                                     eprintln!("warn: client protocol error: invalid bulk trailer");
                                     return DirectBulkProgress::Closed;
                                 }
-                                let tail_start = after_payload + trailer_take;
-                                if tail_start < n {
-                                    self.tail_buf.extend_from_slice(&scratch[tail_start..n]);
+                                if rem > 0 {
+                                    self.tail_buf.extend_from_slice(&scratch[..rem]);
                                 }
                             }
                             bytes_read = bytes_read.saturating_add(n);
@@ -9349,7 +9456,8 @@ impl DirectBulkAccumulator {
                 }
 
                 // Active bulk + `\r\n` trailer finished.
-                let finished = self.active_bulk.take().expect("active_bulk present");
+                let mut finished = self.active_bulk.take().expect("active_bulk present");
+                finished.data.truncate(finished.target_len);
                 self.completed_args.push(finished.data);
                 if self.completed_args.len() == self.argc {
                     return DirectBulkProgress::Complete {
@@ -9410,6 +9518,8 @@ impl DirectBulkAccumulator {
                         self.payload_bytes = self.payload_bytes.saturating_add(bulk_len);
                         self.active_bulk = Some(ActiveLargeBulk {
                             data,
+                            written: payload_available,
+                            target_len: bulk_len,
                             remaining: bulk_len - payload_available,
                             trailer,
                             trailer_len,
@@ -9487,7 +9597,9 @@ impl DirectBulkAccumulator {
 }
 
 fn try_start_direct_bulk_accumulator(conn: &mut ClientConnection, config: ParserConfig) -> bool {
-    let Some(acc) = parse_direct_bulk_start(&conn.read_buf, &config) else {
+    let Some(acc) =
+        parse_direct_bulk_start_with_recycled(&conn.read_buf, &config, &mut conn.reusable_large_buf)
+    else {
         return false;
     };
     conn.read_buf.clear();
@@ -9552,7 +9664,11 @@ fn continue_direct_bulk_read(
 }
 
 fn try_start_large_plain_set_read(conn: &mut ClientConnection, config: ParserConfig) -> bool {
-    let Some(state) = parse_large_plain_set_read_start(&conn.read_buf, &config) else {
+    let Some(state) = parse_large_plain_set_read_start_with_recycled(
+        &conn.read_buf,
+        &config,
+        &mut conn.reusable_large_buf,
+    ) else {
         return false;
     };
     conn.read_buf.clear();
@@ -9573,81 +9689,83 @@ fn continue_large_plain_set_read(
                 return LargeSetReadProgress::Complete { read_any };
             };
             if state.remaining_value > 0 {
-                // Read payload + `\r\n` trailer through the reusable scratch buffer and
-                // append directly into `state.value`'s pre-reserved capacity, avoiding both
-                // O(chunks^2) zero-fill + truncate and a separate 2-byte trailer syscall.
-                let next_step: Option<LargeSetReadProgress> = LARGE_READ_SCRATCH.with(|cell| {
-                    let mut scratch = cell.borrow_mut();
-                    let want = state
-                        .remaining_value
-                        .saturating_add(2 - state.trailer_len)
-                        .min(scratch.len());
-                    match conn.stream.read(&mut scratch[..want]) {
-                        Ok(0) => Some(LargeSetReadProgress::Closed),
-                        Ok(n) => {
-                            match validate_read_path(
-                                state.query_bytes_seen,
-                                n,
-                                runtime.server.query_buffer_limit,
-                                false,
-                            ) {
-                                Ok(_) => {
-                                    let payload_take = n.min(state.remaining_value);
-                                    if payload_take > 0 {
-                                        state.value.extend_from_slice(&scratch[..payload_take]);
-                                        state.remaining_value -= payload_take;
-                                    }
-                                    runtime.track_net_input_bytes(n as u64);
-                                    read_any = true;
-                                    state.query_bytes_seen =
-                                        state.query_bytes_seen.saturating_add(n);
-                                    if state.remaining_value == 0 && payload_take < n {
-                                        let trailer_take =
-                                            (n - payload_take).min(2 - state.trailer_len);
-                                        state.trailer
-                                            [state.trailer_len..state.trailer_len + trailer_take]
-                                            .copy_from_slice(
-                                                &scratch
-                                                    [payload_take..payload_take + trailer_take],
-                                            );
-                                        state.trailer_len += trailer_take;
-                                        if state.trailer_len == 2 {
-                                            if state.trailer == *b"\r\n" {
-                                                return Some(LargeSetReadProgress::Complete {
-                                                    read_any,
-                                                });
-                                            }
-                                            eprintln!(
-                                                "warn: client protocol error: invalid bulk trailer"
-                                            );
-                                            return Some(LargeSetReadProgress::Closed);
-                                        }
-                                    }
-                                    None
-                                }
-                                Err(e) => {
-                                    eprintln!("warn: client disconnected: {}", e.reason_code());
-                                    Some(LargeSetReadProgress::Closed)
-                                }
-                            }
-                        }
-                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                            Some(LargeSetReadProgress::Pending { read_any })
-                        }
-                        Err(ref e) if e.kind() == ErrorKind::Interrupted => None,
-                        Err(e) => {
-                            if let Err(rpe) =
-                                validate_read_path(0, 0, runtime.server.query_buffer_limit, true)
-                            {
-                                eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
-                            }
-                            Some(LargeSetReadProgress::Closed)
-                        }
+                // Direct-read straight into `state.value[state.written..]` using tracked
+                // initialized length + vectored `readv` for payload + `\r\n` trailer.
+                // Never truncates on short reads -> zero O(chunks^2) re-zero-fill,
+                // zero scratch-to-vec memcpy, and zero zero-fill on recycled buffers.
+                let init_cap = state.value.len().min(state.target_len);
+                if state.written >= init_cap {
+                    let next_init = state
+                        .written
+                        .saturating_add(DIRECT_ZERO_FILL_STEP)
+                        .min(state.target_len);
+                    if next_init > state.value.len() {
+                        state.value.resize(next_init, 0);
                     }
-                });
-                match next_step {
-                    Some(progress) => progress,
-                    None => continue,
+                }
+                let init_end = state.value.len().min(state.target_len);
+                let payload_avail = init_end - state.written;
+                let read_res = if init_end == state.target_len {
+                    let mut iovs = [
+                        std::io::IoSliceMut::new(&mut state.value[state.written..state.target_len]),
+                        std::io::IoSliceMut::new(&mut state.trailer[state.trailer_len..]),
+                    ];
+                    conn.stream.read_vectored(&mut iovs)
+                } else {
+                    conn.stream.read(&mut state.value[state.written..init_end])
+                };
+                match read_res {
+                    Ok(0) => LargeSetReadProgress::Closed,
+                    Ok(n) => match validate_read_path(
+                        state.query_bytes_seen,
+                        n,
+                        runtime.server.query_buffer_limit,
+                        false,
+                    ) {
+                        Ok(_) => {
+                            let payload_take = n.min(payload_avail);
+                            state.written += payload_take;
+                            state.remaining_value -= payload_take;
+                            runtime.track_net_input_bytes(n as u64);
+                            read_any = true;
+                            state.query_bytes_seen = state.query_bytes_seen.saturating_add(n);
+                            let rem = n - payload_take;
+                            if rem > 0 {
+                                let trailer_take = rem.min(2 - state.trailer_len);
+                                state.trailer_len += trailer_take;
+                                if state.trailer_len == 2 {
+                                    if state.trailer == *b"\r\n" {
+                                        LargeSetReadProgress::Complete { read_any }
+                                    } else {
+                                        eprintln!(
+                                            "warn: client protocol error: invalid bulk trailer"
+                                        );
+                                        LargeSetReadProgress::Closed
+                                    }
+                                } else {
+                                    continue;
+                                }
+                            } else {
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("warn: client disconnected: {}", e.reason_code());
+                            LargeSetReadProgress::Closed
+                        }
+                    },
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        LargeSetReadProgress::Pending { read_any }
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if let Err(rpe) =
+                            validate_read_path(0, 0, runtime.server.query_buffer_limit, true)
+                        {
+                            eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
+                        }
+                        LargeSetReadProgress::Closed
+                    }
                 }
             } else if state.trailer_len < 2 {
                 match conn.stream.read(&mut state.trailer[state.trailer_len..]) {
@@ -9702,7 +9820,8 @@ fn continue_large_plain_set_read(
 
         match step {
             LargeSetReadProgress::Complete { read_any } => {
-                if let Some(state) = conn.large_set_read.take() {
+                if let Some(mut state) = conn.large_set_read.take() {
+                    state.value.truncate(state.target_len);
                     conn.owned_plain_sets.push_back(OwnedPlainSetCommand {
                         key: state.key,
                         value: state.value,
@@ -10853,6 +10972,9 @@ fn process_buffered_frames(
                     key, value, &argv[3], &argv[4], ts,
                 ) {
                     Ok(response) => {
+                        if let Some(recycled) = runtime.take_recycled_large_buf() {
+                            conn.reusable_large_buf = Some(recycled);
+                        }
                         let client_resp3 = runtime.client_session().resp_protocol_version() == 3;
                         if !runtime.suppress_current_network_reply() {
                             encode_client_reply(&response, client_resp3, &mut conn.write_buf);
@@ -10926,6 +11048,9 @@ fn process_buffered_frames(
             batch_parser_config = runtime.parser_config();
             match runtime.execute_plain_set_owned_or_return(cmd.key, cmd.value, ts) {
                 Ok(response) => {
+                    if let Some(recycled) = runtime.take_recycled_large_buf() {
+                        conn.reusable_large_buf = Some(recycled);
+                    }
                     let client_resp3 = runtime.client_session().resp_protocol_version() == 3;
                     if !runtime.suppress_current_network_reply() {
                         encode_client_reply(&response, client_resp3, &mut conn.write_buf);
@@ -53356,12 +53481,51 @@ mod tests {
         assert_eq!(trailing_bytes, pipelined_tail);
         assert_eq!(total_bytes, wire.len() - initial_prefix_len);
         assert_eq!(telemetry.payload_bytes, 256 * 1024);
-        // Strictly O(1) reusable 64 KiB scratch, zero O(chunks^2) re-zero-fill inside accumulator.
-        assert_eq!(telemetry.zero_fill_bytes, 0);
+        // Cold direct-read zero-fills strictly <= payload_bytes (O(N), zero O(chunks^2) re-zero-fill).
+        assert!(
+            telemetry.zero_fill_bytes <= payload.len(),
+            "cold direct-read zero_fill_bytes {} must be <= payload_bytes {} (strictly O(N))",
+            telemetry.zero_fill_bytes,
+            payload.len()
+        );
         assert!(
             telemetry.chunk_read_count >= 64,
             "expected >=64 chunk reads for 256 KiB @ 4 KiB chunks, got {}",
             telemetry.chunk_read_count
+        );
+
+        // Warm recycled buffer: 0 bytes zero-filled across 64 x 4 KiB fragmented TCP chunks!
+        let mut recycled_slot = Some(vec![0xAAu8; 256 * 1024]);
+        let mut warm_acc = crate::parse_direct_bulk_start_with_recycled(
+            &wire[..initial_prefix_len],
+            &cfg,
+            &mut recycled_slot,
+        )
+        .expect("recycled SET EX must enter DirectBulkAccumulator");
+        assert!(recycled_slot.is_none());
+        let mut warm_reader = ChunkedReader {
+            data: &wire[initial_prefix_len..],
+            pos: 0,
+            chunk_size: 4096,
+        };
+        let (warm_argv, warm_tail, warm_tel) = loop {
+            match warm_acc.drive_from_reader(&mut warm_reader, &mut scratch, &cfg, 1024 * 1024 * 1024)
+            {
+                crate::DirectBulkProgress::Complete {
+                    argv,
+                    trailing_bytes,
+                    telemetry,
+                    ..
+                } => break (argv, trailing_bytes, telemetry),
+                crate::DirectBulkProgress::Pending { .. } => {}
+                crate::DirectBulkProgress::Closed => panic!("unexpected close on warm recycled stream"),
+            }
+        };
+        assert_eq!(warm_argv[2], payload);
+        assert_eq!(warm_tail, pipelined_tail);
+        assert_eq!(
+            warm_tel.zero_fill_bytes, 0,
+            "recycled buffer must incur 0 bytes of zero-fill across 64x4 KiB fragmented chunks"
         );
 
         // Multi-large-bulk MSET (2x 64 KiB values in one command)
@@ -53397,7 +53561,11 @@ mod tests {
             } => {
                 assert!(trailing_bytes.is_empty());
                 assert_eq!(telemetry.payload_bytes, 128 * 1024);
-                assert_eq!(telemetry.zero_fill_bytes, 0);
+                assert!(
+                    telemetry.zero_fill_bytes <= 128 * 1024,
+                    "MSET cold zero_fill_bytes {} must stay strictly <= payload_bytes (128 KiB)",
+                    telemetry.zero_fill_bytes
+                );
                 argv
             }
             _ => panic!("MSET accumulation must complete"),
@@ -68387,6 +68555,8 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
                         conn.large_set_read = Some(crate::LargeSetReadState {
                             key: b"incomplete".to_vec(),
                             value: Vec::with_capacity(256 * 1024),
+                            written: 0,
+                            target_len: 256 * 1024,
                             remaining_value: 256 * 1024,
                             trailer: [0; 2],
                             trailer_len: 0,
