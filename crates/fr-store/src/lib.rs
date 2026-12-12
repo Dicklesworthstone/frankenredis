@@ -9714,6 +9714,8 @@ pub struct Store {
     // view only when expiry work can actually run.
     volatile_keys: BTreeSet<StoreKey>,
     volatile_keys_dirty: bool,
+    volatile_keys_full_rebuild: bool,
+    volatile_keys_pending_inserts: Vec<StoreKey>,
     /// Counts of absolute key-expiry deadlines, keyed by deadline ms.
     ///
     /// `volatile_keys` preserves deterministic key-order sampling once a key is
@@ -10634,6 +10636,8 @@ impl Default for Store {
             replica_local_expiring_keys: BTreeSet::new(),
             volatile_keys: BTreeSet::new(),
             volatile_keys_dirty: false,
+            volatile_keys_full_rebuild: false,
+            volatile_keys_pending_inserts: Vec::new(),
             expiry_deadline_counts: BTreeMap::new(),
             running_digest: 0,
             digest_mutations: 0,
@@ -14667,9 +14671,9 @@ impl Store {
                     if db < self.database_count {
                         self.db_expires_counts[db] = self.db_expires_counts[db].saturating_add(1);
                     }
-                    self.mark_volatile_keys_dirty();
-                    self.expiry_deadlines
-                        .insert(store_key_from_slice(key), deadline);
+                    let expiry_key = store_key_from_slice(key);
+                    self.record_volatile_key_added(&expiry_key);
+                    self.expiry_deadlines.insert(expiry_key, deadline);
                     self.update_expiry_deadline(None, Some(deadline.get()));
                 }
                 self.remember_replica_local_expiry(key, new_expiry.is_some());
@@ -14694,8 +14698,8 @@ impl Store {
                 if db < self.database_count {
                     self.db_expires_counts[db] = self.db_expires_counts[db].saturating_add(1);
                 }
-                self.mark_volatile_keys_dirty();
                 let expiry_key = store_key_from_slice(self.entries.node_key(found_node_idx));
+                self.record_volatile_key_added(&expiry_key);
                 self.expiry_deadlines.insert(expiry_key, deadline);
             }
             self.update_expiry_deadline(old_expiry, Some(deadline.get()));
@@ -14789,8 +14793,8 @@ impl Store {
                             self.db_expires_counts[db] =
                                 self.db_expires_counts[db].saturating_add(1);
                         }
-                        self.mark_volatile_keys_dirty();
                         let expiry_key = store_key_from_slice(self.entries.node_key(node_idx));
+                        self.record_volatile_key_added(&expiry_key);
                         self.expiry_deadlines.insert(expiry_key, deadline);
                     }
                     self.update_expiry_deadline(old_expiry, Some(deadline.get()));
@@ -14821,9 +14825,9 @@ impl Store {
                     if db < self.database_count {
                         self.db_expires_counts[db] = self.db_expires_counts[db].saturating_add(1);
                     }
-                    self.mark_volatile_keys_dirty();
-                    self.expiry_deadlines
-                        .insert(store_key_from_slice(key), deadline);
+                    let expiry_key = store_key_from_slice(key);
+                    self.record_volatile_key_added(&expiry_key);
+                    self.expiry_deadlines.insert(expiry_key, deadline);
                     self.update_expiry_deadline(None, Some(deadline.get()));
                 }
                 self.remember_replica_local_expiry(key, new_expiry.is_some());
@@ -15738,7 +15742,7 @@ impl Store {
             // wasted O(n) rebuild on the next active-expiry cycle. Byte-identical to clients (set +
             // every deadline unchanged). Mirrors the INCR / insert_with_expiry `!is_ttl_rearm` gate.
             if added_expiry {
-                self.mark_volatile_keys_dirty();
+                self.record_volatile_key_added_slice(key);
             }
             self.update_expiry_deadline(old_expiry, Some(expires_at_ms));
             self.dirty = self.dirty.saturating_add(1);
@@ -15829,7 +15833,7 @@ impl Store {
             // wasted O(n) rebuild on the next active-expiry cycle. Byte-identical to clients (set +
             // every deadline unchanged). Mirrors the INCR / insert_with_expiry `!is_ttl_rearm` gate.
             if added_expiry {
-                self.mark_volatile_keys_dirty();
+                self.record_volatile_key_added_slice(key);
             }
             self.update_expiry_deadline(old_expiry, Some(expires_at_ms));
             self.dirty = self.dirty.saturating_add(1);
@@ -19921,6 +19925,41 @@ impl Store {
 
     fn mark_volatile_keys_dirty(&mut self) {
         self.volatile_keys_dirty = true;
+        self.volatile_keys_full_rebuild = true;
+        self.volatile_keys_pending_inserts.clear();
+    }
+
+    #[inline]
+    fn record_volatile_key_added(&mut self, key: &StoreKey) {
+        self.volatile_keys_dirty = true;
+        if self.volatile_keys_full_rebuild || self.volatile_keys.is_empty() {
+            self.volatile_keys_full_rebuild = true;
+            return;
+        }
+        let max_pending = (self.volatile_keys.len() / 4).max(64);
+        if self.volatile_keys_pending_inserts.len() >= max_pending {
+            self.volatile_keys_full_rebuild = true;
+            self.volatile_keys_pending_inserts.clear();
+            return;
+        }
+        self.volatile_keys_pending_inserts.push(key.clone());
+    }
+
+    #[inline]
+    fn record_volatile_key_added_slice(&mut self, key: &[u8]) {
+        self.volatile_keys_dirty = true;
+        if self.volatile_keys_full_rebuild || self.volatile_keys.is_empty() {
+            self.volatile_keys_full_rebuild = true;
+            return;
+        }
+        let max_pending = (self.volatile_keys.len() / 4).max(64);
+        if self.volatile_keys_pending_inserts.len() >= max_pending {
+            self.volatile_keys_full_rebuild = true;
+            self.volatile_keys_pending_inserts.clear();
+            return;
+        }
+        self.volatile_keys_pending_inserts
+            .push(store_key_from_slice(key));
     }
 
     #[inline]
@@ -20005,7 +20044,7 @@ impl Store {
         if !self.replica_local_expiring_keys.is_empty() {
             self.replica_local_expiring_keys.remove(key);
         }
-        if self.volatile_keys_dirty {
+        if self.volatile_keys_full_rebuild {
             return;
         }
         self.volatile_keys.remove(key);
@@ -20015,9 +20054,20 @@ impl Store {
         if !self.volatile_keys_dirty {
             return;
         }
-        self.volatile_keys.clear();
-        self.volatile_keys
-            .extend(self.expiry_deadlines.keys().cloned());
+        if self.volatile_keys_full_rebuild {
+            self.volatile_keys.clear();
+            self.volatile_keys
+                .extend(self.expiry_deadlines.keys().cloned());
+            self.volatile_keys_pending_inserts.clear();
+            self.volatile_keys_full_rebuild = false;
+        } else {
+            for key in self.volatile_keys_pending_inserts.drain(..) {
+                let key_slice: &[u8] = &key;
+                if self.expiry_deadlines.contains_key(key_slice) {
+                    self.volatile_keys.insert(key);
+                }
+            }
+        }
         self.volatile_keys_dirty = false;
     }
 
@@ -20238,7 +20288,11 @@ impl Store {
         // per-key deadlines unchanged); keeps INCR's now-elided mark consistent so the
         // incr==whole-entry-replacement equivalence still holds.
         if new_has_expiry && !is_ttl_rearm {
-            self.mark_volatile_keys_dirty();
+            if let Some(ref ek) = expiry_key {
+                self.record_volatile_key_added(ek);
+            } else {
+                self.record_volatile_key_added_slice(key);
+            }
         } else if !new_has_expiry && old_expiry.is_some() {
             // (frankenredis-f801t) A no-TTL insert/overwrite only needs to FORGET the key from the
             // volatile set when it PREVIOUSLY carried a TTL (membership change: volatile -> not).
@@ -20917,39 +20971,36 @@ impl Store {
         }
 
         let volatile_key_count = eligible_keys.len();
-        let keys_to_check: Vec<Vec<u8>> = match start_cursor {
+        let keys_to_check: Vec<StoreKey> = match start_cursor {
             Some(ref k) => {
                 let mut it = eligible_keys
                     .range::<[u8], _>((
                         std::ops::Bound::Included(k.as_slice()),
                         std::ops::Bound::Unbounded,
                     ))
-                    .map(|key| key.to_vec());
-                let mut collected: Vec<Vec<u8>> = it.by_ref().take(sample_limit).collect();
+                    .cloned();
+                let mut collected: Vec<StoreKey> = it.by_ref().take(sample_limit).collect();
                 if collected.len() < sample_limit {
                     // Wrap around without sampling any volatile key twice.
                     let remaining_unique_keys = volatile_key_count.saturating_sub(collected.len());
                     let remaining = (sample_limit - collected.len()).min(remaining_unique_keys);
-                    collected.extend(eligible_keys.iter().take(remaining).map(|k| k.to_vec()));
+                    collected.extend(eligible_keys.iter().take(remaining).cloned());
                 }
                 collected
             }
-            None => eligible_keys
-                .iter()
-                .take(sample_limit)
-                .map(|k| k.to_vec())
-                .collect(),
+            None => eligible_keys.iter().take(sample_limit).cloned().collect(),
         };
 
         let mut evicted_keys = 0usize;
         let mut evicted_db_keys: Vec<Vec<u8>> = Vec::new();
         for key in &keys_to_check {
-            let expiry = self.expiry_ms(key);
+            let key_slice: &[u8] = key;
+            let expiry = self.expiry_ms(key_slice);
             if self.replica_expiry_mode && expiry.is_none() {
                 // SWAPDB can leave an advisory local-expiry name in its old DB,
                 // as in Redis's writable-replica expiry tracking. Retire it once
                 // it no longer names a volatile key.
-                self.replica_local_expiring_keys.remove(key.as_slice());
+                self.replica_local_expiring_keys.remove(key_slice);
                 continue;
             }
             let should_evict = evaluate_expiry(now_ms, expiry).should_evict;
@@ -20958,20 +21009,20 @@ impl Store {
                 // (cc_fr) borrow the logical key from the `keys_to_check` element (used only in
                 // this by-ref notify) — no owned copy needed; internal_entries_remove below only
                 // shared-borrows `key`, not `self`, so the borrow stays valid.
-                let (db, logical_key) = self.decode_logical_db_key(key);
+                let (db, logical_key) = self.decode_logical_db_key(key_slice);
                 let propagated_key = if self.displaced_db_slots == 0 {
-                    key.clone()
+                    key_slice.to_vec()
                 } else {
                     encode_db_key(db, logical_key)
                 };
                 self.notify_keyspace_event(NOTIFY_EXPIRED, "expired", logical_key, db);
                 let latency_threshold_ms = self.latency_tracker.threshold_ms;
                 let del_started = (latency_threshold_ms > 0).then(std::time::Instant::now);
-                let memory_removal = self.prepare_cached_memory_removal(key);
-                let Some(expired_entry) = self.internal_entries_remove(key) else {
+                let memory_removal = self.prepare_cached_memory_removal(key_slice);
+                let Some(expired_entry) = self.internal_entries_remove(key_slice) else {
                     continue;
                 };
-                self.drop_stream_side_metadata(key.as_slice());
+                self.drop_stream_side_metadata(key_slice);
                 self.dirty = self.dirty.saturating_add(1);
                 self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
                 self.adjust_cached_memory_usage_after_remove(memory_removal);
@@ -20998,8 +21049,9 @@ impl Store {
                 } else {
                     &self.volatile_keys
                 };
+                let last_slice: &[u8] = last;
                 eligible_keys
-                    .range::<[u8], _>((Excluded(last.as_slice()), Unbounded))
+                    .range::<[u8], _>((Excluded(last_slice), Unbounded))
                     .next()
                     .map(|k| k.to_vec())
             })
@@ -21047,6 +21099,8 @@ impl Store {
         self.sscan_cache.clear();
         self.volatile_keys.clear();
         self.volatile_keys_dirty = false;
+        self.volatile_keys_full_rebuild = false;
+        self.volatile_keys_pending_inserts.clear();
         self.expiry_deadline_counts.clear();
         self.hll_register_cache.clear();
         self.clear_dump_payload_cache();
@@ -41196,7 +41250,7 @@ impl Store {
                             self.db_expires_counts[phys_db] =
                                 self.db_expires_counts[phys_db].saturating_add(1);
                         }
-                        self.mark_volatile_keys_dirty();
+                        self.record_volatile_key_added_slice(key);
                     }
                     self.update_expiry_deadline(old_expiry, Some(deadline));
                     self.dirty = self.dirty.saturating_add(1);
@@ -41337,7 +41391,7 @@ impl Store {
                     // GETEX re-arming an existing TTL leaves membership unchanged (deadline read fresh
                     // at sample time). Byte-identical to clients. Mirrors the EXPIRE-family gate.
                     if added_expiry {
-                        self.mark_volatile_keys_dirty();
+                        self.record_volatile_key_added_slice(key);
                     }
                     self.update_expiry_deadline(old_expiry, Some(deadline));
                     self.dirty = self.dirty.saturating_add(1);
@@ -98183,9 +98237,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.object_encoding(b"h_promo", now), Some("hashtable"));
-        // Even after deleting the big field, promotion is sticky.
+        // Even after deleting the big field, promotion is sticky in memory.
         assert_eq!(store.hdel(b"h_promo", &[b"f1".as_slice()], now).unwrap(), 1);
         assert_eq!(store.object_encoding(b"h_promo", now), Some("hashtable"));
+        store
+            .hset_many(
+                b"h_promo_big",
+                vec![(b"f0".to_vec(), b"short".to_vec()), (b"f1".to_vec(), vec![b'a'; 80])],
+                now,
+            )
+            .unwrap();
+        assert_eq!(store.object_encoding(b"h_promo_big", now), Some("hashtable"));
 
         // 3. Set: intset -> uniform packed slab -> varint fallback -> SSCAN -> empty removal -> sticky promotion.
         assert_eq!(
@@ -98386,7 +98448,7 @@ mod tests {
             b"k_s",
             b"k_l",
             b"k_z",
-            b"h_promo",
+            b"h_promo_big",
             b"s_promo_big",
             b"l_promo",
             b"z_promo",
@@ -98396,13 +98458,23 @@ mod tests {
             let dump2 = reloaded.dump_key(key, now).expect("restored exists");
             assert_eq!(dump, dump2, "RDB v11 DUMP/RESTORE mismatch for {key:?}");
         }
-        // Restoring a shrunken sticky-hashtable set re-derives listpack encoding (matching Redis 7.2.4 rdbLoadObject).
+        // Restoring shrunken sticky-hashtable hash/set re-derives listpack encoding (matching Redis 7.2.4 rdbLoadObject).
+        let h_promo_dump = store.dump_key(b"h_promo", now).expect("h_promo exists");
+        reloaded
+            .restore_key(b"h_promo", 0, &h_promo_dump, true, now)
+            .unwrap();
+        assert_eq!(
+            reloaded.hget(b"h_promo", b"f0", now).unwrap(),
+            Some(b"short".to_vec())
+        );
+        assert_eq!(reloaded.object_encoding(b"h_promo", now), Some("listpack"));
         let s_promo_dump = store.dump_key(b"s_promo", now).expect("s_promo exists");
         reloaded
             .restore_key(b"s_promo", 0, &s_promo_dump, true, now)
             .unwrap();
         assert!(reloaded.sismember(b"s_promo", b"m0", now).unwrap());
         assert_eq!(reloaded.object_encoding(b"s_promo", now), Some("listpack"));
+        assert_eq!(reloaded.object_encoding(b"h_promo_big", now), Some("hashtable"));
         assert_eq!(reloaded.object_encoding(b"s_promo_big", now), Some("hashtable"));
         assert_eq!(reloaded.hget(b"k_h", b"f0", now).unwrap(), Some(b"v0".to_vec()));
         assert!(reloaded.sismember(b"k_s", b"s2", now).unwrap());
@@ -98411,7 +98483,6 @@ mod tests {
             vec![b"l0".to_vec(), b"l1".to_vec(), b"l2".to_vec()]
         );
         assert_eq!(reloaded.zscore(b"k_z", b"z1", now).unwrap(), Some(2.5));
-        assert_eq!(reloaded.object_encoding(b"h_promo", now), Some("hashtable"));
         assert_eq!(reloaded.object_encoding(b"z_promo", now), Some("skiplist"));
 
         // 7. Calibrated maxmemory eviction stays under budget with zero OOM stalls.
