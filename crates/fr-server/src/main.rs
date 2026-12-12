@@ -708,6 +708,8 @@ struct ClientConnection {
     read_buf: Vec<u8>,
     large_set_read: Option<LargeSetReadState>,
     owned_plain_sets: VecDeque<OwnedPlainSetCommand>,
+    direct_bulk_read: Option<DirectBulkAccumulator>,
+    owned_direct_argvs: VecDeque<Vec<Vec<u8>>>,
     write_buf: Vec<u8>,
     /// Bytes at the FRONT of `write_buf` already written to the socket but not
     /// yet reclaimed. `try_flush` sends from `write_buf[write_pos..]` and, on a
@@ -962,6 +964,51 @@ struct LargeSetReadState {
     query_bytes_seen: usize,
 }
 
+struct ActiveLargeBulk {
+    data: Vec<u8>,
+    remaining: usize,
+    trailer: [u8; 2],
+    trailer_len: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+struct DirectBulkTelemetry {
+    payload_bytes: usize,
+    chunk_read_count: usize,
+    zero_fill_bytes: usize,
+}
+
+/// Generalized zero-re-zero-fill large bulk accumulator for all large write commands
+/// (`SET` with options, `MSET`, `HSET`, `LPUSH`, `RPUSH`, `APPEND`, `SETRANGE`, `RESTORE`).
+/// Streams payload bytes directly through the reusable 64 KiB `LARGE_READ_SCRATCH`
+/// into an exact-capacity `Vec<u8>`, preserving any pipelined trailing frames.
+/// (frankenredis-rc2-perf-memory-dlrc-epic-j6rnr.1)
+struct DirectBulkAccumulator {
+    argc: usize,
+    completed_args: Vec<Vec<u8>>,
+    active_bulk: Option<ActiveLargeBulk>,
+    tail_buf: Vec<u8>,
+    query_bytes_seen: usize,
+    payload_bytes: usize,
+    chunk_read_count: usize,
+    zero_fill_bytes: usize,
+}
+
+enum DirectBulkProgress {
+    Complete {
+        bytes_read: usize,
+        argv: Vec<Vec<u8>>,
+        trailing_bytes: Vec<u8>,
+        #[allow(dead_code)]
+        telemetry: DirectBulkTelemetry,
+    },
+    Pending {
+        bytes_read: usize,
+    },
+    Closed,
+}
+
 struct ReplicaPrimaryConnection {
     stream: TcpStream,
     poll_interest: Option<Interest>,
@@ -1129,6 +1176,8 @@ impl ClientConnection {
             read_buf: Vec::with_capacity(4096),
             large_set_read: None,
             owned_plain_sets: VecDeque::new(),
+            direct_bulk_read: None,
+            owned_direct_argvs: VecDeque::new(),
             // Redis gives every client a 16 KiB static reply buffer.  Keep the same initial
             // allocation and publish its actual capacity through CLIENT INFO rbs/rbp.
             write_buf: Vec::with_capacity(16_384),
@@ -1194,6 +1243,35 @@ impl ClientConnection {
             bytes = bytes
                 .saturating_add(command.key.capacity())
                 .saturating_add(command.value.capacity());
+        }
+        if let Some(acc) = &self.direct_bulk_read {
+            bytes = bytes
+                .saturating_add(acc.tail_buf.capacity())
+                .saturating_add(
+                    acc.completed_args
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+                );
+            for arg in &acc.completed_args {
+                bytes = bytes.saturating_add(arg.capacity());
+            }
+            if let Some(active) = &acc.active_bulk {
+                bytes = bytes.saturating_add(active.data.capacity());
+            }
+        }
+        bytes = bytes.saturating_add(
+            self.owned_direct_argvs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<Vec<u8>>>()),
+        );
+        for argv in &self.owned_direct_argvs {
+            bytes = bytes.saturating_add(
+                argv.capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+            );
+            for arg in argv {
+                bytes = bytes.saturating_add(arg.capacity());
+            }
         }
         if let Some((argv, _)) = &self.blocked_command {
             bytes = bytes.saturating_add(
@@ -1285,6 +1363,8 @@ impl ClientConnection {
             && self.read_buf.is_empty()
             && self.large_set_read.is_none()
             && self.owned_plain_sets.is_empty()
+            && self.direct_bulk_read.is_none()
+            && self.owned_direct_argvs.is_empty()
             && !self.uring_read_active
             && self.replication_sent_offset.is_none()
             && !self.has_pending_output()
@@ -8845,7 +8925,9 @@ fn release_expired_client_pause(
             }
         }
         let still_pending = clients.get(&token).is_some_and(|c| {
-            (!c.read_buf.is_empty() || !c.owned_plain_sets.is_empty())
+            (!c.read_buf.is_empty()
+                || !c.owned_plain_sets.is_empty()
+                || !c.owned_direct_argvs.is_empty())
                 && !c.closing
                 && c.blocked.is_none()
                 && c.postponed_blocked_command.is_none()
@@ -9061,6 +9143,375 @@ fn parse_large_plain_set_read_start(
     })
 }
 
+fn is_direct_bulk_write_command(cmd: &[u8]) -> bool {
+    cmd.eq_ignore_ascii_case(b"SET")
+        || cmd.eq_ignore_ascii_case(b"MSET")
+        || cmd.eq_ignore_ascii_case(b"HSET")
+        || cmd.eq_ignore_ascii_case(b"LPUSH")
+        || cmd.eq_ignore_ascii_case(b"RPUSH")
+        || cmd.eq_ignore_ascii_case(b"APPEND")
+        || cmd.eq_ignore_ascii_case(b"SETRANGE")
+        || cmd.eq_ignore_ascii_case(b"RESTORE")
+        || cmd.eq_ignore_ascii_case(b"RESTORE-ASKING")
+}
+
+fn parse_direct_bulk_start(
+    input: &[u8],
+    config: &ParserConfig,
+) -> Option<DirectBulkAccumulator> {
+    let (argc, mut cursor) = parse_array_header_at(input, 0, config.max_array_len)?;
+    if argc < 3 {
+        return None;
+    }
+    let (cmd, next_cursor) = parse_complete_bulk_at(input, cursor, config.max_bulk_len)?;
+    if !is_direct_bulk_write_command(cmd) {
+        return None;
+    }
+    let mut completed_args = Vec::with_capacity(argc);
+    completed_args.push(cmd.to_vec());
+    cursor = next_cursor;
+
+    while completed_args.len() < argc {
+        if let Some((arg, after)) = parse_complete_bulk_at(input, cursor, config.max_bulk_len) {
+            completed_args.push(arg.to_vec());
+            cursor = after;
+            continue;
+        }
+        let (bulk_len, payload_start) = parse_bulk_header_at(input, cursor, config.max_bulk_len)?;
+        if bulk_len < DIRECT_OWNED_SET_MIN_VALUE {
+            return None;
+        }
+        let payload_end = payload_start.checked_add(bulk_len)?;
+        if input.len() >= payload_end + 2 {
+            // Complete bulk with invalid trailer: let canonical parser report protocol error.
+            return None;
+        }
+        let payload_available = input.len().saturating_sub(payload_start).min(bulk_len);
+        let mut data = Vec::with_capacity(bulk_len);
+        data.extend_from_slice(input.get(payload_start..payload_start + payload_available)?);
+        let mut trailer = [0u8; 2];
+        let trailer_len = input.len().saturating_sub(payload_end).min(2);
+        if trailer_len > 0 {
+            let prefix = input.get(payload_end..payload_end + trailer_len)?;
+            if prefix != &b"\r\n"[..trailer_len] {
+                return None;
+            }
+            trailer[..trailer_len].copy_from_slice(prefix);
+        }
+        return Some(DirectBulkAccumulator {
+            argc,
+            completed_args,
+            active_bulk: Some(ActiveLargeBulk {
+                data,
+                remaining: bulk_len - payload_available,
+                trailer,
+                trailer_len,
+            }),
+            tail_buf: Vec::new(),
+            query_bytes_seen: input.len(),
+            payload_bytes: bulk_len,
+            chunk_read_count: 0,
+            zero_fill_bytes: 0,
+        });
+    }
+    None
+}
+
+impl DirectBulkAccumulator {
+    /// Advance accumulation from any `Read` source using a caller-owned reusable scratch buffer.
+    /// Guarantees zero `Vec::resize(0)` re-zero-filling across fragmented TCP segments and always
+    /// drains to `WouldBlock` / completion so edge-triggered `EPOLLET` never strands queued bytes.
+    fn drive_from_reader<R: Read>(
+        &mut self,
+        reader: &mut R,
+        scratch: &mut [u8],
+        parser_config: &ParserConfig,
+        query_buffer_limit: usize,
+    ) -> DirectBulkProgress {
+        let mut bytes_read = 0usize;
+        loop {
+            if let Some(active) = self.active_bulk.as_mut() {
+                if active.remaining > 0 {
+                    let want = active.remaining.min(scratch.len());
+                    match reader.read(&mut scratch[..want]) {
+                        Ok(0) => return DirectBulkProgress::Closed,
+                        Ok(n) => {
+                            if let Err(e) = validate_read_path(
+                                self.query_bytes_seen,
+                                n,
+                                query_buffer_limit,
+                                false,
+                            ) {
+                                eprintln!("warn: client disconnected: {}", e.reason_code());
+                                return DirectBulkProgress::Closed;
+                            }
+                            active.data.extend_from_slice(&scratch[..n]);
+                            bytes_read = bytes_read.saturating_add(n);
+                            self.query_bytes_seen = self.query_bytes_seen.saturating_add(n);
+                            active.remaining = active.remaining.saturating_sub(n);
+                            self.chunk_read_count = self.chunk_read_count.saturating_add(1);
+                            continue;
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                            return DirectBulkProgress::Pending { bytes_read };
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            if let Err(rpe) = validate_read_path(0, 0, query_buffer_limit, true) {
+                                eprintln!(
+                                    "warn: client read error ({}): {}",
+                                    rpe.reason_code(),
+                                    e
+                                );
+                            }
+                            return DirectBulkProgress::Closed;
+                        }
+                    }
+                } else if active.trailer_len < 2 {
+                    match reader.read(&mut active.trailer[active.trailer_len..]) {
+                        Ok(0) => return DirectBulkProgress::Closed,
+                        Ok(n) => {
+                            if let Err(e) = validate_read_path(
+                                self.query_bytes_seen,
+                                n,
+                                query_buffer_limit,
+                                false,
+                            ) {
+                                eprintln!("warn: client disconnected: {}", e.reason_code());
+                                return DirectBulkProgress::Closed;
+                            }
+                            bytes_read = bytes_read.saturating_add(n);
+                            self.query_bytes_seen = self.query_bytes_seen.saturating_add(n);
+                            active.trailer_len += n;
+                            if active.trailer_len == 2 {
+                                if active.trailer != *b"\r\n" {
+                                    eprintln!("warn: client protocol error: invalid bulk trailer");
+                                    return DirectBulkProgress::Closed;
+                                }
+                            } else {
+                                continue;
+                            }
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                            return DirectBulkProgress::Pending { bytes_read };
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            if let Err(rpe) = validate_read_path(0, 0, query_buffer_limit, true) {
+                                eprintln!(
+                                    "warn: client read error ({}): {}",
+                                    rpe.reason_code(),
+                                    e
+                                );
+                            }
+                            return DirectBulkProgress::Closed;
+                        }
+                    }
+                }
+
+                // Active bulk + `\r\n` trailer finished.
+                let finished = self.active_bulk.take().expect("active_bulk present");
+                self.completed_args.push(finished.data);
+                if self.completed_args.len() == self.argc {
+                    return DirectBulkProgress::Complete {
+                        bytes_read,
+                        argv: std::mem::take(&mut self.completed_args),
+                        trailing_bytes: std::mem::take(&mut self.tail_buf),
+                        telemetry: DirectBulkTelemetry {
+                            payload_bytes: self.payload_bytes,
+                            chunk_read_count: self.chunk_read_count,
+                            zero_fill_bytes: self.zero_fill_bytes,
+                        },
+                    };
+                }
+            }
+
+            // Parse any trailing args already buffered in `tail_buf`.
+            let mut cursor = 0usize;
+            let mut started_another_large = false;
+            while self.completed_args.len() < self.argc && cursor < self.tail_buf.len() {
+                if let Some((arg, after)) =
+                    parse_complete_bulk_at(&self.tail_buf, cursor, parser_config.max_bulk_len)
+                {
+                    self.completed_args.push(arg.to_vec());
+                    cursor = after;
+                    continue;
+                }
+                if let Some((bulk_len, payload_start)) =
+                    parse_bulk_header_at(&self.tail_buf, cursor, parser_config.max_bulk_len)
+                {
+                    if bulk_len >= DIRECT_OWNED_SET_MIN_VALUE {
+                        let Some(payload_end) = payload_start.checked_add(bulk_len) else {
+                            return DirectBulkProgress::Closed;
+                        };
+                        if self.tail_buf.len() >= payload_end + 2 {
+                            // Invalid trailer on a complete bulk.
+                            return DirectBulkProgress::Closed;
+                        }
+                        let payload_available = self
+                            .tail_buf
+                            .len()
+                            .saturating_sub(payload_start)
+                            .min(bulk_len);
+                        let mut data = Vec::with_capacity(bulk_len);
+                        data.extend_from_slice(
+                            &self.tail_buf[payload_start..payload_start + payload_available],
+                        );
+                        let mut trailer = [0u8; 2];
+                        let trailer_len =
+                            self.tail_buf.len().saturating_sub(payload_end).min(2);
+                        if trailer_len > 0 {
+                            let prefix = &self.tail_buf[payload_end..payload_end + trailer_len];
+                            if prefix != &b"\r\n"[..trailer_len] {
+                                return DirectBulkProgress::Closed;
+                            }
+                            trailer[..trailer_len].copy_from_slice(prefix);
+                        }
+                        self.tail_buf.clear();
+                        self.payload_bytes = self.payload_bytes.saturating_add(bulk_len);
+                        self.active_bulk = Some(ActiveLargeBulk {
+                            data,
+                            remaining: bulk_len - payload_available,
+                            trailer,
+                            trailer_len,
+                        });
+                        started_another_large = true;
+                        break;
+                    }
+                    // Small trailing bulk header complete, waiting for payload bytes.
+                    break;
+                }
+                // Check for obviously malformed bulk header (non-'$' prefix or > max_bulk_len).
+                if self.tail_buf[cursor] != b'$' {
+                    eprintln!("warn: client protocol error: expected bulk prefix in trailing args");
+                    return DirectBulkProgress::Closed;
+                }
+                if let Some((declared_len, cr_idx)) =
+                    parse_resp_len_at(&self.tail_buf, cursor + 1)
+                    && cr_idx + 2 <= self.tail_buf.len()
+                    && (declared_len > parser_config.max_bulk_len
+                        || &self.tail_buf[cr_idx..cr_idx + 2] != b"\r\n")
+                {
+                    eprintln!("warn: client protocol error: trailing bulk length exceeds limit");
+                    return DirectBulkProgress::Closed;
+                }
+                break;
+            }
+            if started_another_large {
+                continue;
+            }
+            if cursor > 0 {
+                self.tail_buf.drain(..cursor);
+            }
+            if self.completed_args.len() == self.argc {
+                return DirectBulkProgress::Complete {
+                    bytes_read,
+                    argv: std::mem::take(&mut self.completed_args),
+                    trailing_bytes: std::mem::take(&mut self.tail_buf),
+                    telemetry: DirectBulkTelemetry {
+                        payload_bytes: self.payload_bytes,
+                        chunk_read_count: self.chunk_read_count,
+                        zero_fill_bytes: self.zero_fill_bytes,
+                    },
+                };
+            }
+
+            // Read more trailing-arg bytes into `tail_buf` via reusable scratch.
+            let want = scratch.len().min(4096);
+            match reader.read(&mut scratch[..want]) {
+                Ok(0) => return DirectBulkProgress::Closed,
+                Ok(n) => {
+                    if let Err(e) =
+                        validate_read_path(self.query_bytes_seen, n, query_buffer_limit, false)
+                    {
+                        eprintln!("warn: client disconnected: {}", e.reason_code());
+                        return DirectBulkProgress::Closed;
+                    }
+                    self.tail_buf.extend_from_slice(&scratch[..n]);
+                    bytes_read = bytes_read.saturating_add(n);
+                    self.query_bytes_seen = self.query_bytes_seen.saturating_add(n);
+                    self.chunk_read_count = self.chunk_read_count.saturating_add(1);
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    return DirectBulkProgress::Pending { bytes_read };
+                }
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if let Err(rpe) = validate_read_path(0, 0, query_buffer_limit, true) {
+                        eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
+                    }
+                    return DirectBulkProgress::Closed;
+                }
+            }
+        }
+    }
+}
+
+fn try_start_direct_bulk_accumulator(conn: &mut ClientConnection, config: ParserConfig) -> bool {
+    let Some(acc) = parse_direct_bulk_start(&conn.read_buf, &config) else {
+        return false;
+    };
+    conn.read_buf.clear();
+    conn.direct_bulk_read = Some(acc);
+    true
+}
+
+fn continue_direct_bulk_read(
+    conn: &mut ClientConnection,
+    runtime: &mut Runtime,
+    closing_tokens: &mut TokenSet,
+    token: Token,
+) -> LargeSetReadProgress {
+    let parser_config = runtime.parser_config();
+    let query_buffer_limit = runtime.server.query_buffer_limit;
+    let progress = LARGE_READ_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let Some(acc) = conn.direct_bulk_read.as_mut() else {
+            return DirectBulkProgress::Pending { bytes_read: 0 };
+        };
+        acc.drive_from_reader(
+            &mut conn.stream,
+            &mut scratch,
+            &parser_config,
+            query_buffer_limit,
+        )
+    });
+    match progress {
+        DirectBulkProgress::Complete {
+            bytes_read,
+            argv,
+            trailing_bytes,
+            telemetry: _,
+        } => {
+            conn.direct_bulk_read = None;
+            if bytes_read > 0 {
+                runtime.track_net_input_bytes(bytes_read as u64);
+            }
+            conn.owned_direct_argvs.push_back(argv);
+            if !trailing_bytes.is_empty() {
+                conn.read_buf.extend_from_slice(&trailing_bytes);
+            }
+            LargeSetReadProgress::Complete {
+                read_any: bytes_read > 0,
+            }
+        }
+        DirectBulkProgress::Pending { bytes_read } => {
+            if bytes_read > 0 {
+                runtime.track_net_input_bytes(bytes_read as u64);
+            }
+            LargeSetReadProgress::Pending {
+                read_any: bytes_read > 0,
+            }
+        }
+        DirectBulkProgress::Closed => {
+            conn.direct_bulk_read = None;
+            conn.closing = true;
+            closing_tokens.insert(token);
+            LargeSetReadProgress::Closed
+        }
+    }
+}
+
 fn try_start_large_plain_set_read(conn: &mut ClientConnection, config: ParserConfig) -> bool {
     let Some(state) = parse_large_plain_set_read_start(&conn.read_buf, &config) else {
         return false;
@@ -9106,11 +9557,7 @@ fn continue_large_plain_set_read(
                                         state.query_bytes_seen.saturating_add(n);
                                     state.remaining_value =
                                         state.remaining_value.saturating_sub(n);
-                                    if n < want {
-                                        Some(LargeSetReadProgress::Pending { read_any })
-                                    } else {
-                                        None
-                                    }
+                                    None
                                 }
                                 Err(e) => {
                                     eprintln!("warn: client disconnected: {}", e.reason_code());
@@ -9452,6 +9899,17 @@ fn dispatch_sharded_set_get_frames(
     if consumed_total > 0 {
         conn.read_buf.drain(..consumed_total);
     }
+    if !conn.closing
+        && !conn.read_buf.is_empty()
+        && conn.large_set_read.is_none()
+        && conn.direct_bulk_read.is_none()
+        && conn.read_buf[0] == b'*'
+    {
+        let cfg = runtime.parser_config();
+        if !try_start_large_plain_set_read(conn, cfg) {
+            let _ = try_start_direct_bulk_accumulator(conn, cfg);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9729,6 +10187,30 @@ fn handle_readable(
             }
         }
     }
+    if conn.direct_bulk_read.is_some() {
+        match continue_direct_bulk_read(conn, runtime, closing_tokens, token) {
+            LargeSetReadProgress::Complete {
+                read_any: state_read,
+            }
+            | LargeSetReadProgress::Pending {
+                read_any: state_read,
+            } => {
+                read_any |= state_read;
+            }
+            LargeSetReadProgress::Closed => {
+                clear_disconnected_client_blocking(
+                    token,
+                    conn,
+                    runtime,
+                    blocked_tokens,
+                    blocked_wake_index,
+                    paused_tokens,
+                    deferred_tokens,
+                );
+                return;
+            }
+        }
+    }
     // When the 8 KiB stack read fills, a larger payload (e.g. a big SET value or
     // a deep pipeline) is mid-flight. Switch to reading the continuation DIRECTLY
     // into read_buf's tail (resize + read into the new region) instead of via the
@@ -9741,7 +10223,7 @@ fn handle_readable(
     // zerocopy-qesp3 partial: read side.)
     const LARGE_CHUNK: usize = 64 * 1024;
     let mut switch_to_direct = false;
-    while conn.large_set_read.is_none() {
+    while conn.large_set_read.is_none() && conn.direct_bulk_read.is_none() {
         match conn.stream.read(&mut *buf) {
             Ok(0) => {
                 // Client disconnected (or half-closed write end). Break instead of
@@ -9779,6 +10261,39 @@ fn handle_readable(
                         let parser_config = runtime.parser_config();
                         if try_start_large_plain_set_read(conn, parser_config) {
                             match continue_large_plain_set_read(
+                                conn,
+                                runtime,
+                                closing_tokens,
+                                token,
+                            ) {
+                                LargeSetReadProgress::Complete {
+                                    read_any: state_read,
+                                } => {
+                                    read_any |= state_read;
+                                    continue;
+                                }
+                                LargeSetReadProgress::Pending {
+                                    read_any: state_read,
+                                } => {
+                                    read_any |= state_read;
+                                    break;
+                                }
+                                LargeSetReadProgress::Closed => {
+                                    clear_disconnected_client_blocking(
+                                        token,
+                                        conn,
+                                        runtime,
+                                        blocked_tokens,
+                                        blocked_wake_index,
+                                        paused_tokens,
+                                        deferred_tokens,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        if try_start_direct_bulk_accumulator(conn, parser_config) {
+                            match continue_direct_bulk_read(
                                 conn,
                                 runtime,
                                 closing_tokens,
@@ -9967,7 +10482,10 @@ fn handle_readable(
         return;
     }
 
-    if (saw_eof || peer_read_closed) && conn.read_buf.is_empty() && conn.owned_plain_sets.is_empty()
+    if (saw_eof || peer_read_closed)
+        && conn.read_buf.is_empty()
+        && conn.owned_plain_sets.is_empty()
+        && conn.owned_direct_argvs.is_empty()
     {
         conn.closing = true;
         closing_tokens.insert(token);
@@ -10078,7 +10596,9 @@ fn record_deferred_buffered_token(
     budget_exhausted: bool,
 ) {
     if budget_exhausted
-        && (!conn.read_buf.is_empty() || !conn.owned_plain_sets.is_empty())
+        && (!conn.read_buf.is_empty()
+            || !conn.owned_plain_sets.is_empty()
+            || !conn.owned_direct_argvs.is_empty())
         && !conn.closing
         && conn.blocked.is_none()
         && conn.postponed_blocked_command.is_none()
@@ -10216,10 +10736,97 @@ fn process_buffered_frames(
         // A previous frame may have grown MULTI/WATCH/subscription state or
         // disabled NO-EVICT. Check before popping owned input or executing any
         // borrowed route; the active session currently lives in the runtime.
-        if (!conn.owned_plain_sets.is_empty() || consumed_total < conn.read_buf.len())
+        if (!conn.owned_plain_sets.is_empty()
+            || !conn.owned_direct_argvs.is_empty()
+            || consumed_total < conn.read_buf.len())
             && enforce_current_client_memory_limit(token, conn, runtime, closing_tokens)
         {
             break;
+        }
+
+        if let Some(mut argv) = conn.owned_direct_argvs.pop_front() {
+            processed_frames = processed_frames.saturating_add(1);
+            plain_get_read_gate_cache = None;
+            output_hard_limit_cache = None;
+            plain_write_gate_cache = None;
+            batch_parser_config = runtime.parser_config();
+            // Zero-copy owned-value fast path for `SET key <large_val> EX|PX|EXAT|PXAT <ttl>`.
+            if argv.len() == 5
+                && argv[0].eq_ignore_ascii_case(b"SET")
+                && (argv[3].eq_ignore_ascii_case(b"EX")
+                    || argv[3].eq_ignore_ascii_case(b"PX")
+                    || argv[3].eq_ignore_ascii_case(b"EXAT")
+                    || argv[3].eq_ignore_ascii_case(b"PXAT"))
+            {
+                let key = std::mem::take(&mut argv[1]);
+                let value = std::mem::take(&mut argv[2]);
+                match runtime.execute_set_with_ttl_owned_or_return(
+                    key, value, &argv[3], &argv[4], ts,
+                ) {
+                    Ok(response) => {
+                        let client_resp3 = runtime.client_session().resp_protocol_version() == 3;
+                        if !runtime.suppress_current_network_reply() {
+                            encode_client_reply(&response, client_resp3, &mut conn.write_buf);
+                        }
+                        drain_pending_pubsub_to_connection(runtime, conn);
+                        if disconnect_if_output_limit_exceeded(
+                            conn,
+                            &mut output_hard_limit_cache,
+                            runtime,
+                            closing_tokens,
+                            token,
+                        ) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err((key, value)) => {
+                        argv[1] = key;
+                        argv[2] = value;
+                    }
+                }
+            }
+            match process_argv_frame(
+                token,
+                &argv,
+                conn,
+                runtime,
+                blocked_tokens,
+                blocked_wake_index,
+                closing_tokens,
+                write_tokens,
+                paused_tokens,
+                ts,
+                ts_us,
+            ) {
+                ProcessArgvAction::Continue => {
+                    if !blocked_tokens.is_empty()
+                        && !runtime.server.ready_keys.is_empty()
+                        && (!conn.read_buf.is_empty()
+                            || !conn.owned_plain_sets.is_empty()
+                            || !conn.owned_direct_argvs.is_empty())
+                        && !conn.closing
+                    {
+                        budget_exhausted = true;
+                        break;
+                    }
+                    if disconnect_if_output_limit_exceeded(
+                        conn,
+                        &mut output_hard_limit_cache,
+                        runtime,
+                        closing_tokens,
+                        token,
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+                ProcessArgvAction::BreakAfterConsume => break,
+                ProcessArgvAction::BreakWithoutConsume => {
+                    conn.owned_direct_argvs.push_front(argv);
+                    break;
+                }
+            }
         }
 
         if let Some(cmd) = conn.owned_plain_sets.pop_front() {
@@ -10271,7 +10878,9 @@ fn process_buffered_frames(
                             // deferred frames re-process.
                             if !blocked_tokens.is_empty()
                                 && !runtime.server.ready_keys.is_empty()
-                                && (!conn.read_buf.is_empty() || !conn.owned_plain_sets.is_empty())
+                                && (!conn.read_buf.is_empty()
+                                || !conn.owned_plain_sets.is_empty()
+                                || !conn.owned_direct_argvs.is_empty())
                                 && !conn.closing
                             {
                                 budget_exhausted = true;
@@ -10391,7 +11000,9 @@ fn process_buffered_frames(
                             // pipelined command.
                             if !blocked_tokens.is_empty()
                                 && !runtime.server.ready_keys.is_empty()
-                                && (!conn.read_buf.is_empty() || !conn.owned_plain_sets.is_empty())
+                                && (!conn.read_buf.is_empty()
+                                || !conn.owned_plain_sets.is_empty()
+                                || !conn.owned_direct_argvs.is_empty())
                                 && !conn.closing
                             {
                                 budget_exhausted = true;
@@ -18785,7 +19396,9 @@ fn process_buffered_frames(
                             // pipelined command.
                             if !blocked_tokens.is_empty()
                                 && !runtime.server.ready_keys.is_empty()
-                                && (!conn.read_buf.is_empty() || !conn.owned_plain_sets.is_empty())
+                                && (!conn.read_buf.is_empty()
+                                || !conn.owned_plain_sets.is_empty()
+                                || !conn.owned_direct_argvs.is_empty())
                                 && !conn.closing
                             {
                                 budget_exhausted = true;
@@ -18875,7 +19488,9 @@ fn process_buffered_frames(
                         // command.
                         if !blocked_tokens.is_empty()
                             && !runtime.server.ready_keys.is_empty()
-                            && (!conn.read_buf.is_empty() || !conn.owned_plain_sets.is_empty())
+                            && (!conn.read_buf.is_empty()
+                                || !conn.owned_plain_sets.is_empty()
+                                || !conn.owned_direct_argvs.is_empty())
                             && !conn.closing
                         {
                             budget_exhausted = true;
@@ -18912,6 +19527,17 @@ fn process_buffered_frames(
 
     if consumed_total > 0 {
         conn.read_buf.drain(..consumed_total);
+    }
+    if !conn.closing
+        && !conn.read_buf.is_empty()
+        && conn.large_set_read.is_none()
+        && conn.direct_bulk_read.is_none()
+        && conn.read_buf[0] == b'*'
+    {
+        let cfg = runtime.parser_config();
+        if !try_start_large_plain_set_read(conn, cfg) {
+            let _ = try_start_direct_bulk_accumulator(conn, cfg);
+        }
     }
 
     if !conn.write_buf.is_empty() {
@@ -44594,7 +45220,10 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
                 runtime.mark_client_unblocked(conn.session.client_id);
 
                 // Process any commands the client pipelined while blocked.
-                if !conn.read_buf.is_empty() || !conn.owned_plain_sets.is_empty() {
+                if !conn.read_buf.is_empty()
+                    || !conn.owned_plain_sets.is_empty()
+                    || !conn.owned_direct_argvs.is_empty()
+                {
                     let session = std::mem::take(&mut conn.session);
                     let prev = runtime.swap_session(session);
                     let budget_exhausted = !blocked_tokens.is_empty()
@@ -44692,7 +45321,10 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
                 runtime.mark_client_unblocked(runtime.client_id());
 
                 // Process any commands the client pipelined while blocked.
-                if !conn.read_buf.is_empty() || !conn.owned_plain_sets.is_empty() {
+                if !conn.read_buf.is_empty()
+                    || !conn.owned_plain_sets.is_empty()
+                    || !conn.owned_direct_argvs.is_empty()
+                {
                     // Other waiters may still be in this round's locally
                     // drained ready set, or a move may have signaled its
                     // destination. Serve them before this client's pipeline.
@@ -44820,7 +45452,10 @@ fn apply_pending_client_unblocks(ctx: PendingClientUnblocksContext<'_>) {
             closing_tokens.insert(token);
             paused_tokens.remove(&token);
             deferred_tokens.remove(&token);
-        } else if !conn.read_buf.is_empty() || !conn.owned_plain_sets.is_empty() {
+        } else if !conn.read_buf.is_empty()
+            || !conn.owned_plain_sets.is_empty()
+            || !conn.owned_direct_argvs.is_empty()
+        {
             let session = std::mem::take(&mut conn.session);
             let prev = runtime.swap_session(session);
             let budget_exhausted = !blocked_tokens.is_empty()
@@ -44905,7 +45540,9 @@ fn process_deferred_buffered_clients(ctx: DeferredBufferedClientsContext<'_>) {
             continue;
         };
 
-        if (conn.read_buf.is_empty() && conn.owned_plain_sets.is_empty())
+        if (conn.read_buf.is_empty()
+            && conn.owned_plain_sets.is_empty()
+            && conn.owned_direct_argvs.is_empty())
             || conn.closing
             || conn.blocked.is_some()
             || conn.postponed_blocked_command.is_some()
@@ -52559,6 +53196,149 @@ mod tests {
             .is_none(),
             "non-SET frames stay on the normal parser"
         );
+    }
+
+    #[test]
+    fn direct_bulk_accumulator_64x4kb_fragmented_stream_has_zero_re_zero_fill_and_preserves_pipeline_j6rnr() {
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            chunk_size: usize,
+        }
+        impl std::io::Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "eagain"));
+                }
+                let n = (self.data.len() - self.pos)
+                    .min(self.chunk_size)
+                    .min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 31) & 0xff) as u8).collect();
+        let pipelined_tail = b"*2\r\n$3\r\nGET\r\n$5\r\nk:ttl\r\n";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(
+            format!("*5\r\n$3\r\nSET\r\n$5\r\nk:ttl\r\n${}\r\n", payload.len()).as_bytes(),
+        );
+        wire.extend_from_slice(&payload);
+        wire.extend_from_slice(b"\r\n$2\r\nEX\r\n$3\r\n100\r\n");
+        wire.extend_from_slice(pipelined_tail);
+
+        let initial_prefix_len = 128;
+        let cfg = ParserConfig::default();
+        let mut acc = crate::parse_direct_bulk_start(&wire[..initial_prefix_len], &cfg)
+            .expect("SET EX with 256 KiB payload must enter DirectBulkAccumulator");
+        let mut reader = ChunkedReader {
+            data: &wire[initial_prefix_len..],
+            pos: 0,
+            chunk_size: 4096,
+        };
+        let mut scratch = vec![0u8; 64 * 1024];
+        let mut total_bytes = 0usize;
+        let result = loop {
+            match acc.drive_from_reader(&mut reader, &mut scratch, &cfg, 1024 * 1024 * 1024) {
+                crate::DirectBulkProgress::Complete {
+                    bytes_read,
+                    argv,
+                    trailing_bytes,
+                    telemetry,
+                } => {
+                    total_bytes += bytes_read;
+                    break (argv, trailing_bytes, telemetry);
+                }
+                crate::DirectBulkProgress::Pending { bytes_read } => {
+                    total_bytes += bytes_read;
+                }
+                crate::DirectBulkProgress::Closed => panic!("unexpected close on valid 4KB stream"),
+            }
+        };
+        let (argv, trailing_bytes, telemetry) = result;
+        assert_eq!(argv.len(), 5);
+        assert_eq!(argv[0], b"SET");
+        assert_eq!(argv[1], b"k:ttl");
+        assert_eq!(argv[2], payload);
+        assert_eq!(argv[3], b"EX");
+        assert_eq!(argv[4], b"100");
+        assert_eq!(trailing_bytes, pipelined_tail);
+        assert_eq!(total_bytes, wire.len() - initial_prefix_len);
+        assert_eq!(telemetry.payload_bytes, 256 * 1024);
+        // Strictly O(1) reusable 64 KiB scratch, zero O(chunks^2) re-zero-fill inside accumulator.
+        assert_eq!(telemetry.zero_fill_bytes, 0);
+        assert!(
+            telemetry.chunk_read_count >= 64,
+            "expected >=64 chunk reads for 256 KiB @ 4 KiB chunks, got {}",
+            telemetry.chunk_read_count
+        );
+
+        // Multi-large-bulk MSET (2x 64 KiB values in one command)
+        let v1 = vec![b'A'; 64 * 1024];
+        let v2 = vec![b'B'; 64 * 1024];
+        let mut mset_wire = Vec::new();
+        mset_wire.extend_from_slice(
+            format!("*5\r\n$4\r\nMSET\r\n$2\r\nk1\r\n${}\r\n", v1.len()).as_bytes(),
+        );
+        mset_wire.extend_from_slice(&v1);
+        mset_wire.extend_from_slice(format!("\r\n$2\r\nk2\r\n${}\r\n", v2.len()).as_bytes());
+        mset_wire.extend_from_slice(&v2);
+        mset_wire.extend_from_slice(b"\r\n");
+
+        let mut mset_acc = crate::parse_direct_bulk_start(&mset_wire[..64], &cfg)
+            .expect("MSET with 64 KiB values must enter DirectBulkAccumulator");
+        let mut mset_reader = ChunkedReader {
+            data: &mset_wire[64..],
+            pos: 0,
+            chunk_size: 4096,
+        };
+        let mset_argv = match mset_acc.drive_from_reader(
+            &mut mset_reader,
+            &mut scratch,
+            &cfg,
+            1024 * 1024 * 1024,
+        ) {
+            crate::DirectBulkProgress::Complete {
+                argv,
+                trailing_bytes,
+                telemetry,
+                ..
+            } => {
+                assert!(trailing_bytes.is_empty());
+                assert_eq!(telemetry.payload_bytes, 128 * 1024);
+                assert_eq!(telemetry.zero_fill_bytes, 0);
+                argv
+            }
+            _ => panic!("MSET accumulation must complete"),
+        };
+        assert_eq!(mset_argv.len(), 5);
+        assert_eq!(mset_argv[0], b"MSET");
+        assert_eq!(mset_argv[2], v1);
+        assert_eq!(mset_argv[4], v2);
+
+        // Limits: max_bulk_len > cap declines accumulator (deferring to canonical protocol error);
+        // query_buffer_limit exceeded closes cleanly.
+        let tiny_cfg = ParserConfig {
+            max_bulk_len: 32 * 1024,
+            ..ParserConfig::default()
+        };
+        assert!(
+            crate::parse_direct_bulk_start(&wire[..initial_prefix_len], &tiny_cfg).is_none(),
+            "bulk exceeding max_bulk_len must stay on canonical parser error path"
+        );
+        let mut limit_acc = crate::parse_direct_bulk_start(&wire[..initial_prefix_len], &cfg)
+            .expect("valid start");
+        let mut limit_reader = ChunkedReader {
+            data: &wire[initial_prefix_len..],
+            pos: 0,
+            chunk_size: 4096,
+        };
+        assert!(matches!(
+            limit_acc.drive_from_reader(&mut limit_reader, &mut scratch, &cfg, 32 * 1024),
+            crate::DirectBulkProgress::Closed
+        ));
     }
 
     #[test]

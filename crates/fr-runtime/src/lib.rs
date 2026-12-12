@@ -17178,6 +17178,123 @@ impl Runtime {
         Ok(RespFrame::SimpleString("OK".to_string()))
     }
 
+    /// Zero-copy owned-value fast path for `SET key value EX|PX|EXAT|PXAT <ttl>`.
+    /// Moves `value` straight into `Store::set_with_abs_expiry` without a second
+    /// heap allocation/memcpy, falling back cleanly to canonical `dispatch_argv`
+    /// on invalid/expired TTLs or when persistence/replication/tracking require
+    /// full command propagation. (frankenredis-rc2-perf-memory-dlrc-epic-j6rnr.1)
+    pub fn execute_set_with_ttl_owned_or_return(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        ttl_flag: &[u8],
+        ttl_raw: &[u8],
+        now_ms: u64,
+    ) -> Result<RespFrame, (Vec<u8>, Vec<u8>)> {
+        if self.policy.emit_evidence_ledger
+            || self.server.store.sentinel_mode
+            || self.policy.gate.max_array_len < 5
+            || ttl_flag.len() > self.policy.gate.max_bulk_len
+            || ttl_raw.len() > self.policy.gate.max_bulk_len
+        {
+            return Err((key, value));
+        }
+        let Ok(ttl_str) = std::str::from_utf8(ttl_raw) else {
+            return Err((key, value));
+        };
+        let Ok(ttl_val) = ttl_str.parse::<i64>() else {
+            return Err((key, value));
+        };
+        if ttl_val <= 0 {
+            return Err((key, value));
+        }
+        let expires_at_ms = if ttl_flag.eq_ignore_ascii_case(b"EX") {
+            let Some(delta_ms) = (ttl_val as u64).checked_mul(1000) else {
+                return Err((key, value));
+            };
+            let Some(abs) = now_ms.checked_add(delta_ms) else {
+                return Err((key, value));
+            };
+            abs
+        } else if ttl_flag.eq_ignore_ascii_case(b"PX") {
+            let Some(abs) = now_ms.checked_add(ttl_val as u64) else {
+                return Err((key, value));
+            };
+            abs
+        } else if ttl_flag.eq_ignore_ascii_case(b"EXAT") {
+            let Some(abs) = (ttl_val as u64).checked_mul(1000) else {
+                return Err((key, value));
+            };
+            if abs <= now_ms {
+                return Err((key, value));
+            }
+            abs
+        } else if ttl_flag.eq_ignore_ascii_case(b"PXAT") {
+            let abs = ttl_val as u64;
+            if abs <= now_ms {
+                return Err((key, value));
+            }
+            abs
+        } else {
+            return Err((key, value));
+        };
+
+        if !self.can_execute_plain_set_borrowed(&key, &value, now_ms) {
+            return Err((key, value));
+        }
+
+        self.server.store.stat_total_commands_processed += 1;
+        if self.session.connected_at_ms == 0 {
+            self.session.connected_at_ms = now_ms;
+        }
+        self.session.last_interaction_ms = self.session.last_interaction_ms.max(now_ms);
+        self.session.last_command_name = Some("set");
+        self.session.last_argv_len_sum =
+            b"SET".len() + key.len() + value.len() + ttl_flag.len() + ttl_raw.len();
+
+        self.apply_existing_client_reply_suppression_to_undispatched_reply();
+        self.server.last_eviction_loop = None;
+        let _ = self.run_active_expire_cycle(now_ms, ActiveExpireCycleKind::Fast);
+
+        let key_for_metrics = key.clone();
+        let value_len = value.len();
+        let value_prefix = value[..value.len().min(SLOWLOG_ENTRY_MAX_STRING)].to_vec();
+
+        let start = self.chained_command_start();
+        self.server
+            .store
+            .set_with_abs_expiry(key, value, Some(expires_at_ms), now_ms);
+        let elapsed_us = self.finish_chained_command(start);
+
+        if self.server.store.slowlog_log_slower_than_us >= 0
+            && (elapsed_us as i64) >= self.server.store.slowlog_log_slower_than_us
+        {
+            let mut argv =
+                plain_set_slowlog_argv_from_prefix(&key_for_metrics, &value_prefix, value_len);
+            argv.push(ttl_flag.to_vec());
+            argv.push(ttl_raw.to_vec());
+            self.record_prebuilt_slowlog(argv, elapsed_us, now_ms);
+        }
+        let threshold_ms = self.server.store.latency_tracker.threshold_ms;
+        let duration_ms = elapsed_us.div_ceil(1000);
+        if threshold_ms != 0 && duration_ms > threshold_ms {
+            self.server
+                .record_latency_sample(&[b"SET".to_vec()], elapsed_us, now_ms);
+        }
+        if self.server.latency_tracking {
+            self.server.store.record_command_histogram_slot_with_kind(
+                HistSlot::set,
+                elapsed_us,
+                CommandRecordKind::Success,
+            );
+        }
+
+        let lazy_evicted = self.server.store.take_lazy_expired_propagation();
+        self.server.propagate_expired_key_deletions(&lazy_evicted);
+
+        Ok(RespFrame::SimpleString("OK".to_string()))
+    }
+
     /// (frankenredis-5gisf) Borrowed MSET fast path: N independent plain SETs
     /// from borrowed read-buffer slices, avoiding the general parse path's 2N
     /// per-arg `.to_vec()` allocations (MSET was ~0.89x vs redis purely from that

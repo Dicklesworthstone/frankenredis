@@ -50,11 +50,25 @@ def check_incumbent_provenance(redis_bin, vendored_tree):
                              timeout=30).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         return False, "could not run the incumbent binary: %s" % exc
-    try:
-        head = subprocess.run(["git", "-C", vendored_tree, "rev-parse", "HEAD"],
-                              capture_output=True, text=True, timeout=30).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        head = None
+    head = None
+    if os.path.exists(os.path.join(vendored_tree, ".git")):
+        try:
+            head = subprocess.run(["git", "-C", vendored_tree, "rev-parse", "HEAD"],
+                                  capture_output=True, text=True, timeout=30).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            head = None
+    else:
+        release_h = os.path.join(vendored_tree, "src", "release.h")
+        if os.path.isfile(release_h):
+            try:
+                with open(release_h, "r", encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                m_sha = re.search(r'#define\s+REDIS_GIT_SHA1\s+"([0-9a-f]+)"', text)
+                m_dirty = re.search(r'#define\s+REDIS_GIT_DIRTY\s+"(\d+)"', text)
+                if m_sha and (not m_dirty or m_dirty.group(1) == "0"):
+                    head = m_sha.group(1)
+            except OSError:
+                head = None
     return incumbent_provenance(ver, head or None)
 
 

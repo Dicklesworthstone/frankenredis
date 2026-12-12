@@ -14545,3 +14545,293 @@ fn live_server_raptorq_2x_rdb_base_and_sealed_incremental_aof_corruption_recover
         })
     );
 }
+
+#[test]
+fn direct_bulk_accumulator_fragmented_tcp_parity_and_limits_j6rnr() {
+    use std::io::Write as _;
+
+    fn encode_resp_argv(parts: &[&[u8]]) -> Vec<u8> {
+        let mut out = format!("*{}\r\n", parts.len()).into_bytes();
+        for part in parts {
+            out.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
+            out.extend_from_slice(part);
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    fn write_fragmented(stream: &mut TcpStream, wire: &[u8], chunk_size: usize) {
+        for chunk in wire.chunks(chunk_size) {
+            stream.write_all(chunk).expect("write fragmented chunk");
+            stream.flush().expect("flush fragmented chunk");
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    let port = reserve_port();
+    let _server = spawn_frankenredis(port, None);
+    let mut client = connect_client(port);
+
+    let p64k: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+    let p256k: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+    let p1m: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 41 + 11) & 0xff) as u8).collect();
+
+    // 1. Plain SET 64 KiB @ 1 KiB chunks + 256 KiB @ 4 KiB chunks + 1 MiB @ 4 KiB chunks.
+    for (key, payload, chunk_size) in [
+        (b"frag:set:64k".as_slice(), p64k.as_slice(), 1024usize),
+        (b"frag:set:256k".as_slice(), p256k.as_slice(), 4096usize),
+        (b"frag:set:1m".as_slice(), p1m.as_slice(), 4096usize),
+    ] {
+        let t0 = Instant::now();
+        let wire = encode_resp_argv(&[b"SET", key, payload]);
+        write_fragmented(&mut client, &wire, chunk_size);
+        assert_eq!(
+            read_response(&mut client),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let got = send_command(&mut client, &[b"GET", key]);
+        assert_eq!(got, RespFrame::BulkString(Some(payload.to_vec())));
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "case": "fragmented_plain_set",
+                "key": String::from_utf8_lossy(key),
+                "payload_bytes": payload.len(),
+                "chunk_bytes": chunk_size,
+                "elapsed_us": t0.elapsed().as_micros(),
+            })
+        );
+    }
+
+    // 2. SET EX/PX/NX/GET with 256 KiB payloads @ 4 KiB chunks (owned TTL fast path + options).
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"SET", b"frag:setex", &p256k, b"EX", b"120"]),
+        4096,
+    );
+    assert_eq!(
+        read_response(&mut client),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"GET", b"frag:setex"]),
+        RespFrame::BulkString(Some(p256k.clone()))
+    );
+    let RespFrame::Integer(ttl) = send_command(&mut client, &[b"TTL", b"frag:setex"]) else {
+        panic!("expected integer TTL");
+    };
+    assert!((60..=120).contains(&ttl), "unexpected TTL: {ttl}");
+    eprintln!("{}", serde_json::json!({"case": "fragmented_set_ex", "payload_bytes": p256k.len(), "chunk_bytes": 4096, "ttl": ttl}));
+
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"SET", b"frag:setpx", &p256k, b"PX", b"60000", b"NX"]),
+        4096,
+    );
+    assert_eq!(
+        read_response(&mut client),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    // Second NX write with large payload must return nil and leave value intact.
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"SET", b"frag:setpx", &p64k, b"PX", b"60000", b"NX"]),
+        1024,
+    );
+    assert_eq!(read_response(&mut client), RespFrame::BulkString(None));
+    // SET ... GET returns prior 256 KiB value while installing 64 KiB value.
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"SET", b"frag:setpx", &p64k, b"GET"]),
+        4096,
+    );
+    assert_eq!(
+        read_response(&mut client),
+        RespFrame::BulkString(Some(p256k.clone()))
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"GET", b"frag:setpx"]),
+        RespFrame::BulkString(Some(p64k.clone()))
+    );
+    eprintln!("{}", serde_json::json!({"case": "fragmented_set_px_nx_get", "payload_bytes": p256k.len(), "chunk_bytes": 4096}));
+
+    // 3. Pipelined large SET EX + GET + PING in a single fragmented stream.
+    let mut pipe_wire = encode_resp_argv(&[b"SET", b"frag:pipe", &p256k, b"EX", b"90"]);
+    pipe_wire.extend_from_slice(&encode_resp_argv(&[b"GET", b"frag:pipe"]));
+    pipe_wire.extend_from_slice(&encode_resp_argv(&[b"PING"]));
+    write_fragmented(&mut client, &pipe_wire, 4096);
+    let pipe_replies = {
+        let mut buf = vec![0u8; 65536];
+        let mut acc = Vec::new();
+        let mut out = Vec::with_capacity(3);
+        let mut cursor = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while out.len() < 3 {
+            while cursor < acc.len() && out.len() < 3 {
+                match parse_frame(&acc[cursor..]) {
+                    Ok(parsed) => {
+                        cursor += parsed.consumed;
+                        out.push(parsed.frame);
+                    }
+                    Err(_) => break,
+                }
+            }
+            if out.len() >= 3 {
+                break;
+            }
+            match client.read(&mut buf) {
+                Ok(0) => panic!("unexpected EOF reading pipelined replies"),
+                Ok(n) => acc.extend_from_slice(&buf[..n]),
+                Err(ref err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    assert!(Instant::now() < deadline, "timed out reading pipelined replies");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("read pipelined replies: {err}"),
+            }
+        }
+        out
+    };
+    assert_eq!(pipe_replies[0], RespFrame::SimpleString("OK".to_string()));
+    assert_eq!(pipe_replies[1], RespFrame::BulkString(Some(p256k.clone())));
+    assert_eq!(pipe_replies[2], RespFrame::SimpleString("PONG".to_string()));
+    eprintln!("{}", serde_json::json!({"case": "fragmented_pipelined_set_get_ping", "payload_bytes": p256k.len(), "chunk_bytes": 4096}));
+
+    // 4. MSET (two large values in one command), HSET, LPUSH, RPUSH, APPEND, SETRANGE.
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"MSET", b"frag:m1", &p64k, b"frag:m2", &p256k]),
+        4096,
+    );
+    assert_eq!(
+        read_response(&mut client),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"GET", b"frag:m1"]),
+        RespFrame::BulkString(Some(p64k.clone()))
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"GET", b"frag:m2"]),
+        RespFrame::BulkString(Some(p256k.clone()))
+    );
+
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"HSET", b"frag:h", b"f1", &p256k]),
+        4096,
+    );
+    assert_eq!(read_response(&mut client), RespFrame::Integer(1));
+    assert_eq!(
+        send_command(&mut client, &[b"HGET", b"frag:h", b"f1"]),
+        RespFrame::BulkString(Some(p256k.clone()))
+    );
+
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"LPUSH", b"frag:list", &p256k]),
+        4096,
+    );
+    assert_eq!(read_response(&mut client), RespFrame::Integer(1));
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"RPUSH", b"frag:list", &p64k]),
+        1024,
+    );
+    assert_eq!(read_response(&mut client), RespFrame::Integer(2));
+    assert_eq!(
+        send_command(&mut client, &[b"LPOP", b"frag:list"]),
+        RespFrame::BulkString(Some(p256k.clone()))
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"RPOP", b"frag:list"]),
+        RespFrame::BulkString(Some(p64k.clone()))
+    );
+
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"APPEND", b"frag:app", &p64k]),
+        1024,
+    );
+    assert_eq!(
+        read_response(&mut client),
+        RespFrame::Integer(p64k.len() as i64)
+    );
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"APPEND", b"frag:app", &p64k]),
+        4096,
+    );
+    assert_eq!(
+        read_response(&mut client),
+        RespFrame::Integer((p64k.len() * 2) as i64)
+    );
+    let mut doubled = p64k.clone();
+    doubled.extend_from_slice(&p64k);
+    assert_eq!(
+        send_command(&mut client, &[b"GET", b"frag:app"]),
+        RespFrame::BulkString(Some(doubled))
+    );
+
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"SETRANGE", b"frag:sr", b"16", &p64k]),
+        4096,
+    );
+    assert_eq!(
+        read_response(&mut client),
+        RespFrame::Integer((16 + p64k.len()) as i64)
+    );
+    let mut sr_expected = vec![0u8; 16];
+    sr_expected.extend_from_slice(&p64k);
+    assert_eq!(
+        send_command(&mut client, &[b"GET", b"frag:sr"]),
+        RespFrame::BulkString(Some(sr_expected))
+    );
+    eprintln!("{}", serde_json::json!({"case": "fragmented_mset_hset_list_append_setrange", "payload_bytes": p256k.len(), "chunk_bytes": 4096}));
+
+    // 5. DUMP + fragmented RESTORE (256 KiB serialized RDB dump blob).
+    let RespFrame::BulkString(Some(dump_blob)) =
+        send_command(&mut client, &[b"DUMP", b"frag:set:256k"])
+    else {
+        panic!("expected DUMP bulk reply");
+    };
+    write_fragmented(
+        &mut client,
+        &encode_resp_argv(&[b"RESTORE", b"frag:restored", b"0", &dump_blob]),
+        4096,
+    );
+    assert_eq!(
+        read_response(&mut client),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"GET", b"frag:restored"]),
+        RespFrame::BulkString(Some(p256k))
+    );
+    eprintln!("{}", serde_json::json!({"case": "fragmented_dump_restore", "payload_bytes": dump_blob.len(), "chunk_bytes": 4096}));
+
+    // 6. proto-max-bulk-len rejection parity on a separate connection.
+    assert_eq!(
+        send_command(&mut client, &[b"CONFIG", b"SET", b"proto-max-bulk-len", b"1048576"]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    let mut bad_client = connect_client(port);
+    let oversized_hdr = b"*3\r\n$3\r\nSET\r\n$3\r\nbad\r\n$2097152\r\n";
+    bad_client
+        .write_all(oversized_hdr)
+        .expect("write oversized bulk header");
+    let bad_reply = read_response(&mut bad_client);
+    assert!(
+        matches!(bad_reply, RespFrame::Error(ref e) if e.contains("Protocol error")),
+        "oversized bulk length must return Protocol error, got {bad_reply:?}"
+    );
+    assert_eq!(
+        send_command(&mut client, &[b"PING"]),
+        RespFrame::SimpleString("PONG".to_string())
+    );
+}
