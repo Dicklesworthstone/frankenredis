@@ -459,12 +459,19 @@ fn manifest_parse_error(line: usize, reason: &'static str) -> PersistError {
 
 #[must_use]
 pub fn is_aof_manifest_basename(file_name: &str) -> bool {
-    !file_name.is_empty() && !file_name.contains('/') && !file_name.contains('\\')
+    !file_name.is_empty()
+        && !matches!(file_name, "." | "..")
+        && !file_name.contains('/')
+        && !file_name.contains('\\')
+        && !file_name.bytes().any(|byte| byte == 0 || byte.is_ascii_control())
 }
 
 pub fn parse_aof_manifest(input: &str) -> Result<AofManifest, PersistError> {
     let mut manifest = AofManifest::default();
     let mut max_incr_seq = 0_u64;
+    // A repeated active filename would apply the same AOF commands twice,
+    // potentially corrupting non-idempotent updates during restart.
+    let mut replay_files = std::collections::HashSet::new();
     let mut saw_physical_line = false;
 
     for (index, raw_line) in input.lines().enumerate() {
@@ -487,6 +494,11 @@ pub fn parse_aof_manifest(input: &str) -> Result<AofManifest, PersistError> {
         }
 
         let entry = parse_aof_manifest_entry(&argv, line_number)?;
+        if entry.file_type != AofManifestFileType::History
+            && !replay_files.insert(entry.file_name.clone())
+        {
+            return Err(manifest_parse_error(line_number, "duplicate replay file"));
+        }
         match entry.file_type {
             AofManifestFileType::Base => {
                 if manifest.base.is_some() {
@@ -9428,6 +9440,34 @@ pub fn read_rdb_file_with_functions(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn manifest_rejects_duplicate_active_replay_files_and_unsafe_basenames() {
+        let duplicate_incrementals = "file appendonly.1.incr.aof seq 1 type i\nfile appendonly.1.incr.aof seq 2 type i\n";
+        assert_eq!(
+            parse_aof_manifest(duplicate_incrementals),
+            Err(PersistError::ManifestParseViolation {
+                line: 2,
+                reason: "duplicate replay file",
+            })
+        );
+        let duplicate_base = "file appendonly.aof seq 1 type b\nfile appendonly.aof seq 2 type i\n";
+        assert_eq!(
+            parse_aof_manifest(duplicate_base),
+            Err(PersistError::ManifestParseViolation {
+                line: 2,
+                reason: "duplicate replay file",
+            })
+        );
+        // Superseded history is never replayed, so reusing its filename
+        // does not cause duplicate execution.
+        assert!(parse_aof_manifest(
+            "file old.aof seq 1 type h\nfile old.aof seq 2 type i\n"
+        ).is_ok());
+        for name in [".", "..", "bad\\0name", "bad\\tname", "../escape", "dir/file"] {
+            assert!(!is_aof_manifest_basename(name), "{name:?}");
+        }
+    }
 
     fn bound_aof_truncation_fixture(name: &str) -> (std::path::PathBuf, Vec<u8>, usize) {
         let nonce = std::time::SystemTime::now()
