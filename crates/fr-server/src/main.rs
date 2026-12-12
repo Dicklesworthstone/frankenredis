@@ -9142,6 +9142,7 @@ fn take_or_alloc_large_buf(
     (buf, prefix.len())
 }
 
+#[cfg(test)]
 fn parse_large_plain_set_read_start(
     input: &[u8],
     config: &ParserConfig,
@@ -9210,6 +9211,7 @@ fn is_direct_bulk_write_command(cmd: &[u8]) -> bool {
         || cmd.eq_ignore_ascii_case(b"RESTORE-ASKING")
 }
 
+#[cfg(test)]
 fn parse_direct_bulk_start(
     input: &[u8],
     config: &ParserConfig,

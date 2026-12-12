@@ -11189,14 +11189,14 @@ impl<'a> LuaState<'a> {
                 self.coroutine_peak_frame_depth = self.coroutine_peak_frame_depth.max(frame_depth);
                 self.coroutine_peak_frame_bytes = self.coroutine_peak_frame_bytes.max(frame_bytes);
                 let prev_bytes = coroutine.inner.borrow().accounted_frame_bytes;
-                if frame_bytes > prev_bytes {
-                    if let Err(err) = self.charge_lua_memory(frame_bytes - prev_bytes) {
-                        let mut inner = coroutine.inner.borrow_mut();
-                        inner.status = LuaCoroutineStatus::Dead;
-                        inner.frames.clear();
-                        inner.accounted_frame_bytes = 0;
-                        return Err(err);
-                    }
+                if frame_bytes > prev_bytes
+                    && let Err(err) = self.charge_lua_memory(frame_bytes - prev_bytes)
+                {
+                    let mut inner = coroutine.inner.borrow_mut();
+                    inner.status = LuaCoroutineStatus::Dead;
+                    inner.frames.clear();
+                    inner.accounted_frame_bytes = 0;
+                    return Err(err);
                 }
                 let mut inner = coroutine.inner.borrow_mut();
                 inner.status = LuaCoroutineStatus::Suspended;
