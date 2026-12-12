@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 fr-protocol = { path = "../fr-protocol" }
 hdrhistogram.workspace = true
+mio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
