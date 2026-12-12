@@ -136,13 +136,14 @@ const MAX_REPLICA_BYTES_PER_TICK: usize = 256 * 1024;
 const MAX_FRAMES_PER_CLIENT_TICK: usize = 4096;
 const MAX_REPLY_BYTES_PER_CLIENT_TICK: usize = 16 * 1024 * 1024;
 const DIRECT_OWNED_SET_MIN_VALUE: usize = 16 * 1024;
-const DIRECT_OWNED_SET_CHUNK: usize = 64 * 1024;
+const DIRECT_OWNED_SET_CHUNK: usize = 256 * 1024;
 
 thread_local! {
-    /// Reusable 64 KiB scratch buffer for large-payload socket reads.
+    /// Reusable 256 KiB scratch buffer for large-payload socket reads.
     /// Eliminates O(chunks^2) `Vec::resize(len + chunk, 0)` + `truncate()`
-    /// repeated zero-filling in both `continue_large_plain_set_read` and
-    /// `switch_to_direct` while keeping `fr-server` `#![forbid(unsafe_code)]`.
+    /// repeated zero-filling in `continue_large_plain_set_read`,
+    /// `DirectBulkAccumulator`, and `switch_to_direct` while keeping
+    /// `fr-server` `#![forbid(unsafe_code)]`.
     static LARGE_READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
         std::cell::RefCell::new(vec![0u8; DIRECT_OWNED_SET_CHUNK]);
 }
@@ -9232,7 +9233,21 @@ impl DirectBulkAccumulator {
         loop {
             if let Some(active) = self.active_bulk.as_mut() {
                 if active.remaining > 0 {
-                    let want = active.remaining.min(scratch.len());
+                    let has_more_args = self.completed_args.len() + 1 < self.argc;
+                    let base_need = active.remaining.saturating_add(2 - active.trailer_len);
+                    let raw_want = if has_more_args {
+                        base_need.saturating_add(4096).min(scratch.len())
+                    } else {
+                        base_need.min(scratch.len())
+                    };
+                    let want = if query_buffer_limit > 0 {
+                        let room = query_buffer_limit
+                            .saturating_sub(self.query_bytes_seen)
+                            .saturating_add(1);
+                        raw_want.min(room.max(base_need.min(scratch.len())))
+                    } else {
+                        raw_want
+                    };
                     match reader.read(&mut scratch[..want]) {
                         Ok(0) => return DirectBulkProgress::Closed,
                         Ok(n) => {
@@ -9245,12 +9260,36 @@ impl DirectBulkAccumulator {
                                 eprintln!("warn: client disconnected: {}", e.reason_code());
                                 return DirectBulkProgress::Closed;
                             }
-                            active.data.extend_from_slice(&scratch[..n]);
+                            let payload_take = n.min(active.remaining);
+                            if payload_take > 0 {
+                                active.data.extend_from_slice(&scratch[..payload_take]);
+                                active.remaining -= payload_take;
+                            }
+                            let after_payload = payload_take;
+                            if active.remaining == 0 && after_payload < n {
+                                let trailer_need = 2 - active.trailer_len;
+                                let trailer_take = (n - after_payload).min(trailer_need);
+                                active.trailer
+                                    [active.trailer_len..active.trailer_len + trailer_take]
+                                    .copy_from_slice(
+                                        &scratch[after_payload..after_payload + trailer_take],
+                                    );
+                                active.trailer_len += trailer_take;
+                                if active.trailer_len == 2 && active.trailer != *b"\r\n" {
+                                    eprintln!("warn: client protocol error: invalid bulk trailer");
+                                    return DirectBulkProgress::Closed;
+                                }
+                                let tail_start = after_payload + trailer_take;
+                                if tail_start < n {
+                                    self.tail_buf.extend_from_slice(&scratch[tail_start..n]);
+                                }
+                            }
                             bytes_read = bytes_read.saturating_add(n);
                             self.query_bytes_seen = self.query_bytes_seen.saturating_add(n);
-                            active.remaining = active.remaining.saturating_sub(n);
                             self.chunk_read_count = self.chunk_read_count.saturating_add(1);
-                            continue;
+                            if active.remaining > 0 || active.trailer_len < 2 {
+                                continue;
+                            }
                         }
                         Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                             return DirectBulkProgress::Pending { bytes_read };
@@ -9534,12 +9573,15 @@ fn continue_large_plain_set_read(
                 return LargeSetReadProgress::Complete { read_any };
             };
             if state.remaining_value > 0 {
-                // Read into the reusable L1/L2-hot 64 KiB scratch buffer and
-                // append directly into `state.value`'s pre-reserved capacity,
-                // avoiding O(chunks^2) zero-fill + truncate on short TCP reads.
+                // Read payload + `\r\n` trailer through the reusable scratch buffer and
+                // append directly into `state.value`'s pre-reserved capacity, avoiding both
+                // O(chunks^2) zero-fill + truncate and a separate 2-byte trailer syscall.
                 let next_step: Option<LargeSetReadProgress> = LARGE_READ_SCRATCH.with(|cell| {
                     let mut scratch = cell.borrow_mut();
-                    let want = state.remaining_value.min(scratch.len());
+                    let want = state
+                        .remaining_value
+                        .saturating_add(2 - state.trailer_len)
+                        .min(scratch.len());
                     match conn.stream.read(&mut scratch[..want]) {
                         Ok(0) => Some(LargeSetReadProgress::Closed),
                         Ok(n) => {
@@ -9550,13 +9592,37 @@ fn continue_large_plain_set_read(
                                 false,
                             ) {
                                 Ok(_) => {
-                                    state.value.extend_from_slice(&scratch[..n]);
+                                    let payload_take = n.min(state.remaining_value);
+                                    if payload_take > 0 {
+                                        state.value.extend_from_slice(&scratch[..payload_take]);
+                                        state.remaining_value -= payload_take;
+                                    }
                                     runtime.track_net_input_bytes(n as u64);
                                     read_any = true;
                                     state.query_bytes_seen =
                                         state.query_bytes_seen.saturating_add(n);
-                                    state.remaining_value =
-                                        state.remaining_value.saturating_sub(n);
+                                    if state.remaining_value == 0 && payload_take < n {
+                                        let trailer_take =
+                                            (n - payload_take).min(2 - state.trailer_len);
+                                        state.trailer
+                                            [state.trailer_len..state.trailer_len + trailer_take]
+                                            .copy_from_slice(
+                                                &scratch
+                                                    [payload_take..payload_take + trailer_take],
+                                            );
+                                        state.trailer_len += trailer_take;
+                                        if state.trailer_len == 2 {
+                                            if state.trailer == *b"\r\n" {
+                                                return Some(LargeSetReadProgress::Complete {
+                                                    read_any,
+                                                });
+                                            }
+                                            eprintln!(
+                                                "warn: client protocol error: invalid bulk trailer"
+                                            );
+                                            return Some(LargeSetReadProgress::Closed);
+                                        }
+                                    }
                                     None
                                 }
                                 Err(e) => {
@@ -9584,7 +9650,6 @@ fn continue_large_plain_set_read(
                     None => continue,
                 }
             } else if state.trailer_len < 2 {
-                let want = 2 - state.trailer_len;
                 match conn.stream.read(&mut state.trailer[state.trailer_len..]) {
                     Ok(0) => LargeSetReadProgress::Closed,
                     Ok(n) => match validate_read_path(
@@ -9605,8 +9670,6 @@ fn continue_large_plain_set_read(
                                     eprintln!("warn: client protocol error: invalid bulk trailer");
                                     LargeSetReadProgress::Closed
                                 }
-                            } else if n < want {
-                                LargeSetReadProgress::Pending { read_any }
                             } else {
                                 continue;
                             }
@@ -10161,198 +10224,296 @@ fn handle_readable(
     // event delivered (≈ >16KB in practice) stranded its tail bytes and hung
     // the connection. (frankenredis-apg7r, reverts the read-side no-drain)
     let buf: &mut [u8] = read_scratch;
-    let mut read_any = false;
+    let mut noted_read_event = false;
     let mut saw_eof = false;
-    if conn.large_set_read.is_some() {
-        match continue_large_plain_set_read(conn, runtime, closing_tokens, token) {
-            LargeSetReadProgress::Complete {
-                read_any: state_read,
-            }
-            | LargeSetReadProgress::Pending {
-                read_any: state_read,
-            } => {
-                read_any |= state_read;
-            }
-            LargeSetReadProgress::Closed => {
-                clear_disconnected_client_blocking(
-                    token,
-                    conn,
-                    runtime,
-                    blocked_tokens,
-                    blocked_wake_index,
-                    paused_tokens,
-                    deferred_tokens,
-                );
-                return;
+    let last_budget_exhausted = loop {
+        let Some(conn) = clients.get_mut(&token) else {
+            return;
+        };
+        if conn.closing {
+            clear_disconnected_client_blocking(
+                token,
+                conn,
+                runtime,
+                blocked_tokens,
+                blocked_wake_index,
+                paused_tokens,
+                deferred_tokens,
+            );
+            return;
+        }
+        let can_dispatch_large_immediately =
+            conn.blocked.is_none() && conn.postponed_blocked_command.is_none();
+        let mut read_any = false;
+        let mut more_large_stream_readable = false;
+        if conn.large_set_read.is_none()
+            && conn.direct_bulk_read.is_none()
+            && !conn.read_buf.is_empty()
+        {
+            let parser_config = runtime.parser_config();
+            if !try_start_large_plain_set_read(conn, parser_config) {
+                let _ = try_start_direct_bulk_accumulator(conn, parser_config);
             }
         }
-    }
-    if conn.direct_bulk_read.is_some() {
-        match continue_direct_bulk_read(conn, runtime, closing_tokens, token) {
-            LargeSetReadProgress::Complete {
-                read_any: state_read,
-            }
-            | LargeSetReadProgress::Pending {
-                read_any: state_read,
-            } => {
-                read_any |= state_read;
-            }
-            LargeSetReadProgress::Closed => {
-                clear_disconnected_client_blocking(
-                    token,
-                    conn,
-                    runtime,
-                    blocked_tokens,
-                    blocked_wake_index,
-                    paused_tokens,
-                    deferred_tokens,
-                );
-                return;
+        if conn.large_set_read.is_some() {
+            match continue_large_plain_set_read(conn, runtime, closing_tokens, token) {
+                LargeSetReadProgress::Complete {
+                    read_any: state_read,
+                } => {
+                    read_any |= state_read;
+                    if can_dispatch_large_immediately {
+                        more_large_stream_readable = true;
+                    }
+                }
+                LargeSetReadProgress::Pending {
+                    read_any: state_read,
+                } => {
+                    read_any |= state_read;
+                }
+                LargeSetReadProgress::Closed => {
+                    clear_disconnected_client_blocking(
+                        token,
+                        conn,
+                        runtime,
+                        blocked_tokens,
+                        blocked_wake_index,
+                        paused_tokens,
+                        deferred_tokens,
+                    );
+                    return;
+                }
             }
         }
-    }
-    // When the 8 KiB stack read fills, a larger payload (e.g. a big SET value or
-    // a deep pipeline) is mid-flight. Switch to reading the continuation DIRECTLY
-    // into read_buf's tail (resize + read into the new region) instead of via the
-    // stack buffer: that drops the stack->read_buf copy AND the per-chunk realloc
-    // churn for large values. Safe-Rust can't read into uninitialized memory
-    // without unsafe, so the grown region is zero-filled first — but that memset
-    // is cheaper than the byte copy it replaces, and Vec::resize grows capacity
-    // geometrically so total work stays O(n). The small/common path (sub-8 KiB,
-    // currently faster than redis) is untouched. (frankenredis-largeval-bigbulk-
-    // zerocopy-qesp3 partial: read side.)
-    const LARGE_CHUNK: usize = 64 * 1024;
-    let mut switch_to_direct = false;
-    while conn.large_set_read.is_none() && conn.direct_bulk_read.is_none() {
-        match conn.stream.read(&mut *buf) {
-            Ok(0) => {
-                // Client disconnected (or half-closed write end). Break instead of
-                // returning immediately so any buffered frames (e.g. half-closed
-                // writes) still run, then mark closing and clear blocking below.
-                saw_eof = true;
-                break;
+        if !more_large_stream_readable && conn.direct_bulk_read.is_some() {
+            match continue_direct_bulk_read(conn, runtime, closing_tokens, token) {
+                LargeSetReadProgress::Complete {
+                    read_any: state_read,
+                } => {
+                    read_any |= state_read;
+                    if can_dispatch_large_immediately {
+                        more_large_stream_readable = true;
+                    }
+                }
+                LargeSetReadProgress::Pending {
+                    read_any: state_read,
+                } => {
+                    read_any |= state_read;
+                }
+                LargeSetReadProgress::Closed => {
+                    clear_disconnected_client_blocking(
+                        token,
+                        conn,
+                        runtime,
+                        blocked_tokens,
+                        blocked_wake_index,
+                        paused_tokens,
+                        deferred_tokens,
+                    );
+                    return;
+                }
             }
-            Ok(n) => {
-                // Use fr-eventloop's read path validation.
-                match validate_read_path(
-                    conn.read_buf.len(),
-                    n,
-                    runtime.server.query_buffer_limit,
-                    false,
-                ) {
-                    Ok(_) => {
-                        conn.read_buf.extend_from_slice(&buf[..n]);
-                        runtime.track_net_input_bytes(n as u64);
-                        read_any = true;
-                        // (frankenredis-recvdrain, frankenredis-tf0vm) Under edge-triggered
-                        // epoll, a short read drains queued bytes without an extra EAGAIN
-                        // syscall ONLY when the peer has not also signaled EPOLLRDHUP.
-                        // When `peer_read_closed` is set (data + FIN in one readiness edge),
-                        // we must read again to observe the EOF so the disconnect edge is
-                        // never lost.
-                        if n < buf.len() && !peer_read_closed {
+        }
+        const LARGE_CHUNK: usize = 64 * 1024;
+        let mut switch_to_direct = false;
+        while !more_large_stream_readable
+            && conn.large_set_read.is_none()
+            && conn.direct_bulk_read.is_none()
+        {
+            match conn.stream.read(&mut *buf) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    match validate_read_path(
+                        conn.read_buf.len(),
+                        n,
+                        runtime.server.query_buffer_limit,
+                        false,
+                    ) {
+                        Ok(_) => {
+                            conn.read_buf.extend_from_slice(&buf[..n]);
+                            runtime.track_net_input_bytes(n as u64);
+                            read_any = true;
+                            if n < buf.len() && !peer_read_closed {
+                                break;
+                            }
+                            if n < buf.len() {
+                                continue;
+                            }
+                            let parser_config = runtime.parser_config();
+                            if try_start_large_plain_set_read(conn, parser_config) {
+                                match continue_large_plain_set_read(
+                                    conn,
+                                    runtime,
+                                    closing_tokens,
+                                    token,
+                                ) {
+                                    LargeSetReadProgress::Complete {
+                                        read_any: state_read,
+                                    } => {
+                                        read_any |= state_read;
+                                        if can_dispatch_large_immediately {
+                                            more_large_stream_readable = true;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    LargeSetReadProgress::Pending {
+                                        read_any: state_read,
+                                    } => {
+                                        read_any |= state_read;
+                                        break;
+                                    }
+                                    LargeSetReadProgress::Closed => {
+                                        clear_disconnected_client_blocking(
+                                            token,
+                                            conn,
+                                            runtime,
+                                            blocked_tokens,
+                                            blocked_wake_index,
+                                            paused_tokens,
+                                            deferred_tokens,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            if try_start_direct_bulk_accumulator(conn, parser_config) {
+                                match continue_direct_bulk_read(
+                                    conn,
+                                    runtime,
+                                    closing_tokens,
+                                    token,
+                                ) {
+                                    LargeSetReadProgress::Complete {
+                                        read_any: state_read,
+                                    } => {
+                                        read_any |= state_read;
+                                        if can_dispatch_large_immediately {
+                                            more_large_stream_readable = true;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    LargeSetReadProgress::Pending {
+                                        read_any: state_read,
+                                    } => {
+                                        read_any |= state_read;
+                                        break;
+                                    }
+                                    LargeSetReadProgress::Closed => {
+                                        clear_disconnected_client_blocking(
+                                            token,
+                                            conn,
+                                            runtime,
+                                            blocked_tokens,
+                                            blocked_wake_index,
+                                            paused_tokens,
+                                            deferred_tokens,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            switch_to_direct = true;
                             break;
                         }
-                        if n < buf.len() {
-                            continue;
-                        }
-                        // Buffer filled: more data is queued — switch to the
-                        // direct large-read loop below (still fully drains).
-                        let parser_config = runtime.parser_config();
-                        if try_start_large_plain_set_read(conn, parser_config) {
-                            match continue_large_plain_set_read(
+                        Err(e) => {
+                            eprintln!("warn: client disconnected: {}", e.reason_code());
+                            conn.closing = true;
+                            closing_tokens.insert(token);
+                            clear_disconnected_client_blocking(
+                                token,
                                 conn,
                                 runtime,
-                                closing_tokens,
-                                token,
-                            ) {
-                                LargeSetReadProgress::Complete {
-                                    read_any: state_read,
-                                } => {
-                                    read_any |= state_read;
-                                    continue;
-                                }
-                                LargeSetReadProgress::Pending {
-                                    read_any: state_read,
-                                } => {
-                                    read_any |= state_read;
-                                    break;
-                                }
-                                LargeSetReadProgress::Closed => {
-                                    clear_disconnected_client_blocking(
-                                        token,
-                                        conn,
-                                        runtime,
-                                        blocked_tokens,
-                                        blocked_wake_index,
-                                        paused_tokens,
-                                        deferred_tokens,
-                                    );
-                                    return;
-                                }
-                            }
+                                blocked_tokens,
+                                blocked_wake_index,
+                                paused_tokens,
+                                deferred_tokens,
+                            );
+                            return;
                         }
-                        if try_start_direct_bulk_accumulator(conn, parser_config) {
-                            match continue_direct_bulk_read(
-                                conn,
-                                runtime,
-                                closing_tokens,
-                                token,
-                            ) {
-                                LargeSetReadProgress::Complete {
-                                    read_any: state_read,
-                                } => {
-                                    read_any |= state_read;
-                                    continue;
-                                }
-                                LargeSetReadProgress::Pending {
-                                    read_any: state_read,
-                                } => {
-                                    read_any |= state_read;
-                                    break;
-                                }
-                                LargeSetReadProgress::Closed => {
-                                    clear_disconnected_client_blocking(
-                                        token,
-                                        conn,
-                                        runtime,
-                                        blocked_tokens,
-                                        blocked_wake_index,
-                                        paused_tokens,
-                                        deferred_tokens,
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                        switch_to_direct = true;
-                        break;
                     }
-                    Err(e) => {
-                        eprintln!("warn: client disconnected: {}", e.reason_code());
-                        conn.closing = true;
-                        closing_tokens.insert(token);
-                        clear_disconnected_client_blocking(
-                            token,
-                            conn,
-                            runtime,
-                            blocked_tokens,
-                            blocked_wake_index,
-                            paused_tokens,
-                            deferred_tokens,
-                        );
-                        return;
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if let Err(rpe) =
+                        validate_read_path(0, 0, runtime.server.query_buffer_limit, true)
+                    {
+                        eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
                     }
+                    conn.closing = true;
+                    closing_tokens.insert(token);
+                    clear_disconnected_client_blocking(
+                        token,
+                        conn,
+                        runtime,
+                        blocked_tokens,
+                        blocked_wake_index,
+                        paused_tokens,
+                        deferred_tokens,
+                    );
+                    return;
                 }
             }
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => {
-                // Use fr-eventloop's fatal read error path.
-                if let Err(rpe) = validate_read_path(0, 0, runtime.server.query_buffer_limit, true)
-                {
-                    eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
+        }
+        // Large-read continuation: read via reusable scratch buffer and
+        // extend `read_buf`, eliminating O(chunks^2) resize(0)+truncate zero-fill
+        // on short TCP segments while preserving the edge-triggered drain invariant.
+        if switch_to_direct {
+            let mut disconnect_on_limit_or_err = false;
+            LARGE_READ_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                loop {
+                    match conn.stream.read(&mut scratch[..LARGE_CHUNK]) {
+                        Ok(0) => {
+                            saw_eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            let old = conn.read_buf.len();
+                            match validate_read_path(
+                                old,
+                                n,
+                                runtime.server.query_buffer_limit,
+                                false,
+                            ) {
+                                Ok(_) => {
+                                    conn.read_buf.extend_from_slice(&scratch[..n]);
+                                    runtime.track_net_input_bytes(n as u64);
+                                    read_any = true;
+                                    if n < LARGE_CHUNK && !peer_read_closed {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("warn: client disconnected: {}", e.reason_code());
+                                    disconnect_on_limit_or_err = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                            break;
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::Interrupted => {
+                            continue;
+                        }
+                        Err(e) => {
+                            if let Err(rpe) =
+                                validate_read_path(0, 0, runtime.server.query_buffer_limit, true)
+                            {
+                                eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
+                            }
+                            disconnect_on_limit_or_err = true;
+                            break;
+                        }
+                    }
                 }
+            });
+            if disconnect_on_limit_or_err {
                 conn.closing = true;
                 closing_tokens.insert(token);
                 clear_disconnected_client_blocking(
@@ -10367,59 +10528,23 @@ fn handle_readable(
                 return;
             }
         }
-    }
-    // Large-read continuation: read via reusable 64 KiB scratch buffer and
-    // extend `read_buf`, eliminating O(chunks^2) resize(0)+truncate zero-fill
-    // on short TCP segments while preserving the edge-triggered drain invariant.
-    if switch_to_direct {
-        let mut disconnect_on_limit_or_err = false;
-        LARGE_READ_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            loop {
-                match conn.stream.read(&mut scratch[..LARGE_CHUNK]) {
-                    Ok(0) => {
-                        saw_eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        let old = conn.read_buf.len();
-                        match validate_read_path(old, n, runtime.server.query_buffer_limit, false) {
-                            Ok(_) => {
-                                conn.read_buf.extend_from_slice(&scratch[..n]);
-                                runtime.track_net_input_bytes(n as u64);
-                                read_any = true;
-                                if n < LARGE_CHUNK && !peer_read_closed {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("warn: client disconnected: {}", e.reason_code());
-                                disconnect_on_limit_or_err = true;
-                                break;
-                            }
-                        }
-                    }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                        break;
-                    }
-                    Err(ref e) if e.kind() == ErrorKind::Interrupted => {
-                        continue;
-                    }
-                    Err(e) => {
-                        if let Err(rpe) =
-                            validate_read_path(0, 0, runtime.server.query_buffer_limit, true)
-                        {
-                            eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
-                        }
-                        disconnect_on_limit_or_err = true;
-                        break;
-                    }
-                }
-            }
-        });
-        if disconnect_on_limit_or_err {
-            conn.closing = true;
-            closing_tokens.insert(token);
+
+        // (frankenredis-k96mc) One readable handler invocation that drained data is
+        // a single READ event, mirroring upstream readQueryFromClient — counted
+        // before dispatch (and before the blocked-hold below) so a command reading
+        // this stat (INFO) sees its own read, and a pipelined batch counts once.
+        if read_any && !noted_read_event {
+            runtime.note_read_event();
+            noted_read_event = true;
+        }
+
+        // Charge incomplete input and owned large-SET payloads before a command
+        // can mutate the keyspace. End the current map borrow for victim selection.
+        enforce_client_memory_limit(clients, runtime, closing_tokens, ts);
+        let Some(conn) = clients.get_mut(&token) else {
+            return;
+        };
+        if conn.closing {
             clear_disconnected_client_blocking(
                 token,
                 conn,
@@ -10431,129 +10556,93 @@ fn handle_readable(
             );
             return;
         }
-    }
 
-    // (frankenredis-k96mc) One readable handler invocation that drained data is
-    // a single READ event, mirroring upstream readQueryFromClient — counted
-    // before dispatch (and before the blocked-hold below) so a command reading
-    // this stat (INFO) sees its own read, and a pipelined batch counts once.
-    if read_any {
-        runtime.note_read_event();
-    }
+        if conn.blocked.is_some() || conn.postponed_blocked_command.is_some() {
+            if saw_eof || peer_read_closed {
+                conn.closing = true;
+                closing_tokens.insert(token);
+                clear_disconnected_client_blocking(
+                    token,
+                    conn,
+                    runtime,
+                    blocked_tokens,
+                    blocked_wake_index,
+                    paused_tokens,
+                    deferred_tokens,
+                );
+            }
+            return;
+        }
 
-    // Charge incomplete input and owned large-SET payloads before a command
-    // can mutate the keyspace. End the current map borrow for victim selection.
-    enforce_client_memory_limit(clients, runtime, closing_tokens, ts);
-    let Some(conn) = clients.get_mut(&token) else {
-        return;
-    };
-    if conn.closing {
-        clear_disconnected_client_blocking(
+        if (saw_eof || peer_read_closed)
+            && conn.read_buf.is_empty()
+            && conn.owned_plain_sets.is_empty()
+            && conn.owned_direct_argvs.is_empty()
+        {
+            conn.closing = true;
+            closing_tokens.insert(token);
+            return;
+        }
+
+        conn.session.qbuf_bytes = conn.read_buf.len();
+        conn.session.qbuf_free_bytes = conn.read_buf.capacity().saturating_sub(conn.read_buf.len());
+        conn.session.output_buffer_bytes = conn.pending_output_bytes();
+        conn.session.reply_buffer_size = conn.write_buf.capacity().max(16_384);
+        conn.session.reply_buffer_peak = conn
+            .session
+            .reply_buffer_peak
+            .max(conn.session.reply_buffer_size);
+        runtime.observe_client_buffer_sizes(conn.read_buf.len(), conn.pending_output_bytes());
+
+        let session = std::mem::take(&mut conn.session);
+        let prev = runtime.swap_session(session);
+
+        let write_buf_before = conn.write_buf.len();
+        let budget_exhausted = process_buffered_frames(
             token,
             conn,
             runtime,
             blocked_tokens,
             blocked_wake_index,
+            closing_tokens,
+            write_tokens,
             paused_tokens,
-            deferred_tokens,
+            ts,
+            ts_us,
         );
-        return;
-    }
+        record_deferred_buffered_token(token, conn, deferred_tokens, budget_exhausted);
+        let output_delta = conn.write_buf.len().saturating_sub(write_buf_before);
+        runtime.track_net_output_bytes(output_delta as u64);
 
-    // If the client is blocked (BLPOP/BRPOP/etc.), don't process new
-    // commands. We still read data above (to detect disconnection and
-    // prevent kernel buffer overflow), and if the peer closed its write end
-    // we immediately unregister the blocked state and mark it closing so it
-    // does not linger in `blocked_clients` or steal elements on wake.
-    if conn.blocked.is_some() || conn.postponed_blocked_command.is_some() {
-        if saw_eof || peer_read_closed {
-            conn.closing = true;
-            closing_tokens.insert(token);
-            clear_disconnected_client_blocking(
-                token,
-                conn,
-                runtime,
-                blocked_tokens,
-                blocked_wake_index,
-                paused_tokens,
-                deferred_tokens,
-            );
+        let updated_session = runtime.swap_session(prev);
+        conn.session = updated_session;
+        conn.session.qbuf_bytes = conn.read_buf.len();
+        conn.session.qbuf_free_bytes = conn.read_buf.capacity().saturating_sub(conn.read_buf.len());
+        conn.session.output_buffer_bytes = conn.pending_output_bytes();
+        conn.session.reply_buffer_size = conn.write_buf.capacity().max(16_384);
+        conn.session.reply_buffer_peak = conn
+            .session
+            .reply_buffer_peak
+            .max(conn.session.reply_buffer_size);
+        runtime.observe_client_buffer_sizes(0, conn.pending_output_bytes());
+        runtime.record_client_session(&conn.session);
+
+        if more_large_stream_readable
+            && !conn.closing
+            && conn.blocked.is_none()
+            && conn.postponed_blocked_command.is_none()
+            && !budget_exhausted
+            && !saw_eof
+            && !paused_tokens.contains(&token)
+        {
+            continue;
         }
+        break budget_exhausted;
+    };
+
+    let Some(conn) = clients.get_mut(&token) else {
         return;
-    }
-
-    if (saw_eof || peer_read_closed)
-        && conn.read_buf.is_empty()
-        && conn.owned_plain_sets.is_empty()
-        && conn.owned_direct_argvs.is_empty()
-    {
-        conn.closing = true;
-        closing_tokens.insert(token);
-        return;
-    }
-
-    // (frankenredis-tepuj) Refresh the per-client read/write buffer
-    // metrics on the session before swapping it into the runtime so
-    // CLIENT INFO / CLIENT LIST emit live qbuf/qbuf-free/obl/tot-mem
-    // values that diff cleanly against vendored 7.2.
-    conn.session.qbuf_bytes = conn.read_buf.len();
-    conn.session.qbuf_free_bytes = conn.read_buf.capacity().saturating_sub(conn.read_buf.len());
-    conn.session.output_buffer_bytes = conn.pending_output_bytes();
-    conn.session.reply_buffer_size = conn.write_buf.capacity().max(16_384);
-    conn.session.reply_buffer_peak = conn
-        .session
-        .reply_buffer_peak
-        .max(conn.session.reply_buffer_size);
-    // (frankenredis-jrqgd) Sample the *pre-dispatch* read/write buffer
-    // sizes into the server-wide recent-max accumulators. We must do
-    // this BEFORE the dispatch drains read_buf — by the time we get
-    // to record_client_session below, qbuf_bytes is back to 0 because
-    // the parser consumed every byte.
-    runtime.observe_client_buffer_sizes(conn.read_buf.len(), conn.pending_output_bytes());
-
-    // Swap in this client's session, process frames, swap back.
-    let session = std::mem::take(&mut conn.session);
-    let prev = runtime.swap_session(session);
-
-    let write_buf_before = conn.write_buf.len();
-    let budget_exhausted = process_buffered_frames(
-        token,
-        conn,
-        runtime,
-        blocked_tokens,
-        blocked_wake_index,
-        closing_tokens,
-        write_tokens,
-        paused_tokens,
-        ts,
-        ts_us,
-    );
-    record_deferred_buffered_token(token, conn, deferred_tokens, budget_exhausted);
-    // Track output bytes generated by command processing.
-    let output_delta = conn.write_buf.len().saturating_sub(write_buf_before);
-    runtime.track_net_output_bytes(output_delta as u64);
-
-    // Swap session back.
-    let updated_session = runtime.swap_session(prev);
-    conn.session = updated_session;
-    // (frankenredis-tepuj) Re-sample buffer metrics post-dispatch so
-    // record_client_session snapshots a coherent view: the dispatch may
-    // have consumed bytes off read_buf and appended replies to write_buf.
-    conn.session.qbuf_bytes = conn.read_buf.len();
-    conn.session.qbuf_free_bytes = conn.read_buf.capacity().saturating_sub(conn.read_buf.len());
-    conn.session.output_buffer_bytes = conn.pending_output_bytes();
-    conn.session.reply_buffer_size = conn.write_buf.capacity().max(16_384);
-    conn.session.reply_buffer_peak = conn
-        .session
-        .reply_buffer_peak
-        .max(conn.session.reply_buffer_size);
-    // (frankenredis-jrqgd) Observe the *post-dispatch* write buffer
-    // here as well: handle_writable may drain it before the next
-    // handle_readable runs, so this is the only moment we see the
-    // reply's pre-flush size. We rely on observe_client_buffer_sizes
-    // taking the running max -- passing 0 for qbuf is fine.
-    runtime.observe_client_buffer_sizes(0, conn.pending_output_bytes());
-    runtime.record_client_session(&conn.session);
+    };
 
     // `process_buffered_frames` has already coalesced all currently
     // readable pipeline replies for this client. Try the nonblocking
@@ -10570,7 +10659,7 @@ fn handle_readable(
                 closing_tokens,
                 writer_pool,
             },
-            !budget_exhausted,
+            !last_budget_exhausted,
         );
     }
     if saw_eof || peer_read_closed {
