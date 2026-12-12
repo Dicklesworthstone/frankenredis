@@ -731,17 +731,19 @@ fn reconcile_slots_for_primary(
 
     // If I was a primary and ALL my slots were superseded by a higher-epoch primary,
     // demote myself to replicate the new primary (Redis former-primary rejoin semantics!).
-    if had_local_slots && view.assigned_slots.is_empty() && view.replica_of.is_none() {
-        if let Some(winner) = view.peers.get(claimant_id).cloned() {
-            *view.replica_of = Some(winner.node_id.clone());
-            *view.shard_id = winner.shard_id.clone();
-            view.runtime.pending_actions.push(ClusterBusAction::ReplicatePrimary {
-                primary_id: winner.node_id,
-                ip: winner.ip,
-                port: winner.port,
-            });
-            changed = true;
-        }
+    if had_local_slots
+        && view.assigned_slots.is_empty()
+        && view.replica_of.is_none()
+        && let Some(winner) = view.peers.get(claimant_id).cloned()
+    {
+        *view.replica_of = Some(winner.node_id.clone());
+        *view.shard_id = winner.shard_id.clone();
+        view.runtime.pending_actions.push(ClusterBusAction::ReplicatePrimary {
+            primary_id: winner.node_id,
+            ip: winner.ip,
+            port: winner.port,
+        });
+        changed = true;
     }
 
     // Push authoritative UPDATE back to sender if it advertised stale ownership.
