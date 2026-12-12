@@ -173,12 +173,13 @@ def stop_proc(p: subprocess.Popen[bytes] | None) -> None:
             pass
 
 
-def run_bench_json(bench_bin: Path, args: list[str], timeout: float = 180.0) -> dict[str, Any]:
-    cmd = [str(bench_bin), "--json"] + args
+def run_bench_json(bench_bin: Path, args: list[str], tmpdir: Path, tag: str, timeout: float = 180.0) -> dict[str, Any]:
+    out_file = tmpdir / f"bench_{tag}.json"
+    cmd = [str(bench_bin), "--json-out", str(out_file)] + args
     cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
     if cp.returncode != 0:
         raise RuntimeError(f"fr-bench failed rc={cp.returncode}: {' '.join(cmd)}\nstderr={cp.stderr}\nstdout={cp.stdout[:400]}")
-    return json.loads(cp.stdout)
+    return json.loads(out_file.read_text(encoding="utf-8"))
 
 
 def run_all(
@@ -198,6 +199,12 @@ def run_all(
     matrix_cells: dict[str, Any] = {}
     procs: list[subprocess.Popen[bytes]] = []
 
+    counter = [0]
+
+    def run_b(args: list[str], timeout: float = 180.0) -> dict[str, Any]:
+        counter[0] += 1
+        return run_bench_json(bench_bin, args, tmpdir, str(counter[0]), timeout=timeout)
+
     try:
         # ------------------------------------------------------------------
         # 1. SLO-3 / g3z6n: command-mix P=1 (saturation) + P=16 (throughput)
@@ -208,8 +215,7 @@ def run_all(
         procs.extend([fr_p, rd_p])
 
         print("[SLO-3 / g3z6n] command-mix P=1 (multi-threaded client saturation) ...", flush=True)
-        slo3_p1_fr = run_bench_json(
-            bench_bin,
+        slo3_p1_fr = run_b(
             [
                 "--port", str(p_fr),
                 "--slo-mode", "command-mix",
@@ -220,8 +226,7 @@ def run_all(
                 "--trials", str(trials),
             ],
         )
-        slo3_p1_rd = run_bench_json(
-            bench_bin,
+        slo3_p1_rd = run_b(
             [
                 "--port", str(p_rd),
                 "--slo-mode", "command-mix",
@@ -233,8 +238,7 @@ def run_all(
             ],
         )
         print("[SLO-3 / g3z6n] command-mix P=16 (pipelined mixed saturation) ...", flush=True)
-        slo3_p16_fr = run_bench_json(
-            bench_bin,
+        slo3_p16_fr = run_b(
             [
                 "--port", str(p_fr),
                 "--slo-mode", "command-mix",
@@ -245,8 +249,7 @@ def run_all(
                 "--trials", str(trials),
             ],
         )
-        slo3_p16_rd = run_bench_json(
-            bench_bin,
+        slo3_p16_rd = run_b(
             [
                 "--port", str(p_rd),
                 "--slo-mode", "command-mix",
@@ -280,8 +283,7 @@ def run_all(
         print("[SLO-4] ttl-regression (p95 regression <= +8%) ...", flush=True)
         resp_cmd(p_fr, "FLUSHALL")
         resp_cmd(p_rd, "FLUSHALL")
-        slo4_fr = run_bench_json(
-            bench_bin,
+        slo4_fr = run_b(
             [
                 "--port", str(p_fr),
                 "--slo-mode", "ttl-regression",
@@ -294,8 +296,7 @@ def run_all(
                 "--trials", str(trials),
             ],
         )
-        slo4_rd = run_bench_json(
-            bench_bin,
+        slo4_rd = run_b(
             [
                 "--port", str(p_rd),
                 "--slo-mode", "ttl-regression",
@@ -357,8 +358,8 @@ def run_all(
                     "--requests", str(reqs),
                     "--trials", str(trials),
                 ]
-                fr_r = run_bench_json(bench_bin, ["--port", str(p_fr)] + common)
-                rd_r = run_bench_json(bench_bin, ["--port", str(p_rd)] + common)
+                fr_r = run_b(["--port", str(p_fr)] + common)
+                rd_r = run_b(["--port", str(p_rd)] + common)
                 ratio = fr_r["ops_per_sec"] / max(1.0, rd_r["ops_per_sec"])
                 ratios.append(ratio)
                 if ratio >= 1.02:
@@ -376,8 +377,8 @@ def run_all(
                     "redis_p99_us": rd_r["latency_us"]["p99"],
                     "fr_cv_pct": round(fr_r["cv_pct"], 2),
                     "redis_cv_pct": round(rd_r["cv_pct"], 2),
-                    "fr_aa_null_median": round(fr_r["dual_aa_null"]["median_ratio"], 4),
-                    "redis_aa_null_median": round(rd_r["dual_aa_null"]["median_ratio"], 4),
+                    "fr_aa_null_median": round(fr_r["dual_aa_null"]["ratio_median"], 4),
+                    "redis_aa_null_median": round(rd_r["dual_aa_null"]["ratio_median"], 4),
                 }
                 print(
                     f"  {cell:22s}: FR={fr_r['ops_per_sec']:10.0f} vs RD={rd_r['ops_per_sec']:10.0f} -> {ratio:.3f}x (p99 {fr_r['latency_us']['p99']}us vs {rd_r['latency_us']['p99']}us)",
@@ -420,8 +421,7 @@ def run_all(
         )
         procs.extend([fr_base, fr_aof, rd_base, rd_aof])
 
-        slo5_fr = run_bench_json(
-            bench_bin,
+        slo5_fr = run_b(
             [
                 "--slo-mode", "aof-regression",
                 "--baseline-port", str(p_fr_base),
@@ -433,8 +433,7 @@ def run_all(
                 "--trials", str(trials),
             ],
         )
-        slo5_rd = run_bench_json(
-            bench_bin,
+        slo5_rd = run_b(
             [
                 "--slo-mode", "aof-regression",
                 "--baseline-port", str(p_rd_base),
@@ -472,8 +471,7 @@ def run_all(
         wait_replica_up(p_rd_r)
         procs.extend([fr_m, fr_r, rd_m, rd_r])
 
-        slo6_fr = run_bench_json(
-            bench_bin,
+        slo6_fr = run_b(
             [
                 "--slo-mode", "repl-lag",
                 "--port", str(p_fr_m),
@@ -482,8 +480,7 @@ def run_all(
                 "--trials", str(max(trials, 5)),
             ],
         )
-        slo6_rd = run_bench_json(
-            bench_bin,
+        slo6_rd = run_b(
             [
                 "--slo-mode", "repl-lag",
                 "--port", str(p_rd_m),
