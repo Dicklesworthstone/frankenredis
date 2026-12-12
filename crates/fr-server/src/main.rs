@@ -7025,6 +7025,7 @@ fn main() -> ExitCode {
         .unwrap_or(0)
         .saturating_sub(preloaded_heap);
     runtime.enable_calibrated_memory(startup_anon);
+    runtime.enable_aof_fast_buf();
 
     loop {
         // Bytes a busy script's hook read and could not answer wait in `deferred_tokens`,
@@ -11350,6 +11351,15 @@ fn process_buffered_frames(
                             default_write_allowed,
                         )
                         .is_some()
+                        || (!default_write_allowed
+                            && runtime
+                                .execute_plain_set_borrowed_with_aof_fast_buf(
+                                    packet.key,
+                                    packet.value,
+                                    &unparsed[..packet.consumed],
+                                    ts,
+                                )
+                                .is_some())
                     {
                         Ok(BorrowedMultibulkAction::FastOkReply {
                             consumed: packet.consumed,

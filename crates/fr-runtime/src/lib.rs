@@ -5435,6 +5435,13 @@ pub struct ServerState {
     /// authority, preventing sidecar publication or recovery while it is live.
     /// Never serialised.
     aof_incr_file: Option<(u64, fr_persist::AofAppendSession)>,
+    /// Flat raw-RESP staging buffer for standalone AOF borrowed SET fast path
+    /// (mirrors Redis `server.aof_buf`: single-memcpy append per op, single
+    /// write_all per event-loop tick, zero per-command AofRecord allocation).
+    aof_fast_buf: Vec<u8>,
+    /// Enabled by `fr-server` live TCP loop so unit tests inspecting
+    /// `Runtime::aof_records()` directly are never surprised.
+    aof_fast_buf_enabled: bool,
     /// Configured AOF target path, preserved even when appendonly is disabled.
     aof_config_path: Option<std::path::PathBuf>,
     /// CONFIG SET appendfsync policy used for WAITAOF local fsync visibility.
@@ -5729,6 +5736,8 @@ impl Default for ServerState {
             latency_percentiles: vec![50.0, 99.0, 99.9],
             aof_path: None,
             aof_incr_file: None,
+            aof_fast_buf: Vec::new(),
+            aof_fast_buf_enabled: false,
             aof_config_path: None,
             appendfsync_mode: AppendFsyncMode::Everysec,
             aof_always_write_error: None,
@@ -7245,7 +7254,13 @@ impl ServerState {
         } else {
             self.aof_only_record_count += 1;
         }
-        self.trim_replication_backlog();
+        let window_start = self.replication_runtime_state.backlog.start_offset.0;
+        let trim_slack = self.repl_backlog_size / 4;
+        if self.aof_records.len() <= 256
+            || window_start.saturating_sub(self.aof_base_offset) >= trim_slack
+        {
+            self.trim_replication_backlog();
+        }
     }
 
     fn replication_record_length(&self, record: &AofRecord, preceding_offset: u64) -> u64 {
@@ -8788,6 +8803,8 @@ impl Runtime {
             if enabled {
                 // Writes made while AOF was disabled need a new durable base.
                 self.server.aof_base_pending = true;
+            } else {
+                self.server.aof_fast_buf.clear();
             }
         }
         self.server.store.set_aof_enabled(enabled);
@@ -10210,6 +10227,7 @@ impl Runtime {
         self.server.aof_fsync_pending = true;
         self.server.aof_base_pending = needs_new_base;
         self.server.aof_incr_file = None;
+        self.server.aof_fast_buf.clear();
         self.server.aof_cur_timestamp_sec = 0;
         Ok(count)
     }
@@ -10253,6 +10271,7 @@ impl Runtime {
             self.server.aof_fsync_pending = true;
             self.server.replication_ack_state.local_fsync_offset = ReplOffset(0);
             self.server.aof_incr_file = None;
+            self.server.aof_fast_buf.clear();
             self.server.aof_selected_db = usize::MAX;
         }
     }
@@ -13619,6 +13638,12 @@ impl Runtime {
         self.server.store.use_calibrated_maxmemory = true;
     }
 
+    /// Enable the flat raw-RESP AOF staging buffer (`server.aof_fast_buf`) for
+    /// standalone AOF borrowed SET writes in `fr-server`.
+    pub fn enable_aof_fast_buf(&mut self) {
+        self.server.aof_fast_buf_enabled = true;
+    }
+
     #[must_use]
     pub fn maxmemory_pressure_state(&self) -> fr_store::MaxmemoryPressureState {
         self.server.maxmemory_pressure_state()
@@ -15230,6 +15255,118 @@ impl Runtime {
         self.server.propagate_expired_key_deletions(&lazy_evicted);
 
         Some(())
+    }
+
+    /// Zero-allocation standalone-AOF fast path for plain `SET key value`:
+    /// executes `set_plain_borrowed` and appends the canonical RESP bytes
+    /// directly to `aof_fast_buf` (flushed once per event-loop tick in
+    /// `try_flush_aof_to_disk_with_io`), avoiding per-command `RespFrame`,
+    /// `AofRecord`, and `encode_aof_stream` heap allocations while preserving
+    /// strict FIFO ordering with `aof_records`.
+    pub fn execute_plain_set_borrowed_with_aof_fast_buf(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        raw_wire: &[u8],
+        now_ms: u64,
+    ) -> Option<()> {
+        if raw_wire.len() < 13
+            || !raw_wire.starts_with(b"*3\r\n$3\r\n")
+            || &raw_wire[11..13] != b"\r\n"
+            || !self.plain_borrowed_set_aof_fast_buf_allows(now_ms)
+            || !self.can_execute_plain_set_borrowed_with_default_write_gate(key, value, true)
+        {
+            return None;
+        }
+
+        self.server.store.stat_total_commands_processed += 1;
+        if self.session.connected_at_ms == 0 {
+            self.session.connected_at_ms = now_ms;
+        }
+        self.session.last_interaction_ms = self.session.last_interaction_ms.max(now_ms);
+        self.session.last_command_name = Some("set");
+        self.session.last_argv_len_sum = b"SET".len() + key.len() + value.len();
+        let packet_id = next_packet_id();
+
+        self.apply_existing_client_reply_suppression_to_undispatched_reply();
+        self.server.last_eviction_loop = None;
+        let _ = self.run_active_expire_cycle(now_ms, ActiveExpireCycleKind::Fast);
+
+        let start = self.chained_command_start();
+        self.server.store.set_plain_borrowed(key, value, now_ms);
+        let elapsed_us = self.finish_chained_command(start);
+
+        self.record_plain_set_borrowed_metrics(
+            key, value, None, false, elapsed_us, now_ms, packet_id,
+        );
+
+        let lazy_evicted = self.server.store.take_lazy_expired_propagation();
+        if lazy_evicted.is_empty() {
+            self.server.aof_fast_buf.extend_from_slice(b"*3\r\n$3\r\nSET\r\n");
+            self.server.aof_fast_buf.extend_from_slice(&raw_wire[13..]);
+            self.server.replication_ack_state.primary_offset.0 = self
+                .server
+                .replication_ack_state
+                .primary_offset
+                .0
+                .saturating_add(u64::try_from(raw_wire.len()).unwrap_or(u64::MAX));
+        } else {
+            self.server.propagate_expired_key_deletions(&lazy_evicted);
+            self.server.capture_record_in_db(
+                Some(0),
+                &[b"SET".to_vec(), key.to_vec(), value.to_vec()],
+                PropagationTargets::ALL,
+            );
+        }
+
+        Some(())
+    }
+
+    fn plain_borrowed_set_aof_fast_buf_allows(&mut self, now_ms: u64) -> bool {
+        if !self.server.aof_fast_buf_enabled
+            || self.server.aof_path.is_none()
+            || !self.server.store.aof_enabled
+            || self.server.aof_current_seq == 0
+            || self.server.aof_base_pending
+            || self.server.aof_selected_db != 0
+            || self.server.aof_rewrite_pid.is_some()
+            || self.server.aof_always_write_error.is_some()
+            || self.server.aof_timestamp_enabled()
+            || self.server.aof_disk_flushed_records != self.server.aof_records.len()
+        {
+            return false;
+        }
+        if self.session.requires_auth(&self.server.auth_state)
+            || !self.current_acl_allows_default_key_command()
+        {
+            return false;
+        }
+        !(self.server.store.cluster_enabled
+            || self.session.selected_db != 0
+            || self.server.store.physical_db(0) != 0
+            || self.session.client_no_touch
+            || self.session.transaction_state.in_transaction
+            || self.session.transaction_state.executing_exec
+            || self.is_in_subscription_mode()
+            || self.is_client_paused(now_ms)
+            || self.active_disk_write_denial().is_some()
+            || self.server.maxmemory_bytes != 0
+            || self.server.min_replicas_to_write != 0
+            || !matches!(
+                self.server.replication_runtime_state.role,
+                ReplicationRoleState::Master
+            )
+            || self.server.replication_runtime_state.backlog_active
+            || !self.server.replication_runtime_state.replicas.is_empty()
+            || !self.server.blocked_client_ids.is_empty()
+            || self.server.store.notify_keyspace_events != 0
+            || !self.server.store.keyspace_notifications.is_empty()
+            || !self.server.client_tracking_observed_keys.is_empty()
+            || !self.server.client_tracking_bcast_clients.is_empty()
+            || self.should_record_client_tracking_keys()
+            || self.session.client_tracking.caching.is_some()
+            || !self.server.monitor_clients.is_empty()
+            || self.server.store.script_nesting_level != 0)
     }
 
     /// (BlackThrush) Borrowed WRITE fast path for `SET key value KEEPTTL` — the one
@@ -62925,6 +63062,7 @@ impl Runtime {
         // must resume appending only records captured after this rewrite, so
         // anchor the cursor at the current buffer length.
         self.server.aof_disk_flushed_records = self.server.aof_records.len();
+        self.server.aof_fast_buf.clear();
         // The new incremental file has no database context or timestamp yet.
         // Its next effect needs both a fresh SELECT and `#TS:` (if enabled).
         self.server.aof_selected_db = usize::MAX;
@@ -63326,7 +63464,8 @@ impl Runtime {
             .server
             .aof_disk_flushed_records
             .min(self.server.aof_records.len());
-        let has_pending = flushed < self.server.aof_records.len();
+        let has_fast_buf = !self.server.aof_fast_buf.is_empty();
+        let has_pending = has_fast_buf || flushed < self.server.aof_records.len();
         // Upstream aof.c::flushAppendOnlyFile: when `no-appendfsync-on-rewrite`
         // is enabled and a BGSAVE or BGREWRITEAOF child is active, still write
         // pending bytes to the OS buffer, but defer fsync until the child exits.
@@ -63334,9 +63473,10 @@ impl Runtime {
         // honest until the deferred fsync completes.
         let suppress_fsync_for_rewrite = self.server.no_appendfsync_on_rewrite_enabled()
             && (self.server.rdb_bgsave_pid.is_some() || self.server.aof_rewrite_pid.is_some());
-        let has_pending_aof = self.server.aof_record_targets[flushed..]
-            .iter()
-            .any(|targets| targets.contains(PropagationTargets::AOF));
+        let has_pending_aof = has_fast_buf
+            || self.server.aof_record_targets[flushed..]
+                .iter()
+                .any(|targets| targets.contains(PropagationTargets::AOF));
         let want_fsync = if suppress_fsync_for_rewrite {
             false
         } else {
@@ -63365,44 +63505,62 @@ impl Runtime {
         let pending = &self.server.aof_records[flushed..];
         let pending_targets = &self.server.aof_record_targets[flushed..];
         let pending_timestamps = &self.server.aof_record_timestamps_sec[flushed..];
-        if !pending.is_empty() {
+        if has_fast_buf || !pending.is_empty() {
             // Destination membership belongs to each effect, not its command
             // name: a script can request REPL-only SET or AOF-only DEL, and
             // SELECT records can belong to just one stream.
-            let has_timestamps = pending_timestamps.iter().any(Option::is_some);
-            let bytes = if !has_timestamps
-                && pending_targets
-                    .iter()
-                    .all(|targets| targets.contains(PropagationTargets::AOF))
-            {
-                encode_aof_stream(pending)
-            } else if !has_timestamps {
-                let persistable: Vec<AofRecord> = pending
-                    .iter()
-                    .zip(pending_targets)
-                    .filter(|(_, targets)| targets.contains(PropagationTargets::AOF))
-                    .map(|(record, _)| record.clone())
-                    .collect();
-                encode_aof_stream(&persistable)
+            let encoded_pending: Vec<u8> = if pending.is_empty() {
+                Vec::new()
             } else {
-                let mut out = Vec::new();
-                for ((record, targets), ts) in
-                    pending.iter().zip(pending_targets).zip(pending_timestamps)
+                let has_timestamps = pending_timestamps.iter().any(Option::is_some);
+                if !has_timestamps
+                    && pending_targets
+                        .iter()
+                        .all(|targets| targets.contains(PropagationTargets::AOF))
                 {
-                    if !targets.contains(PropagationTargets::AOF) {
-                        continue;
+                    encode_aof_stream(pending)
+                } else if !has_timestamps {
+                    let persistable: Vec<AofRecord> = pending
+                        .iter()
+                        .zip(pending_targets)
+                        .filter(|(_, targets)| targets.contains(PropagationTargets::AOF))
+                        .map(|(record, _)| record.clone())
+                        .collect();
+                    encode_aof_stream(&persistable)
+                } else {
+                    let mut out = Vec::new();
+                    for ((record, targets), ts) in
+                        pending.iter().zip(pending_targets).zip(pending_timestamps)
+                    {
+                        if !targets.contains(PropagationTargets::AOF) {
+                            continue;
+                        }
+                        if let Some(sec) = ts {
+                            out.extend_from_slice(format!("#TS:{sec}\r\n").as_bytes());
+                        }
+                        out.extend_from_slice(&encode_aof_stream(std::slice::from_ref(record)));
                     }
-                    if let Some(sec) = ts {
-                        out.extend_from_slice(format!("#TS:{sec}\r\n").as_bytes());
-                    }
-                    out.extend_from_slice(&encode_aof_stream(std::slice::from_ref(record)));
+                    out
                 }
-                out
             };
-            if !bytes.is_empty() {
-                let original_len = file.file().metadata()?.len();
-                self.server.record_aof_incremental_size(original_len);
-                if let Err(error) = append(file.file_mut(), &bytes) {
+            let combined_buf: Vec<u8>;
+            let write_slice: &[u8] = if has_fast_buf && encoded_pending.is_empty() {
+                &self.server.aof_fast_buf
+            } else if has_fast_buf {
+                let mut merged =
+                    Vec::with_capacity(self.server.aof_fast_buf.len() + encoded_pending.len());
+                merged.extend_from_slice(&self.server.aof_fast_buf);
+                merged.extend_from_slice(&encoded_pending);
+                combined_buf = merged;
+                &combined_buf
+            } else {
+                &encoded_pending
+            };
+            let write_len = write_slice.len();
+            if write_len > 0 {
+                let original_len = self.server.aof_last_incr_size;
+                let append_res = append(file.file_mut(), write_slice);
+                if let Err(error) = append_res {
                     // write_all may have appended a prefix before failing.
                     // Retry the whole batch only after durably restoring its
                     // boundary, including the truncation itself.
@@ -63420,9 +63578,10 @@ impl Runtime {
                     return Err(error.into());
                 }
                 self.server
-                    .record_aof_incremental_size(original_len.saturating_add(bytes.len() as u64));
+                    .record_aof_incremental_size(original_len.saturating_add(write_len as u64));
                 self.server.aof_fsync_pending = true;
             }
+            self.server.aof_fast_buf.clear();
             self.server.aof_disk_flushed_records = self.server.aof_records.len();
             self.server.store.record_aof_write_status(true);
         }
@@ -63471,7 +63630,13 @@ impl Runtime {
             self.server.aof_incr_file = Some((self.server.aof_current_seq, file));
         }
         self.server.discard_flushed_aof_only_records();
-        self.server.trim_replication_backlog();
+        let window_start = self.server.replication_runtime_state.backlog.start_offset.0;
+        let trim_slack = self.server.repl_backlog_size / 4;
+        if self.server.aof_records.len() <= 256
+            || window_start.saturating_sub(self.server.aof_base_offset) >= trim_slack
+        {
+            self.server.trim_replication_backlog();
+        }
         Ok(())
     }
 
