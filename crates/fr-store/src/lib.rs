@@ -98126,6 +98126,8 @@ mod tests {
     #[test]
     fn packed_slab_layout_mutations_promotions_scan_copy_rename_rdb_and_calibrated_maxmemory_j6rnr8()
     {
+        use crate::{HashFieldMap, ListValue, SetValue, SortedSet};
+
         // 1. Strict compile-time & runtime layout invariants.
         assert_eq!(std::mem::size_of::<Entry>(), 40);
         assert_eq!(std::mem::size_of::<Value>(), 24);
@@ -98139,48 +98141,39 @@ mod tests {
         let now = 1_000_u64;
 
         // 2. Hash: uniform fixed-len -> varint fallback -> mutation/delete/empty removal -> promotion.
-        assert_eq!(
-            store
-                .hset(
-                    b"h_pack",
-                    &[
-                        (b"f0".to_vec(), b"val0".to_vec()),
-                        (b"f1".to_vec(), b"val1".to_vec()),
-                        (b"f2".to_vec(), b"val2".to_vec()),
-                    ],
-                    now,
-                )
-                .unwrap(),
-            3
-        );
-        assert_eq!(store.object_encoding(b"h_pack", now).unwrap(), b"listpack");
+        store
+            .hset_many(
+                b"h_pack",
+                vec![
+                    (b"f0".to_vec(), b"val0".to_vec()),
+                    (b"f1".to_vec(), b"val1".to_vec()),
+                    (b"f2".to_vec(), b"val2".to_vec()),
+                ],
+                now,
+            )
+            .unwrap();
+        assert_eq!(store.object_encoding(b"h_pack", now), Some("listpack"));
         // Overwrite existing field (same len), then switch to variable len (fixed -> varint), then delete.
-        assert_eq!(
-            store
-                .hset(b"h_pack", &[(b"f1".to_vec(), b"XXXX".to_vec())], now)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            store
-                .hset(b"h_pack", &[(b"long_field".to_vec(), b"v".to_vec())], now)
-                .unwrap(),
-            1
-        );
-        assert_eq!(store.object_encoding(b"h_pack", now).unwrap(), b"listpack");
+        assert!(!store.hset(b"h_pack", b"f1".to_vec(), b"XXXX".to_vec(), now).unwrap());
+        assert!(store.hset(b"h_pack", b"long_field".to_vec(), b"v".to_vec(), now).unwrap());
+        assert_eq!(store.object_encoding(b"h_pack", now), Some("listpack"));
         assert_eq!(store.hget(b"h_pack", b"f1", now).unwrap(), Some(b"XXXX".to_vec()));
         assert_eq!(
             store.hget(b"h_pack", b"long_field", now).unwrap(),
             Some(b"v".to_vec())
         );
         // HSCAN across packed hash.
-        let (hcur, hitems) = store.hscan(b"h_pack", 0, None, Some(10), now).unwrap();
+        let (hcur, hitems) = store.hscan(b"h_pack", 0, None, 10, now).unwrap();
         assert_eq!(hcur, 0);
         assert_eq!(hitems.len(), 4);
         // Empty-collection auto-removal on HDEL of all fields.
         assert_eq!(
             store
-                .hdel(b"h_pack", &[b"f0", b"f1", b"f2", b"long_field"], now)
+                .hdel(
+                    b"h_pack",
+                    &[b"f0".as_slice(), b"f1", b"f2", b"long_field"],
+                    now
+                )
                 .unwrap(),
             4
         );
@@ -98188,16 +98181,16 @@ mod tests {
 
         // Sticky promotion on hash-max-listpack-value threshold (> 64 bytes).
         store
-            .hset(
+            .hset_many(
                 b"h_promo",
-                &[(b"f0".to_vec(), b"short".to_vec()), (b"f1".to_vec(), vec![b'a'; 80])],
+                vec![(b"f0".to_vec(), b"short".to_vec()), (b"f1".to_vec(), vec![b'a'; 80])],
                 now,
             )
             .unwrap();
-        assert_eq!(store.object_encoding(b"h_promo", now).unwrap(), b"hashtable");
+        assert_eq!(store.object_encoding(b"h_promo", now), Some("hashtable"));
         // Even after deleting the big field, promotion is sticky.
-        assert_eq!(store.hdel(b"h_promo", &[b"f1"], now).unwrap(), 1);
-        assert_eq!(store.object_encoding(b"h_promo", now).unwrap(), b"hashtable");
+        assert_eq!(store.hdel(b"h_promo", &[b"f1".as_slice()], now).unwrap(), 1);
+        assert_eq!(store.object_encoding(b"h_promo", now), Some("hashtable"));
 
         // 3. Set: intset -> uniform packed slab -> varint fallback -> SSCAN -> empty removal -> sticky promotion.
         assert_eq!(
@@ -98206,37 +98199,48 @@ mod tests {
                 .unwrap(),
             2
         );
-        assert_eq!(store.object_encoding(b"s_pack", now).unwrap(), b"intset");
+        assert_eq!(store.object_encoding(b"s_pack", now), Some("intset"));
         assert_eq!(
             store
                 .sadd(b"s_pack", &[b"aa".to_vec(), b"bb".to_vec()], now)
                 .unwrap(),
             2
         );
-        assert_eq!(store.object_encoding(b"s_pack", now).unwrap(), b"listpack");
+        assert_eq!(store.object_encoding(b"s_pack", now), Some("listpack"));
         assert_eq!(
             store.sadd(b"s_pack", &[b"longer_member".to_vec()], now).unwrap(),
             1
         );
-        let (scur, sitems) = store.sscan(b"s_pack", 0, None, Some(10), now).unwrap();
+        let (scur, sitems) = store.sscan(b"s_pack", 0, None, 10, now).unwrap();
         assert_eq!(scur, 0);
         assert_eq!(sitems.len(), 5);
         assert_eq!(
             store
-                .srem(b"s_pack", &[b"1", b"2", b"aa", b"bb", b"longer_member"], now)
+                .srem(
+                    b"s_pack",
+                    &[b"1".as_slice(), b"2", b"aa", b"bb", b"longer_member"],
+                    now
+                )
                 .unwrap(),
             5
         );
         assert!(!store.exists(b"s_pack", now));
-        // Sticky set promotion on member > 64 bytes.
+        // Sticky set promotion on member > 64 bytes (also keep a live promoted set for RDB round-trip).
+        let big_set_member = vec![b'b'; 80];
         store
-            .sadd(b"s_promo", &[b"m0".to_vec(), vec![b'b'; 80]], now)
+            .sadd(b"s_promo", &[b"m0".to_vec(), big_set_member.clone()], now)
             .unwrap();
-        assert_eq!(store.object_encoding(b"s_promo", now).unwrap(), b"hashtable");
-        store.srem(b"s_promo", &[&vec![b'b'; 80][..]], now).unwrap();
-        assert_eq!(store.object_encoding(b"s_promo", now).unwrap(), b"hashtable");
+        assert_eq!(store.object_encoding(b"s_promo", now), Some("hashtable"));
+        store
+            .srem(b"s_promo", &[big_set_member.as_slice()], now)
+            .unwrap();
+        assert_eq!(store.object_encoding(b"s_promo", now), Some("hashtable"));
+        store
+            .sadd(b"s_promo_big", &[b"m0".to_vec(), big_set_member], now)
+            .unwrap();
+        assert_eq!(store.object_encoding(b"s_promo_big", now), Some("hashtable"));
 
-        // 4. List: uniform fixed-len packed slab -> varint fallback -> LPOP/RPOP/LSET/LTRIM -> empty removal -> quicklist promotion.
+        // 4. List: uniform fixed-len packed slab -> varint fallback -> LPOP/RPOP/LSET -> empty removal -> quicklist promotion.
         assert_eq!(
             store
                 .rpush(
@@ -98247,12 +98251,12 @@ mod tests {
                 .unwrap(),
             3
         );
-        assert_eq!(store.object_encoding(b"l_pack", now).unwrap(), b"listpack");
+        assert_eq!(store.object_encoding(b"l_pack", now), Some("listpack"));
         assert_eq!(
             store.lpush(b"l_pack", &[b"head_varlen".to_vec()], now).unwrap(),
             4
         );
-        assert_eq!(store.object_encoding(b"l_pack", now).unwrap(), b"listpack");
+        assert_eq!(store.object_encoding(b"l_pack", now), Some("listpack"));
         assert_eq!(
             store.lrange(b"l_pack", 0, -1, now).unwrap(),
             vec![
@@ -98271,7 +98275,7 @@ mod tests {
         // Sticky quicklist promotion past list-max-listpack-size (-2 = 8 KiB).
         let big_elems: Vec<Vec<u8>> = (0..10).map(|_| vec![b'x'; 1024]).collect();
         store.rpush(b"l_promo", &big_elems, now).unwrap();
-        assert_eq!(store.object_encoding(b"l_promo", now).unwrap(), b"quicklist");
+        assert_eq!(store.object_encoding(b"l_promo", now), Some("quicklist"));
 
         // 5. SortedSet: uniform fixed-len packed slab -> score-tier update (1B->9B) -> varint fallback -> ZSCAN -> empty removal -> skiplist promotion.
         assert_eq!(
@@ -98283,36 +98287,39 @@ mod tests {
                         (2.0, b"m01".to_vec()),
                         (3.0, b"m02".to_vec()),
                     ],
-                    ZaddOptions::default(),
                     now,
                 )
                 .unwrap(),
             3
         );
-        assert_eq!(store.object_encoding(b"z_pack", now).unwrap(), b"listpack");
+        assert_eq!(store.object_encoding(b"z_pack", now), Some("listpack"));
         // Update score across compact-score width (1B int -> 9B non-integer float) in-place/realloc.
         assert_eq!(
             store
-                .zadd(b"z_pack", &[(3.1415926535, b"m01".to_vec())], ZaddOptions::default(), now)
+                .zadd(b"z_pack", &[(3.1415926535, b"m01".to_vec())], now)
                 .unwrap(),
             0
         );
         // Add variable-length member to force fixed -> varint transition.
         assert_eq!(
             store
-                .zadd(b"z_pack", &[(0.5, b"var_member".to_vec())], ZaddOptions::default(), now)
+                .zadd(b"z_pack", &[(0.5, b"var_member".to_vec())], now)
                 .unwrap(),
             1
         );
-        assert_eq!(store.object_encoding(b"z_pack", now).unwrap(), b"listpack");
+        assert_eq!(store.object_encoding(b"z_pack", now), Some("listpack"));
         assert_eq!(store.zrank(b"z_pack", b"var_member", now).unwrap(), Some(0));
         assert_eq!(store.zrank(b"z_pack", b"m01", now).unwrap(), Some(3));
-        let (zcur, zitems) = store.zscan(b"z_pack", 0, None, Some(10), now).unwrap();
+        let (zcur, zitems) = store.zscan(b"z_pack", 0, None, 10, now).unwrap();
         assert_eq!(zcur, 0);
         assert_eq!(zitems.len(), 4);
         assert_eq!(
             store
-                .zrem(b"z_pack", &[b"m00", b"m01", b"m02", b"var_member"], now)
+                .zrem(
+                    b"z_pack",
+                    &[b"m00".as_slice(), b"m01", b"m02", b"var_member"],
+                    now
+                )
                 .unwrap(),
             4
         );
@@ -98322,15 +98329,18 @@ mod tests {
             .zadd(
                 b"z_promo",
                 &[(1.0, b"a".to_vec()), (2.0, vec![b'z'; 80])],
-                ZaddOptions::default(),
                 now,
             )
             .unwrap();
-        assert_eq!(store.object_encoding(b"z_promo", now).unwrap(), b"skiplist");
+        assert_eq!(store.object_encoding(b"z_promo", now), Some("skiplist"));
 
-        // 6. Seed packed collections for COPY, RENAME, SCAN, DUMP/RESTORE, and RDB v11 round-trip.
+        // 6. Seed packed collections for COPY, RENAME, SCAN, and RDB v11 DUMP/RESTORE round-trip.
         store
-            .hset(b"k_h", &[(b"f0".to_vec(), b"v0".to_vec()), (b"f1".to_vec(), b"v1".to_vec())], now)
+            .hset_many(
+                b"k_h",
+                vec![(b"f0".to_vec(), b"v0".to_vec()), (b"f1".to_vec(), b"v1".to_vec())],
+                now,
+            )
             .unwrap();
         store
             .sadd(b"k_s", &[b"s0".to_vec(), b"s1".to_vec(), b"s2".to_vec()], now)
@@ -98339,19 +98349,19 @@ mod tests {
             .rpush(b"k_l", &[b"l0".to_vec(), b"l1".to_vec(), b"l2".to_vec()], now)
             .unwrap();
         store
-            .zadd(b"k_z", &[(1.0, b"z0".to_vec()), (2.5, b"z1".to_vec())], ZaddOptions::default(), now)
+            .zadd(b"k_z", &[(1.0, b"z0".to_vec()), (2.5, b"z1".to_vec())], now)
             .unwrap();
 
         // COPY + RENAME
-        assert!(store.copy_key(b"k_h", b"k_h_copy", false, now).unwrap());
-        assert!(store.rename(b"k_h_copy", b"k_h_ren", now).unwrap());
+        assert!(store.copy(b"k_h", b"k_h_copy", false, now).unwrap());
+        store.rename(b"k_h_copy", b"k_h_ren", now).unwrap();
         assert_eq!(store.hget(b"k_h_ren", b"f1", now).unwrap(), Some(b"v1".to_vec()));
 
         // Full keyspace SCAN visits every seeded key.
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         let mut cursor = 0u64;
         loop {
-            let (next, batch) = store.scan(cursor, None, Some(2), None, now);
+            let (next, batch) = store.scan(cursor, None, 2, now);
             for k in batch {
                 seen.insert(k);
             }
@@ -98360,23 +98370,45 @@ mod tests {
             }
             cursor = next;
         }
-        for expected in [b"k_h".as_slice(), b"k_h_ren", b"k_s", b"k_l", b"k_z", b"h_promo", b"s_promo", b"l_promo", b"z_promo"] {
+        for expected in [
+            b"k_h".as_slice(),
+            b"k_h_ren",
+            b"k_s",
+            b"k_l",
+            b"k_z",
+            b"h_promo",
+            b"s_promo",
+            b"l_promo",
+            b"z_promo",
+        ] {
             assert!(seen.contains(expected), "SCAN missed key {expected:?}");
         }
 
-        // DUMP / RESTORE round-trip across packed & promoted collections.
-        for key in [b"k_h".as_slice(), b"k_s", b"k_l", b"k_z", b"h_promo", b"s_promo", b"l_promo", b"z_promo"] {
-            let dump = store.dump_key(key, now).unwrap().expect("key exists");
-            let dst = [key, b"_restored"].concat();
-            store.restore_key(&dst, &dump, 0, true, now).unwrap();
-            let dump2 = store.dump_key(&dst, now).unwrap().expect("restored exists");
-            assert_eq!(dump, dump2, "DUMP/RESTORE mismatch for {key:?}");
-        }
-
-        // RDB v11 snapshot save & reload round-trip.
-        let rdb = store.encode_rdb_snapshot(now).unwrap();
+        // RDB v11 DUMP / RESTORE round-trip across packed & promoted collections into a fresh Store.
         let mut reloaded = Store::new();
-        reloaded.load_rdb_snapshot(&rdb, now).unwrap();
+        for key in [
+            b"k_h".as_slice(),
+            b"k_s",
+            b"k_l",
+            b"k_z",
+            b"h_promo",
+            b"s_promo_big",
+            b"l_promo",
+            b"z_promo",
+        ] {
+            let dump = store.dump_key(key, now).expect("key exists");
+            reloaded.restore_key(key, 0, &dump, true, now).unwrap();
+            let dump2 = reloaded.dump_key(key, now).expect("restored exists");
+            assert_eq!(dump, dump2, "RDB v11 DUMP/RESTORE mismatch for {key:?}");
+        }
+        // Restoring a shrunken sticky-hashtable set re-derives listpack encoding (matching Redis 7.2.4 rdbLoadObject).
+        let s_promo_dump = store.dump_key(b"s_promo", now).expect("s_promo exists");
+        reloaded
+            .restore_key(b"s_promo", 0, &s_promo_dump, true, now)
+            .unwrap();
+        assert!(reloaded.sismember(b"s_promo", b"m0", now).unwrap());
+        assert_eq!(reloaded.object_encoding(b"s_promo", now), Some("listpack"));
+        assert_eq!(reloaded.object_encoding(b"s_promo_big", now), Some("hashtable"));
         assert_eq!(reloaded.hget(b"k_h", b"f0", now).unwrap(), Some(b"v0".to_vec()));
         assert!(reloaded.sismember(b"k_s", b"s2", now).unwrap());
         assert_eq!(
@@ -98384,13 +98416,13 @@ mod tests {
             vec![b"l0".to_vec(), b"l1".to_vec(), b"l2".to_vec()]
         );
         assert_eq!(reloaded.zscore(b"k_z", b"z1", now).unwrap(), Some(2.5));
-        assert_eq!(reloaded.object_encoding(b"h_promo", now).unwrap(), b"hashtable");
-        assert_eq!(reloaded.object_encoding(b"z_promo", now).unwrap(), b"skiplist");
+        assert_eq!(reloaded.object_encoding(b"h_promo", now), Some("hashtable"));
+        assert_eq!(reloaded.object_encoding(b"z_promo", now), Some("skiplist"));
 
         // 7. Calibrated maxmemory eviction stays under budget with zero OOM stalls.
         let mut mm_store = Store::new();
         mm_store.use_calibrated_maxmemory = true;
-        mm_store.maxmemory_policy = MaxmemoryPolicy::AllKeysLru;
+        mm_store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
         let limit = 256 * 1024; // 256 KiB tight budget
         mm_store.maxmemory_bytes_live = limit;
         let payload = vec![b'x'; 1024];
@@ -98415,9 +98447,9 @@ mod tests {
                 mm_store.set(key, payload.clone(), None, now + u64::from(i));
             } else {
                 mm_store
-                    .hset(
+                    .hset_many(
                         &key,
-                        &[
+                        vec![
                             (b"f0".to_vec(), payload[..512].to_vec()),
                             (b"f1".to_vec(), payload[512..].to_vec()),
                         ],
