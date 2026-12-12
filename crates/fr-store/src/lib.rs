@@ -1299,7 +1299,7 @@ impl<const N: usize> SortedSetStorage for packed_set::PackedSlab<N> {
     }
     #[inline]
     fn allocated_heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
     }
 }
 
@@ -5913,7 +5913,7 @@ impl<const N: usize> SetStorage for packed_set::PackedSlab<N> {
     }
     #[inline]
     fn allocated_heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
     }
 }
 

@@ -123,11 +123,27 @@ pub(crate) struct FallbackPacked {
 }
 
 /// Largest payload capacity served by a single-allocation [`PackedSlab`].
-pub(crate) const MAX_PACKED_SLAB_DATA: usize = 16_376;
+/// Larger rare packed collections (e.g. raised `*-max-listpack-value`) fall
+/// back cleanly to [`FallbackPacked`], keeping binary `.text` compact.
+pub(crate) const MAX_PACKED_SLAB_DATA: usize = 2_040;
 
-/// Allocate the tightest mimalloc-aligned [`PackedSlab<N>`] holding at least
+/// Allocate the tightest mimalloc-v3-aligned [`PackedSlab<N>`] holding at least
 /// `needed` bytes and populate `slab.data[..needed]` via `fill`.
-/// Falls back to [`FallbackPacked`] if `needed > MAX_PACKED_SLAB_DATA`.
+///
+/// Sizing subtlety (verified against `libmimalloc-sys` v3 `alloc-aligned.c`):
+/// Rust's `mimalloc` GlobalAlloc always calls `mi_malloc_aligned(size, align)`.
+/// Because `PackedHeader` has `align == 2`, mimalloc v3's natural-alignment fast
+/// path (`mi_malloc_is_naturally_aligned`) accepts power-of-two bins up to 4 KiB
+/// (`16, 32, 64, 128, 256, 512, 1024, 2048` -> `N = bin - 8`), while non-power-of-two
+/// bins (`24, 40, 48, 56, 80, 96, 112, 160, 192, 224, 320, 384, 448, 640, 768, 896,
+/// 1280, 1536, 1792`) route through `oversize = size + align - 1 = size + 1`.
+/// Using `N = bin - 10` (`size_of == bin - 2`, so `oversize == bin - 1 <= bin`)
+/// prevents a 1-byte spillover into the next mimalloc bin on EVERY non-power-of-two
+/// collection!
+///
+/// The inner dispatch takes `&mut dyn FnMut(&mut [u8])` with `#[inline(never)]`
+/// so closure types are NEVER monomorphized across the 22 slab sizes (saving
+/// ~220+ KB of `.text` / `RssFile`).
 macro_rules! define_packed_slab_allocator {
     ($fn_name:ident, $trait_name:ident) => {
         #[inline]
@@ -140,80 +156,73 @@ macro_rules! define_packed_slab_allocator {
         where
             F: FnOnce(&mut [u8]),
         {
-            #[inline]
-            fn alloc_small<const N: usize, F: FnOnce(&mut [u8])>(
-                needed: usize,
-                header: crate::packed_set::PackedHeader,
-                fill: F,
-            ) -> Box<dyn $trait_name> {
-                let mut slab = Box::new(crate::packed_set::PackedSlab::<N> {
-                    header,
-                    data: [0u8; N],
-                });
-                fill(&mut slab.data[..needed]);
-                slab
-            }
-
-            #[cold]
             #[inline(never)]
-            fn alloc_large<const N: usize, F: FnOnce(&mut [u8])>(
+            fn dispatch(
                 needed: usize,
                 header: crate::packed_set::PackedHeader,
-                fill: F,
+                total_payload_bytes: usize,
+                fill: &mut dyn FnMut(&mut [u8]),
             ) -> Box<dyn $trait_name> {
-                let mut slab = Box::new(crate::packed_set::PackedSlab::<N> {
-                    header,
-                    data: [0u8; N],
-                });
-                fill(&mut slab.data[..needed]);
-                slab
-            }
-
-            match needed {
-                0..=8 => alloc_small::<8, _>(needed, header, fill),
-                9..=16 => alloc_small::<16, _>(needed, header, fill),
-                17..=24 => alloc_small::<24, _>(needed, header, fill),
-                25..=40 => alloc_small::<40, _>(needed, header, fill),
-                41..=56 => alloc_small::<56, _>(needed, header, fill),
-                57..=72 => alloc_small::<72, _>(needed, header, fill),
-                73..=88 => alloc_small::<88, _>(needed, header, fill),
-                89..=104 => alloc_small::<104, _>(needed, header, fill),
-                105..=120 => alloc_small::<120, _>(needed, header, fill),
-                121..=152 => alloc_small::<152, _>(needed, header, fill),
-                153..=184 => alloc_small::<184, _>(needed, header, fill),
-                185..=216 => alloc_small::<216, _>(needed, header, fill),
-                217..=248 => alloc_small::<248, _>(needed, header, fill),
-                249..=312 => alloc_small::<312, _>(needed, header, fill),
-                313..=376 => alloc_small::<376, _>(needed, header, fill),
-                377..=440 => alloc_small::<440, _>(needed, header, fill),
-                441..=504 => alloc_small::<504, _>(needed, header, fill),
-                505..=632 => alloc_small::<632, _>(needed, header, fill),
-                633..=760 => alloc_small::<760, _>(needed, header, fill),
-                761..=888 => alloc_small::<888, _>(needed, header, fill),
-                889..=1016 => alloc_small::<1016, _>(needed, header, fill),
-                1017..=1272 => alloc_large::<1272, _>(needed, header, fill),
-                1273..=1528 => alloc_large::<1528, _>(needed, header, fill),
-                1529..=1784 => alloc_large::<1784, _>(needed, header, fill),
-                1785..=2040 => alloc_large::<2040, _>(needed, header, fill),
-                2041..=2552 => alloc_large::<2552, _>(needed, header, fill),
-                2553..=3064 => alloc_large::<3064, _>(needed, header, fill),
-                3065..=4088 => alloc_large::<4088, _>(needed, header, fill),
-                4089..=5112 => alloc_large::<5112, _>(needed, header, fill),
-                5113..=6136 => alloc_large::<6136, _>(needed, header, fill),
-                6137..=8184 => alloc_large::<8184, _>(needed, header, fill),
-                8185..=10_232 => alloc_large::<10_232, _>(needed, header, fill),
-                10_233..=12_280 => alloc_large::<12_280, _>(needed, header, fill),
-                12_281..=16_376 => alloc_large::<16_376, _>(needed, header, fill),
-                _ => {
-                    let mut data = vec![0u8; needed];
-                    fill(&mut data);
-                    Box::new(crate::packed_set::FallbackPacked {
+                #[inline(never)]
+                fn alloc_slab<const N: usize>(
+                    needed: usize,
+                    header: crate::packed_set::PackedHeader,
+                    fill: &mut dyn FnMut(&mut [u8]),
+                ) -> Box<dyn $trait_name> {
+                    let mut slab = Box::new(crate::packed_set::PackedSlab::<N> {
                         header,
-                        total_payload_bytes,
-                        data,
-                    })
+                        data: [0u8; N],
+                    });
+                    fill(&mut slab.data[..needed]);
+                    slab
+                }
+
+                match needed {
+                    0..=8 => alloc_slab::<8>(needed, header, fill),
+                    9..=14 => alloc_slab::<14>(needed, header, fill),
+                    15..=24 => alloc_slab::<24>(needed, header, fill),
+                    25..=30 => alloc_slab::<30>(needed, header, fill),
+                    31..=38 => alloc_slab::<38>(needed, header, fill),
+                    39..=46 => alloc_slab::<46>(needed, header, fill),
+                    47..=56 => alloc_slab::<56>(needed, header, fill),
+                    57..=70 => alloc_slab::<70>(needed, header, fill),
+                    71..=86 => alloc_slab::<86>(needed, header, fill),
+                    87..=102 => alloc_slab::<102>(needed, header, fill),
+                    103..=120 => alloc_slab::<120>(needed, header, fill),
+                    121..=150 => alloc_slab::<150>(needed, header, fill),
+                    151..=182 => alloc_slab::<182>(needed, header, fill),
+                    183..=214 => alloc_slab::<214>(needed, header, fill),
+                    215..=248 => alloc_slab::<248>(needed, header, fill),
+                    249..=310 => alloc_slab::<310>(needed, header, fill),
+                    311..=374 => alloc_slab::<374>(needed, header, fill),
+                    375..=438 => alloc_slab::<438>(needed, header, fill),
+                    439..=504 => alloc_slab::<504>(needed, header, fill),
+                    505..=630 => alloc_slab::<630>(needed, header, fill),
+                    631..=758 => alloc_slab::<758>(needed, header, fill),
+                    759..=886 => alloc_slab::<886>(needed, header, fill),
+                    887..=1016 => alloc_slab::<1016>(needed, header, fill),
+                    1017..=1270 => alloc_slab::<1270>(needed, header, fill),
+                    1271..=1526 => alloc_slab::<1526>(needed, header, fill),
+                    1527..=1782 => alloc_slab::<1782>(needed, header, fill),
+                    1783..=2040 => alloc_slab::<2040>(needed, header, fill),
+                    _ => {
+                        let mut data = vec![0u8; needed];
+                        fill(&mut data);
+                        Box::new(crate::packed_set::FallbackPacked {
+                            header,
+                            total_payload_bytes,
+                            data,
+                        })
+                    }
                 }
             }
+
+            let mut fill_opt = Some(fill);
+            dispatch(needed, header, total_payload_bytes, &mut |dst| {
+                if let Some(f) = fill_opt.take() {
+                    f(dst);
+                }
+            })
         }
     };
 }
@@ -850,7 +859,7 @@ impl<const N: usize> GenericSetStorage for PackedSlab<N> {
     }
     #[inline]
     fn allocated_heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        mimalloc_size_class(std::mem::size_of::<Self>())
     }
     fn into_owned(self: Box<Self>) -> GenericSetOwned {
         GenericSetOwned::Packed {
@@ -2034,7 +2043,7 @@ impl<const N: usize> HashStorage for PackedSlab<N> {
     }
     #[inline]
     fn allocated_heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        mimalloc_size_class(std::mem::size_of::<Self>())
     }
 }
 
@@ -9597,7 +9606,7 @@ impl<const N: usize> ListStorage for PackedSlab<N> {
     }
     #[inline]
     fn allocated_heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        mimalloc_size_class(std::mem::size_of::<Self>())
     }
 }
 
