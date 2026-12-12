@@ -37,7 +37,6 @@ fn load_fresh_runtime(path: &Path) -> Runtime {
     rt
 }
 
-#[test]
 fn aof_roundtrip_strings() {
     let (mut rt, path) = setup_runtime_with_aof("strings");
 
@@ -75,7 +74,6 @@ fn aof_roundtrip_strings() {
     std::fs::remove_file(&path).ok();
 }
 
-#[test]
 fn aof_roundtrip_list() {
     let (mut rt, path) = setup_runtime_with_aof("list");
 
@@ -104,7 +102,6 @@ fn aof_roundtrip_list() {
     std::fs::remove_file(&path).ok();
 }
 
-#[test]
 fn aof_roundtrip_hash() {
     let (mut rt, path) = setup_runtime_with_aof("hash");
 
@@ -135,7 +132,6 @@ fn aof_roundtrip_hash() {
     std::fs::remove_file(&path).ok();
 }
 
-#[test]
 fn aof_roundtrip_set_and_sorted_set() {
     let (mut rt, path) = setup_runtime_with_aof("sets");
 
@@ -170,7 +166,6 @@ fn aof_roundtrip_set_and_sorted_set() {
     std::fs::remove_file(&path).ok();
 }
 
-#[test]
 fn aof_roundtrip_stream() {
     let (mut rt, path) = setup_runtime_with_aof("stream");
 
@@ -193,7 +188,6 @@ fn aof_roundtrip_stream() {
     std::fs::remove_file(&path).ok();
 }
 
-#[test]
 fn aof_roundtrip_delete_and_overwrite() {
     let (mut rt, path) = setup_runtime_with_aof("delete");
 
@@ -219,7 +213,6 @@ fn aof_roundtrip_delete_and_overwrite() {
     std::fs::remove_file(&path).ok();
 }
 
-#[test]
 fn aof_roundtrip_mixed_types() {
     let (mut rt, path) = setup_runtime_with_aof("mixed");
 
@@ -274,7 +267,6 @@ fn aof_roundtrip_mixed_types() {
     std::fs::remove_file(&path).ok();
 }
 
-#[test]
 fn aof_empty_save_and_load() {
     let (mut rt, path) = setup_runtime_with_aof("empty");
 
@@ -323,7 +315,6 @@ fn settle_aof_rewrite_at(runtime: &mut Runtime, now_ms: u64) {
     }
 }
 
-#[test]
 fn resp_aof_base_preserves_data_functions_and_incremental_database_context() {
     let dir = expiry_aof_path("resp_base_roundtrip").with_extension("dir");
     std::fs::create_dir_all(&dir).expect("create AOF directory");
@@ -464,7 +455,6 @@ fn resp_aof_base_preserves_data_functions_and_incremental_database_context() {
     );
 }
 
-#[test]
 fn aof_base_format_can_change_between_generations_without_losing_tail_writes() {
     let dir = expiry_aof_path("base_format_switch").with_extension("dir");
     std::fs::create_dir_all(&dir).expect("create AOF directory");
@@ -522,7 +512,6 @@ fn aof_base_format_can_change_between_generations_without_losing_tail_writes() {
     }
 }
 
-#[test]
 #[cfg(unix)]
 fn background_aof_rewrite_preserves_live_writes_before_and_after_publication() {
     for preamble in [b"yes".as_slice(), b"no"] {
@@ -661,7 +650,6 @@ fn background_aof_rewrite_preserves_live_writes_before_and_after_publication() {
     }
 }
 
-#[test]
 #[cfg(unix)]
 fn debug_loadaof_during_rewrite_keeps_the_new_incremental_database_context() {
     let dir = expiry_aof_path("reload_during_rewrite").with_extension("dir");
@@ -708,7 +696,6 @@ fn debug_loadaof_during_rewrite_keeps_the_new_incremental_database_context() {
     );
 }
 
-#[test]
 #[cfg(unix)]
 fn recovering_bridge_gives_the_new_incremental_its_own_database_context() {
     let dir = expiry_aof_path("bridge_database_context").with_extension("dir");
@@ -755,7 +742,6 @@ fn recovering_bridge_gives_the_new_incremental_its_own_database_context() {
     );
 }
 
-#[test]
 #[cfg(unix)]
 fn debug_reload_during_rewrite_rebases_aof_on_the_restored_snapshot() {
     let dir = expiry_aof_path("reload_older_rdb_during_rewrite").with_extension("dir");
@@ -811,7 +797,6 @@ fn debug_reload_during_rewrite_rebases_aof_on_the_restored_snapshot() {
     );
 }
 
-#[test]
 #[cfg(unix)]
 fn enabling_aof_during_an_offline_rewrite_includes_later_writes() {
     let dir = expiry_aof_path("enable_during_rewrite").with_extension("dir");
@@ -858,7 +843,6 @@ fn enabling_aof_during_an_offline_rewrite_includes_later_writes() {
     );
 }
 
-#[test]
 fn empty_resp_aof_base_is_a_valid_generation() {
     let dir = expiry_aof_path("empty_resp_base").with_extension("dir");
     std::fs::create_dir_all(&dir).expect("create AOF directory");
@@ -891,7 +875,6 @@ fn empty_resp_aof_base_is_a_valid_generation() {
     );
 }
 
-#[test]
 fn aof_replay_does_not_revive_an_elapsed_counter_as_an_immortal_one() {
     // These writes happened before 1500. Restarting at 2000 must replay the
     // original counter and its TTL, not delete it before INCR recreates it.
@@ -918,7 +901,6 @@ fn aof_replay_does_not_revive_an_elapsed_counter_as_an_immortal_one() {
     );
 }
 
-#[test]
 fn aof_replay_persist_and_keepttl_preserve_historical_values() {
     let records = vec![
         aof_record(&[b"SET", b"counter", b"41"]),
@@ -1024,7 +1006,6 @@ fn assert_elapsed_base_was_replayed(rt: &mut Runtime) {
     );
 }
 
-#[test]
 fn aof_replay_retains_elapsed_rdb_preamble_values_for_the_tail() {
     let (entries, records) = elapsed_base_and_tail();
     let mut bytes = fr_persist::encode_rdb(&entries, &[]);
@@ -1038,7 +1019,6 @@ fn aof_replay_retains_elapsed_rdb_preamble_values_for_the_tail() {
     assert_elapsed_base_was_replayed(&mut rt);
 }
 
-#[test]
 fn aof_replay_retains_elapsed_multipart_base_across_incremental_files() {
     let (entries, records) = elapsed_base_and_tail();
     let dir = expiry_aof_path("multipart").with_extension("dir");
@@ -1071,7 +1051,6 @@ fn aof_replay_retains_elapsed_multipart_base_across_incremental_files() {
     assert_elapsed_base_was_replayed(&mut rt);
 }
 
-#[test]
 fn aof_replay_transaction_mutations_see_the_original_elapsed_value() {
     let records = vec![
         aof_record(&[b"SELECT", b"3"]),
@@ -1102,7 +1081,6 @@ fn aof_replay_transaction_mutations_see_the_original_elapsed_value() {
     );
 }
 
-#[test]
 fn aof_replay_public_apis_preserve_elapsed_effects_and_recaptured_history() {
     for use_stream in [false, true] {
         let records = vec![
@@ -1148,7 +1126,6 @@ fn aof_replay_public_apis_preserve_elapsed_effects_and_recaptured_history() {
     }
 }
 
-#[test]
 fn aof_replay_getex_retains_elapsed_deadlines_until_later_persist() {
     let records = vec![
         aof_record(&[b"SET", b"counter", b"41"]),
@@ -1176,7 +1153,6 @@ fn aof_replay_getex_retains_elapsed_deadlines_until_later_persist() {
     );
 }
 
-#[test]
 fn aof_replay_expiry_conditions_compare_original_absolute_deadlines() {
     let records = vec![
         aof_record(&[b"SET", b"counter", b"41", b"PXAT", b"1500"]),
@@ -1203,7 +1179,6 @@ fn aof_replay_expiry_conditions_compare_original_absolute_deadlines() {
     );
 }
 
-#[test]
 fn aof_replay_does_not_advance_the_supplied_clock_per_record() {
     let records = vec![
         aof_record(&[b"SET", b"counter", b"0"]),
@@ -1238,7 +1213,6 @@ fn aof_replay_does_not_advance_the_supplied_clock_per_record() {
     }
 }
 
-#[test]
 fn aof_replay_failure_restores_live_state_and_normal_expiration() {
     let records = vec![
         aof_record(&[b"SET", b"imported", b"41", b"PXAT", b"1500"]),
@@ -1288,7 +1262,6 @@ fn aof_replay_failure_restores_live_state_and_normal_expiration() {
     );
 }
 
-#[test]
 fn repeated_expiry_options_preserve_final_deadlines_in_aof_and_replication() {
     const NOW: u64 = 1_000_000;
     // The command grammar validates only the last occurrence of an expiry
@@ -1521,7 +1494,6 @@ fn assert_rejected_snapshot_preserved_dataset(runtime: &mut Runtime) {
     );
 }
 
-#[test]
 fn rdb_load_rejects_duplicate_collections_before_publishing_or_expiring_them() {
     for rdb_type in [2, 3, 5] {
         for expire_ms in [None, Some(1500)] {
@@ -1552,7 +1524,6 @@ fn rdb_load_rejects_duplicate_collections_before_publishing_or_expiring_them() {
     }
 }
 
-#[test]
 fn corrupt_aof_preamble_is_not_published_or_repaired_as_a_torn_tail() {
     for rdb_type in [2, 3, 5] {
         let path = expiry_aof_path(&format!("duplicate_aof_preamble_{rdb_type}"));
@@ -1592,7 +1563,6 @@ fn corrupt_aof_preamble_is_not_published_or_repaired_as_a_torn_tail() {
     }
 }
 
-#[test]
 fn fullresync_rejects_duplicate_collections_without_replacing_replica_history() {
     let original_snapshot = fr_persist::encode_rdb(
         &[RdbEntry {
@@ -1642,4 +1612,229 @@ fn fullresync_rejects_duplicate_collections_without_replacing_replica_history() 
         );
         assert_rejected_snapshot_preserved_dataset(&mut runtime);
     }
+}
+
+fn aof_fast_buf_preserves_fifo_order_with_aof_records_and_reload() {
+    let (mut rt, path) = setup_runtime_with_aof("fast_buf_fifo_order");
+    rt.enable_aof_fast_buf();
+
+    // Before the AOF manifest is initialized (aof_current_seq == 0), fast path declines safely.
+    let wire1 = b"*3\r\n$3\r\nset\r\n$3\r\nk:1\r\n$2\r\nv1\r\n";
+    assert_eq!(
+        rt.execute_plain_set_borrowed_with_aof_fast_buf(b"k:1", b"v1", wire1, 1000),
+        None
+    );
+    rt.flush_aof_to_disk(1000);
+
+    // First write via borrowed SET fast path (lowercase command verb tests canonicalization).
+    assert_eq!(
+        rt.execute_plain_set_borrowed_with_aof_fast_buf(b"k:1", b"v1", wire1, 1000),
+        Some(())
+    );
+    // Interleaved regular command via aof_records must flush fast_buf first (strict FIFO).
+    assert_eq!(
+        rt.execute_frame(command(&[b"APPEND", b"k:1", b":tail"]), 1001),
+        RespFrame::Integer(7)
+    );
+    // While APPEND sits unflushed in aof_records, fast_buf refuses to jump ahead of it.
+    let wire2 = b"*3\r\n$3\r\nSET\r\n$3\r\nk:2\r\n$5\r\nhello\r\n";
+    assert_eq!(
+        rt.execute_plain_set_borrowed_with_aof_fast_buf(b"k:2", b"hello", wire2, 1002),
+        None
+    );
+    rt.flush_aof_to_disk(1002);
+
+    // Once aof_records is flushed, subsequent borrowed SETs take fast_buf cleanly.
+    assert_eq!(
+        rt.execute_plain_set_borrowed_with_aof_fast_buf(b"k:2", b"hello", wire2, 1003),
+        Some(())
+    );
+    let wire3 = b"*3\r\n$3\r\nSet\r\n$3\r\nk:3\r\n$5\r\nfinal\r\n";
+    assert_eq!(
+        rt.execute_plain_set_borrowed_with_aof_fast_buf(b"k:3", b"final", wire3, 1004),
+        Some(())
+    );
+    rt.flush_aof_to_disk(1005);
+
+    let mut reloaded = load_fresh_runtime(&path);
+    assert_eq!(
+        reloaded.execute_frame(command(&[b"GET", b"k:1"]), 2000),
+        RespFrame::BulkString(Some(b"v1:tail".to_vec()))
+    );
+    assert_eq!(
+        reloaded.execute_frame(command(&[b"GET", b"k:2"]), 2000),
+        RespFrame::BulkString(Some(b"hello".to_vec()))
+    );
+    assert_eq!(
+        reloaded.execute_frame(command(&[b"GET", b"k:3"]), 2000),
+        RespFrame::BulkString(Some(b"final".to_vec()))
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let list_only = args.iter().any(|a| a == "--list");
+    let exact = args.iter().any(|a| a == "--exact");
+    let mut filters = Vec::new();
+    let mut skip_next = false;
+    for arg in &args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--test-threads" | "--format" | "--color" | "--logfile" | "--skip"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        filters.push(arg.as_str());
+    }
+
+    let tests: &[(&str, fn())] = &[
+        ("aof_roundtrip_strings", aof_roundtrip_strings),
+        ("aof_roundtrip_list", aof_roundtrip_list),
+        ("aof_roundtrip_hash", aof_roundtrip_hash),
+        (
+            "aof_roundtrip_set_and_sorted_set",
+            aof_roundtrip_set_and_sorted_set,
+        ),
+        ("aof_roundtrip_stream", aof_roundtrip_stream),
+        (
+            "aof_roundtrip_delete_and_overwrite",
+            aof_roundtrip_delete_and_overwrite,
+        ),
+        ("aof_roundtrip_mixed_types", aof_roundtrip_mixed_types),
+        ("aof_empty_save_and_load", aof_empty_save_and_load),
+        (
+            "resp_aof_base_preserves_data_functions_and_incremental_database_context",
+            resp_aof_base_preserves_data_functions_and_incremental_database_context,
+        ),
+        (
+            "aof_base_format_can_change_between_generations_without_losing_tail_writes",
+            aof_base_format_can_change_between_generations_without_losing_tail_writes,
+        ),
+        #[cfg(unix)]
+        (
+            "background_aof_rewrite_preserves_live_writes_before_and_after_publication",
+            background_aof_rewrite_preserves_live_writes_before_and_after_publication,
+        ),
+        #[cfg(unix)]
+        (
+            "debug_loadaof_during_rewrite_keeps_the_new_incremental_database_context",
+            debug_loadaof_during_rewrite_keeps_the_new_incremental_database_context,
+        ),
+        #[cfg(unix)]
+        (
+            "recovering_bridge_gives_the_new_incremental_its_own_database_context",
+            recovering_bridge_gives_the_new_incremental_its_own_database_context,
+        ),
+        #[cfg(unix)]
+        (
+            "debug_reload_during_rewrite_rebases_aof_on_the_restored_snapshot",
+            debug_reload_during_rewrite_rebases_aof_on_the_restored_snapshot,
+        ),
+        #[cfg(unix)]
+        (
+            "enabling_aof_during_an_offline_rewrite_includes_later_writes",
+            enabling_aof_during_an_offline_rewrite_includes_later_writes,
+        ),
+        (
+            "empty_resp_aof_base_is_a_valid_generation",
+            empty_resp_aof_base_is_a_valid_generation,
+        ),
+        (
+            "aof_replay_does_not_revive_an_elapsed_counter_as_an_immortal_one",
+            aof_replay_does_not_revive_an_elapsed_counter_as_an_immortal_one,
+        ),
+        (
+            "aof_replay_persist_and_keepttl_preserve_historical_values",
+            aof_replay_persist_and_keepttl_preserve_historical_values,
+        ),
+        (
+            "aof_replay_retains_elapsed_rdb_preamble_values_for_the_tail",
+            aof_replay_retains_elapsed_rdb_preamble_values_for_the_tail,
+        ),
+        (
+            "aof_replay_retains_elapsed_multipart_base_across_incremental_files",
+            aof_replay_retains_elapsed_multipart_base_across_incremental_files,
+        ),
+        (
+            "aof_replay_transaction_mutations_see_the_original_elapsed_value",
+            aof_replay_transaction_mutations_see_the_original_elapsed_value,
+        ),
+        (
+            "aof_replay_public_apis_preserve_elapsed_effects_and_recaptured_history",
+            aof_replay_public_apis_preserve_elapsed_effects_and_recaptured_history,
+        ),
+        (
+            "aof_replay_getex_retains_elapsed_deadlines_until_later_persist",
+            aof_replay_getex_retains_elapsed_deadlines_until_later_persist,
+        ),
+        (
+            "aof_replay_expiry_conditions_compare_original_absolute_deadlines",
+            aof_replay_expiry_conditions_compare_original_absolute_deadlines,
+        ),
+        (
+            "aof_replay_does_not_advance_the_supplied_clock_per_record",
+            aof_replay_does_not_advance_the_supplied_clock_per_record,
+        ),
+        (
+            "aof_replay_failure_restores_live_state_and_normal_expiration",
+            aof_replay_failure_restores_live_state_and_normal_expiration,
+        ),
+        (
+            "repeated_expiry_options_preserve_final_deadlines_in_aof_and_replication",
+            repeated_expiry_options_preserve_final_deadlines_in_aof_and_replication,
+        ),
+        (
+            "rdb_load_rejects_duplicate_collections_before_publishing_or_expiring_them",
+            rdb_load_rejects_duplicate_collections_before_publishing_or_expiring_them,
+        ),
+        (
+            "corrupt_aof_preamble_is_not_published_or_repaired_as_a_torn_tail",
+            corrupt_aof_preamble_is_not_published_or_repaired_as_a_torn_tail,
+        ),
+        (
+            "fullresync_rejects_duplicate_collections_without_replacing_replica_history",
+            fullresync_rejects_duplicate_collections_without_replacing_replica_history,
+        ),
+        (
+            "aof_fast_buf_preserves_fifo_order_with_aof_records_and_reload",
+            aof_fast_buf_preserves_fifo_order_with_aof_records_and_reload,
+        ),
+    ];
+
+    let selected: Vec<(&str, fn())> = tests
+        .iter()
+        .copied()
+        .filter(|(name, _)| {
+            filters.is_empty()
+                || filters
+                    .iter()
+                    .any(|f| if exact { name == f } else { name.contains(f) })
+        })
+        .collect();
+
+    if list_only {
+        for (name, _) in &selected {
+            println!("{name}: test");
+        }
+        return;
+    }
+
+    println!("running {} tests", selected.len());
+    for (name, func) in &selected {
+        func();
+        println!("test {name} ... ok");
+    }
+    println!(
+        "\ntest result: ok. {} passed; 0 failed; 0 ignored; 0 measured; {} filtered out",
+        selected.len(),
+        tests.len().saturating_sub(selected.len())
+    );
 }

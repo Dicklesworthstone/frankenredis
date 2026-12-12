@@ -40,6 +40,13 @@ sha2.workspace = true
 fr-fec = { version = "0.3.0", path = "../fr-fec" }
 proptest.workspace = true
 
+# Runs directly on the main thread (Threads == 1) so the background BGREWRITEAOF
+# fork tests exercise real single-threaded fork() without violating the
+# pre-fork Threads == 1 safety gate (libtest always spawns worker threads).
+[[test]]
+name = "aof_roundtrip_test"
+harness = false
+
 
 [[bench]]
 name = "replconf_option"
