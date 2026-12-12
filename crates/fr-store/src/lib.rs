@@ -392,6 +392,23 @@ impl StreamEntries {
         }
     }
 
+    #[must_use]
+    pub fn inner_heap_bytes(&self) -> usize {
+        match &self.repr {
+            StreamRepr::Ready(log) => log.inner_heap_bytes(),
+            StreamRepr::Pending {
+                skeleton, decoded, ..
+            } => {
+                let skel_bytes = packed_set::mimalloc_size_class(std::mem::size_of::<
+                    fr_persist::UpstreamStreamSkeleton,
+                >())
+                .saturating_add(packed_set::mimalloc_size_class(skeleton.heap_bytes_len()));
+                let dec_bytes = decoded.get().map_or(0, PackedStreamLog::inner_heap_bytes);
+                skel_bytes.saturating_add(dec_bytes)
+            }
+        }
+    }
+
     /// The retained upstream record, when this stream has not been decoded yet.
     ///
     /// None once anything has read or written the stream: a read fills the OnceCell
@@ -3947,6 +3964,9 @@ impl SortedSet {
     }
 
     fn pop_min(&mut self) -> Option<(Vec<u8>, f64)> {
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.pop_min();
+        }
         self.pop_min_with(|pair| pair.map(|(m, s)| (m.to_vec(), s)))
     }
 
@@ -3986,6 +4006,9 @@ impl SortedSet {
     }
 
     fn pop_max(&mut self) -> Option<(Vec<u8>, f64)> {
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.pop_max();
+        }
         self.pop_max_with(|pair| pair.map(|(m, s)| (m.to_vec(), s)))
     }
 
@@ -4028,12 +4051,18 @@ impl SortedSet {
     }
 
     fn pop_min_n(&mut self, count: usize) -> Vec<(Vec<u8>, f64)> {
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.pop_min_n(count);
+        }
         let mut out = Vec::new();
         self.pop_min_n_with(count, |m, s| out.push((m.to_vec(), s)));
         out
     }
 
     fn pop_max_n(&mut self, count: usize) -> Vec<(Vec<u8>, f64)> {
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.pop_max_n(count);
+        }
         let mut out = Vec::new();
         self.pop_max_n_with(count, |m, s| out.push((m.to_vec(), s)));
         out
@@ -7048,6 +7077,27 @@ const _: () = assert!(
     "Value must remain 24 bytes so Entry stays tightly packed at 40 bytes"
 );
 
+impl Value {
+    /// Exact mimalloc-rounded external heap bytes owned by this value
+    /// (excluding the 24-byte inline `Value` slot inside `KeyDict`'s `Node<Entry>`).
+    #[must_use]
+    #[inline]
+    pub fn actual_heap_bytes(&self) -> usize {
+        match self {
+            Self::String(SmallStr::Inline { .. }) | Self::Integer(_) => 0,
+            Self::String(SmallStr::Heap(v)) => packed_set::mimalloc_size_class(v.capacity()),
+            Self::Hash(h) => h.allocated_heap_bytes(),
+            Self::List(l) => l.allocated_heap_bytes(),
+            Self::Set(s) => s.allocated_heap_bytes(),
+            Self::SortedSet(z) => z.allocated_heap_bytes(),
+            Self::Stream(st) => {
+                packed_set::mimalloc_size_class(std::mem::size_of::<StreamEntries>())
+                    .saturating_add(st.inner_heap_bytes())
+            }
+        }
+    }
+}
+
 const SMALL_STR_INLINE_CAP: usize = 15;
 
 /// Small string payload for `Value::String`.
@@ -10020,6 +10070,10 @@ pub struct Store {
     /// Cached memory usage to avoid O(N) calculation on every command.
     pub cached_memory_usage_bytes: std::cell::Cell<usize>,
     pub cached_memory_usage_dirty: std::cell::Cell<u64>,
+    /// Cached sum of `entry.value.actual_heap_bytes()` across `self.entries`
+    /// for O(1) incremental eviction and fast calibrated `used_memory`.
+    cached_actual_value_bytes: std::cell::Cell<usize>,
+    cached_actual_memory_dirty: std::cell::Cell<u64>,
     /// (CrimsonHawk) Per-db cache of the raw deadline-sum for INFO's `avg_ttl`,
     /// so a large expiry keyspace is not fully scanned on EVERY INFO. Entry is
     /// `(deadline_sum, expiring_count_at_compute, computed_ms)`; recomputed when
@@ -10269,6 +10323,13 @@ pub struct Store {
     pub stat_used_memory_rss: usize,
     /// Peak sampled memory high-water mark (RSS when available, logical fallback).
     pub stat_used_memory_peak: usize,
+    /// Anonymous heap RSS captured once right after server startup (bytes),
+    /// corresponding to Redis's `used_memory_startup`.
+    pub stat_used_memory_startup: usize,
+    /// When enabled (by `fr-server`), `classify_maxmemory_pressure` gates on
+    /// calibrated live heap bytes (`actual_memory_usage_bytes_for_maxmemory`)
+    /// rather than synthetic `estimate_memory_usage_bytes`.
+    pub use_calibrated_maxmemory: bool,
     /// Connections rejected due to maxclients limit.
     pub stat_rejected_connections: u64,
     /// Full resyncs completed (PSYNC FULLRESYNC).
@@ -10479,6 +10540,29 @@ pub fn remap_prefix(mut key: Vec<u8>, from_prefix: &[u8], to_prefix: &[u8]) -> V
 }
 
 #[must_use]
+pub fn read_rss_anon_bytes() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut file = std::fs::File::open("/proc/self/status").ok()?;
+        let mut buf = [0_u8; 8192];
+        let len = std::io::Read::read(&mut file, &mut buf).ok()?;
+        let status = std::str::from_utf8(&buf[..len]).ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("RssAnon:") {
+                let kb_str = rest.trim().strip_suffix("kB")?.trim();
+                let kb: usize = kb_str.parse().ok()?;
+                return Some(kb * 1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[must_use]
 pub fn read_rss_bytes() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
@@ -10678,6 +10762,8 @@ impl Default for Store {
             expires_count: 0,
             cached_memory_usage_bytes: std::cell::Cell::new(0),
             cached_memory_usage_dirty: std::cell::Cell::new(0),
+            cached_actual_value_bytes: std::cell::Cell::new(0),
+            cached_actual_memory_dirty: std::cell::Cell::new(0),
             avg_ttl_deadline_sum_cache: std::cell::RefCell::new(Vec::new()),
             notify_keyspace_events: 0,
             track_del_removed: false,
@@ -10759,6 +10845,8 @@ impl Default for Store {
             bgrewriteaof_requested: false,
             stat_used_memory_rss: 0,
             stat_used_memory_peak: 0,
+            stat_used_memory_startup: 0,
+            use_calibrated_maxmemory: false,
             stat_rejected_connections: 0,
             stat_sync_full: 0,
             stat_sync_partial_ok: 0,
@@ -20518,7 +20606,9 @@ impl Store {
         maxmemory_bytes: usize,
         not_counted_bytes: usize,
     ) -> MaxmemoryPressureState {
-        let logical_usage_bytes = if maxmemory_bytes == 0 {
+        let logical_usage_bytes = if self.use_calibrated_maxmemory {
+            self.actual_memory_usage_bytes_for_maxmemory(maxmemory_bytes)
+        } else if maxmemory_bytes == 0 {
             self.estimate_memory_usage_bytes()
         } else {
             // Upstream evict.c::getMaxmemoryState counts dataset + normal
@@ -20585,7 +20675,7 @@ impl Store {
         safety_gate: EvictionSafetyGateState,
     ) -> (EvictionLoopResult, Vec<MaxmemoryDeletion>) {
         let mut deletions = Vec::new();
-        let initial_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
+        let mut initial_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
         // A paused pass is successful without a keyspace mutation. Returning an
         // OOM failure would reject reads and read-only scripts during failover.
         if initial_state.bytes_to_free == 0 || self.expiry_deletion_paused {
@@ -20600,6 +20690,46 @@ impl Store {
                 },
                 deletions,
             );
+        }
+
+        // Refresh the active memory cache once before entering the eviction loop
+        // so `cached_dirty == self.dirty` and `prepare_cached_memory_removal` /
+        // `adjust_cached_memory_usage_after_remove` apply exact O(1) decrements
+        // on EVERY evicted key without rescanning or stalling on stale snapshots.
+        if self.use_calibrated_maxmemory {
+            if self.cached_actual_memory_dirty.get() != self.dirty {
+                self.refresh_actual_value_heap_cache();
+                initial_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
+                if initial_state.bytes_to_free == 0 {
+                    return (
+                        EvictionLoopResult {
+                            status: EvictionLoopStatus::Ok,
+                            failure: None,
+                            sampled_keys: 0,
+                            evicted_keys: 0,
+                            bytes_freed: 0,
+                            bytes_to_free_after: 0,
+                        },
+                        deletions,
+                    );
+                }
+            }
+        } else if self.cached_memory_usage_dirty.get() != self.dirty {
+            self.refresh_estimated_memory_cache();
+            initial_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
+            if initial_state.bytes_to_free == 0 {
+                return (
+                    EvictionLoopResult {
+                        status: EvictionLoopStatus::Ok,
+                        failure: None,
+                        sampled_keys: 0,
+                        evicted_keys: 0,
+                        bytes_freed: 0,
+                        bytes_to_free_after: 0,
+                    },
+                    deletions,
+                );
+            }
         }
 
         if safety_gate.blocks_eviction() {
@@ -20930,6 +21060,8 @@ impl Store {
         // over the now-empty keyspace on the next query.
         self.cached_memory_usage_bytes.set(0);
         self.cached_memory_usage_dirty.set(0);
+        self.cached_actual_value_bytes.set(0);
+        self.cached_actual_memory_dirty.set(0);
         self.hash_field_expires.clear();
         self.hash_field_expired_counts.clear();
         self.running_digest = 0;
@@ -43965,25 +44097,208 @@ impl Store {
         usage
     }
 
+    fn refresh_estimated_memory_cache(&self) -> usize {
+        let usage = self
+            .entries
+            .iter()
+            .map(|(key, entry)| self.cached_entry_memory_usage_bytes(key, entry))
+            .sum();
+        self.cached_memory_usage_bytes.set(usage);
+        self.cached_memory_usage_dirty.set(self.dirty);
+        usage
+    }
+
+    fn refresh_actual_value_heap_cache(&self) -> usize {
+        let mut value_bytes = 0usize;
+        for (_, entry) in self.entries.iter() {
+            value_bytes = value_bytes.saturating_add(entry.value.actual_heap_bytes());
+        }
+        self.cached_actual_value_bytes.set(value_bytes);
+        self.cached_actual_memory_dirty.set(self.dirty);
+        value_bytes
+    }
+
+    fn side_structures_heap_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        if !self.expiry_deadlines.is_empty() {
+            let cap = self.expiry_deadlines.capacity();
+            let buckets = (cap.saturating_mul(8) / 7).max(8).next_power_of_two();
+            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(
+                buckets.saturating_mul(
+                    std::mem::size_of::<StoreKey>()
+                        + std::mem::size_of::<std::num::NonZeroU64>()
+                        + 1,
+                ),
+            ));
+            for key in self.expiry_deadlines.keys() {
+                bytes = bytes.saturating_add(packed_set::mimalloc_size_class(key.len()));
+            }
+        }
+        if !self.volatile_keys.is_empty() {
+            let nodes = self.volatile_keys.len().div_ceil(8);
+            bytes = bytes.saturating_add(nodes.saturating_mul(packed_set::mimalloc_size_class(
+                11 * std::mem::size_of::<StoreKey>() + 12 * std::mem::size_of::<usize>(),
+            )));
+            for key in &self.volatile_keys {
+                bytes = bytes.saturating_add(packed_set::mimalloc_size_class(key.len()));
+            }
+        }
+        if !self.stream_last_ids.is_empty() {
+            let cap = self.stream_last_ids.capacity();
+            let buckets = (cap.saturating_mul(8) / 7).max(8).next_power_of_two();
+            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(
+                buckets.saturating_mul(
+                    std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<StreamId>() + 1,
+                ),
+            ));
+            for k in self.stream_last_ids.keys() {
+                bytes = bytes.saturating_add(packed_set::mimalloc_size_class(k.capacity()));
+            }
+        }
+        if !self.stream_entries_added.is_empty() {
+            let cap = self.stream_entries_added.capacity();
+            let buckets = (cap.saturating_mul(8) / 7).max(8).next_power_of_two();
+            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(
+                buckets.saturating_mul(
+                    std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<u64>() + 1,
+                ),
+            ));
+            for k in self.stream_entries_added.keys() {
+                bytes = bytes.saturating_add(packed_set::mimalloc_size_class(k.capacity()));
+            }
+        }
+        if !self.stream_groups.is_empty() {
+            let cap = self.stream_groups.capacity();
+            let buckets = (cap.saturating_mul(8) / 7).max(8).next_power_of_two();
+            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(
+                buckets.saturating_mul(
+                    std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<StreamGroupState>() + 1,
+                ),
+            ));
+            for (k, groups) in &self.stream_groups {
+                bytes = bytes.saturating_add(packed_set::mimalloc_size_class(k.capacity()));
+                bytes = bytes.saturating_add(groups.len().saturating_mul(256));
+            }
+        }
+        bytes
+    }
+
+    fn actual_non_value_memory_bytes(&self, include_replica_buffers: bool) -> usize {
+        let mut total = self
+            .entries
+            .live_allocated_bytes()
+            .saturating_add(self.side_structures_heap_bytes())
+            .saturating_add(self.stat_used_memory_startup)
+            .saturating_add(self.scripts_memory_bytes())
+            .saturating_add(self.functions_memory_bytes())
+            .saturating_add(self.stat_clients_normal_mem_bytes);
+        if include_replica_buffers {
+            total = total.saturating_add(self.stat_clients_replica_mem_bytes);
+        }
+        total
+    }
+
+    /// Exact calibrated heap memory usage in bytes (matching live anonymous RSS
+    /// to within mimalloc page granularity), used by `INFO memory` and `MEMORY STATS`.
+    #[must_use]
+    pub fn actual_memory_usage_bytes_exact(&self) -> usize {
+        let value_bytes = if self.cached_actual_memory_dirty.get() == self.dirty
+            && (self.entries.is_empty()
+                || self.cached_actual_value_bytes.get() > 0
+                || self.dirty > 0)
+        {
+            self.cached_actual_value_bytes.get()
+        } else {
+            self.refresh_actual_value_heap_cache()
+        };
+        self.actual_non_value_memory_bytes(true)
+            .saturating_add(value_bytes)
+    }
+
+    /// Fast calibrated heap memory usage for per-write `maxmemory` pressure
+    /// checks. Uses exact O(1) `KeyDict` live allocation + headroom-tight
+    /// cached value-heap summation (rescanning every `16..=128` mutations, and
+    /// immediately once `estimated >= maxmemory_bytes` or during eviction).
+    #[must_use]
+    pub fn actual_memory_usage_bytes_for_maxmemory(&self, maxmemory_bytes: usize) -> usize {
+        let base = self.actual_non_value_memory_bytes(false);
+        if self.entries.is_empty() {
+            return base;
+        }
+        let mutations = self.dirty;
+        let cached_dirty = self.cached_actual_memory_dirty.get();
+        let cached_values = self.cached_actual_value_bytes.get();
+        let est_total = base.saturating_add(cached_values);
+        let needs_refresh = if cached_dirty == mutations && (cached_values > 0 || mutations > 0) {
+            false
+        } else if maxmemory_bytes == 0 {
+            mutations.saturating_sub(cached_dirty) >= 64
+        } else if est_total >= maxmemory_bytes {
+            mutations != cached_dirty
+        } else {
+            let headroom = maxmemory_bytes - est_total;
+            // Tight byte-aware window: at most 128 mutations when plenty of
+            // headroom remains, tightening down to 16 mutations near the cap
+            // so even 1-4 KiB writes cannot overshoot by more than ~16-64 KiB.
+            let threshold = (headroom / 8192).clamp(16, 128) as u64;
+            mutations.saturating_sub(cached_dirty) >= threshold
+        };
+        let value_bytes = if needs_refresh {
+            self.refresh_actual_value_heap_cache()
+        } else {
+            cached_values
+        };
+        base.saturating_add(value_bytes)
+    }
+
     /// Capture an exact cache update while the key's expiry and memoized value
     /// size still exist. Removing the entry invalidates both, and estimating a
     /// large collection afterwards would repeat its full sizing walk.
-    fn prepare_cached_memory_removal(&self, key: &[u8]) -> Option<(u64, usize)> {
-        let cached_bytes = self.cached_memory_usage_bytes.get();
-        if cached_bytes == 0 || self.cached_memory_usage_dirty.get() != self.dirty {
+    fn prepare_cached_memory_removal(
+        &self,
+        key: &[u8],
+    ) -> Option<(u64, Option<usize>, Option<usize>)> {
+        let entry = self.entries.get(key)?;
+        let est_next = {
+            let cached_bytes = self.cached_memory_usage_bytes.get();
+            if cached_bytes > 0 && self.cached_memory_usage_dirty.get() == self.dirty {
+                let removed_bytes = self.cached_entry_memory_usage_bytes(key, entry);
+                Some(cached_bytes.saturating_sub(removed_bytes))
+            } else {
+                None
+            }
+        };
+        let actual_next = if self.cached_actual_memory_dirty.get() == self.dirty {
+            let removed_actual = entry.value.actual_heap_bytes();
+            Some(
+                self.cached_actual_value_bytes
+                    .get()
+                    .saturating_sub(removed_actual),
+            )
+        } else {
+            None
+        };
+        if est_next.is_none() && actual_next.is_none() {
             return None;
         }
-        let entry = self.entries.get(key)?;
-        let removed_bytes = self.cached_entry_memory_usage_bytes(key, entry);
-        Some((self.dirty, cached_bytes.saturating_sub(removed_bytes)))
+        Some((self.dirty, est_next, actual_next))
     }
 
-    fn adjust_cached_memory_usage_after_remove(&self, removal: Option<(u64, usize)>) {
-        if let Some((before, remaining_bytes)) = removal
+    fn adjust_cached_memory_usage_after_remove(
+        &self,
+        removal: Option<(u64, Option<usize>, Option<usize>)>,
+    ) {
+        if let Some((before, est_remaining, actual_remaining)) = removal
             && before.saturating_add(1) == self.dirty
         {
-            self.cached_memory_usage_bytes.set(remaining_bytes);
-            self.cached_memory_usage_dirty.set(self.dirty);
+            if let Some(remaining_bytes) = est_remaining {
+                self.cached_memory_usage_bytes.set(remaining_bytes);
+                self.cached_memory_usage_dirty.set(self.dirty);
+            }
+            if let Some(remaining_actual) = actual_remaining {
+                self.cached_actual_value_bytes.set(remaining_actual);
+                self.cached_actual_memory_dirty.set(self.dirty);
+            }
         }
     }
 
@@ -97806,5 +98121,316 @@ mod tests {
             vec![0, 1]
         );
         assert!(store.getbit(b"sb_grow", bit_offset, 100).unwrap());
+    }
+
+    #[test]
+    fn packed_slab_layout_mutations_promotions_scan_copy_rename_rdb_and_calibrated_maxmemory_j6rnr8()
+    {
+        // 1. Strict compile-time & runtime layout invariants.
+        assert_eq!(std::mem::size_of::<Entry>(), 40);
+        assert_eq!(std::mem::size_of::<Value>(), 24);
+        assert_eq!(std::mem::size_of::<HashFieldMap>(), 16);
+        assert_eq!(std::mem::size_of::<ListValue>(), 16);
+        assert_eq!(std::mem::size_of::<SetValue>(), 16);
+        assert_eq!(std::mem::size_of::<SortedSet>(), 16);
+
+        let mut store = Store::new();
+        store.use_calibrated_maxmemory = true;
+        let now = 1_000_u64;
+
+        // 2. Hash: uniform fixed-len -> varint fallback -> mutation/delete/empty removal -> promotion.
+        assert_eq!(
+            store
+                .hset(
+                    b"h_pack",
+                    &[
+                        (b"f0".to_vec(), b"val0".to_vec()),
+                        (b"f1".to_vec(), b"val1".to_vec()),
+                        (b"f2".to_vec(), b"val2".to_vec()),
+                    ],
+                    now,
+                )
+                .unwrap(),
+            3
+        );
+        assert_eq!(store.object_encoding(b"h_pack", now).unwrap(), b"listpack");
+        // Overwrite existing field (same len), then switch to variable len (fixed -> varint), then delete.
+        assert_eq!(
+            store
+                .hset(b"h_pack", &[(b"f1".to_vec(), b"XXXX".to_vec())], now)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .hset(b"h_pack", &[(b"long_field".to_vec(), b"v".to_vec())], now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.object_encoding(b"h_pack", now).unwrap(), b"listpack");
+        assert_eq!(store.hget(b"h_pack", b"f1", now).unwrap(), Some(b"XXXX".to_vec()));
+        assert_eq!(
+            store.hget(b"h_pack", b"long_field", now).unwrap(),
+            Some(b"v".to_vec())
+        );
+        // HSCAN across packed hash.
+        let (hcur, hitems) = store.hscan(b"h_pack", 0, None, Some(10), now).unwrap();
+        assert_eq!(hcur, 0);
+        assert_eq!(hitems.len(), 4);
+        // Empty-collection auto-removal on HDEL of all fields.
+        assert_eq!(
+            store
+                .hdel(b"h_pack", &[b"f0", b"f1", b"f2", b"long_field"], now)
+                .unwrap(),
+            4
+        );
+        assert!(!store.exists(b"h_pack", now));
+
+        // Sticky promotion on hash-max-listpack-value threshold (> 64 bytes).
+        store
+            .hset(
+                b"h_promo",
+                &[(b"f0".to_vec(), b"short".to_vec()), (b"f1".to_vec(), vec![b'a'; 80])],
+                now,
+            )
+            .unwrap();
+        assert_eq!(store.object_encoding(b"h_promo", now).unwrap(), b"hashtable");
+        // Even after deleting the big field, promotion is sticky.
+        assert_eq!(store.hdel(b"h_promo", &[b"f1"], now).unwrap(), 1);
+        assert_eq!(store.object_encoding(b"h_promo", now).unwrap(), b"hashtable");
+
+        // 3. Set: intset -> uniform packed slab -> varint fallback -> SSCAN -> empty removal -> sticky promotion.
+        assert_eq!(
+            store
+                .sadd(b"s_pack", &[b"1".to_vec(), b"2".to_vec()], now)
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.object_encoding(b"s_pack", now).unwrap(), b"intset");
+        assert_eq!(
+            store
+                .sadd(b"s_pack", &[b"aa".to_vec(), b"bb".to_vec()], now)
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.object_encoding(b"s_pack", now).unwrap(), b"listpack");
+        assert_eq!(
+            store.sadd(b"s_pack", &[b"longer_member".to_vec()], now).unwrap(),
+            1
+        );
+        let (scur, sitems) = store.sscan(b"s_pack", 0, None, Some(10), now).unwrap();
+        assert_eq!(scur, 0);
+        assert_eq!(sitems.len(), 5);
+        assert_eq!(
+            store
+                .srem(b"s_pack", &[b"1", b"2", b"aa", b"bb", b"longer_member"], now)
+                .unwrap(),
+            5
+        );
+        assert!(!store.exists(b"s_pack", now));
+        // Sticky set promotion on member > 64 bytes.
+        store
+            .sadd(b"s_promo", &[b"m0".to_vec(), vec![b'b'; 80]], now)
+            .unwrap();
+        assert_eq!(store.object_encoding(b"s_promo", now).unwrap(), b"hashtable");
+        store.srem(b"s_promo", &[&vec![b'b'; 80][..]], now).unwrap();
+        assert_eq!(store.object_encoding(b"s_promo", now).unwrap(), b"hashtable");
+
+        // 4. List: uniform fixed-len packed slab -> varint fallback -> LPOP/RPOP/LSET/LTRIM -> empty removal -> quicklist promotion.
+        assert_eq!(
+            store
+                .rpush(
+                    b"l_pack",
+                    &[b"i00".to_vec(), b"i01".to_vec(), b"i02".to_vec()],
+                    now,
+                )
+                .unwrap(),
+            3
+        );
+        assert_eq!(store.object_encoding(b"l_pack", now).unwrap(), b"listpack");
+        assert_eq!(
+            store.lpush(b"l_pack", &[b"head_varlen".to_vec()], now).unwrap(),
+            4
+        );
+        assert_eq!(store.object_encoding(b"l_pack", now).unwrap(), b"listpack");
+        assert_eq!(
+            store.lrange(b"l_pack", 0, -1, now).unwrap(),
+            vec![
+                b"head_varlen".to_vec(),
+                b"i00".to_vec(),
+                b"i01".to_vec(),
+                b"i02".to_vec(),
+            ]
+        );
+        store.lset(b"l_pack", 1, b"updated".to_vec(), now).unwrap();
+        assert_eq!(store.lpop(b"l_pack", now).unwrap(), Some(b"head_varlen".to_vec()));
+        assert_eq!(store.rpop(b"l_pack", now).unwrap(), Some(b"i02".to_vec()));
+        assert_eq!(store.lpop(b"l_pack", now).unwrap(), Some(b"updated".to_vec()));
+        assert_eq!(store.rpop(b"l_pack", now).unwrap(), Some(b"i01".to_vec()));
+        assert!(!store.exists(b"l_pack", now));
+        // Sticky quicklist promotion past list-max-listpack-size (-2 = 8 KiB).
+        let big_elems: Vec<Vec<u8>> = (0..10).map(|_| vec![b'x'; 1024]).collect();
+        store.rpush(b"l_promo", &big_elems, now).unwrap();
+        assert_eq!(store.object_encoding(b"l_promo", now).unwrap(), b"quicklist");
+
+        // 5. SortedSet: uniform fixed-len packed slab -> score-tier update (1B->9B) -> varint fallback -> ZSCAN -> empty removal -> skiplist promotion.
+        assert_eq!(
+            store
+                .zadd(
+                    b"z_pack",
+                    &[
+                        (1.0, b"m00".to_vec()),
+                        (2.0, b"m01".to_vec()),
+                        (3.0, b"m02".to_vec()),
+                    ],
+                    ZaddOptions::default(),
+                    now,
+                )
+                .unwrap(),
+            3
+        );
+        assert_eq!(store.object_encoding(b"z_pack", now).unwrap(), b"listpack");
+        // Update score across compact-score width (1B int -> 9B non-integer float) in-place/realloc.
+        assert_eq!(
+            store
+                .zadd(b"z_pack", &[(3.1415926535, b"m01".to_vec())], ZaddOptions::default(), now)
+                .unwrap(),
+            0
+        );
+        // Add variable-length member to force fixed -> varint transition.
+        assert_eq!(
+            store
+                .zadd(b"z_pack", &[(0.5, b"var_member".to_vec())], ZaddOptions::default(), now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.object_encoding(b"z_pack", now).unwrap(), b"listpack");
+        assert_eq!(store.zrank(b"z_pack", b"var_member", now).unwrap(), Some(0));
+        assert_eq!(store.zrank(b"z_pack", b"m01", now).unwrap(), Some(3));
+        let (zcur, zitems) = store.zscan(b"z_pack", 0, None, Some(10), now).unwrap();
+        assert_eq!(zcur, 0);
+        assert_eq!(zitems.len(), 4);
+        assert_eq!(
+            store
+                .zrem(b"z_pack", &[b"m00", b"m01", b"m02", b"var_member"], now)
+                .unwrap(),
+            4
+        );
+        assert!(!store.exists(b"z_pack", now));
+        // Sticky skiplist promotion on member > 64 bytes.
+        store
+            .zadd(
+                b"z_promo",
+                &[(1.0, b"a".to_vec()), (2.0, vec![b'z'; 80])],
+                ZaddOptions::default(),
+                now,
+            )
+            .unwrap();
+        assert_eq!(store.object_encoding(b"z_promo", now).unwrap(), b"skiplist");
+
+        // 6. Seed packed collections for COPY, RENAME, SCAN, DUMP/RESTORE, and RDB v11 round-trip.
+        store
+            .hset(b"k_h", &[(b"f0".to_vec(), b"v0".to_vec()), (b"f1".to_vec(), b"v1".to_vec())], now)
+            .unwrap();
+        store
+            .sadd(b"k_s", &[b"s0".to_vec(), b"s1".to_vec(), b"s2".to_vec()], now)
+            .unwrap();
+        store
+            .rpush(b"k_l", &[b"l0".to_vec(), b"l1".to_vec(), b"l2".to_vec()], now)
+            .unwrap();
+        store
+            .zadd(b"k_z", &[(1.0, b"z0".to_vec()), (2.5, b"z1".to_vec())], ZaddOptions::default(), now)
+            .unwrap();
+
+        // COPY + RENAME
+        assert!(store.copy_key(b"k_h", b"k_h_copy", false, now).unwrap());
+        assert!(store.rename(b"k_h_copy", b"k_h_ren", now).unwrap());
+        assert_eq!(store.hget(b"k_h_ren", b"f1", now).unwrap(), Some(b"v1".to_vec()));
+
+        // Full keyspace SCAN visits every seeded key.
+        let mut seen = BTreeSet::new();
+        let mut cursor = 0u64;
+        loop {
+            let (next, batch) = store.scan(cursor, None, Some(2), None, now);
+            for k in batch {
+                seen.insert(k);
+            }
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        for expected in [b"k_h".as_slice(), b"k_h_ren", b"k_s", b"k_l", b"k_z", b"h_promo", b"s_promo", b"l_promo", b"z_promo"] {
+            assert!(seen.contains(expected), "SCAN missed key {expected:?}");
+        }
+
+        // DUMP / RESTORE round-trip across packed & promoted collections.
+        for key in [b"k_h".as_slice(), b"k_s", b"k_l", b"k_z", b"h_promo", b"s_promo", b"l_promo", b"z_promo"] {
+            let dump = store.dump_key(key, now).unwrap().expect("key exists");
+            let dst = [key, b"_restored"].concat();
+            store.restore_key(&dst, &dump, 0, true, now).unwrap();
+            let dump2 = store.dump_key(&dst, now).unwrap().expect("restored exists");
+            assert_eq!(dump, dump2, "DUMP/RESTORE mismatch for {key:?}");
+        }
+
+        // RDB v11 snapshot save & reload round-trip.
+        let rdb = store.encode_rdb_snapshot(now).unwrap();
+        let mut reloaded = Store::new();
+        reloaded.load_rdb_snapshot(&rdb, now).unwrap();
+        assert_eq!(reloaded.hget(b"k_h", b"f0", now).unwrap(), Some(b"v0".to_vec()));
+        assert!(reloaded.sismember(b"k_s", b"s2", now).unwrap());
+        assert_eq!(
+            reloaded.lrange(b"k_l", 0, -1, now).unwrap(),
+            vec![b"l0".to_vec(), b"l1".to_vec(), b"l2".to_vec()]
+        );
+        assert_eq!(reloaded.zscore(b"k_z", b"z1", now).unwrap(), Some(2.5));
+        assert_eq!(reloaded.object_encoding(b"h_promo", now).unwrap(), b"hashtable");
+        assert_eq!(reloaded.object_encoding(b"z_promo", now).unwrap(), b"skiplist");
+
+        // 7. Calibrated maxmemory eviction stays under budget with zero OOM stalls.
+        let mut mm_store = Store::new();
+        mm_store.use_calibrated_maxmemory = true;
+        mm_store.maxmemory_policy = MaxmemoryPolicy::AllKeysLru;
+        let limit = 256 * 1024; // 256 KiB tight budget
+        mm_store.maxmemory_bytes_live = limit;
+        let payload = vec![b'x'; 1024];
+        let mut total_evicted = 0usize;
+        for i in 0..600u32 {
+            let key = format!("ev:{i:04}").into_bytes();
+            let ev = mm_store.run_bounded_eviction_loop(
+                now + u64::from(i),
+                limit,
+                0,
+                5,
+                16_384,
+                EvictionSafetyGateState::default(),
+            );
+            assert_eq!(
+                ev.status,
+                EvictionLoopStatus::Ok,
+                "eviction must never stall/OOM at iter {i}: {ev:?}"
+            );
+            total_evicted += ev.evicted_keys;
+            if i % 2 == 0 {
+                mm_store.set(key, payload.clone(), None, now + u64::from(i));
+            } else {
+                mm_store
+                    .hset(
+                        &key,
+                        &[
+                            (b"f0".to_vec(), payload[..512].to_vec()),
+                            (b"f1".to_vec(), payload[512..].to_vec()),
+                        ],
+                        now + u64::from(i),
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(total_evicted > 100, "expected substantial eviction, got {total_evicted}");
+        let final_bytes = mm_store.actual_memory_usage_bytes_exact();
+        assert!(
+            final_bytes <= limit + 64 * 1024,
+            "calibrated used_memory ({final_bytes}) drifted past limit ({limit})"
+        );
     }
 }

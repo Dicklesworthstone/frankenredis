@@ -6428,6 +6428,7 @@ fn main() -> ExitCode {
         _ => RuntimePolicy::hardened(),
     };
     let mut runtime = Runtime::new(policy);
+    runtime.enable_calibrated_memory(fr_store::read_rss_anon_bytes().unwrap_or(0));
 
     // (frankenredis-4ib91) Apply the directives the argv loop and the config-file
     // parser did not name, through the very same CONFIG SET the runtime already

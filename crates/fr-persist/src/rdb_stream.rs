@@ -1004,6 +1004,25 @@ impl UpstreamStreamSkeleton {
         self.stream_length
     }
 
+    /// Approximate heap bytes owned by the retained macro-node listpack blobs
+    /// and consumer group metadata.
+    #[must_use]
+    pub fn heap_bytes_len(&self) -> usize {
+        let mut total = self
+            .nodes
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u64, u64, Vec<u8>)>());
+        for (_, _, blob) in &self.nodes {
+            total = total.saturating_add(blob.capacity());
+        }
+        total = total.saturating_add(
+            self.groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<RdbStreamConsumerGroup>()),
+        );
+        total
+    }
+
     /// Walk and VALIDATE every entry without materialising any of it.
     ///
     /// Accepts exactly what [`Self::flat_entries`] accepts and rejects exactly what

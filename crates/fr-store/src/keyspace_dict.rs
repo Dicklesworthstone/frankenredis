@@ -375,6 +375,14 @@ impl NodeKey {
     }
 
     #[inline]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(bytes) => crate::packed_set::mimalloc_size_class(bytes.len()),
+        }
+    }
+
+    #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
@@ -560,6 +568,9 @@ pub struct KeyDict<V> {
     /// `buckets.len() - 1`; bucket index = `hash & mask`.
     mask: u64,
     count: usize,
+    /// Exact mimalloc-rounded heap bytes owned by live `NodeKey::Heap` entries.
+    /// Maintained in O(1) on insert, remove, clear, and DB remap.
+    heap_key_bytes: usize,
     /// While set, [`maybe_shrink`](Self::maybe_shrink) is a no-op. Held for the span of
     /// a bulk remove-then-reinsert whose net key count is unchanged, so the table does
     /// not shrink into the drain and grow back out of the refill. See the note on
@@ -641,6 +652,7 @@ impl<V> KeyDict<V> {
             free: Vec::new(),
             mask: (n as u64) - 1,
             count: 0,
+            heap_key_bytes: 0,
             shrink_suspended: false,
             hasher: foldhash::quality::RandomState::default(),
         }
@@ -672,6 +684,63 @@ impl<V> KeyDict<V> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Exact mimalloc-rounded heap bytes owned by live heap-allocated keys
+    /// (`NodeKey::Heap`), excluding inline keys (`<= 15 B`).
+    #[must_use]
+    #[inline]
+    pub fn heap_key_bytes(&self) -> usize {
+        self.heap_key_bytes
+    }
+
+    /// Exact mimalloc-rounded heap bytes attributable to live entries and the
+    /// hash table index of this `KeyDict` (excluding `V`'s own external heap).
+    ///
+    /// Uses exact chunk bytes when no freed slots sit on the freelist, and exact
+    /// per-live-slot chunk amortization (`count * chunk_alloc / ARENA_CHUNK_LEN`)
+    /// when recycled freelist slots exist so `maxmemory` eviction immediately
+    /// observes freed slots that the next insert reuses without allocating chunks.
+    #[must_use]
+    #[inline]
+    pub fn live_allocated_bytes(&self) -> usize {
+        let chunk_alloc = crate::packed_set::mimalloc_size_class(
+            ARENA_CHUNK_LEN.saturating_mul(std::mem::size_of::<Option<Node<V>>>()),
+        );
+        let nodes_bytes = if self.count == 0 {
+            0
+        } else if self.free.is_empty() {
+            self.nodes.chunks.len().saturating_mul(chunk_alloc)
+        } else {
+            self.count.saturating_mul(chunk_alloc) / ARENA_CHUNK_LEN
+        };
+        let buckets_bytes = crate::packed_set::mimalloc_size_class(
+            self.buckets
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u32>()),
+        );
+        let bits_bytes = crate::packed_set::mimalloc_size_class(
+            self.first_byte_bits
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u16>()),
+        );
+        let free_bytes = crate::packed_set::mimalloc_size_class(
+            self.free
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u32>()),
+        );
+        let chunks_vec_bytes = crate::packed_set::mimalloc_size_class(
+            self.nodes
+                .chunks
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Box<[Option<Node<V>>]>>()),
+        );
+        nodes_bytes
+            .saturating_add(buckets_bytes)
+            .saturating_add(bits_bytes)
+            .saturating_add(free_bytes)
+            .saturating_add(chunks_vec_bytes)
+            .saturating_add(self.heap_key_bytes)
     }
 
     /// Number of buckets (power of two). Exposed for tests / sizing.
@@ -942,10 +1011,12 @@ impl<V> KeyDict<V> {
         };
         let head = self.buckets[b];
         node.next = head;
+        let key_heap = node.key.heap_bytes();
         let idx = self.alloc_node(node);
         self.buckets[b] = idx;
         self.first_byte_bits[b] |= Self::first_byte_bit(self.nodes.get(idx).key.as_slice());
         self.count += 1;
+        self.heap_key_bytes = self.heap_key_bytes.saturating_add(key_heap);
         if self.count > self.buckets.len() {
             self.grow();
         }
@@ -1047,6 +1118,9 @@ impl<V> KeyDict<V> {
                 }
                 self.free.push(cur);
                 self.count -= 1;
+                self.heap_key_bytes = self
+                    .heap_key_bytes
+                    .saturating_sub(removed.key.heap_bytes());
                 self.rebuild_first_byte_bits_for_bucket(b);
                 self.maybe_shrink();
                 return Some(removed.value);
@@ -1307,20 +1381,32 @@ impl<V> KeyDict<V> {
                 }
             }
 
-            self.nodes
-                .get_mut(tz)
+            let tz_node = self.nodes.get_mut(tz);
+            let old_hb = tz_node.key.heap_bytes();
+            tz_node
                 .key
                 .remap_db_in_place(nonzero_db, 0, db_namespace_prefix);
+            let new_hb = tz_node.key.heap_bytes();
+            self.heap_key_bytes = self
+                .heap_key_bytes
+                .saturating_sub(old_hb)
+                .saturating_add(new_hb);
             self.relink_swapped_node(tz);
         }
 
         while from_zero_head != NIL {
             let fz = from_zero_head;
             from_zero_head = self.nodes.get(fz).next;
-            self.nodes
-                .get_mut(fz)
+            let fz_node = self.nodes.get_mut(fz);
+            let old_hb = fz_node.key.heap_bytes();
+            fz_node
                 .key
                 .remap_db_in_place(0, nonzero_db, db_namespace_prefix);
+            let new_hb = fz_node.key.heap_bytes();
+            self.heap_key_bytes = self
+                .heap_key_bytes
+                .saturating_sub(old_hb)
+                .saturating_add(new_hb);
             self.relink_swapped_node(fz);
         }
 
@@ -1410,6 +1496,7 @@ impl<V> KeyDict<V> {
         self.nodes.clear();
         self.free.clear();
         self.count = 0;
+        self.heap_key_bytes = 0;
     }
 
     /// Iterate all (key, value) pairs in unspecified order.

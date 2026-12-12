@@ -5673,7 +5673,7 @@ impl Default for ServerState {
             // by TIME via `maxmemory-eviction-tenacity`; a cycle cap is the same
             // idea with a cheaper check, and the loop still exits early the moment
             // pressure clears or no candidate can be found.
-            maxmemory_eviction_max_cycles: 1000,
+            maxmemory_eviction_max_cycles: 16_384,
             eviction_safety_gate: EvictionSafetyGateState::default(),
             last_eviction_loop: None,
             active_expire_db_cursor: 0,
@@ -13609,6 +13609,14 @@ impl Runtime {
 
     pub fn set_eviction_safety_gate(&mut self, safety_gate: EvictionSafetyGateState) {
         self.server.set_eviction_safety_gate(safety_gate);
+    }
+
+    /// Enable calibrated live heap `maxmemory` pressure tracking and record the
+    /// server's startup anonymous RSS (`used_memory_startup`). Called once by
+    /// `fr-server` at boot.
+    pub fn enable_calibrated_memory(&mut self, startup_rss_anon_bytes: usize) {
+        self.server.store.stat_used_memory_startup = startup_rss_anon_bytes;
+        self.server.store.use_calibrated_maxmemory = true;
     }
 
     #[must_use]

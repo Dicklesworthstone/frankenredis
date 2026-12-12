@@ -232,6 +232,7 @@ pub struct PackedStrSet {
     len: u32,
 }
 
+#[allow(dead_code)]
 impl PackedStrSet {
     #[must_use]
     pub fn new() -> Self {
@@ -4515,6 +4516,45 @@ impl PackedStreamLog {
     }
 
     #[must_use]
+    pub fn inner_heap_bytes(&self) -> usize {
+        let arena_bytes = mimalloc_size_class(self.arena.capacity());
+        let tail_bytes = self.tail.as_ref().map_or(0, |node| {
+            mimalloc_size_class(
+                node.entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<StreamNodeEntry>()),
+            )
+        });
+        let mut nodes_bytes = 0usize;
+        if !self.nodes.is_empty() {
+            let btree_nodes = self.nodes.len().div_ceil(8);
+            nodes_bytes = btree_nodes.saturating_mul(mimalloc_size_class(
+                11 * (std::mem::size_of::<(u64, u64)>() + std::mem::size_of::<StreamNode>())
+                    + 12 * std::mem::size_of::<usize>(),
+            ));
+            for node in self.nodes.values() {
+                nodes_bytes = nodes_bytes.saturating_add(mimalloc_size_class(
+                    node.entries
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<StreamNodeEntry>()),
+                ));
+            }
+        }
+        let dict_bytes = mimalloc_size_class(self.dict.arena.capacity()).saturating_add(
+            mimalloc_size_class(
+                self.dict
+                    .spans
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            ),
+        );
+        arena_bytes
+            .saturating_add(tail_bytes)
+            .saturating_add(nodes_bytes)
+            .saturating_add(dict_bytes)
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -5992,6 +6032,7 @@ pub struct PackedList {
     len: usize,
 }
 
+#[allow(dead_code)]
 impl PackedList {
     #[must_use]
     pub fn new() -> Self {
@@ -8099,6 +8140,7 @@ impl Default for ListValueFull {
     }
 }
 
+#[allow(dead_code)]
 impl ListValueFull {
     fn inner_heap_bytes(&self) -> usize {
         match &self.repr_state {
@@ -8203,6 +8245,7 @@ fn materialize_pending_quicklist2(raw: &[u8]) -> ListRepr {
     ListValueFull::from_restored_quicklist2_nodes(restored).into_repr()
 }
 
+#[allow(dead_code)]
 impl ListValueFull {
     /// Every READ of the decoded form goes through here -- the single place a retained
     /// record materialises.
@@ -8307,6 +8350,7 @@ impl ListValueFull {
     }
 }
 
+#[allow(dead_code)]
 impl ListValueFull {
     /// Add `elem`'s encoded size to the running `lpBytes`. The sticky
     /// listpack→quicklist decision is NOT made here — redis decides once per
@@ -15586,7 +15630,8 @@ mod tests {
         let hmap = super::HashFieldMap::from_unique_pairs_borrowed(&borrowed_pairs);
         assert!(hmap.is_packed(), "expected Packed hash, got {hmap:?}");
         assert_eq!(hmap.len(), 10);
-        assert_eq!(hmap.allocated_heap_bytes(), 128);
+        // 10 * (2 + 7) = 90 payload bytes + 8 B header = 98 B -> PackedSlab<104> (112 B).
+        assert_eq!(hmap.allocated_heap_bytes(), 112);
 
         // 50-member string set: single-allocation fixed-length slab (50x5=250B + 8B -> 320B).
         let members: Vec<Vec<u8>> = (0..50).map(|i| format!("m{i:04}").into_bytes()).collect();

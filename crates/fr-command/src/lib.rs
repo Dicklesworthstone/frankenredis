@@ -19401,13 +19401,32 @@ fn info(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, C
 
     // Memory section
     if section_requested("memory") {
-        let used_memory = store.estimate_memory_usage_bytes();
+        // (frankenredis-j6rnr.3) Report calibrated live heap bytes (`KeyDict`
+        // mimalloc-aligned chunks/buckets/keys + `Value::actual_heap_bytes()` +
+        // side maps + startup RssAnon + clients + scripts + functions) so
+        // `INFO memory` `used_memory` tracks real kernel `RssAnon` within
+        // `[0.90, 1.10]` across all data families.
+        let used_memory_startup = store.stat_used_memory_startup;
+        const DICT_ENTRY_BYTES_FOR_OVERHEAD: usize = 64;
+        let mut used_memory_overhead: usize = used_memory_startup
+            .saturating_add(store.stat_clients_replica_mem_bytes)
+            .saturating_add(store.stat_clients_normal_mem_bytes)
+            .saturating_add(store.scripts_memory_bytes())
+            .saturating_add(store.functions_memory_bytes());
+        for db in 0..store.database_count {
+            let keys = store.dbsize_in_db(db);
+            if keys == 0 {
+                continue;
+            }
+            let expires = store.expires_in_db(db);
+            used_memory_overhead = used_memory_overhead
+                .saturating_add(keys.saturating_mul(DICT_ENTRY_BYTES_FOR_OVERHEAD))
+                .saturating_add(expires.saturating_mul(DICT_ENTRY_BYTES_FOR_OVERHEAD));
+        }
+        let used_memory = store
+            .actual_memory_usage_bytes_exact()
+            .max(used_memory_overhead);
         let used_memory_human = format_bytes_human(used_memory);
-        // (CrimsonHawk) Report the RSS sampled by `record_ops_sec_sample` (the
-        // ~100ms event-loop tick = redis's serverCron hz=10 equivalent), instead
-        // of reading the 8KB /proc/self/status on EVERY INFO. Matches upstream,
-        // which reports the cron-sampled RSS. Fall back to a fresh read only
-        // before the first sample (cold start), preserving peak tracking there.
         let used_memory_rss = if store.stat_used_memory_rss != 0 {
             store.stat_used_memory_rss
         } else {
@@ -19423,37 +19442,21 @@ fn info(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, C
             1.0
         };
 
-        let peak = store.stat_used_memory_peak;
+        let peak = store.stat_used_memory_peak.max(used_memory);
         let peak_human = format_bytes_human(peak);
         let peak_perc = if peak > 0 {
-            (used_memory_rss as f64 / peak as f64) * 100.0
+            (used_memory as f64 / peak as f64) * 100.0
         } else {
             100.0
         };
+        let used_memory_dataset = used_memory.saturating_sub(used_memory_overhead);
+        let net_usage = used_memory.saturating_sub(used_memory_startup);
+        let used_memory_dataset_perc = if net_usage > 0 {
+            (used_memory_dataset as f64 / net_usage as f64) * 100.0
+        } else {
+            0.0
+        };
 
-        // (frankenredis-d9mxz) Compute used_memory_overhead from the
-        // same component summation MEMORY STATS uses (wkglo). This is
-        // upstream object.c::getMemoryOverheadData's mh->overhead_total
-        // = startup + repl_backlog + clients_slaves + clients_normal +
-        // cluster_links + aof_buffer + lua_caches + functions_caches
-        // + per-db hashtable overheads. fr's startup/repl_backlog/
-        // cluster_links/aof_buffer are all 0 currently — separate gaps.
-        const DICT_ENTRY_BYTES_FOR_OVERHEAD: usize = 64;
-        let mut used_memory_overhead: usize = store
-            .stat_clients_replica_mem_bytes
-            .saturating_add(store.stat_clients_normal_mem_bytes)
-            .saturating_add(store.scripts_memory_bytes())
-            .saturating_add(store.functions_memory_bytes());
-        for db in 0..store.database_count {
-            let keys = store.dbsize_in_db(db);
-            if keys == 0 {
-                continue;
-            }
-            let expires = store.expires_in_db(db);
-            used_memory_overhead = used_memory_overhead
-                .saturating_add(keys.saturating_mul(DICT_ENTRY_BYTES_FOR_OVERHEAD))
-                .saturating_add(expires.saturating_mul(DICT_ENTRY_BYTES_FOR_OVERHEAD));
-        }
         info.push_str("# Memory\r\n");
         let _ = write!(info, "used_memory:{used_memory}\r\n");
         let _ = write!(info, "used_memory_human:{used_memory_human}\r\n");
@@ -19463,19 +19466,12 @@ fn info(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, C
         let _ = write!(info, "used_memory_peak_human:{peak_human}\r\n");
         let _ = write!(info, "used_memory_peak_perc:{peak_perc:.2}%\r\n");
         let _ = write!(info, "used_memory_overhead:{used_memory_overhead}\r\n");
-        info.push_str("used_memory_startup:0\r\n");
-        // (frankenredis-d9mxz) fr's `used_memory` = estimate_memory_usage_bytes
-        // is the *dataset-only* accounting (hand-counted bytes for keys
-        // + value structures). Upstream's used_memory is total heap
-        // allocation including overhead, so upstream computes
-        // dataset = used_memory - overhead. fr's used_memory IS
-        // dataset, so used_memory_dataset == used_memory and the perc
-        // is 100% by definition. This intentional divergence keeps
-        // fr's other accounting (MEMORY USAGE etc.) coherent — exact
-        // total-heap accounting would require a jemalloc/mimalloc
-        // sampler that #![forbid(unsafe_code)] blocks.
-        let _ = write!(info, "used_memory_dataset:{used_memory}\r\n");
-        info.push_str("used_memory_dataset_perc:100.00%\r\n");
+        let _ = write!(info, "used_memory_startup:{used_memory_startup}\r\n");
+        let _ = write!(info, "used_memory_dataset:{used_memory_dataset}\r\n");
+        let _ = write!(
+            info,
+            "used_memory_dataset_perc:{used_memory_dataset_perc:.2}%\r\n"
+        );
         // (frankenredis-fqwyf) maxmemory/maxmemory_human/maxmemory_policy
         // are emitted later in the section per upstream
         // server.c::genRedisInfoString — right after
@@ -27725,9 +27721,7 @@ fn memory_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFr
         // emitting the upstream-shape array (with zero placeholders
         // for unmodeled counters) lets clients that parse this as a
         // map work correctly. (br-frankenredis-s14v)
-        let used = store.estimate_memory_usage_bytes() as i64;
         let total_keys = store.total_keys_across_dbs() as i64;
-        let bytes_per_key = if total_keys > 0 { used / total_keys } else { 0 };
         fn pair(k: &str, v: i64) -> [RespFrame; 2] {
             [
                 RespFrame::BulkString(Some(k.as_bytes().to_vec())),
@@ -27751,14 +27745,11 @@ fn memory_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFr
             [RespFrame::BulkString(Some(k.as_bytes().to_vec())), value]
         }
         let mut items = Vec::with_capacity(60);
-        // (frankenredis-wkglo) Track overhead components as we emit them
-        // so the trailing `overhead.total` row is the real sum, matching
-        // upstream object.c::getMemoryOverheadData:
-        //   mh->overhead_total = mh->startup_allocated + mh->repl_backlog
-        //     + mh->clients_slaves + mh->clients_normal + mh->cluster_links
-        //     + mh->aof_buffer + mh->lua_caches + mh->functions_caches
-        //     + sum-over-dbs(main_bytes + expires_bytes).
-        let startup_allocated: i64 = 0;
+        // (frankenredis-wkglo / j6rnr.3) Track overhead components as we emit them
+        // so `overhead.total` is the real sum, and `total.allocated` matches the
+        // calibrated `INFO memory` `used_memory` (guaranteed >= `overhead.total`
+        // so `dataset.bytes = total.allocated - overhead.total >= 0`).
+        let startup_allocated: i64 = store.stat_used_memory_startup as i64;
         let replication_backlog: i64 = 0;
         let clients_slaves: i64 = store.stat_clients_replica_mem_bytes as i64;
         let clients_normal: i64 = store.stat_clients_normal_mem_bytes as i64;
@@ -27774,11 +27765,6 @@ fn memory_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFr
             .saturating_add(aof_buffer)
             .saturating_add(lua_caches)
             .saturating_add(functions_caches);
-        // (frankenredis-nckib) Per-db hashtable overhead (dictEntry bytes for
-        // keys + expires) is part of overhead.total. Sum it UP-FRONT so the
-        // emitted total.allocated already reflects the full overhead; the per-db
-        // display loop below reuses the same per-db figures without
-        // re-accumulating into overhead_total (which would double-count).
         const DICT_ENTRY_BYTES: i64 = 64;
         let mut hashtable_overhead: i64 = 0;
         for db in 0..store.database_count {
@@ -27792,12 +27778,14 @@ fn memory_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFr
                 .saturating_add((expires as i64).saturating_mul(DICT_ENTRY_BYTES));
         }
         overhead_total = overhead_total.saturating_add(hashtable_overhead);
-        // (frankenredis-nckib) `used` (== dataset.bytes) is DATA-ONLY; the grand
-        // total allocated memory is data + overhead. Emitting total.allocated =
-        // used alone violated upstream's invariant total_allocated >=
-        // overhead_total (object.c getMemoryOverheadData) and made the derived
-        // dataset.bytes (= total - overhead) and allocator.* fields inconsistent.
-        let total_allocated: i64 = used.saturating_add(overhead_total);
+        let total_allocated: i64 =
+            (store.actual_memory_usage_bytes_exact() as i64).max(overhead_total);
+        let used: i64 = total_allocated.saturating_sub(overhead_total);
+        let bytes_per_key = if total_keys > 0 {
+            total_allocated / total_keys
+        } else {
+            0
+        };
         // (frankenredis-cucvq) peak.allocated is the historical max observed by
         // Store::observe_memory_sample (driven by RSS each INFO memory call).
         // Fall back to total_allocated if no peak has been sampled yet --
