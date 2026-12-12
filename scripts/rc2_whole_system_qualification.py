@@ -1159,7 +1159,11 @@ def main() -> int:
     ap.add_argument("--json-out", type=Path, default=None, help="Write JSON qualification receipt")
     args = ap.parse_args()
     try:
-        report = run_qualification(args.fr, args.redis, args.json_out)
+        report = run_qualification(
+            args.fr.resolve(),
+            args.redis.resolve(),
+            args.json_out.resolve() if args.json_out else None,
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"QUALIFICATION FAILED: {exc}", file=sys.stderr)
         return 1

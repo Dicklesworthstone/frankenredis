@@ -85,14 +85,14 @@ if [[ ! -x "$REDIS_BIN" ]]; then
 fi
 
 python3 scripts/rc2_whole_system_qualification.py \
-    --fr-bin "$FR_BIN" \
-    --redis-bin "$REDIS_BIN" \
-    --report "$ROOT/artifacts/rc2_whole_system_qualification_report.json"
+    --fr "$FR_BIN" \
+    --redis "$REDIS_BIN" \
+    --json-out "$ROOT/artifacts/rc2_whole_system_qualification_report.json"
 
 python3 scripts/memory_calibration_gate.py \
     --fr "$FR_BIN" \
     --redis "$REDIS_BIN" \
-    --report "$ROOT/artifacts/memory_calibration_gate_report.json" \
+    --json-out "$ROOT/artifacts/memory_calibration_gate_report.json" \
     --enforce
 
 echo "=== [4/4] Verify durable 89/89 upstream Redis 7.2.4 Tcl receipt (fail-closed) ==="

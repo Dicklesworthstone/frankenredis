@@ -10012,11 +10012,11 @@ impl ListValue {
     ) {
         if fill == -2 {
             let count = self.len() as u64;
-            if !list_node_exceeds_limit(-2, lp_before_command + raw_add, count) {
-                if let ListViewMut::PackedSlab { header, .. } = self.0.view_mut() {
-                    header.arg1 |= 1;
-                    return;
-                }
+            if !list_node_exceeds_limit(-2, lp_before_command + raw_add, count)
+                && let ListViewMut::PackedSlab { header, .. } = self.0.view_mut()
+            {
+                header.arg1 |= 1;
+                return;
             }
         }
         self.materialize_full()
@@ -10027,11 +10027,11 @@ impl ListValue {
         if fill == -2 {
             let lp_now = self.listpack_byte_len();
             let count = self.len() as u64 + 1;
-            if !list_node_exceeds_limit(-2, lp_now + value_raw_len, count) {
-                if let ListViewMut::PackedSlab { header, .. } = self.0.view_mut() {
-                    header.arg1 |= 1;
-                    return;
-                }
+            if !list_node_exceeds_limit(-2, lp_now + value_raw_len, count)
+                && let ListViewMut::PackedSlab { header, .. } = self.0.view_mut()
+            {
+                header.arg1 |= 1;
+                return;
             }
         }
         self.materialize_full().note_lset_grow(value_raw_len, fill);
