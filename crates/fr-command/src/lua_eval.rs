@@ -867,13 +867,6 @@ enum CoroutineFrame {
         yield_was_last: bool,
         body: Block,
     },
-    /// Resume `for <names> in <iter_fn, state, control>` after a Lua `iter_fn` yielded.
-    GenericForAfterIterCall {
-        names: Vec<String>,
-        iter_fn: LuaValue,
-        state: LuaValue,
-        body: Block,
-    },
     /// Resume `for <names> in ... do <body> end` after its body completed
     /// (iteration scope is still pushed on `env`).
     GenericForAfterBody {
@@ -7137,19 +7130,14 @@ impl<'a> LuaState<'a> {
                 return Err(self.stop_error.clone());
             }
             let mut iter_args = vec![state.clone(), control.clone()];
-            let results = match self.call_function(&iter_fn, &mut iter_args, env, varargs) {
-                Ok(r) => r,
-                Err(err) if self.is_active_yield(&err) => {
-                    self.push_unwind_frame(CoroutineFrame::GenericForAfterIterCall {
-                        names: names.to_vec(),
-                        iter_fn,
-                        state: iter_args[0].clone(),
-                        body: body.to_vec(),
-                    });
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
-            };
+            // Lua 5.1 `lvm.c::OP_TFORLOOP` invokes the generic-for iterator
+            // function via `luaD_call` (a C-call boundary), so yielding from
+            // inside the iterator function itself raises "attempt to yield
+            // across metamethod/C-call boundary", whereas yielding inside the
+            // loop body IS permitted.
+            let results = self.with_non_yieldable(|s| {
+                s.call_function(&iter_fn, &mut iter_args, env, varargs)
+            })?;
             // Update state from mutated args (needed for stateful iterators like gmatch)
             state = iter_args[0].clone();
             let first = results.first().cloned().unwrap_or(LuaValue::Nil);
@@ -7201,54 +7189,6 @@ impl<'a> LuaState<'a> {
             }
         }
         Ok(ControlFlow::None)
-    }
-
-    fn run_generic_for_after_iter_results(
-        &mut self,
-        names: &[String],
-        iter_fn: LuaValue,
-        state: LuaValue,
-        results: Vec<LuaValue>,
-        body: &[(u32, Stmt)],
-        env: &mut Env,
-        varargs: &mut Vec<LuaValue>,
-    ) -> Result<ControlFlow, String> {
-        let first = results.first().cloned().unwrap_or(LuaValue::Nil);
-        if matches!(first, LuaValue::Nil) {
-            return Ok(ControlFlow::None);
-        }
-        let control = first;
-        env.push_scope();
-        for (i, name) in names.iter().enumerate() {
-            let val = results.get(i).cloned().unwrap_or(LuaValue::Nil);
-            env.set_local(name, val);
-        }
-        let cf = match self.exec_stmts(body, env, varargs) {
-            Ok(cf) => cf,
-            Err(err) if self.is_active_yield(&err) => {
-                self.push_unwind_frame(CoroutineFrame::GenericForAfterBody {
-                    names: names.to_vec(),
-                    iter_fn,
-                    state,
-                    control,
-                    body: body.to_vec(),
-                });
-                return Err(err);
-            }
-            Err(err) => {
-                env.pop_scope();
-                return Err(err);
-            }
-        };
-        env.pop_scope();
-        match cf {
-            ControlFlow::Break => Ok(ControlFlow::None),
-            ControlFlow::Return(v) => Ok(ControlFlow::Return(v)),
-            ControlFlow::TailCall(tc) => Ok(ControlFlow::TailCall(tc)),
-            ControlFlow::None => {
-                self.run_generic_for_loop(names, iter_fn, state, control, body, env, varargs)
-            }
-        }
     }
 
     fn numeric_for_add_assign_accumulator_slot(
@@ -10563,31 +10503,6 @@ impl<'a> LuaState<'a> {
                         Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                     }
                 }
-                CoroutineFrame::GenericForAfterIterCall {
-                    names,
-                    iter_fn,
-                    state,
-                    body,
-                } => {
-                    let results = match signal {
-                        ResumeSignal::Value(v) => v,
-                        ResumeSignal::Flow(_) => Vec::new(),
-                    };
-                    match self.run_generic_for_after_iter_results(
-                        &names, iter_fn, state, results, &body, env, varargs,
-                    ) {
-                        Ok(cf) => signal = ResumeSignal::Flow(cf),
-                        Err(err) if self.is_active_yield(&err) => {
-                            let values = self.pending_yield.take().unwrap_or_default();
-                            prepend_unwound(self, &mut frames);
-                            self.call_depth = base_call_depth;
-                            self.lua_frame_kinds.truncate(base_kind_len);
-                            self.current_source_label = outer_source_label;
-                            return Ok(CoroutineRun::Yield { values, frames });
-                        }
-                        Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
-                    }
-                }
                 CoroutineFrame::GenericForAfterBody {
                     names,
                     iter_fn,
@@ -11255,6 +11170,8 @@ impl<'a> LuaState<'a> {
         }
         match run_result {
             Ok(CoroutineRun::Complete(vals)) => {
+                self.pending_error_value = None;
+                self.pending_error_is_raw_body = false;
                 let mut inner = coroutine.inner.borrow_mut();
                 inner.status = LuaCoroutineStatus::Dead;
                 inner.frames.clear();
@@ -11306,7 +11223,16 @@ impl<'a> LuaState<'a> {
                 inner.status = LuaCoroutineStatus::Dead;
                 inner.frames.clear();
                 inner.accounted_frame_bytes = 0;
-                Ok(vec![LuaValue::Bool(false), LuaValue::Str(err.into_bytes())])
+                drop(inner);
+                let err_val =
+                    if err == LUA_TYPED_ERROR_SENTINEL && self.pending_error_value.is_some() {
+                        self.pending_error_value.take().unwrap()
+                    } else {
+                        self.pending_error_value = None;
+                        LuaValue::Str(stamp_user_script_line(err, self.current_line).into_bytes())
+                    };
+                self.pending_error_is_raw_body = false;
+                Ok(vec![LuaValue::Bool(false), err_val])
             }
         }
     }
@@ -12144,7 +12070,12 @@ impl<'a> LuaState<'a> {
                     [LuaValue::Bool(false), LuaValue::Str(err), ..] => {
                         Err(String::from_utf8_lossy(err).to_string())
                     }
-                    [LuaValue::Bool(false), ..] => Err("cannot resume coroutine".to_string()),
+                    [LuaValue::Bool(false), err_val, ..] => {
+                        self.pending_error_value = Some(err_val.clone());
+                        self.pending_error_is_raw_body = false;
+                        Err(LUA_TYPED_ERROR_SENTINEL.to_string())
+                    }
+                    [LuaValue::Bool(false)] => Err("cannot resume coroutine".to_string()),
                     _ => Ok(Vec::new()),
                 }),
             // (frankenredis-lua-tail-calls-ps0le) THE TRAMPOLINE. A `return f(...)` in the body
@@ -37031,6 +36962,337 @@ end
             assert!(
                 matches!(iter_xpcall_handler, Err(ref e) if e.contains("maximum iteration count")),
                 "xpcall error handler abort must NOT be swallowed as 'error in error handling': {iter_xpcall_handler:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_coroutine_yield_blocks_loops_helpers_and_expressions_6ax94() {
+        let mut store = Store::new();
+
+        // 1. Nested if/elseif/else, while, repeat..until, numeric for, generic for (ipairs +
+        //    custom yielding Lua iterator), and do..end lexical blocks.
+        let nested_blocks = eval_script(
+            br#"
+            local co = coroutine.create(function(start)
+                local out = {}
+                if start == 1 then
+                    local x = coroutine.yield('if')
+                    out[#out + 1] = x
+                elseif start == 2 then
+                    out[#out + 1] = 'never'
+                else
+                    out[#out + 1] = 'never2'
+                end
+                local i = 0
+                while i < 2 do
+                    i = i + 1
+                    out[#out + 1] = coroutine.yield('w' .. i)
+                end
+                local r = 0
+                repeat
+                    r = r + 1
+                    local rv = coroutine.yield('r' .. r)
+                    out[#out + 1] = rv
+                until r == 2
+                for k = 1, 2 do
+                    do
+                        local dv = coroutine.yield('f' .. k)
+                        out[#out + 1] = dv
+                    end
+                end
+                for idx, val in ipairs({'a', 'b'}) do
+                    out[#out + 1] = idx .. ':' .. coroutine.yield('ip:' .. val)
+                end
+                local function custom_iter(state, ctrl)
+                    if ctrl >= state then return nil end
+                    local next_v = ctrl + 1
+                    return next_v, 'iter:' .. next_v
+                end
+                for k, tag in custom_iter, 2, 0 do
+                    out[#out + 1] = 'c' .. k .. '=' .. coroutine.yield(tag)
+                end
+                return table.concat(out, ',')
+            end)
+            local log = {}
+            local ok, v = coroutine.resume(co, 1)
+            local step = 0
+            while ok and coroutine.status(co) == 'suspended' do
+                step = step + 1
+                log[#log + 1] = v
+                ok, v = coroutine.resume(co, 'R' .. step)
+            end
+            return {ok and 1 or 0, coroutine.status(co), table.concat(log, '|'), v}
+            "#,
+            &[],
+            &[],
+            &mut store,
+            10,
+        )
+        .expect("nested block coroutine yields");
+        assert_eq!(
+            nested_blocks,
+            RespFrame::Array(Some(vec![
+                RespFrame::Integer(1),
+                RespFrame::BulkString(Some(b"dead".to_vec())),
+                RespFrame::BulkString(Some(
+                    b"if|w1|w2|r1|r2|f1|f2|ip:a|ip:b|iter:1|iter:2".to_vec()
+                )),
+                RespFrame::BulkString(Some(
+                    b"R1,R2,R3,R4,R5,R6,R7,1:R8,2:R9,c1=R10,c2=R11".to_vec()
+                )),
+            ]))
+        );
+
+        // 2. 5-level Lua helper call stack + expressions (`1 + h()`, `f(a, h())`, table
+        //    constructor `{h(), k = h()}`) + tail-call yield + aliased `local y = coroutine.yield`
+        //    + multi-value yield/resume passing + diagnostics verification.
+        let mut state = LuaState::new(&mut store, 11);
+        let helpers_script = br#"
+            local y = coroutine.yield
+            local function l5(n)
+                local a, b = y(n, n * 10)
+                return a + b
+            end
+            local function l4(n) return l5(n + 1) end
+            local function l3(n) return 100 + l4(n) end
+            local function l2(n)
+                local function pair(p, q) return p + q end
+                return pair(l3(n), l4(n + 2))
+            end
+            local function l1(n)
+                local t = {l2(n), k = l5(n + 5)}
+                return t[1] + t.k
+            end
+            local co = coroutine.create(function(seed)
+                return l1(seed)
+            end)
+            local ok1, y1a, y1b = coroutine.resume(co, 1)
+            local ok2, y2a, y2b = coroutine.resume(co, 3, 4)
+            local ok3, y3a, y3b = coroutine.resume(co, 5, 6)
+            local ok4, total = coroutine.resume(co, 7, 8)
+            return {
+                ok1 and 1 or 0, y1a, y1b,
+                ok2 and 1 or 0, y2a, y2b,
+                ok3 and 1 or 0, y3a, y3b,
+                ok4 and 1 or 0, total,
+                coroutine.status(co)
+            }
+        "#;
+        let helpers = state.execute(helpers_script).expect("5-level helper yield");
+        assert_eq!(
+            super::lua_to_resp(&helpers, false),
+            RespFrame::Array(Some(vec![
+                RespFrame::Integer(1),
+                RespFrame::Integer(2),
+                RespFrame::Integer(20),
+                RespFrame::Integer(1),
+                RespFrame::Integer(4),
+                RespFrame::Integer(40),
+                RespFrame::Integer(1),
+                RespFrame::Integer(6),
+                RespFrame::Integer(60),
+                RespFrame::Integer(1),
+                RespFrame::Integer(133),
+                RespFrame::BulkString(Some(b"dead".to_vec())),
+            ]))
+        );
+        assert_eq!(state.coroutine_yield_count, 3);
+        assert_eq!(state.coroutine_resume_count, 4);
+        assert!(
+            state.coroutine_peak_frame_depth >= 5,
+            "expected deep coroutine continuation stack >= 5 frames, got {}",
+            state.coroutine_peak_frame_depth
+        );
+        assert!(
+            state.coroutine_peak_frame_bytes >= state.coroutine_peak_frame_depth * 128,
+            "expected tracked coroutine frame bytes >= depth * 128, got {}",
+            state.coroutine_peak_frame_bytes
+        );
+        drop(state);
+
+        // 3. coroutine.status transitions (suspended -> running -> normal -> suspended -> dead)
+        //    and coroutine.wrap value + error propagation (both string and typed table errors).
+        let status_and_wrap = eval_script(
+            br#"
+            local parent_status_in_child = nil
+            local child_status_in_child = nil
+            local parent
+            local child = coroutine.create(function()
+                parent_status_in_child = coroutine.status(parent)
+                child_status_in_child = coroutine.status(coroutine.running())
+                return 'done_child'
+            end)
+            parent = coroutine.create(function()
+                local s_running = coroutine.status(parent)
+                local ok, r = coroutine.resume(child)
+                coroutine.yield(s_running, r)
+                return 'done_parent'
+            end)
+            local s0 = coroutine.status(parent)
+            local ok1, s_run, child_res = coroutine.resume(parent)
+            local s1 = coroutine.status(parent)
+            local ok2, pres = coroutine.resume(parent)
+            local s2 = coroutine.status(parent)
+
+            local w = coroutine.wrap(function(x)
+                local a = coroutine.yield(x + 1)
+                error('wrap_boom:' .. tostring(a), 0)
+            end)
+            local w1 = w(10)
+            local wok, werr = pcall(w, 20)
+            local wt = coroutine.wrap(function()
+                coroutine.yield('first')
+                error({code = 99})
+            end)
+            local wt1 = wt()
+            local wtok, wterr = pcall(wt)
+            return {
+                s0, s_run, parent_status_in_child, child_status_in_child, s1, s2,
+                child_res, pres, w1, wok and 1 or 0, werr, wt1, wtok and 1 or 0, wterr.code
+            }
+            "#,
+            &[],
+            &[],
+            &mut store,
+            12,
+        )
+        .expect("status transitions and coroutine.wrap");
+        assert_eq!(
+            status_and_wrap,
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"suspended".to_vec())),
+                RespFrame::BulkString(Some(b"running".to_vec())),
+                RespFrame::BulkString(Some(b"normal".to_vec())),
+                RespFrame::BulkString(Some(b"running".to_vec())),
+                RespFrame::BulkString(Some(b"suspended".to_vec())),
+                RespFrame::BulkString(Some(b"dead".to_vec())),
+                RespFrame::BulkString(Some(b"done_child".to_vec())),
+                RespFrame::BulkString(Some(b"done_parent".to_vec())),
+                RespFrame::Integer(11),
+                RespFrame::Integer(0),
+                RespFrame::BulkString(Some(b"wrap_boom:20".to_vec())),
+                RespFrame::BulkString(Some(b"first".to_vec())),
+                RespFrame::Integer(0),
+                RespFrame::Integer(99),
+            ]))
+        );
+    }
+
+    #[test]
+    fn nested_coroutine_yield_boundary_rejections_and_aborts_6ax94() {
+        let mut store = Store::new();
+
+        // 1. Negative C-call & metamethod boundary rejections must all report Lua 5.1's
+        //    exact "attempt to yield across metamethod/C-call boundary" error.
+        let boundary_cases: &[(&str, &[u8])] = &[
+            (
+                "pcall",
+                b"local co = coroutine.create(function() return pcall(function() coroutine.yield(1) end) end); local ok, pok, perr = coroutine.resume(co); return {ok and 1 or 0, pok and 1 or 0, perr, coroutine.status(co)}",
+            ),
+            (
+                "xpcall",
+                b"local co = coroutine.create(function() return xpcall(function() coroutine.yield(1) end, function(e) return e end) end); local ok, xok, xerr = coroutine.resume(co); return {ok and 1 or 0, xok and 1 or 0, xerr, coroutine.status(co)}",
+            ),
+            (
+                "string_gsub_callback",
+                b"local co = coroutine.create(function() return string.gsub('ab', '.', function(c) coroutine.yield(c); return c end) end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+            ),
+            (
+                "table_sort_comparator",
+                b"local co = coroutine.create(function() local t = {3, 1, 2}; table.sort(t, function(a, b) coroutine.yield(a); return a < b end); return t[1] end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+            ),
+            (
+                "metamethod_index",
+                b"local co = coroutine.create(function() local t = setmetatable({}, {__index = function() coroutine.yield(1); return 9 end}); return t.k end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+            ),
+            (
+                "metamethod_add",
+                b"local co = coroutine.create(function() local a = setmetatable({}, {__add = function() coroutine.yield(1); return 9 end}); return a + 1 end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+            ),
+            (
+                "metamethod_len",
+                b"local co = coroutine.create(function() local u = newproxy(true); getmetatable(u).__len = function() coroutine.yield(1); return 9 end; return #u end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+            ),
+            (
+                "generic_for_iterator_fn_lua51_tforloop",
+                b"local function iter(max, cur) if cur >= max then return nil end local nxt = cur + 1; local v = coroutine.yield('it' .. nxt); return nxt, v end; local co = coroutine.create(function() for k, v in iter, 2, 0 do end end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+            ),
+        ];
+        for (name, script) in boundary_cases {
+            let reply = eval_script(script, &[], &[], &mut store, 20)
+                .unwrap_or_else(|e| panic!("boundary case {name} failed unexpectedly: {e}"));
+            let RespFrame::Array(Some(items)) = reply else {
+                panic!("boundary case {name} expected array, got {reply:?}");
+            };
+            let has_boundary_err = items.iter().any(|f| {
+                matches!(
+                    f,
+                    RespFrame::BulkString(Some(b))
+                        if b == b"attempt to yield across metamethod/C-call boundary"
+                )
+            });
+            assert!(
+                has_boundary_err,
+                "boundary case {name} must report Lua 5.1 yield-boundary error, got {items:?}"
+            );
+            assert_eq!(
+                items.last(),
+                Some(&RespFrame::BulkString(Some(b"dead".to_vec()))),
+                "boundary case {name} coroutine must be dead after completion/error"
+            );
+        }
+
+        // 2. Uncatchable memory-limit abort during nested coroutine resume/yield bomb.
+        {
+            let mut state = LuaState::new(&mut store, 21);
+            state.set_memory_limit_bytes(256 * 1024);
+            let res = state.execute(
+                br#"
+                local co = coroutine.create(function()
+                    local s = 'x'
+                    while true do
+                        s = s .. s
+                        coroutine.yield(#s)
+                    end
+                end)
+                for i = 1, 30 do
+                    local ok, v = coroutine.resume(co)
+                    if not ok then return 'caught:' .. tostring(v) end
+                end
+                return 'survived'
+                "#,
+            );
+            assert!(
+                matches!(res, Err(ref e) if e.contains("not enough memory")),
+                "coroutine memory bomb must abort uncatchably, got {res:?}"
+            );
+        }
+
+        // 3. Uncatchable SCRIPT KILL / iteration abort inside nested coroutine resume loop.
+        {
+            let mut state = LuaState::new(&mut store, 22);
+            let res = state.execute(
+                br#"
+                local function inner()
+                    while true do
+                        coroutine.yield(1)
+                    end
+                end
+                local co = coroutine.create(function()
+                    return inner()
+                end)
+                return pcall(function()
+                    while true do
+                        local ok = coroutine.resume(co)
+                        if not ok then return 'swallowed' end
+                    end
+                end)
+                "#,
+            );
+            assert!(
+                matches!(res, Err(ref e) if e.contains("maximum iteration count")),
+                "infinite nested coroutine resume loop must abort uncatchably, got {res:?}"
             );
         }
     }

@@ -13348,6 +13348,149 @@ fn lua_hardening_differential_parity_vs_vendored_redis_724() {
 }
 
 #[test]
+fn lua_nested_coroutine_yield_differential_parity_vs_vendored_redis_724() {
+    assert!(
+        legacy_redis_server_path().is_file(),
+        "vendored Redis 7.2.4 oracle binary missing at {}",
+        legacy_redis_server_path().display()
+    );
+
+    let fr_port = reserve_port();
+    let oracle_port = reserve_port();
+    let _fr = spawn_frankenredis(fr_port, None);
+    let _oracle = spawn_legacy_redis(oracle_port);
+
+    let mut fr_client = connect_client(fr_port);
+    let mut oracle_client = connect_client(oracle_port);
+
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "nested_if_elseif_else_yield",
+            b"local co = coroutine.create(function(n) if n == 1 then local a = coroutine.yield('branch1'); return a + 10 else return 0 end end); local ok1, y = coroutine.resume(co, 1); local ok2, r = coroutine.resume(co, 5); return {ok1 and 1 or 0, y, ok2 and 1 or 0, r, coroutine.status(co)}",
+        ),
+        (
+            "nested_while_loop_yield",
+            b"local co = coroutine.create(function() local s = 0; local i = 1; while i <= 3 do s = s + coroutine.yield(i * 2); i = i + 1 end; return s end); local ys = {}; local ok, v = coroutine.resume(co); while ok and coroutine.status(co) == 'suspended' do ys[#ys+1] = v; ok, v = coroutine.resume(co, v + 1) end; return {ok and 1 or 0, table.concat(ys, ','), v}",
+        ),
+        (
+            "nested_repeat_until_yield",
+            b"local co = coroutine.create(function() local i = 0; local acc = ''; repeat i = i + 1; local got = coroutine.yield('r' .. i); acc = acc .. got until i == 3; return acc end); local ok, v = coroutine.resume(co); local n = 0; while ok and coroutine.status(co) == 'suspended' do n = n + 1; ok, v = coroutine.resume(co, v .. ':' .. n .. ';') end; return {ok and 1 or 0, v}",
+        ),
+        (
+            "nested_numeric_for_yield",
+            b"local co = coroutine.create(function() local sum = 0; for i = 1, 4 do sum = sum + coroutine.yield(i) end; return sum end); local ok, v = coroutine.resume(co); while ok and coroutine.status(co) == 'suspended' do ok, v = coroutine.resume(co, v * 10) end; return {ok and 1 or 0, v}",
+        ),
+        (
+            "nested_generic_for_ipairs_yield",
+            b"local co = coroutine.create(function() local out = {}; for k, v in ipairs({'x', 'y', 'z'}) do out[#out+1] = k .. '=' .. coroutine.yield(v) end; return table.concat(out, ',') end); local ok, v = coroutine.resume(co); while ok and coroutine.status(co) == 'suspended' do ok, v = coroutine.resume(co, string.upper(v)) end; return {ok and 1 or 0, v}",
+        ),
+        (
+            "nested_generic_for_custom_lua_iterator_yield",
+            b"local function iter(max, cur) if cur >= max then return nil end local nxt = cur + 1; local v = coroutine.yield('it' .. nxt); return nxt, v end; local co = coroutine.create(function() local out = {}; for k, v in iter, 3, 0 do out[#out+1] = k .. ':' .. v end; return table.concat(out, '|') end); local ok, v = coroutine.resume(co); while ok and coroutine.status(co) == 'suspended' do ok, v = coroutine.resume(co, v .. '!') end; return {ok and 1 or 0, v}",
+        ),
+        (
+            "five_level_lua_helper_call_yield",
+            b"local function f5(x) local a, b = coroutine.yield(x, x + 1); return a * 10 + b end; local function f4(x) return f5(x + 1) end; local function f3(x) return 100 + f4(x) end; local function f2(x) return f3(x) + f4(x + 2) end; local function f1(x) return f2(x) end; local co = coroutine.create(function(seed) return f1(seed) end); local ok1, a1, b1 = coroutine.resume(co, 1); local ok2, a2, b2 = coroutine.resume(co, 2, 3); local ok3, res = coroutine.resume(co, 4, 5); return {ok1 and 1 or 0, a1, b1, ok2 and 1 or 0, a2, b2, ok3 and 1 or 0, res, coroutine.status(co)}",
+        ),
+        (
+            "aliased_yield_and_expression_continuations",
+            b"local y = coroutine.yield; local function g(v) return y(v) end; local function add3(a, b, c) return a + b + c end; local co = coroutine.create(function() local t = {g(1), k = g(2)}; return add3(t[1], t.k, 1 + g(3)) end); local ok1, v1 = coroutine.resume(co); local ok2, v2 = coroutine.resume(co, 10); local ok3, v3 = coroutine.resume(co, 20); local ok4, res = coroutine.resume(co, 30); return {v1, v2, v3, ok4 and 1 or 0, res}",
+        ),
+        (
+            "coroutine_status_normal_and_transitions",
+            b"local s_parent = nil; local p; local c = coroutine.create(function() s_parent = coroutine.status(p); return coroutine.status(coroutine.running()) end); p = coroutine.create(function() local r1 = coroutine.status(p); local ok, rc = coroutine.resume(c); coroutine.yield(r1, rc); return 'end' end); local s0 = coroutine.status(p); local ok1, r1, rc = coroutine.resume(p); local s1 = coroutine.status(p); local ok2, fin = coroutine.resume(p); local s2 = coroutine.status(p); return {s0, r1, s_parent, rc, s1, s2, fin}",
+        ),
+        (
+            "coroutine_wrap_multi_yield_and_error",
+            b"local w = coroutine.wrap(function(x) local a, b = coroutine.yield(x + 1, x + 2); error('boom:' .. a .. ':' .. b, 0) end); local r1, r2 = w(5); local ok, err = pcall(w, 'A', 'B'); return {r1, r2, ok and 1 or 0, err}",
+        ),
+        (
+            "negative_boundary_pcall",
+            b"local co = coroutine.create(function() return pcall(function() coroutine.yield(1) end) end); local ok, pok, err = coroutine.resume(co); return {ok and 1 or 0, pok and 1 or 0, err, coroutine.status(co)}",
+        ),
+        (
+            "negative_boundary_xpcall",
+            b"local co = coroutine.create(function() return xpcall(function() coroutine.yield(1) end, function(e) return e end) end); local ok, xok, err = coroutine.resume(co); return {ok and 1 or 0, xok and 1 or 0, err, coroutine.status(co)}",
+        ),
+        (
+            "negative_boundary_string_gsub",
+            b"local co = coroutine.create(function() return string.gsub('ab', '.', function(c) coroutine.yield(c); return c end) end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+        ),
+        (
+            "negative_boundary_table_sort",
+            b"local co = coroutine.create(function() local t = {3, 1, 2}; table.sort(t, function(a, b) coroutine.yield(a); return a < b end); return t[1] end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+        ),
+        (
+            "negative_boundary_metamethod_index",
+            b"local co = coroutine.create(function() local t = setmetatable({}, {__index = function() coroutine.yield(1); return 9 end}); return t.k end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+        ),
+        (
+            "negative_boundary_metamethod_add",
+            b"local co = coroutine.create(function() local a = setmetatable({}, {__add = function() coroutine.yield(1); return 9 end}); return a + 1 end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+        ),
+        (
+            "negative_boundary_metamethod_len",
+            b"local co = coroutine.create(function() local u = newproxy(true); getmetatable(u).__len = function() coroutine.yield(1); return 9 end; return #u end); local ok, err = coroutine.resume(co); return {ok and 1 or 0, err, coroutine.status(co)}",
+        ),
+    ];
+
+    for (case_id, script) in cases {
+        let fr_reply = send_command(&mut fr_client, &[b"EVAL", script, b"0"]);
+        let oracle_reply = send_command(&mut oracle_client, &[b"EVAL", script, b"0"]);
+        let fr_wire = fr_reply.to_bytes();
+        let oracle_wire = oracle_reply.to_bytes();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "differential_case": case_id,
+                "fr_wire": String::from_utf8_lossy(&fr_wire),
+                "redis_724_wire": String::from_utf8_lossy(&oracle_wire),
+                "match": fr_wire == oracle_wire,
+            })
+        );
+        assert_eq!(
+            fr_wire,
+            oracle_wire,
+            "Nested coroutine differential mismatch vs Redis 7.2.4 on case {case_id}:\n  fr:     {fr_reply:?}\n  oracle: {oracle_reply:?}"
+        );
+    }
+
+    // Live TCP SCRIPT KILL during an infinite nested coroutine resume loop must abort cleanly
+    // and leave the server healthy.
+    let mut killer = connect_client(fr_port);
+    let eval_handle = std::thread::spawn(move || {
+        let mut c = connect_client(fr_port);
+        send_command(
+            &mut c,
+            &[
+                b"EVAL",
+                b"local function spin() while true do coroutine.yield(1) end end local co = coroutine.create(function() return spin() end) return pcall(function() while true do coroutine.resume(co) end end)",
+                b"0",
+            ],
+        )
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    let kill_reply = send_command(&mut killer, &[b"SCRIPT", b"KILL"]);
+    let eval_reply = eval_handle.join().expect("join eval thread");
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "case": "live_tcp_script_kill_nested_coroutine_loop",
+            "kill_reply": format!("{kill_reply:?}"),
+            "eval_reply": format!("{eval_reply:?}"),
+        })
+    );
+    assert!(
+        matches!(eval_reply, RespFrame::Error(ref msg) if msg.contains("Script killed") || msg.contains("maximum iteration count")),
+        "nested coroutine infinite loop must abort cleanly on SCRIPT KILL or iteration cap: {eval_reply:?}"
+    );
+    assert_eq!(
+        send_command(&mut killer, &[b"PING"]),
+        RespFrame::SimpleString("PONG".to_string())
+    );
+}
+
+#[test]
 fn hardened_auth_backoff_redacted_ledger_and_fail_closed_tls_port() {
     let dir = unique_temp_dir("fr-e2e-security-auth-tls");
     let ledger_path = dir.join("threat-ledger.jsonl");

@@ -2803,7 +2803,9 @@ pub fn dispatch_argv_with_meta(
     //   5. Write command allow (`scriptVerifyWriteCommandAllow`: RO-script, RO-replica, disk, quorum)
     //   6. OOM (`scriptVerifyOOM`)
     //   7. Cluster state (`scriptVerifyClusterState`)
-    let script_gates_eligible = store.script_nesting_level >= 1
+    let in_script_context =
+        store.script_nesting_level >= 1 || store.dispatch_client_ctx.in_script;
+    let script_gates_eligible = in_script_context
         && pre_resolved_meta.map_or_else(
             || check_full_command_arity(argv).is_ok(),
             |meta| meta.canonical.is_some() && meta.arity_ok,
@@ -2857,7 +2859,7 @@ pub fn dispatch_argv_with_meta(
                 let msg = format!(
                     "User {acl_denied_user} has no permissions to run the '{acl_command_fullname}' command"
                 );
-                let error = if store.script_nesting_level >= 1 {
+                let error = if in_script_context {
                     CommandError::Custom(format!("ERR ACL failure in script: {msg}"))
                 } else {
                     CommandError::Custom(format!("NOPERM {msg}"))
@@ -2885,7 +2887,7 @@ pub fn dispatch_argv_with_meta(
                 )
             }
         };
-        let context = if store.script_nesting_level >= 1 {
+        let context = if in_script_context {
             DispatchAclLogContext::Lua
         } else {
             DispatchAclLogContext::Toplevel
@@ -2957,7 +2959,7 @@ pub fn dispatch_argv_with_meta(
         ));
     }
     if store.cluster_enabled
-        && store.script_nesting_level >= 1
+        && in_script_context
         && !store.must_obey_client
         && let Some(error) = script_cluster_admission_error(
             argv,
@@ -62841,6 +62843,8 @@ mod tests {
             "nested_function.lua",
             "nested_pcall_xpcall_oom_bomb.lua",
             "newproxy_userdata_len.lua",
+            "nested_coroutine_yield_blocks.lua",
+            "coroutine_yield_c_boundary_error.lua",
         ];
         assert!(
             mode_prefixed.len() >= 14,
@@ -62875,6 +62879,21 @@ mod tests {
             ("ipairs_iter.lua", RespFrame::Integer(60)),
             ("nested_function.lua", RespFrame::Integer(11)),
             ("newproxy_userdata_len.lua", RespFrame::Integer(77)),
+            ("nested_coroutine_yield_blocks.lua", RespFrame::Integer(22)),
+            (
+                "coroutine_yield_c_boundary_error.lua",
+                RespFrame::Array(Some(vec![
+                    RespFrame::Integer(1),
+                    RespFrame::Integer(0),
+                    RespFrame::BulkString(Some(
+                        b"attempt to yield across metamethod/C-call boundary".to_vec(),
+                    )),
+                    RespFrame::Integer(0),
+                    RespFrame::BulkString(Some(
+                        b"attempt to yield across metamethod/C-call boundary".to_vec(),
+                    )),
+                ])),
+            ),
         ];
         for (name, expected) in cases {
             let body = read_body(&corpus_root, name);
