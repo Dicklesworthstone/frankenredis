@@ -1624,6 +1624,22 @@ fn aof_fast_buf_preserves_fifo_order_with_aof_records_and_reload() {
         rt.execute_plain_set_borrowed_with_aof_fast_buf(b"k:1", b"v1", wire1, 1000),
         None
     );
+    // Bootstrap the initial AOF generation via one normal write + flush (sets aof_selected_db = usize::MAX).
+    assert_eq!(
+        rt.execute_frame(command(&[b"SET", b"seed", b"ok"]), 1000),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    rt.flush_aof_to_disk(1000);
+    // A brand-new incremental file has no SELECT context yet (aof_selected_db == usize::MAX),
+    // so fast_buf declines until the first normal write establishes `SELECT 0` in the file.
+    assert_eq!(
+        rt.execute_plain_set_borrowed_with_aof_fast_buf(b"k:1", b"v1", wire1, 1000),
+        None
+    );
+    assert_eq!(
+        rt.execute_frame(command(&[b"SET", b"seed2", b"ok2"]), 1000),
+        RespFrame::SimpleString("OK".to_string())
+    );
     rt.flush_aof_to_disk(1000);
 
     // First write via borrowed SET fast path (lowercase command verb tests canonicalization).
@@ -1657,6 +1673,14 @@ fn aof_fast_buf_preserves_fifo_order_with_aof_records_and_reload() {
     rt.flush_aof_to_disk(1005);
 
     let mut reloaded = load_fresh_runtime(&path);
+    assert_eq!(
+        reloaded.execute_frame(command(&[b"GET", b"seed"]), 2000),
+        RespFrame::BulkString(Some(b"ok".to_vec()))
+    );
+    assert_eq!(
+        reloaded.execute_frame(command(&[b"GET", b"seed2"]), 2000),
+        RespFrame::BulkString(Some(b"ok2".to_vec()))
+    );
     assert_eq!(
         reloaded.execute_frame(command(&[b"GET", b"k:1"]), 2000),
         RespFrame::BulkString(Some(b"v1:tail".to_vec()))
