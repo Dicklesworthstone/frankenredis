@@ -14835,3 +14835,213 @@ fn direct_bulk_accumulator_fragmented_tcp_parity_and_limits_j6rnr() {
         RespFrame::SimpleString("PONG".to_string())
     );
 }
+
+/// Companion live differential parity test for single-pass retained collection RESTORE (j6rnr.7):
+/// verifies DUMP->RESTORE->DUMP round-trip, OBJECT ENCODING before & after lazy mutation promotion,
+/// DEBUG DIGEST parity, and hostile listpack rejection against live vendored Redis 7.2.4.
+#[test]
+fn collection_restore_differential_parity_vs_vendored_redis_724_j6rnr7() {
+    let redis_bin = legacy_redis_server_path();
+    assert!(
+        redis_bin.is_file(),
+        "vendored Redis 7.2.4 binary missing at {}",
+        redis_bin.display()
+    );
+
+    let rd_dir = unique_temp_dir("j6rnr7-redis");
+    let rd_port = reserve_port();
+    let mut rd_cmd = Command::new(&redis_bin);
+    rd_cmd
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &rd_port.to_string(),
+            "--dir",
+            rd_dir.to_str().unwrap(),
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--protected-mode",
+            "no",
+            "--enable-debug-command",
+            "local",
+            "--loglevel",
+            "warning",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _rd_proc = ManagedChild::spawn_ready(rd_cmd, None, rd_port);
+
+    let fr_dir = unique_temp_dir("j6rnr7-frankenredis");
+    let fr_port = reserve_port();
+    let mut fr_cmd = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+    fr_cmd
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &fr_port.to_string(),
+            "--dir",
+            fr_dir.to_str().unwrap(),
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--enable-debug-command",
+            "local",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _fr_proc = ManagedChild::spawn_ready(fr_cmd, None, fr_port);
+
+    let mut rd = connect_client(rd_port);
+    let mut fr = connect_client(fr_port);
+
+    // 1. Seed 40-member hash, string set, intset, and zset (including -inf/+inf) on Redis 7.2.4.
+    let mut h_args: Vec<Vec<u8>> = vec![b"HSET".to_vec(), b"orig:h".to_vec()];
+    let mut s_args: Vec<Vec<u8>> = vec![b"SADD".to_vec(), b"orig:s".to_vec()];
+    let mut i_args: Vec<Vec<u8>> = vec![b"SADD".to_vec(), b"orig:i".to_vec()];
+    let mut z_args: Vec<Vec<u8>> = vec![b"ZADD".to_vec(), b"orig:z".to_vec()];
+    for idx in 0..40usize {
+        h_args.push(format!("f{idx:02}").into_bytes());
+        h_args.push(format!("val_{idx:02}_payload").into_bytes());
+        s_args.push(format!("member_{idx:02}_str").into_bytes());
+        i_args.push(format!("{}", 1000 + idx).into_bytes());
+        let score = match idx {
+            0 => "-inf".to_string(),
+            39 => "+inf".to_string(),
+            _ => format!("{idx}.5"),
+        };
+        z_args.push(score.into_bytes());
+        z_args.push(format!("zmem_{idx:02}_str").into_bytes());
+    }
+    let h_refs: Vec<&[u8]> = h_args.iter().map(Vec::as_slice).collect();
+    let s_refs: Vec<&[u8]> = s_args.iter().map(Vec::as_slice).collect();
+    let i_refs: Vec<&[u8]> = i_args.iter().map(Vec::as_slice).collect();
+    let z_refs: Vec<&[u8]> = z_args.iter().map(Vec::as_slice).collect();
+    assert_eq!(send_command(&mut rd, &h_refs), RespFrame::Integer(40));
+    assert_eq!(send_command(&mut rd, &s_refs), RespFrame::Integer(40));
+    assert_eq!(send_command(&mut rd, &i_refs), RespFrame::Integer(40));
+    assert_eq!(send_command(&mut rd, &z_refs), RespFrame::Integer(40));
+
+    // 2. DUMP from Redis 7.2.4 -> RESTORE into both fresh DBs -> check OBJECT ENCODING, redump,
+    //    content reads, and DEBUG DIGEST parity.
+    let keys = [
+        (&b"orig:h"[..], &b"k:h"[..]),
+        (&b"orig:s"[..], &b"k:s"[..]),
+        (&b"orig:i"[..], &b"k:i"[..]),
+        (&b"orig:z"[..], &b"k:z"[..]),
+    ];
+    let mut dumps = Vec::new();
+    for (orig, _) in keys {
+        let RespFrame::BulkString(Some(blob)) = send_command(&mut rd, &[b"DUMP", orig]) else {
+            panic!("expected DUMP bulk string for {:?}", std::str::from_utf8(orig));
+        };
+        dumps.push(blob);
+    }
+    assert_eq!(send_command(&mut rd, &[b"FLUSHDB"]), RespFrame::SimpleString("OK".into()));
+
+    for ((_, target), dump_blob) in keys.iter().zip(&dumps) {
+        assert_eq!(
+            send_command(&mut rd, &[b"RESTORE", target, b"0", dump_blob]),
+            RespFrame::SimpleString("OK".into())
+        );
+        assert_eq!(
+            send_command(&mut fr, &[b"RESTORE", target, b"0", dump_blob]),
+            RespFrame::SimpleString("OK".into())
+        );
+        assert_eq!(
+            send_command(&mut fr, &[b"OBJECT", b"ENCODING", target]),
+            send_command(&mut rd, &[b"OBJECT", b"ENCODING", target]),
+            "pre-read OBJECT ENCODING mismatch on {:?}",
+            std::str::from_utf8(target)
+        );
+        assert_eq!(
+            send_command(&mut fr, &[b"DUMP", target]),
+            send_command(&mut rd, &[b"DUMP", target]),
+            "verbatim DUMP->RESTORE->DUMP byte mismatch on {:?}",
+            std::str::from_utf8(target)
+        );
+    }
+    assert_eq!(
+        send_command(&mut fr, &[b"DEBUG", b"DIGEST"]),
+        send_command(&mut rd, &[b"DEBUG", b"DIGEST"]),
+        "DEBUG DIGEST mismatch after retained RESTORE"
+    );
+
+    // Verify reads preserve encodings and exact values.
+    assert_eq!(
+        send_command(&mut fr, &[b"HGET", b"k:h", b"f25"]),
+        send_command(&mut rd, &[b"HGET", b"k:h", b"f25"])
+    );
+    assert_eq!(
+        send_command(&mut fr, &[b"SISMEMBER", b"k:s", b"member_25_str"]),
+        send_command(&mut rd, &[b"SISMEMBER", b"k:s", b"member_25_str"])
+    );
+    assert_eq!(
+        send_command(&mut fr, &[b"SISMEMBER", b"k:i", b"1025"]),
+        send_command(&mut rd, &[b"SISMEMBER", b"k:i", b"1025"])
+    );
+    assert_eq!(
+        send_command(&mut fr, &[b"ZRANGE", b"k:z", b"0", b"-1", b"WITHSCORES"]),
+        send_command(&mut rd, &[b"ZRANGE", b"k:z", b"0", b"-1", b"WITHSCORES"])
+    );
+
+    // 3. Lazy mutation promotion parity: oversized entry (>64B) flips encoding identically on both.
+    let big = vec![b'Q'; 80];
+    assert_eq!(
+        send_command(&mut fr, &[b"HSET", b"k:h", b"big", &big]),
+        send_command(&mut rd, &[b"HSET", b"k:h", b"big", &big])
+    );
+    assert_eq!(
+        send_command(&mut fr, &[b"SADD", b"k:s", &big]),
+        send_command(&mut rd, &[b"SADD", b"k:s", &big])
+    );
+    assert_eq!(
+        send_command(&mut fr, &[b"SADD", b"k:i", b"non_int_promote"]),
+        send_command(&mut rd, &[b"SADD", b"k:i", b"non_int_promote"])
+    );
+    assert_eq!(
+        send_command(&mut fr, &[b"ZADD", b"k:z", b"123.25", &big]),
+        send_command(&mut rd, &[b"ZADD", b"k:z", b"123.25", &big])
+    );
+    for (_, target) in keys {
+        assert_eq!(
+            send_command(&mut fr, &[b"OBJECT", b"ENCODING", target]),
+            send_command(&mut rd, &[b"OBJECT", b"ENCODING", target]),
+            "post-promotion OBJECT ENCODING mismatch on {:?}",
+            std::str::from_utf8(target)
+        );
+    }
+    assert_eq!(
+        send_command(&mut fr, &[b"DEBUG", b"DIGEST"]),
+        send_command(&mut rd, &[b"DEBUG", b"DIGEST"]),
+        "DEBUG DIGEST mismatch after lazy promotion"
+    );
+
+    // 4. Hostile listpack fuzz seeds must all be rejected cleanly without panicking or crashing.
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/fuzz_dump_restore");
+    for seed_name in [
+        "dump_hostile_set_listpack_duplicate_member",
+        "dump_hostile_zset_listpack_duplicate_member",
+        "dump_hostile_zset_listpack_nan_score",
+        "dump_hostile_hash_listpack_bogus_backlen",
+        "dump_hostile_hash_listpack_truncated",
+    ] {
+        let hostile = std::fs::read(corpus.join(seed_name)).expect("read hostile seed");
+        let reply = send_command(&mut fr, &[b"RESTORE", b"k:hostile", b"0", &hostile]);
+        assert!(
+            matches!(
+                reply,
+                RespFrame::Error(ref e) if e.contains("Bad data format") || e.contains("DUMP payload")
+            ),
+            "hostile seed {seed_name} must be rejected, got {reply:?}"
+        );
+    }
+    assert_eq!(
+        send_command(&mut fr, &[b"PING"]),
+        RespFrame::SimpleString("PONG".into())
+    );
+}

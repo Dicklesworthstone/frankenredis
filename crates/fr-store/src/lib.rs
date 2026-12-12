@@ -94039,6 +94039,11 @@ mod tests {
             "dump_string_length_overruns_body",
             "dump_type_byte_only_no_body",
             "dump_list_count_overruns_body",
+            "dump_hostile_set_listpack_duplicate_member",
+            "dump_hostile_zset_listpack_duplicate_member",
+            "dump_hostile_zset_listpack_nan_score",
+            "dump_hostile_hash_listpack_bogus_backlen",
+            "dump_hostile_hash_listpack_truncated",
         ];
         for name in rejects {
             let payload = read_seed(&corpus_root, name);
@@ -94048,6 +94053,185 @@ mod tests {
                 "seed {name} must reject (got Ok)"
             );
         }
+    }
+
+    #[test]
+    fn retained_collection_restore_parity_duplicates_malformed_and_lazy_promotion_j6rnr7() {
+        fn build_lp(elems: &[&[u8]], corrupt_backlen: bool, drop_eof: bool) -> Vec<u8> {
+            let mut body = Vec::new();
+            for e in elems {
+                assert!(e.len() < 64);
+                let enc_len = 1 + e.len();
+                body.push(0x80 | (e.len() as u8));
+                body.extend_from_slice(e);
+                body.push(enc_len as u8);
+            }
+            if corrupt_backlen && let Some(last) = body.last_mut() {
+                *last = (*last ^ 0x3F) | 1;
+            }
+            let total = 6 + body.len() + usize::from(!drop_eof);
+            let mut lp = Vec::with_capacity(total);
+            lp.extend_from_slice(&(total as u32).to_le_bytes());
+            lp.extend_from_slice(&(elems.len() as u16).to_le_bytes());
+            lp.extend_from_slice(&body);
+            if !drop_eof {
+                lp.push(0xFF);
+            }
+            lp
+        }
+        fn wrap_dump(rdb_type: u8, lp: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.push(rdb_type);
+            if lp.len() < 64 {
+                out.push(lp.len() as u8);
+            } else if lp.len() < 16_384 {
+                out.push(0x40 | ((lp.len() >> 8) as u8));
+                out.push((lp.len() & 0xFF) as u8);
+            } else {
+                out.push(0x80);
+                out.extend_from_slice(&(lp.len() as u32).to_be_bytes());
+            }
+            out.extend_from_slice(lp);
+            out.extend_from_slice(&11u16.to_le_bytes());
+            let crc = fr_persist::crc64_redis(&out);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out
+        }
+
+        // 1. Duplicate hash field policy (93be37bdf / Redis 7.2.4 rdb.c:2453):
+        //    on the listpack tier Redis keeps the listpack verbatim (HLEN=3, HGET returns first),
+        //    while on the hashtable tier (>64B entry) FrankenRedis fails closed instead of panicking.
+        let dup_hash_dump = wrap_dump(
+            RDB_TYPE_HASH_LISTPACK,
+            &build_lp(&[b"f1", b"v_first", b"f2", b"v2", b"f1", b"v_second"], false, false),
+        );
+        let mut store = Store::new();
+        store
+            .restore_key(b"h:dup", 0, &dup_hash_dump, false, 100)
+            .expect("duplicate hash field listpack must restore under Redis 7.2.4 load policy");
+        assert_eq!(store.hlen(b"h:dup", 100).unwrap(), 3);
+        assert_eq!(
+            store.hget(b"h:dup", b"f1", 100).unwrap(),
+            Some(b"v_first".to_vec())
+        );
+        assert_eq!(store.object_encoding(b"h:dup", 100), Some("listpack"));
+
+        // 2. Duplicate set & zset members MUST reject (7dae2f378).
+        let dup_set_dump = wrap_dump(
+            RDB_TYPE_SET_LISTPACK,
+            &build_lp(&[b"m1", b"m2", b"m1"], false, false),
+        );
+        assert_eq!(
+            store.restore_key(b"s:dup", 0, &dup_set_dump, false, 100),
+            Err(StoreError::InvalidDumpPayload)
+        );
+        let dup_zset_dump = wrap_dump(
+            RDB_TYPE_ZSET_LISTPACK,
+            &build_lp(&[b"m1", b"1", b"m1", b"2"], false, false),
+        );
+        assert_eq!(
+            store.restore_key(b"z:dup", 0, &dup_zset_dump, false, 100),
+            Err(StoreError::InvalidDumpPayload)
+        );
+
+        // 3. Corrupt CRC64, truncated listpack, bogus backlen, and NaN zset score MUST reject.
+        let mut bad_crc = dup_hash_dump.clone();
+        *bad_crc.last_mut().unwrap() ^= 0x01;
+        assert!(
+            matches!(
+                store.restore_key(b"h:crc", 0, &bad_crc, false, 100),
+                Err(StoreError::InvalidDumpPayload)
+                    | Err(StoreError::GenericError(_))
+            ),
+            "corrupted CRC64 payload must reject"
+        );
+        let trunc_hash = wrap_dump(
+            RDB_TYPE_HASH_LISTPACK,
+            &build_lp(&[b"f1", b"v1"], false, true),
+        );
+        assert_eq!(
+            store.restore_key(b"h:trunc", 0, &trunc_hash, false, 100),
+            Err(StoreError::InvalidDumpPayload)
+        );
+        let bad_backlen = wrap_dump(
+            RDB_TYPE_HASH_LISTPACK,
+            &build_lp(&[b"f1", b"v1", b"f2", b"v2"], true, false),
+        );
+        assert_eq!(
+            store.restore_key(b"h:backlen", 0, &bad_backlen, false, 100),
+            Err(StoreError::InvalidDumpPayload)
+        );
+        let nan_zset = wrap_dump(
+            RDB_TYPE_ZSET_LISTPACK,
+            &build_lp(&[b"m1", b"nan"], false, false),
+        );
+        assert_eq!(
+            store.restore_key(b"z:nan", 0, &nan_zset, false, 100),
+            Err(StoreError::InvalidDumpPayload)
+        );
+
+        // 4. +inf / -inf zset scores round-trip cleanly through retained RESTORE -> DUMP.
+        let inf_zset = wrap_dump(
+            RDB_TYPE_ZSET_LISTPACK,
+            &build_lp(&[b"neg", b"-inf", b"zero", b"0", b"pos", b"inf"], false, false),
+        );
+        store
+            .restore_key(b"z:inf", 0, &inf_zset, false, 100)
+            .expect("+inf/-inf zset listpack must restore");
+        assert_eq!(store.object_encoding(b"z:inf", 100), Some("listpack"));
+        let redump_inf = store.dump_key(b"z:inf", 100).expect("redump z:inf");
+        let mut store2 = Store::new();
+        store2
+            .restore_key(b"z:inf", 0, &redump_inf, false, 100)
+            .expect("redumped inf zset must restore");
+        assert_eq!(store2.zscore(b"z:inf", b"neg", 100).unwrap(), Some(f64::NEG_INFINITY));
+        assert_eq!(store2.zscore(b"z:inf", b"pos", 100).unwrap(), Some(f64::INFINITY));
+
+        // 5. OBJECT ENCODING stays `listpack` after RESTORE and reads, then promotes lazily on
+        //    threshold-crossing writes across hash, set, and zset.
+        let mut src = Store::new();
+        for i in 0..40usize {
+            let f = format!("f{i:02}");
+            let v = format!("val_{i:02}");
+            src.hset(b"src:h", f.into_bytes(), v.into_bytes(), 100).unwrap();
+            src.sadd(b"src:s", &[format!("mem_{i:02}").into_bytes()], 100)
+                .unwrap();
+            src.zadd(b"src:z", &[(i as f64, format!("zm_{i:02}").into_bytes())], 100)
+                .unwrap();
+        }
+        let dh = src.dump_key(b"src:h", 100).unwrap();
+        let ds = src.dump_key(b"src:s", 100).unwrap();
+        let dz = src.dump_key(b"src:z", 100).unwrap();
+
+        let mut dst = Store::new();
+        dst.restore_key(b"dst:h", 0, &dh, false, 100).unwrap();
+        dst.restore_key(b"dst:s", 0, &ds, false, 100).unwrap();
+        dst.restore_key(b"dst:z", 0, &dz, false, 100).unwrap();
+        assert_eq!(dst.object_encoding(b"dst:h", 100), Some("listpack"));
+        assert_eq!(dst.object_encoding(b"dst:s", 100), Some("listpack"));
+        assert_eq!(dst.object_encoding(b"dst:z", 100), Some("listpack"));
+        // Verbatim DUMP->RESTORE->DUMP round-trip byte identity while retained.
+        assert_eq!(dst.dump_key(b"dst:h", 100).unwrap(), dh);
+        assert_eq!(dst.dump_key(b"dst:s", 100).unwrap(), ds);
+        assert_eq!(dst.dump_key(b"dst:z", 100).unwrap(), dz);
+        // Reads keep listpack encoding intact.
+        assert_eq!(dst.hget(b"dst:h", b"f17", 100).unwrap(), Some(b"val_17".to_vec()));
+        assert!(dst.sismember(b"dst:s", b"mem_17", 100).unwrap());
+        assert_eq!(dst.zscore(b"dst:z", b"zm_17", 100).unwrap(), Some(17.0));
+        assert_eq!(dst.object_encoding(b"dst:h", 100), Some("listpack"));
+        assert_eq!(dst.object_encoding(b"dst:s", 100), Some("listpack"));
+        assert_eq!(dst.object_encoding(b"dst:z", 100), Some("listpack"));
+        // Oversized (>64B) write promotes each retained collection lazily to its full encoding.
+        let big = vec![b'Z'; 80];
+        dst.hset(b"dst:h", b"bigf".to_vec(), big.clone(), 100).unwrap();
+        dst.sadd(b"dst:s", &[big.clone()], 100).unwrap();
+        dst.zadd(b"dst:z", &[(99.5, big)], 100).unwrap();
+        assert_eq!(dst.object_encoding(b"dst:h", 100), Some("hashtable"));
+        assert_eq!(dst.object_encoding(b"dst:s", 100), Some("hashtable"));
+        assert_eq!(dst.object_encoding(b"dst:z", 100), Some("skiplist"));
+        assert_eq!(dst.hlen(b"dst:h", 100).unwrap(), 41);
+        assert_eq!(dst.scard(b"dst:s", 100).unwrap(), 41);
+        assert_eq!(dst.zcard(b"dst:z", 100).unwrap(), 41);
     }
 
     #[test]
