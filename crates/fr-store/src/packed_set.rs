@@ -10194,6 +10194,8 @@ impl ListValue {
                                 header.count += 1;
                                 header.aux = new_lp;
                                 Action::Done
+                            } else if new_active > MAX_PACKED_SLAB_DATA {
+                                Action::MaterializeFull
                             } else {
                                 Action::ReallocFixed { new_lp }
                             }
