@@ -6428,7 +6428,6 @@ fn main() -> ExitCode {
         _ => RuntimePolicy::hardened(),
     };
     let mut runtime = Runtime::new(policy);
-    runtime.enable_calibrated_memory(fr_store::read_rss_anon_bytes().unwrap_or(0));
 
     // (frankenredis-4ib91) Apply the directives the argv loop and the config-file
     // parser did not name, through the very same CONFIG SET the runtime already
@@ -7017,6 +7016,15 @@ fn main() -> ExitCode {
     let mut last_idle_scan_ms: u64 = now_ms();
     let mut last_soft_limit_scan_ms: u64 = now_ms();
     let mut sentinel_io = SentinelIoState::default();
+    // Capture anonymous RSS once server init, listeners, and event-loop buffers
+    // are resident (subtracting any RDB/AOF-loaded store heap so startup memory
+    // never double-counts restored dataset bytes), matching Redis's
+    // `server.stat_used_memory_startup = zmalloc_used_memory()` after initServer.
+    let preloaded_heap = runtime.server.store().actual_memory_usage_bytes_exact();
+    let startup_anon = fr_store::read_rss_anon_bytes()
+        .unwrap_or(0)
+        .saturating_sub(preloaded_heap);
+    runtime.enable_calibrated_memory(startup_anon);
 
     loop {
         // Bytes a busy script's hook read and could not answer wait in `deferred_tokens`,
