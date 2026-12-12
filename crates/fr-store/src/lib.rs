@@ -1183,122 +1183,332 @@ fn store_key_from_slice(key: &[u8]) -> StoreKey {
     Box::<[u8]>::from(key)
 }
 
-#[derive(Debug, Clone)]
-pub struct SortedSet {
-    repr: SortedSetRepr,
-}
+/// Single-indirection 16-byte sorted-set handle (`Box<dyn SortedSetStorage>`),
+/// stored inline in `Value::SortedSet` without an outer `Box` while keeping
+/// `size_of::<Value>() == 24`. Small sorted sets live in a single mimalloc-aligned
+/// `PackedSlab<N>` with fixed-member-length zero-varint packing + compact 1/2/5/9-byte
+/// canonical scores and automatic varint fallback.
+pub struct SortedSet(Box<dyn SortedSetStorage>);
 
-/// Wraps the decoded forms so a RETAINED (undecoded) RDB listpack can become a third
-/// case without every zset method learning about it.
-///
-/// Redis writes a zset listpack back verbatim on save and never decodes it; fr decodes
-/// into PackedZSet and re-encodes, which on the reload arm is ~3.4M Ir/op with no
-/// counterpart PLUS a 2,118,400 Ir/op lzf_compress a verbatim save deletes outright
-/// (7dc624cea). Same shape that took stream reload 2.5495x -> 0.8790x (5d06ac9aa).
-#[derive(Debug, Clone)]
-enum SortedSetRepr {
-    Ready(SortedSetInner),
-    /// A zset loaded from RDB and still held as the bytes it was loaded from --
-    /// the RDB-ENCODED string (length prefix, LZF framing and all), not the
-    /// decompressed listpack.
-    ///
-    /// Decoded on first READ and never at all if the value is only saved, which is
-    /// exactly what a DEBUG RELOAD / replica handoff does. Only built for a payload
-    /// the decoder proved (a) structurally valid, (b) free of repeated members and
-    /// (c) inside the store's listpack thresholds, so materialization is
-    /// unconditionally `Packed` and cannot fail.
-    /// BOXED. Inline, this variant is a `Box<[u8]>` + a
-    /// `OnceCell<SortedSetInner>` + two `usize` -- about
-    /// `size_of::<SortedSetInner>() + 40` -- and an enum is as wide as its widest
-    /// variant, so it would set the size of EVERY `SortedSet` in the keyspace,
-    /// retained or not, on paths this lever never touches. Behind one pointer the
-    /// enum is exactly the width it was, which the `const` assert below pins.
-    ///
-    /// It costs one allocation per retained key: measured at +21,458 Ir/op on the
-    /// 200-key reload arm, 0.62 pct of it, against a whole-arm win of 65 pct.
-    Pending(Box<PendingZSet>),
-}
-
-// Lock the boxing in. Both `Full` and `Pending` stay behind a `Box` so every
-// small packed zset in the keyspace stays compact (<= 48 B instead of ~184 B).
 const _: () = assert!(
-    std::mem::size_of::<SortedSetInner>() <= 40 && std::mem::size_of::<SortedSet>() <= 48,
-    "SortedSetInner::Full and SortedSetRepr::Pending must stay behind a Box"
+    std::mem::size_of::<SortedSet>() == 16,
+    "SortedSet must be a 16-byte single-indirection handle so Value::SortedSet fits inline in 24 B"
 );
 
-/// A zset loaded from RDB and not yet decoded. See [`SortedSetRepr::Pending`].
+enum SortedSetView<'a> {
+    Empty,
+    Packed(packed_set::PackedZSetRef<'a>),
+    Full(&'a FullSortedSet),
+    Pending(&'a PendingZSet),
+}
+
+enum SortedSetResolved<'a> {
+    Packed(packed_set::PackedZSetRef<'a>),
+    Full(&'a FullSortedSet),
+}
+
+const EMPTY_PACKED_ZSET_REF: packed_set::PackedZSetRef<'static> = packed_set::PackedZSetRef {
+    buf: &[],
+    len: 0,
+    fixed_elem_len: packed_set::PACKED_VARINT_MODE,
+    max_member_len: 0,
+    total_member_bytes: 0,
+};
+
+enum SortedSetViewMut<'a> {
+    Empty,
+    PackedSlab {
+        header: &'a mut packed_set::PackedHeader,
+        data: &'a mut [u8],
+    },
+    PackedFallback(&'a mut PackedZSet),
+    Full(&'a mut FullSortedSet),
+    Pending,
+}
+
+trait SortedSetStorage: std::fmt::Debug {
+    fn view(&self) -> SortedSetView<'_>;
+    fn view_mut(&mut self) -> SortedSetViewMut<'_>;
+    fn clone_boxed(&self) -> Box<dyn SortedSetStorage>;
+    fn allocated_heap_bytes(&self) -> usize;
+    fn into_pending(self: Box<Self>) -> Option<Box<PendingZSet>> {
+        None
+    }
+}
+
+impl SortedSetStorage for packed_set::EmptySlab {
+    #[inline]
+    fn view(&self) -> SortedSetView<'_> {
+        SortedSetView::Empty
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SortedSetViewMut<'_> {
+        SortedSetViewMut::Empty
+    }
+    fn clone_boxed(&self) -> Box<dyn SortedSetStorage> {
+        Box::new(packed_set::EmptySlab)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl<const N: usize> SortedSetStorage for packed_set::PackedSlab<N> {
+    #[inline]
+    fn view(&self) -> SortedSetView<'_> {
+        let max_member_len = if self.header.arg1 == u8::MAX {
+            usize::MAX
+        } else {
+            usize::from(self.header.arg1)
+        };
+        SortedSetView::Packed(packed_set::PackedZSetRef {
+            buf: &self.data[..usize::from(self.header.byte_len)],
+            len: usize::from(self.header.count),
+            fixed_elem_len: self.header.arg0,
+            max_member_len,
+            total_member_bytes: usize::from(self.header.aux),
+        })
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SortedSetViewMut<'_> {
+        SortedSetViewMut::PackedSlab {
+            header: &mut self.header,
+            data: &mut self.data,
+        }
+    }
+    fn clone_boxed(&self) -> Box<dyn SortedSetStorage> {
+        Box::new(*self)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+impl SortedSetStorage for packed_set::FallbackPacked {
+    #[inline]
+    fn view(&self) -> SortedSetView<'_> {
+        let max_member_len = if self.header.arg1 == u8::MAX {
+            usize::MAX
+        } else {
+            usize::from(self.header.arg1)
+        };
+        SortedSetView::Packed(packed_set::PackedZSetRef {
+            buf: &self.data,
+            len: usize::from(self.header.count),
+            fixed_elem_len: self.header.arg0,
+            max_member_len,
+            total_member_bytes: self.total_payload_bytes,
+        })
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SortedSetViewMut<'_> {
+        // `build_packed_zset_storage` routes oversized packed sets to `PackedZSet`
+        // directly; this arm exists only to satisfy the shared allocator macro.
+        unreachable!("SortedSet never stores FallbackPacked")
+    }
+    fn clone_boxed(&self) -> Box<dyn SortedSetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(packed_set::mimalloc_size_class(self.data.capacity()))
+    }
+}
+
+impl SortedSetStorage for PackedZSet {
+    #[inline]
+    fn view(&self) -> SortedSetView<'_> {
+        SortedSetView::Packed(packed_set::PackedZSetRef::from_packed(self))
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SortedSetViewMut<'_> {
+        SortedSetViewMut::PackedFallback(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn SortedSetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(self.inner_heap_bytes())
+    }
+}
+
+impl SortedSetStorage for FullSortedSet {
+    #[inline]
+    fn view(&self) -> SortedSetView<'_> {
+        SortedSetView::Full(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SortedSetViewMut<'_> {
+        SortedSetViewMut::Full(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn SortedSetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(self.inner_heap_bytes())
+    }
+}
+
+impl SortedSetStorage for PendingZSet {
+    #[inline]
+    fn view(&self) -> SortedSetView<'_> {
+        SortedSetView::Pending(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SortedSetViewMut<'_> {
+        SortedSetViewMut::Pending
+    }
+    fn clone_boxed(&self) -> Box<dyn SortedSetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(self.inner_heap_bytes())
+    }
+    fn into_pending(self: Box<Self>) -> Option<Box<PendingZSet>> {
+        Some(self)
+    }
+}
+
+packed_set::define_packed_slab_allocator!(alloc_zset_packed_slab, SortedSetStorage);
+
+fn build_packed_zset_storage(pairs: &[(&[u8], f64)]) -> Box<dyn SortedSetStorage> {
+    if pairs.is_empty() {
+        return Box::new(packed_set::EmptySlab);
+    }
+    if pairs.len() > usize::from(u16::MAX) {
+        return Box::new(PackedZSet::from_sorted_unique_slice_borrowed(pairs));
+    }
+    let (needed, header, total_member_bytes, all_fixed) = packed_set::plan_packed_zset_pairs(pairs);
+    if needed > packed_set::MAX_PACKED_SLAB_DATA {
+        return Box::new(PackedZSet::from_sorted_unique_slice_borrowed(pairs));
+    }
+    alloc_zset_packed_slab(needed, header, total_member_bytes, |dst| {
+        packed_set::fill_packed_zset_pairs(dst, pairs, all_fixed);
+    })
+}
+
+impl Clone for SortedSet {
+    fn clone(&self) -> Self {
+        Self(self.0.clone_boxed())
+    }
+}
+
+impl std::fmt::Debug for SortedSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.view() {
+            SortedSetView::Empty => f.write_str("SortedSet::Empty"),
+            SortedSetView::Packed(p) => f
+                .debug_struct("SortedSet::Packed")
+                .field("len", &p.len)
+                .field("byte_len", &p.buf.len())
+                .field("fixed_elem_len", &p.fixed_elem_len)
+                .finish(),
+            SortedSetView::Full(full) => f.debug_tuple("SortedSet::Full").field(full).finish(),
+            SortedSetView::Pending(p) => f.debug_tuple("SortedSet::Pending").field(p).finish(),
+        }
+    }
+}
+
+/// A zset loaded from RDB and not yet decoded.
 #[derive(Debug, Clone)]
 struct PendingZSet {
     /// The RDB-ENCODED string (length prefix, LZF framing and all), verbatim.
     raw: Box<[u8]>,
-    /// Filled by `inner()`. A `OnceCell` and not a `RefCell` because a read
+    /// Filled by `resolved()`. A `OnceCell` and not a `RefCell` because a read
     /// only ever needs a shared borrow and the value is written exactly once.
-    decoded: std::cell::OnceCell<SortedSetInner>,
+    decoded: std::cell::OnceCell<SortedSet>,
     /// Member count, as the decoder counted it. Answers `len()` without
-    /// materializing -- load-bearing, not a convenience: the store's own
-    /// insert path asks a value for its length while storing it, which on the
-    /// stream port materialized every retained record the moment it landed and
-    /// cost +31.7 pct (9e8536f11).
+    /// materializing -- load-bearing, not a convenience.
     len: usize,
     /// Longest member in Redis-observable bytes, so the save side can re-check
     /// the encoding thresholds in O(1) rather than walking the members.
     max_member_len: usize,
 }
 
-/// Decode a retained RDB string into the packed form.
+impl PendingZSet {
+    #[inline]
+    fn inner_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(self.raw.len())
+            .saturating_add(self.decoded.get().map_or(0, SortedSet::allocated_heap_bytes))
+    }
+}
+
+/// Decode a retained RDB string into the packed single-slab form.
 ///
 /// The expects are sound HERE and only here: `RdbValue::ZsetListpackRetained` is
 /// built only after `listpack::zset_listpack_shape` has accepted the decompressed
 /// payload -- the same acceptance `decode_zset_listpack_pairs` applies -- and
 /// `SortedSet::pending` is only reached from the apply path that carries such a
 /// value. Nothing else may build a `Pending`.
-fn materialize_pending_zset(raw: &[u8]) -> SortedSetInner {
+fn materialize_pending_zset(raw: &[u8]) -> SortedSet {
     let (listpack, _) = fr_persist::rdb_decode_string_payload(raw)
         .expect("validated retained zset must decode its rdb string");
     let spans = fr_persist::listpack::decode_zset_spans_and_scores(&listpack)
         .expect("validated retained zset must decode its listpack");
-    let pairs: Vec<(&[u8], f64)> = spans
+    let mut pairs: Vec<(&[u8], f64)> = spans
         .iter()
         .map(|(span, score)| (span.as_bytes(&listpack), canonicalize_zero_score(*score)))
         .collect();
-    let packed = if PackedZSet::borrowed_pairs_are_sorted(&pairs) {
-        PackedZSet::from_sorted_unique_pairs_borrowed(pairs)
-    } else {
-        PackedZSet::from_unique_pairs_borrowed(pairs)
-    };
-    SortedSetInner::Packed(packed)
+    if !PackedZSet::borrowed_pairs_are_sorted(&pairs) {
+        pairs.sort_unstable_by(|a, b| packed_set::zset_cmp(a.1, a.0, b.1, b.0));
+    }
+    SortedSet(build_packed_zset_storage(&pairs))
 }
 
 impl SortedSet {
-    /// Every READ of the decoded form goes through here -- the single place a lazy
-    /// variant would materialize. On the stream port that choke point is Deref, and
-    /// THREE separate eager readers had to be found before retention paid; each one
-    /// silently nullified the lever until a caller table named it.
+    /// Exact mimalloc-rounded heap bytes owned by this sorted set (excluding
+    /// the 16-byte inline handle stored inside `Value::SortedSet`).
+    #[must_use]
     #[inline]
-    fn inner(&self) -> &SortedSetInner {
-        match &self.repr {
-            SortedSetRepr::Ready(inner) => inner,
-            SortedSetRepr::Pending(pending) => pending
-                .decoded
-                .get_or_init(|| materialize_pending_zset(&pending.raw)),
+    pub fn allocated_heap_bytes(&self) -> usize {
+        self.0.allocated_heap_bytes()
+    }
+
+    /// Every READ of the decoded form goes through here -- the single place a lazy
+    /// variant would materialize.
+    #[inline]
+    fn resolved(&self) -> SortedSetResolved<'_> {
+        match self.0.view() {
+            SortedSetView::Empty => SortedSetResolved::Packed(EMPTY_PACKED_ZSET_REF),
+            SortedSetView::Packed(p) => SortedSetResolved::Packed(p),
+            SortedSetView::Full(f) => SortedSetResolved::Full(f),
+            SortedSetView::Pending(pending) => {
+                let decoded = pending
+                    .decoded
+                    .get_or_init(|| materialize_pending_zset(&pending.raw));
+                match decoded.0.view() {
+                    SortedSetView::Empty => SortedSetResolved::Packed(EMPTY_PACKED_ZSET_REF),
+                    SortedSetView::Packed(p) => SortedSetResolved::Packed(p),
+                    SortedSetView::Full(f) => SortedSetResolved::Full(f),
+                    SortedSetView::Pending(_) => unreachable!("materialized zset is never pending"),
+                }
+            }
         }
     }
 
+    /// Collapse a `Pending` RDB zset into a mutable ready representation before
+    /// any write. Drops the retained raw RDB bytes immediately without cloning.
     #[inline]
-    fn inner_mut(&mut self) -> &mut SortedSetInner {
-        // A write collapses the representation for good: take the already-decoded
-        // value if a read produced one, otherwise decode now. No clone either way,
-        // and the retained bytes are dropped with the old repr.
-        if let SortedSetRepr::Pending(pending) = &mut self.repr {
-            let inner = pending
+    fn collapse_pending(&mut self) {
+        if matches!(self.0.view(), SortedSetView::Pending(_)) {
+            let old = std::mem::replace(&mut self.0, Box::new(packed_set::EmptySlab));
+            let mut pending = old
+                .into_pending()
+                .expect("Pending view must return PendingZSet");
+            let ready = pending
                 .decoded
                 .take()
                 .unwrap_or_else(|| materialize_pending_zset(&pending.raw));
-            self.repr = SortedSetRepr::Ready(inner);
-        }
-        match &mut self.repr {
-            SortedSetRepr::Ready(inner) => inner,
-            SortedSetRepr::Pending(_) => unreachable!("collapsed above"),
+            *self = ready;
         }
     }
 
@@ -1310,29 +1520,22 @@ impl SortedSet {
     /// [`materialize_pending_zset`].
     #[must_use]
     fn pending(raw: Vec<u8>, len: usize, max_member_len: usize) -> Self {
-        Self {
-            repr: SortedSetRepr::Pending(Box::new(PendingZSet {
-                raw: raw.into_boxed_slice(),
-                decoded: std::cell::OnceCell::new(),
-                len,
-                max_member_len,
-            })),
-        }
+        Self(Box::new(PendingZSet {
+            raw: raw.into_boxed_slice(),
+            decoded: std::cell::OnceCell::new(),
+            len,
+            max_member_len,
+        }))
     }
 
     /// The retained RDB string, when this zset has not been decoded yet.
-    ///
-    /// `None` once anything has read or written it: a read fills the `OnceCell` and
-    /// a write collapses to `Ready`, so a `Some` here means the members are exactly
-    /// as the record spelled them. That is an OWNERSHIP guarantee, not a
-    /// convention -- `inner()` / `inner_mut()` are the only doors to the value.
     ///
     /// Returns `(raw, len, max_member_len)`; the last two let a caller re-check
     /// encoding thresholds without walking a single member.
     #[must_use]
     pub fn retained_rdb_string(&self) -> Option<(&[u8], usize, usize)> {
-        match &self.repr {
-            SortedSetRepr::Pending(p) if p.decoded.get().is_none() => {
+        match self.0.view() {
+            SortedSetView::Pending(p) if p.decoded.get().is_none() => {
                 Some((&p.raw, p.len, p.max_member_len))
             }
             _ => None,
@@ -1353,33 +1556,12 @@ impl SortedSet {
     /// Returns `None` for hashtable/full and pending representations.
     #[must_use]
     pub fn packed_total_bytes(&self) -> Option<usize> {
-        match &self.repr {
-            SortedSetRepr::Ready(SortedSetInner::Packed(p)) => {
-                Some(p.byte_len().saturating_sub(p.len().saturating_mul(9)))
-            }
-            _ => None,
+        match self.0.view() {
+            SortedSetView::Empty => Some(0),
+            SortedSetView::Packed(p) => Some(p.total_member_bytes),
+            SortedSetView::Full(_) | SortedSetView::Pending(_) => None,
         }
     }
-
-    #[inline]
-    fn from_inner(inner: SortedSetInner) -> Self {
-        Self {
-            repr: SortedSetRepr::Ready(inner),
-        }
-    }
-
-    #[inline]
-    fn set_inner(&mut self, inner: SortedSetInner) {
-        self.repr = SortedSetRepr::Ready(inner);
-    }
-}
-
-#[derive(Debug, Clone)]
-enum SortedSetInner {
-    Packed(PackedZSet),
-    /// Boxed so small packed zsets do not pay for `FullSortedSet`'s ~180-byte
-    /// dict + ordered index + treap header on every key.
-    Full(Box<FullSortedSet>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1785,6 +1967,56 @@ impl DoubleEndedIterator for FullZSetOrderRange<'_> {
 }
 
 impl FullSortedSet {
+    fn inner_heap_bytes(&self) -> usize {
+        let cap = self.dict.capacity();
+        // IndexMap stores Bucket<K, V> (hash + K + V) plus a hashbrown index table.
+        let dict_entries = packed_set::mimalloc_size_class(
+            cap.saturating_mul(
+                std::mem::size_of::<usize>()
+                    + std::mem::size_of::<SharedZSetMember>()
+                    + std::mem::size_of::<f64>(),
+            ),
+        );
+        let dict_table = if cap == 0 {
+            0
+        } else {
+            let buckets = (cap.saturating_mul(8) / 7)
+                .max(8)
+                .next_power_of_two();
+            packed_set::mimalloc_size_class(
+                buckets.saturating_mul(std::mem::size_of::<usize>() + 1),
+            )
+        };
+        let mut members_bytes = 0usize;
+        for m in self.dict.keys() {
+            // Arc<[u8]> header (16B strong+weak) + byte slice payload.
+            members_bytes = members_bytes
+                .saturating_add(packed_set::mimalloc_size_class(16 + m.len()));
+        }
+        let ordered_bytes = match &self.ordered {
+            FullZSetOrder::Compact(keys) => packed_set::mimalloc_size_class(
+                keys.capacity()
+                    .saturating_mul(std::mem::size_of::<ScoreMember>()),
+            ),
+            FullZSetOrder::Tree(keys) => {
+                // Rust std BTreeMap leaf nodes hold up to 11 keys (avg ~75% full).
+                let nodes = keys.len().div_ceil(8);
+                nodes.saturating_mul(packed_set::mimalloc_size_class(
+                    11 * std::mem::size_of::<ScoreMember>() + 12 * std::mem::size_of::<usize>(),
+                ))
+            }
+        };
+        let rank_bytes = self
+            .rank_tree
+            .as_ref()
+            .map_or(0, ZRankTreap::inner_heap_bytes);
+        dict_entries
+            .saturating_add(dict_table)
+            .saturating_add(members_bytes)
+            .saturating_add(ordered_bytes)
+            .saturating_add(rank_bytes)
+    }
+
     #[cfg(test)]
     fn with_capacity(cap: usize) -> Self {
         Self {
@@ -2407,25 +2639,20 @@ impl FullSortedSet {
 
 impl SortedSet {
     fn new() -> Self {
-        Self {
-            repr: SortedSetRepr::Ready(SortedSetInner::Packed(PackedZSet::new())),
-        }
+        Self(Box::new(packed_set::EmptySlab))
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
         // Answered from the record's own count while the value is still retained.
-        // Routing this through `inner()` would materialize every RDB-loaded zset
-        // the moment the store asked how big it was -- the eager-reader trap that
-        // silently nullified the stream port three separate times (5d06ac9aa).
-        if let SortedSetRepr::Pending(p) = &self.repr
+        if let SortedSetView::Pending(p) = self.0.view()
             && p.decoded.get().is_none()
         {
             return p.len;
         }
-        match self.inner() {
-            SortedSetInner::Packed(p) => p.len(),
-            SortedSetInner::Full(f) => f.len(),
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p.len(),
+            SortedSetResolved::Full(f) => f.len(),
         }
     }
 
@@ -2435,23 +2662,25 @@ impl SortedSet {
     }
 
     fn promote(&mut self) {
-        let SortedSetInner::Packed(packed) = self.inner_mut() else {
-            return;
+        self.collapse_pending();
+        let full = match self.0.view() {
+            SortedSetView::Empty => FullSortedSet::from_sorted_unique_borrowed_pairs(std::iter::empty()),
+            SortedSetView::Packed(p) => FullSortedSet::from_sorted_unique_borrowed_pairs(p.iter()),
+            SortedSetView::Full(_) => return,
+            SortedSetView::Pending(_) => unreachable!("pending collapsed above"),
         };
-        let packed = std::mem::take(packed);
-        let full = FullSortedSet::from_sorted_unique_borrowed_pairs(packed.iter());
-        self.set_inner(SortedSetInner::Full(Box::new(full)));
+        self.0 = Box::new(full);
     }
 
     fn has_member_longer_than(&self, limit: usize) -> bool {
-        if let SortedSetRepr::Pending(p) = &self.repr
+        if let SortedSetView::Pending(p) = self.0.view()
             && p.decoded.get().is_none()
         {
             return p.max_member_len > limit;
         }
-        match self.inner() {
-            SortedSetInner::Packed(p) => p.has_member_longer_than(limit),
-            SortedSetInner::Full(f) => f.dict.keys().any(|k| k.len() > limit),
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p.has_member_longer_than(limit),
+            SortedSetResolved::Full(f) => f.dict.keys().any(|k| k.len() > limit),
         }
     }
 
@@ -2461,7 +2690,7 @@ impl SortedSet {
         max_listpack_entries: usize,
         max_listpack_value: usize,
     ) {
-        let SortedSetInner::Packed(p) = self.inner() else {
+        let SortedSetResolved::Packed(p) = self.resolved() else {
             return;
         };
         let packed_exceeds_current_limits =
@@ -2535,9 +2764,306 @@ impl SortedSet {
     ) -> ZSetInsertResult {
         let score = canonicalize_zero_score(score);
         self.maybe_promote_for_insert(member, max_listpack_entries, max_listpack_value);
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.insert_result(member, score).into(),
-            SortedSetInner::Full(f) => f.insert_slice_result(member, score),
+        self.collapse_pending();
+
+        enum SlabRealloc {
+            UpdateGrow {
+                old_start: usize,
+                old_end: usize,
+                new_byte_len: usize,
+            },
+            AddGrowSameMode {
+                ins: usize,
+                new_byte_len: usize,
+                fixed_mode: bool,
+            },
+            AddConvertToVarint,
+        }
+
+        let (sbuf, slen) = packed_set::encode_packed_score_array(score);
+        let realloc = match self.0.view_mut() {
+            SortedSetViewMut::Empty => {
+                self.0 = build_packed_zset_storage(&[(member, score)]);
+                return ZSetInsertResult::Added;
+            }
+            SortedSetViewMut::PackedFallback(p) => {
+                return p.insert_result(member, score).into();
+            }
+            SortedSetViewMut::Full(f) => {
+                return f.insert_slice_result(member, score);
+            }
+            SortedSetViewMut::Pending => unreachable!("pending collapsed above"),
+            SortedSetViewMut::PackedSlab { header, data } => {
+                let byte_len = usize::from(header.byte_len);
+                let count = usize::from(header.count);
+                let fixed_len = header.arg0;
+                if let Some((old_start, old_end, old_score)) =
+                    packed_set::packed_zset_locate(&data[..byte_len], count, fixed_len, member)
+                {
+                    if old_score.to_bits() == score.to_bits() {
+                        return ZSetInsertResult::Unchanged;
+                    }
+                    let old_rec_len = old_end - old_start;
+                    let new_rec_len = if fixed_len != packed_set::PACKED_VARINT_MODE {
+                        member.len() + slen
+                    } else {
+                        packed_set::varint_len(member.len()) + member.len() + slen
+                    };
+                    let new_byte_len = byte_len - old_rec_len + new_rec_len;
+                    if new_byte_len <= data.len() {
+                        data.copy_within(old_end..byte_len, old_start);
+                        let rem_len = byte_len - old_rec_len;
+                        let ins = packed_set::packed_zset_insert_offset(
+                            &data[..rem_len],
+                            count - 1,
+                            fixed_len,
+                            member,
+                            score,
+                        );
+                        data.copy_within(ins..rem_len, ins + new_rec_len);
+                        let m_start = if fixed_len == packed_set::PACKED_VARINT_MODE {
+                            packed_set::write_varint_into(data, ins, member.len())
+                        } else {
+                            ins
+                        };
+                        data[m_start..m_start + member.len()].copy_from_slice(member);
+                        data[m_start + member.len()..m_start + member.len() + slen]
+                            .copy_from_slice(&sbuf[..slen]);
+                        header.byte_len = new_byte_len as u16;
+                        return ZSetInsertResult::Updated;
+                    }
+                    SlabRealloc::UpdateGrow {
+                        old_start,
+                        old_end,
+                        new_byte_len,
+                    }
+                } else {
+                    let stay_fixed = fixed_len != packed_set::PACKED_VARINT_MODE
+                        && member.len() == usize::from(fixed_len);
+                    if stay_fixed {
+                        let rec_len = member.len() + slen;
+                        let new_byte_len = byte_len + rec_len;
+                        let ins = packed_set::packed_zset_insert_offset(
+                            &data[..byte_len],
+                            count,
+                            fixed_len,
+                            member,
+                            score,
+                        );
+                        if new_byte_len <= data.len() && count < usize::from(u16::MAX) {
+                            data.copy_within(ins..byte_len, ins + rec_len);
+                            data[ins..ins + member.len()].copy_from_slice(member);
+                            data[ins + member.len()..ins + rec_len]
+                                .copy_from_slice(&sbuf[..slen]);
+                            header.byte_len = new_byte_len as u16;
+                            header.count += 1;
+                            header.aux = header.aux.saturating_add(member.len() as u16);
+                            return ZSetInsertResult::Added;
+                        }
+                        SlabRealloc::AddGrowSameMode {
+                            ins,
+                            new_byte_len,
+                            fixed_mode: true,
+                        }
+                    } else if fixed_len == packed_set::PACKED_VARINT_MODE {
+                        let rec_len = packed_set::varint_len(member.len()) + member.len() + slen;
+                        let new_byte_len = byte_len + rec_len;
+                        let ins = packed_set::packed_zset_insert_offset(
+                            &data[..byte_len],
+                            count,
+                            fixed_len,
+                            member,
+                            score,
+                        );
+                        if new_byte_len <= data.len() && count < usize::from(u16::MAX) {
+                            data.copy_within(ins..byte_len, ins + rec_len);
+                            let m_start = packed_set::write_varint_into(data, ins, member.len());
+                            data[m_start..m_start + member.len()].copy_from_slice(member);
+                            data[m_start + member.len()..m_start + member.len() + slen]
+                                .copy_from_slice(&sbuf[..slen]);
+                            header.byte_len = new_byte_len as u16;
+                            header.count += 1;
+                            header.arg1 = header
+                                .arg1
+                                .max(member.len().min(usize::from(u8::MAX)) as u8);
+                            header.aux = header.aux.saturating_add(member.len() as u16);
+                            return ZSetInsertResult::Added;
+                        }
+                        SlabRealloc::AddGrowSameMode {
+                            ins,
+                            new_byte_len,
+                            fixed_mode: false,
+                        }
+                    } else {
+                        SlabRealloc::AddConvertToVarint
+                    }
+                }
+            }
+        };
+
+        // Reallocation path for `PackedSlab`.
+        let SortedSetView::Packed(p) = self.0.view() else {
+            unreachable!("realloc path only entered from PackedSlab");
+        };
+        let old_buf = p.buf;
+        let old_count = p.len;
+        let old_fixed = p.fixed_elem_len;
+        let old_max_u8 = p.max_member_len.min(usize::from(u8::MAX)) as u8;
+        let old_total_mbytes = p.total_member_bytes;
+
+        match realloc {
+            SlabRealloc::UpdateGrow {
+                old_start,
+                old_end,
+                new_byte_len,
+            } => {
+                if new_byte_len <= packed_set::MAX_PACKED_SLAB_DATA {
+                    let old_rec_len = old_end - old_start;
+                    let rem_len = old_buf.len() - old_rec_len;
+                    let new_rec_len = if old_fixed != packed_set::PACKED_VARINT_MODE {
+                        member.len() + slen
+                    } else {
+                        packed_set::varint_len(member.len()) + member.len() + slen
+                    };
+                    let new_header = packed_set::PackedHeader {
+                        byte_len: new_byte_len as u16,
+                        count: old_count as u16,
+                        arg0: old_fixed,
+                        arg1: old_max_u8,
+                        aux: old_total_mbytes as u16,
+                    };
+                    let new_storage = alloc_zset_packed_slab(
+                        new_byte_len,
+                        new_header,
+                        old_total_mbytes,
+                        |dst| {
+                            dst[..old_start].copy_from_slice(&old_buf[..old_start]);
+                            dst[old_start..rem_len].copy_from_slice(&old_buf[old_end..]);
+                            let ins = packed_set::packed_zset_insert_offset(
+                                &dst[..rem_len],
+                                old_count - 1,
+                                old_fixed,
+                                member,
+                                score,
+                            );
+                            dst.copy_within(ins..rem_len, ins + new_rec_len);
+                            let m_start = if old_fixed == packed_set::PACKED_VARINT_MODE {
+                                packed_set::write_varint_into(dst, ins, member.len())
+                            } else {
+                                ins
+                            };
+                            dst[m_start..m_start + member.len()].copy_from_slice(member);
+                            dst[m_start + member.len()..m_start + member.len() + slen]
+                                .copy_from_slice(&sbuf[..slen]);
+                        },
+                    );
+                    self.0 = new_storage;
+                    ZSetInsertResult::Updated
+                } else {
+                    let pairs: Vec<(&[u8], f64)> = p.iter().collect();
+                    let mut fallback = PackedZSet::from_sorted_unique_slice_borrowed(&pairs);
+                    let res = fallback.insert_result(member, score).into();
+                    self.0 = Box::new(fallback);
+                    res
+                }
+            }
+            SlabRealloc::AddGrowSameMode {
+                ins,
+                new_byte_len,
+                fixed_mode,
+            } => {
+                let new_count = old_count + 1;
+                let new_total_mbytes = old_total_mbytes + member.len();
+                let new_max_u8 = old_max_u8.max(member.len().min(usize::from(u8::MAX)) as u8);
+                if new_byte_len <= packed_set::MAX_PACKED_SLAB_DATA
+                    && new_count <= usize::from(u16::MAX)
+                {
+                    let rec_len = if fixed_mode {
+                        member.len() + slen
+                    } else {
+                        packed_set::varint_len(member.len()) + member.len() + slen
+                    };
+                    let new_header = packed_set::PackedHeader {
+                        byte_len: new_byte_len as u16,
+                        count: new_count as u16,
+                        arg0: old_fixed,
+                        arg1: new_max_u8,
+                        aux: new_total_mbytes as u16,
+                    };
+                    let new_storage = alloc_zset_packed_slab(
+                        new_byte_len,
+                        new_header,
+                        new_total_mbytes,
+                        |dst| {
+                            dst[..ins].copy_from_slice(&old_buf[..ins]);
+                            let m_start = if fixed_mode {
+                                ins
+                            } else {
+                                packed_set::write_varint_into(dst, ins, member.len())
+                            };
+                            dst[m_start..m_start + member.len()].copy_from_slice(member);
+                            dst[m_start + member.len()..m_start + member.len() + slen]
+                                .copy_from_slice(&sbuf[..slen]);
+                            dst[ins + rec_len..].copy_from_slice(&old_buf[ins..]);
+                        },
+                    );
+                    self.0 = new_storage;
+                    ZSetInsertResult::Added
+                } else {
+                    let pairs: Vec<(&[u8], f64)> = p.iter().collect();
+                    let mut fallback = PackedZSet::from_sorted_unique_slice_borrowed(&pairs);
+                    let res = fallback.insert_result(member, score).into();
+                    self.0 = Box::new(fallback);
+                    res
+                }
+            }
+            SlabRealloc::AddConvertToVarint => {
+                let varint_buf = packed_set::packed_zset_to_varint_bytes(old_buf, old_count, old_fixed);
+                let rec_len = packed_set::varint_len(member.len()) + member.len() + slen;
+                let new_byte_len = varint_buf.len() + rec_len;
+                let new_count = old_count + 1;
+                let new_total_mbytes = old_total_mbytes + member.len();
+                let new_max_u8 = old_max_u8.max(member.len().min(usize::from(u8::MAX)) as u8);
+                if new_byte_len <= packed_set::MAX_PACKED_SLAB_DATA
+                    && new_count <= usize::from(u16::MAX)
+                {
+                    let ins = packed_set::packed_zset_insert_offset(
+                        &varint_buf,
+                        old_count,
+                        packed_set::PACKED_VARINT_MODE,
+                        member,
+                        score,
+                    );
+                    let new_header = packed_set::PackedHeader {
+                        byte_len: new_byte_len as u16,
+                        count: new_count as u16,
+                        arg0: packed_set::PACKED_VARINT_MODE,
+                        arg1: new_max_u8,
+                        aux: new_total_mbytes as u16,
+                    };
+                    let new_storage = alloc_zset_packed_slab(
+                        new_byte_len,
+                        new_header,
+                        new_total_mbytes,
+                        |dst| {
+                            dst[..ins].copy_from_slice(&varint_buf[..ins]);
+                            let m_start = packed_set::write_varint_into(dst, ins, member.len());
+                            dst[m_start..m_start + member.len()].copy_from_slice(member);
+                            dst[m_start + member.len()..m_start + member.len() + slen]
+                                .copy_from_slice(&sbuf[..slen]);
+                            dst[ins + rec_len..].copy_from_slice(&varint_buf[ins..]);
+                        },
+                    );
+                    self.0 = new_storage;
+                    ZSetInsertResult::Added
+                } else {
+                    let pairs: Vec<(&[u8], f64)> = p.iter().collect();
+                    let mut fallback = PackedZSet::from_sorted_unique_slice_borrowed(&pairs);
+                    let res = fallback.insert_result(member, score).into();
+                    self.0 = Box::new(fallback);
+                    res
+                }
+            }
         }
     }
 
@@ -2562,15 +3088,14 @@ impl SortedSet {
         max_listpack_value: usize,
     ) -> Self {
         if max_listpack_entries >= 1 && member.len() <= max_listpack_value {
-            Self {
-                repr: SortedSetRepr::Ready(SortedSetInner::Packed(PackedZSet::from_single_slice(
-                    member, score,
-                ))),
-            }
+            Self(build_packed_zset_storage(&[(
+                member,
+                canonicalize_zero_score(score),
+            )]))
         } else {
-            Self::from_inner(SortedSetInner::Full(Box::new(
-                FullSortedSet::from_unique_borrowed_pairs(&[(member, score)]),
-            )))
+            Self(Box::new(FullSortedSet::from_unique_borrowed_pairs(&[(
+                member, score,
+            )])))
         }
     }
 
@@ -2581,17 +3106,12 @@ impl SortedSet {
         max_listpack_value: usize,
     ) -> Self {
         if pairs.len() <= max_listpack_entries && max_member_len <= max_listpack_value {
-            Self {
-                repr: SortedSetRepr::Ready(SortedSetInner::Packed(
-                    PackedZSet::from_unique_slice_borrowed(pairs),
-                )),
+            if !PackedZSet::borrowed_pairs_are_sorted(pairs) {
+                pairs.sort_unstable_by(|a, b| packed_set::zset_cmp(a.1, a.0, b.1, b.0));
             }
+            Self(build_packed_zset_storage(pairs))
         } else {
-            Self {
-                repr: SortedSetRepr::Ready(SortedSetInner::Full(Box::new(
-                    FullSortedSet::from_unique_borrowed_pairs(pairs),
-                ))),
-            }
+            Self(Box::new(FullSortedSet::from_unique_borrowed_pairs(pairs)))
         }
     }
 
@@ -2605,17 +3125,11 @@ impl SortedSet {
                 .iter()
                 .all(|(member, _)| member.len() <= max_listpack_value)
         {
-            Self {
-                repr: SortedSetRepr::Ready(SortedSetInner::Packed(
-                    PackedZSet::from_sorted_unique_slice_borrowed(pairs),
-                )),
-            }
+            Self(build_packed_zset_storage(pairs))
         } else {
-            Self {
-                repr: SortedSetRepr::Ready(SortedSetInner::Full(Box::new(
-                    FullSortedSet::from_sorted_unique_borrowed_pairs(pairs.iter().copied()),
-                ))),
-            }
+            Self(Box::new(FullSortedSet::from_sorted_unique_borrowed_pairs(
+                pairs.iter().copied(),
+            )))
         }
     }
 
@@ -2629,17 +3143,14 @@ impl SortedSet {
                 .iter()
                 .all(|(member, _)| member.len() <= max_listpack_value)
         {
-            Self {
-                repr: SortedSetRepr::Ready(SortedSetInner::Packed(PackedZSet::from_unique_pairs(
-                    pairs,
-                ))),
+            let mut borrowed: Vec<(&[u8], f64)> =
+                pairs.iter().map(|(m, s)| (m.as_slice(), *s)).collect();
+            if !PackedZSet::borrowed_pairs_are_sorted(&borrowed) {
+                borrowed.sort_unstable_by(|a, b| packed_set::zset_cmp(a.1, a.0, b.1, b.0));
             }
+            Self(build_packed_zset_storage(&borrowed))
         } else {
-            Self {
-                repr: SortedSetRepr::Ready(SortedSetInner::Full(Box::new(
-                    FullSortedSet::from_unique_pairs(pairs),
-                ))),
-            }
+            Self(Box::new(FullSortedSet::from_unique_pairs(pairs)))
         }
     }
 
@@ -2651,17 +3162,14 @@ impl SortedSet {
         max_listpack_value: usize,
     ) -> Self {
         if pairs.len() <= max_listpack_entries && max_member_len <= max_listpack_value {
-            Self {
-                repr: SortedSetRepr::Ready(SortedSetInner::Packed(PackedZSet::from_unique_pairs(
-                    pairs,
-                ))),
+            let mut borrowed: Vec<(&[u8], f64)> =
+                pairs.iter().map(|(m, s)| (m.as_slice(), *s)).collect();
+            if !PackedZSet::borrowed_pairs_are_sorted(&borrowed) {
+                borrowed.sort_unstable_by(|a, b| packed_set::zset_cmp(a.1, a.0, b.1, b.0));
             }
+            Self(build_packed_zset_storage(&borrowed))
         } else {
-            Self {
-                repr: SortedSetRepr::Ready(SortedSetInner::Full(Box::new(
-                    FullSortedSet::from_unique_pairs(pairs),
-                ))),
-            }
+            Self(Box::new(FullSortedSet::from_unique_pairs(pairs)))
         }
     }
 
@@ -2695,23 +3203,49 @@ impl SortedSet {
     }
 
     fn remove(&mut self, member: &[u8]) -> bool {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.remove(member),
-            SortedSetInner::Full(f) => f.remove(member),
+        self.collapse_pending();
+        let become_empty = match self.0.view_mut() {
+            SortedSetViewMut::Empty => return false,
+            SortedSetViewMut::PackedFallback(p) => return p.remove(member),
+            SortedSetViewMut::Full(f) => return f.remove(member),
+            SortedSetViewMut::Pending => unreachable!("pending collapsed above"),
+            SortedSetViewMut::PackedSlab { header, data } => {
+                let byte_len = usize::from(header.byte_len);
+                let count = usize::from(header.count);
+                let fixed_len = header.arg0;
+                let Some((start, end, _)) =
+                    packed_set::packed_zset_locate(&data[..byte_len], count, fixed_len, member)
+                else {
+                    return false;
+                };
+                if count <= 1 {
+                    true
+                } else {
+                    data.copy_within(end..byte_len, start);
+                    header.byte_len = (byte_len - (end - start)) as u16;
+                    header.count = (count - 1) as u16;
+                    header.aux = header.aux.saturating_sub(member.len() as u16);
+                    return true;
+                }
+            }
+        };
+        if become_empty {
+            self.0 = Box::new(packed_set::EmptySlab);
         }
+        true
     }
 
     fn get_score(&self, member: &[u8]) -> Option<f64> {
-        match self.inner() {
-            SortedSetInner::Packed(p) => p.get_score(member),
-            SortedSetInner::Full(f) => f.get_score(member),
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p.get_score(member),
+            SortedSetResolved::Full(f) => f.get_score(member),
         }
     }
 
     pub fn iter_asc(&self) -> SortedSetIterAsc<'_> {
-        let inner = match self.inner() {
-            SortedSetInner::Packed(p) => SortedSetIterAscInner::Packed(p.iter()),
-            SortedSetInner::Full(f) => SortedSetIterAscInner::Full(f.ordered.keys()),
+        let inner = match self.resolved() {
+            SortedSetResolved::Packed(p) => SortedSetIterAscInner::Packed(p.iter()),
+            SortedSetResolved::Full(f) => SortedSetIterAscInner::Full(f.ordered.keys()),
         };
         SortedSetIterAsc { inner }
     }
@@ -2728,7 +3262,7 @@ impl SortedSet {
         if indices.is_empty() {
             return Vec::new();
         }
-        if let SortedSetInner::Full(full) = self.inner()
+        if let SortedSetResolved::Full(full) = self.resolved()
             && let Some(tree) = &full.rank_tree
         {
             return indices
@@ -2790,7 +3324,7 @@ impl SortedSet {
         if indices.is_empty() {
             return Vec::new();
         }
-        if let SortedSetInner::Full(full) = self.inner() {
+        if let SortedSetResolved::Full(full) = self.resolved() {
             return indices
                 .iter()
                 .filter_map(|&idx| {
@@ -2818,7 +3352,7 @@ impl SortedSet {
         if indices.is_empty() {
             return;
         }
-        if let SortedSetInner::Full(full) = self.inner() {
+        if let SortedSetResolved::Full(full) = self.resolved() {
             for &idx in indices {
                 if let Some((m, _)) = full.dict.get_index(idx) {
                     sink(m.as_ref());
@@ -2843,7 +3377,7 @@ impl SortedSet {
         if indices.is_empty() {
             return;
         }
-        if let SortedSetInner::Full(full) = self.inner() {
+        if let SortedSetResolved::Full(full) = self.resolved() {
             for &idx in indices {
                 if let Some((m, s)) = full.dict.get_index(idx) {
                     sink(m.as_ref(), *s);
@@ -2863,19 +3397,21 @@ impl SortedSet {
     /// collecting or warming the order-statistic treap. The Packed branch is not
     /// reached by that walk (gated to large => Full). (frankenredis-epxuu)
     pub(crate) fn dict_member_at(&self, idx: usize) -> Option<Cow<'_, [u8]>> {
-        match self.inner() {
-            SortedSetInner::Full(full) => full
+        match self.resolved() {
+            SortedSetResolved::Full(full) => full
                 .dict
                 .get_index(idx)
                 .map(|(m, _)| Cow::Borrowed(m.as_ref())),
-            SortedSetInner::Packed(_) => self.iter().nth(idx).map(|(m, _)| Cow::Owned(m.to_vec())),
+            SortedSetResolved::Packed(_) => {
+                self.iter().nth(idx).map(|(m, _)| Cow::Owned(m.to_vec()))
+            }
         }
     }
 
     fn iter_desc(&self) -> SortedSetIterDesc<'_> {
-        match self.inner() {
-            SortedSetInner::Packed(p) => SortedSetIterDesc::Packed(p.iter_desc()),
-            SortedSetInner::Full(f) => SortedSetIterDesc::Full(f.ordered.keys().rev()),
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => SortedSetIterDesc::Packed(p.iter_desc()),
+            SortedSetResolved::Full(f) => SortedSetIterDesc::Full(f.ordered.keys().rev()),
         }
     }
 
@@ -2894,9 +3430,9 @@ impl SortedSet {
     /// Invoke `f` for each (member, score) whose score lies in the inclusive
     /// range `[lo, hi]`, in ascending (score, member) order, borrowing members.
     fn for_each_in_score_range(&self, lo: f64, hi: f64, mut f: impl FnMut(&[u8], f64)) {
-        match self.inner() {
-            SortedSetInner::Packed(p) => p.for_each_in_score_range(lo, hi, f),
-            SortedSetInner::Full(full) => {
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p.for_each_in_score_range(lo, hi, f),
+            SortedSetResolved::Full(full) => {
                 let lo_bound = ScoreMember::min_for_score(canonicalize_zero_score(lo));
                 let hi_bound = ScoreMember::max_for_score(canonicalize_zero_score(hi));
                 for sm in full.ordered.range(lo_bound..=hi_bound) {
@@ -2941,7 +3477,7 @@ impl SortedSet {
         offset: usize,
         take: usize,
     ) -> Vec<(Vec<u8>, f64)> {
-        if let SortedSetInner::Full(full) = self.inner()
+        if let SortedSetResolved::Full(full) = self.resolved()
             && let (Some(first), Some(last)) = (full.ordered.first(), full.ordered.last())
             && first.score == last.score
         {
@@ -3075,7 +3611,7 @@ impl SortedSet {
     /// `lex_in_range`; multi-score / `Packed` fall back to `iter_{asc,desc}().filter`
     /// — so membership and order are byte-identical.
     fn lex_range_refs(&self, min: &[u8], max: &[u8], rev: bool) -> Vec<(&[u8], f64)> {
-        if let SortedSetInner::Full(full) = self.inner()
+        if let SortedSetResolved::Full(full) = self.resolved()
             && let (Some(first), Some(last)) = (full.ordered.first(), full.ordered.last())
             && first.score == last.score
         {
@@ -3166,7 +3702,7 @@ impl SortedSet {
         offset: usize,
         take: usize,
     ) -> Vec<(&[u8], f64)> {
-        if let SortedSetInner::Full(full) = self.inner()
+        if let SortedSetResolved::Full(full) = self.resolved()
             && let (Some(first), Some(last)) = (full.ordered.first(), full.ordered.last())
             && first.score == last.score
         {
@@ -3232,7 +3768,7 @@ impl SortedSet {
     ) -> Vec<(Vec<u8>, f64)> {
         if take != usize::MAX
             && offset > 0
-            && let SortedSetInner::Full(full) = self.inner_mut()
+            && let SortedSetViewMut::Full(full) = self.0.view_mut()
         {
             full.maybe_warm_rank_tree_for_index(offset, take);
         }
@@ -3246,7 +3782,7 @@ impl SortedSet {
     /// `Packed` encoding fall back to the exact `iter_asc().filter().count()`, so
     /// the count is byte-for-byte identical (incl. the unequal-score handling).
     fn lex_count(&self, min: &[u8], max: &[u8]) -> usize {
-        if let SortedSetInner::Full(full) = self.inner()
+        if let SortedSetResolved::Full(full) = self.resolved()
             && let (Some(first), Some(last)) = (full.ordered.first(), full.ordered.last())
             && first.score == last.score
         {
@@ -3326,11 +3862,11 @@ impl SortedSet {
     /// when warm.
     #[allow(dead_code)]
     fn for_each_index_slice_asc(&self, start_idx: usize, count: usize, f: impl FnMut(&[u8], f64)) {
-        match self.inner() {
-            SortedSetInner::Packed(packed) => {
+        match self.resolved() {
+            SortedSetResolved::Packed(packed) => {
                 packed.for_each_index_slice_asc(start_idx, count, f);
             }
-            SortedSetInner::Full(full) => {
+            SortedSetResolved::Full(full) => {
                 full.for_each_index_slice_asc(start_idx, count, f);
             }
         }
@@ -3342,13 +3878,12 @@ impl SortedSet {
         count: usize,
         f: impl FnMut(&[u8], f64),
     ) {
-        match self.inner_mut() {
-            SortedSetInner::Packed(packed) => {
-                packed.for_each_index_slice_asc(start_idx, count, f);
-            }
-            SortedSetInner::Full(full) => {
-                full.for_each_index_slice_asc_adaptive(start_idx, count, f);
-            }
+        if let SortedSetViewMut::Full(full) = self.0.view_mut() {
+            full.for_each_index_slice_asc_adaptive(start_idx, count, f);
+            return;
+        }
+        if let SortedSetResolved::Packed(packed) = self.resolved() {
+            packed.for_each_index_slice_asc(start_idx, count, f);
         }
     }
 
@@ -3356,11 +3891,11 @@ impl SortedSet {
     /// window; Full zsets use O(1) Compact slice indexing or O(log n) rank_tree seek when warm.
     #[allow(dead_code)]
     fn for_each_index_slice_desc(&self, start_idx: usize, count: usize, f: impl FnMut(&[u8], f64)) {
-        match self.inner() {
-            SortedSetInner::Packed(packed) => {
+        match self.resolved() {
+            SortedSetResolved::Packed(packed) => {
                 packed.for_each_index_slice_desc(start_idx, count, f);
             }
-            SortedSetInner::Full(full) => {
+            SortedSetResolved::Full(full) => {
                 full.for_each_index_slice_desc(start_idx, count, f);
             }
         }
@@ -3372,129 +3907,278 @@ impl SortedSet {
         count: usize,
         f: impl FnMut(&[u8], f64),
     ) {
-        match self.inner_mut() {
-            SortedSetInner::Packed(packed) => {
-                packed.for_each_index_slice_desc(start_idx, count, f);
-            }
-            SortedSetInner::Full(full) => {
-                full.for_each_index_slice_desc_adaptive(start_idx, count, f);
-            }
+        if let SortedSetViewMut::Full(full) = self.0.view_mut() {
+            full.for_each_index_slice_desc_adaptive(start_idx, count, f);
+            return;
+        }
+        if let SortedSetResolved::Packed(packed) = self.resolved() {
+            packed.for_each_index_slice_desc(start_idx, count, f);
         }
     }
 
     /// `count` (member, score) pairs starting at ascending index `start_idx`,
-    /// adaptively warming the rank treap on repeated deep access. The only
-    /// SortedSet-level slice path (ZRANGE-by-index, ZREMRANGEBYRANK, ZSCAN all
-    /// route through here); the non-adaptive form was retired once every caller
-    /// wanted the warm. (frankenredis-5l66d)
+    /// adaptively warming the rank treap on repeated deep access.
     fn index_slice_asc_adaptive(&mut self, start_idx: usize, count: usize) -> Vec<(Vec<u8>, f64)> {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.index_slice_asc(start_idx, count),
-            SortedSetInner::Full(f) => f.index_slice_asc_adaptive(start_idx, count),
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.index_slice_asc_adaptive(start_idx, count);
+        }
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p.index_slice_asc(start_idx, count),
+            SortedSetResolved::Full(_) => unreachable!("handled above"),
         }
     }
 
-    /// (frankenredis e3y73) Deletion-safe ZSCAN resume index for the Full encoding
-    /// (the multi-batch hashtable/skiplist path). `None` for the Packed encoding,
-    /// whose ZSCAN one-shots at cursor 0 in practice; the rare case of a Packed but
-    /// oversized zset (a live `zset-max-listpack-entries` shrink below its size)
-    /// falls back to the positional cursor — same behaviour as before this fix.
+    /// (frankenredis e3y73) Deletion-safe ZSCAN resume index for the Full encoding.
     fn zscan_resume_index_after(&mut self, member: &[u8], score: f64) -> Option<usize> {
-        match self.inner_mut() {
-            SortedSetInner::Full(f) => Some(f.resume_index_after(member, score)),
-            SortedSetInner::Packed(_) => None,
+        match self.0.view_mut() {
+            SortedSetViewMut::Full(f) => Some(f.resume_index_after(member, score)),
+            _ => None,
         }
     }
 
     fn index_slice_desc_adaptive(&mut self, start_idx: usize, count: usize) -> Vec<(Vec<u8>, f64)> {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.index_slice_desc(start_idx, count),
-            SortedSetInner::Full(f) => f.index_slice_desc_adaptive(start_idx, count),
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.index_slice_desc_adaptive(start_idx, count);
+        }
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p.index_slice_desc(start_idx, count),
+            SortedSetResolved::Full(_) => unreachable!("handled above"),
         }
     }
 
     fn pop_min(&mut self) -> Option<(Vec<u8>, f64)> {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.pop_min(),
-            SortedSetInner::Full(f) => f.pop_min(),
-        }
+        self.pop_min_with(|pair| pair.map(|(m, s)| (m.to_vec(), s)))
     }
 
     fn pop_min_with<R>(&mut self, f: impl FnOnce(Option<(&[u8], f64)>) -> R) -> R {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.pop_min_with(f),
-            SortedSetInner::Full(full) => full.pop_min_with(f),
+        self.collapse_pending();
+        let (out, become_empty) = match self.0.view_mut() {
+            SortedSetViewMut::Empty => return f(None),
+            SortedSetViewMut::PackedFallback(p) => return p.pop_min_with(f),
+            SortedSetViewMut::Full(full) => return full.pop_min_with(f),
+            SortedSetViewMut::Pending => unreachable!("pending collapsed above"),
+            SortedSetViewMut::PackedSlab { header, data } => {
+                let byte_len = usize::from(header.byte_len);
+                let count = usize::from(header.count);
+                if count == 0 {
+                    return f(None);
+                }
+                let fixed_len = header.arg0;
+                let (member, score, end) =
+                    packed_set::packed_zset_record_at(&data[..byte_len], 0, fixed_len);
+                let mlen = member.len();
+                let out = f(Some((member, score)));
+                if count <= 1 {
+                    (out, true)
+                } else {
+                    data.copy_within(end..byte_len, 0);
+                    header.byte_len = (byte_len - end) as u16;
+                    header.count = (count - 1) as u16;
+                    header.aux = header.aux.saturating_sub(mlen as u16);
+                    (out, false)
+                }
+            }
+        };
+        if become_empty {
+            self.0 = Box::new(packed_set::EmptySlab);
         }
+        out
     }
 
     fn pop_max(&mut self) -> Option<(Vec<u8>, f64)> {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.pop_max(),
-            SortedSetInner::Full(f) => f.pop_max(),
-        }
+        self.pop_max_with(|pair| pair.map(|(m, s)| (m.to_vec(), s)))
     }
 
     fn pop_max_with<R>(&mut self, f: impl FnOnce(Option<(&[u8], f64)>) -> R) -> R {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.pop_max_with(f),
-            SortedSetInner::Full(full) => full.pop_max_with(f),
+        self.collapse_pending();
+        let (out, become_empty) = match self.0.view_mut() {
+            SortedSetViewMut::Empty => return f(None),
+            SortedSetViewMut::PackedFallback(p) => return p.pop_max_with(f),
+            SortedSetViewMut::Full(full) => return full.pop_max_with(f),
+            SortedSetViewMut::Pending => unreachable!("pending collapsed above"),
+            SortedSetViewMut::PackedSlab { header, data } => {
+                let byte_len = usize::from(header.byte_len);
+                let count = usize::from(header.count);
+                if count == 0 {
+                    return f(None);
+                }
+                let fixed_len = header.arg0;
+                let mut pos = 0usize;
+                for _ in 0..count - 1 {
+                    pos = packed_set::packed_zset_skip_record(&data[..byte_len], pos, fixed_len);
+                }
+                let (member, score, _) =
+                    packed_set::packed_zset_record_at(&data[..byte_len], pos, fixed_len);
+                let mlen = member.len();
+                let out = f(Some((member, score)));
+                if count <= 1 {
+                    (out, true)
+                } else {
+                    header.byte_len = pos as u16;
+                    header.count = (count - 1) as u16;
+                    header.aux = header.aux.saturating_sub(mlen as u16);
+                    (out, false)
+                }
+            }
+        };
+        if become_empty {
+            self.0 = Box::new(packed_set::EmptySlab);
         }
+        out
     }
 
-    /// (CrimsonHawk) Bulk pop of the `count` lowest members (ascending). The Full
-    /// encoding drains in one pass (O(len) not O(count·len)); the Packed encoding
-    /// (bounded by zset-max-listpack-entries) keeps the simple per-pop loop. Byte-
-    /// identical to `count`× `pop_min()`.
     fn pop_min_n(&mut self, count: usize) -> Vec<(Vec<u8>, f64)> {
-        match self.inner_mut() {
-            // (cc_fr) Contiguous front span drained in one shift — was count× O(len) `pop_min`.
-            SortedSetInner::Packed(p) => p.pop_min_n(count),
-            SortedSetInner::Full(f) => f.pop_min_n(count),
-        }
+        let mut out = Vec::new();
+        self.pop_min_n_with(count, |m, s| out.push((m.to_vec(), s)));
+        out
     }
 
-    /// (CrimsonHawk) Bulk pop of the `count` highest members (descending).
     fn pop_max_n(&mut self, count: usize) -> Vec<(Vec<u8>, f64)> {
-        match self.inner_mut() {
-            // (cc_fr) Contiguous tail span; scan-to-split + truncate — was count× O(len) `pop_max`.
-            SortedSetInner::Packed(p) => p.pop_max_n(count),
-            SortedSetInner::Full(f) => f.pop_max_n(count),
-        }
+        let mut out = Vec::new();
+        self.pop_max_n_with(count, |m, s| out.push((m.to_vec(), s)));
+        out
     }
 
-    fn pop_min_n_with(&mut self, count: usize, on_pair: impl FnMut(&[u8], f64)) -> usize {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.pop_min_n_with(count, on_pair),
-            SortedSetInner::Full(f) => f.pop_min_n_with(count, on_pair),
+    fn pop_min_n_with(&mut self, count: usize, mut on_pair: impl FnMut(&[u8], f64)) -> usize {
+        self.collapse_pending();
+        let (popped, become_empty) = match self.0.view_mut() {
+            SortedSetViewMut::Empty => return 0,
+            SortedSetViewMut::PackedFallback(p) => return p.pop_min_n_with(count, on_pair),
+            SortedSetViewMut::Full(f) => return f.pop_min_n_with(count, on_pair),
+            SortedSetViewMut::Pending => unreachable!("pending collapsed above"),
+            SortedSetViewMut::PackedSlab { header, data } => {
+                let byte_len = usize::from(header.byte_len);
+                let len = usize::from(header.count);
+                let take = count.min(len);
+                if take == 0 {
+                    return 0;
+                }
+                let fixed_len = header.arg0;
+                let mut pos = 0usize;
+                let mut removed_mbytes = 0usize;
+                for _ in 0..take {
+                    let (member, score, end) =
+                        packed_set::packed_zset_record_at(&data[..byte_len], pos, fixed_len);
+                    removed_mbytes += member.len();
+                    on_pair(member, score);
+                    pos = end;
+                }
+                if take == len {
+                    (take, true)
+                } else {
+                    data.copy_within(pos..byte_len, 0);
+                    header.byte_len = (byte_len - pos) as u16;
+                    header.count = (len - take) as u16;
+                    header.aux = header.aux.saturating_sub(removed_mbytes as u16);
+                    (take, false)
+                }
+            }
+        };
+        if become_empty {
+            self.0 = Box::new(packed_set::EmptySlab);
         }
+        popped
     }
 
-    fn pop_max_n_with(&mut self, count: usize, on_pair: impl FnMut(&[u8], f64)) -> usize {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.pop_max_n_with(count, on_pair),
-            SortedSetInner::Full(f) => f.pop_max_n_with(count, on_pair),
+    fn pop_max_n_with(&mut self, count: usize, mut on_pair: impl FnMut(&[u8], f64)) -> usize {
+        self.collapse_pending();
+        let (popped, become_empty) = match self.0.view_mut() {
+            SortedSetViewMut::Empty => return 0,
+            SortedSetViewMut::PackedFallback(p) => return p.pop_max_n_with(count, on_pair),
+            SortedSetViewMut::Full(f) => return f.pop_max_n_with(count, on_pair),
+            SortedSetViewMut::Pending => unreachable!("pending collapsed above"),
+            SortedSetViewMut::PackedSlab { header, data } => {
+                let byte_len = usize::from(header.byte_len);
+                let len = usize::from(header.count);
+                let take = count.min(len);
+                if take == 0 {
+                    return 0;
+                }
+                let keep = len - take;
+                let fixed_len = header.arg0;
+                let mut split_pos = 0usize;
+                for _ in 0..keep {
+                    split_pos =
+                        packed_set::packed_zset_skip_record(&data[..byte_len], split_pos, fixed_len);
+                }
+                let mut removed_mbytes = 0usize;
+                let mut tail = Vec::with_capacity(take);
+                let mut pos = split_pos;
+                for _ in 0..take {
+                    let (member, score, end) =
+                        packed_set::packed_zset_record_at(&data[..byte_len], pos, fixed_len);
+                    removed_mbytes += member.len();
+                    tail.push((member, score));
+                    pos = end;
+                }
+                for (member, score) in tail.into_iter().rev() {
+                    on_pair(member, score);
+                }
+                if keep == 0 {
+                    (take, true)
+                } else {
+                    header.byte_len = split_pos as u16;
+                    header.count = keep as u16;
+                    header.aux = header.aux.saturating_sub(removed_mbytes as u16);
+                    (take, false)
+                }
+            }
+        };
+        if become_empty {
+            self.0 = Box::new(packed_set::EmptySlab);
         }
+        popped
     }
 
-    /// (CrimsonHawk) Remove the contiguous rank range [s_idx, s_idx+count) and return
-    /// the removed count. A Full+Compact zset drains the range in one O(len) shift; the
-    /// Tree and Packed encodings fall back to the prior collect-slice + per-member
-    /// remove (Tree removal is O(count log n), Packed is bounded) — behaviour-identical
-    /// to the old ZREMRANGEBYRANK path, so those encodings are unchanged.
     fn remove_rank_range(&mut self, s_idx: usize, count: usize) -> usize {
-        match self.inner_mut() {
-            // (CrimsonHawk) Compact(Vec): drain the ordered slice in one shift.
-            SortedSetInner::Full(f) if f.ordered_is_compact() => {
+        self.collapse_pending();
+        let drained = match self.0.view_mut() {
+            SortedSetViewMut::Empty => return 0,
+            SortedSetViewMut::Full(f) if f.ordered_is_compact() => {
                 return f.remove_rank_range_compact(s_idx, count);
             }
-            // (cc_fr) Packed(listpack): a rank range is a contiguous byte span, so drain it in one
-            // shift instead of count× O(len) `remove(member)` (the generic path below was O(count·len)
-            // on a packed zset — and it collected the members only to discard them, needing just the
-            // count). Byte-identical residual + count.
-            SortedSetInner::Packed(p) => {
+            SortedSetViewMut::PackedFallback(p) => {
                 return p.drain_rank_range(s_idx, count);
             }
-            _ => {}
+            SortedSetViewMut::PackedSlab { header, data } => {
+                let byte_len = usize::from(header.byte_len);
+                let len = usize::from(header.count);
+                if count == 0 || s_idx >= len {
+                    return 0;
+                }
+                let take = count.min(len - s_idx);
+                let fixed_len = header.arg0;
+                let mut start_pos = 0usize;
+                for _ in 0..s_idx {
+                    start_pos =
+                        packed_set::packed_zset_skip_record(&data[..byte_len], start_pos, fixed_len);
+                }
+                let mut end_pos = start_pos;
+                let mut removed_mbytes = 0usize;
+                for _ in 0..take {
+                    let (member, _, end) =
+                        packed_set::packed_zset_record_at(&data[..byte_len], end_pos, fixed_len);
+                    removed_mbytes += member.len();
+                    end_pos = end;
+                }
+                if take == len {
+                    Some((take, true))
+                } else {
+                    data.copy_within(end_pos..byte_len, start_pos);
+                    header.byte_len = (byte_len - (end_pos - start_pos)) as u16;
+                    header.count = (len - take) as u16;
+                    header.aux = header.aux.saturating_sub(removed_mbytes as u16);
+                    Some((take, false))
+                }
+            }
+            SortedSetViewMut::Full(_) => None,
+            SortedSetViewMut::Pending => unreachable!("pending collapsed above"),
+        };
+        if let Some((take, become_empty)) = drained {
+            if become_empty {
+                self.0 = Box::new(packed_set::EmptySlab);
+            }
+            return take;
         }
         // Full non-compact (rank-tree indexed): collect the ascending slice, remove each.
         let to_remove: Vec<Vec<u8>> = self
@@ -3509,34 +4193,15 @@ impl SortedSet {
         removed
     }
 
-    /// (CrimsonHawk) Order-index of a Compact(Vec) zset's `(score, member)` (O(log n),
-    /// no rank-tree build); `None` for Tree/Packed. A contiguous score/lex run starts at
-    /// this index, so ZREMRANGEBYSCORE/BYLEX can bulk-drain [start, start+count) instead
-    /// of count× O(len) `remove(member)`.
-    /// Start rank of a contiguous run whose first element is `(score, member)`, when the
-    /// encoding supports draining a rank range in one shift (`remove_rank_range`). Returns
-    /// `Some(rank)` for a Full-compact (Vec) order and for a Packed (listpack) zset — both
-    /// store members in `(score, member)` order, so a ZREMRANGEBYSCORE/BYLEX run is a
-    /// contiguous rank span. `None` for a Full rank-tree (its callers keep the per-member path).
     fn contiguous_run_start(&self, member: &[u8], score: f64) -> Option<usize> {
-        match self.inner() {
-            SortedSetInner::Full(f) => f.compact_position(score, member),
-            // (cc_fr) Packed is rank-ordered too, so drain the run in one `drain_rank_range`
-            // (O(len)) instead of count× O(len) `remove(member)` (O(count·len)) — the SCORE/LEX
-            // twin of the ZREMRANGEBYRANK packed drain (821b6dd0b). `rank` is member-keyed
-            // (members are unique); its O(len) scan is dominated by the drain that follows.
-            SortedSetInner::Packed(p) => p.rank(member),
+        match self.resolved() {
+            SortedSetResolved::Full(f) => f.compact_position(score, member),
+            SortedSetResolved::Packed(p) => p.rank(member),
         }
     }
 
-    /// (cc_fr) `(start_rank, count)` of a ZREMRANGEBYSCORE run on a PACKED zset, computed in ONE
-    /// pass over the ordered records — no member materialization. Records are (score, member)-
-    /// ordered, so members below `min` occupy ranks `[0, start)` and the in-range members occupy
-    /// `[start, start+count)`; `remove_rank_range` drains that span. `None` for Full (keeps the
-    /// `score_bound_range` collect path). Equivalent to `score_bound_range(min,max).len()` for the
-    /// count and `rank(first_in_range)` for the start, but without the run Vec or the rank re-scan.
     fn packed_score_range_span(&self, min: ScoreBound, max: ScoreBound) -> Option<(usize, usize)> {
-        let SortedSetInner::Packed(p) = self.inner() else {
+        let SortedSetResolved::Packed(p) = self.resolved() else {
             return None;
         };
         let mut start = 0usize;
@@ -3556,35 +4221,47 @@ impl SortedSet {
     }
 
     fn rank_impl<const MEMBER_ONLY: bool>(&mut self, member: &[u8]) -> Option<usize> {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.rank_impl::<MEMBER_ONLY>(member),
-            SortedSetInner::Full(f) => f.rank(member),
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.rank(member);
+        }
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p.rank_impl::<MEMBER_ONLY>(member),
+            SortedSetResolved::Full(_) => unreachable!("handled above"),
         }
     }
 
     fn rev_rank(&mut self, member: &[u8]) -> Option<usize> {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.rank(member).map(|rank| p.len() - 1 - rank),
-            SortedSetInner::Full(f) => f.rev_rank(member),
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.rev_rank(member);
+        }
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p.rank(member).map(|rank| p.len() - 1 - rank),
+            SortedSetResolved::Full(_) => unreachable!("handled above"),
         }
     }
 
     /// (CrimsonHawk) Rank + score in one pass — see `FullSortedSet::rank_with_score`.
     fn rank_with_score(&mut self, member: &[u8]) -> Option<(usize, f64)> {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => p.rank_with_score(member),
-            SortedSetInner::Full(f) => f.rank_with_score(member),
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.rank_with_score(member);
+        }
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p.rank_with_score(member),
+            SortedSetResolved::Full(_) => unreachable!("handled above"),
         }
     }
 
     fn rev_rank_with_score(&mut self, member: &[u8]) -> Option<(usize, f64)> {
-        match self.inner_mut() {
-            SortedSetInner::Packed(p) => {
+        if let SortedSetViewMut::Full(f) = self.0.view_mut() {
+            return f.rev_rank_with_score(member);
+        }
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => {
                 let len = p.len();
                 p.rank_with_score(member)
                     .map(|(rank, s)| (len - 1 - rank, s))
             }
-            SortedSetInner::Full(f) => f.rev_rank_with_score(member),
+            SortedSetResolved::Full(_) => unreachable!("handled above"),
         }
     }
 
@@ -3618,7 +4295,7 @@ impl SortedSet {
         // skip dominates the emitted slice (else the scan is cheaper) and the
         // treap is warm + consistent. Cold/packed/shallow fall through to the scan.
         if take != usize::MAX
-            && let SortedSetInner::Full(full) = self.inner()
+            && let SortedSetResolved::Full(full) = self.resolved()
             && let Some(tree) = &full.rank_tree
             && tree.len() == full.dict.len()
         {
@@ -3660,8 +4337,8 @@ impl SortedSet {
                 return out;
             }
         }
-        match self.inner() {
-            SortedSetInner::Packed(p) => {
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => {
                 if rev {
                     p.iter_desc()
                         .filter(|(_, score)| score_in_range(*score, min, max))
@@ -3678,7 +4355,7 @@ impl SortedSet {
                         .collect()
                 }
             }
-            SortedSetInner::Full(full) => {
+            SortedSetResolved::Full(full) => {
                 let (lower, upper) = Self::score_bounds(min, max);
                 if rev {
                     full.ordered
@@ -3730,8 +4407,8 @@ impl SortedSet {
         // only a pathological DEEP offset reverts to the O(offset) walk — the same
         // scan the owned path itself uses whenever `offset <= n_emit*24`, and it still
         // eliminates the per-member clone. (frankenredis-zrange-into deep-offset caveat)
-        match self.inner() {
-            SortedSetInner::Packed(p) => {
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => {
                 if rev {
                     p.iter_desc()
                         .filter(|(_, score)| score_in_range(*score, min, max))
@@ -3746,7 +4423,7 @@ impl SortedSet {
                         .collect()
                 }
             }
-            SortedSetInner::Full(full) => {
+            SortedSetResolved::Full(full) => {
                 let (lower, upper) = Self::score_bounds(min, max);
                 if rev {
                     full.ordered
@@ -3778,12 +4455,12 @@ impl SortedSet {
     /// (needed for the RESP array header) then streams each pair with zero
     /// per-member data copy.
     fn score_bound_range_asc_refs(&self, min: ScoreBound, max: ScoreBound) -> Vec<(&[u8], f64)> {
-        match self.inner() {
-            SortedSetInner::Packed(p) => p
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p
                 .iter()
                 .filter(|(_, score)| score_in_range(*score, min, max))
                 .collect(),
-            SortedSetInner::Full(full) => {
+            SortedSetResolved::Full(full) => {
                 let (lower, upper) = Self::score_bounds(min, max);
                 full.ordered
                     .range((lower, upper))
@@ -3800,12 +4477,12 @@ impl SortedSet {
     /// returning the matching `(member, score)` pairs in DESCENDING order with the
     /// member borrowed (no per-member `Vec<u8>` clone).
     fn score_bound_range_desc_refs(&self, min: ScoreBound, max: ScoreBound) -> Vec<(&[u8], f64)> {
-        match self.inner() {
-            SortedSetInner::Packed(p) => p
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p
                 .iter_desc()
                 .filter(|(_, score)| score_in_range(*score, min, max))
                 .collect(),
-            SortedSetInner::Full(full) => {
+            SortedSetResolved::Full(full) => {
                 let (lower, upper) = Self::score_bounds(min, max);
                 full.ordered
                     .range((lower, upper))
@@ -3829,7 +4506,7 @@ impl SortedSet {
     ) -> Vec<(Vec<u8>, f64)> {
         if take != usize::MAX
             && offset > 0
-            && let SortedSetInner::Full(full) = self.inner_mut()
+            && let SortedSetViewMut::Full(full) = self.0.view_mut()
         {
             full.maybe_warm_rank_tree_for_index(offset, take);
         }
@@ -3853,12 +4530,12 @@ impl SortedSet {
     }
 
     fn score_bound_count(&self, min: ScoreBound, max: ScoreBound) -> usize {
-        match self.inner() {
-            SortedSetInner::Packed(p) => p
+        match self.resolved() {
+            SortedSetResolved::Packed(p) => p
                 .iter()
                 .filter(|(_, score)| score_in_range(*score, min, max))
                 .count(),
-            SortedSetInner::Full(full) => {
+            SortedSetResolved::Full(full) => {
                 // (frankenredis-i5896) O(log n) rank-difference count when the
                 // order-statistic treap is warm — mirrors redis's
                 // zslGetRank(max) - zslGetRank(min). The never-stored min/max
@@ -3897,7 +4574,7 @@ impl SortedSet {
     /// `score_bound_count_warm_treap_rank_diff_isomorphic_i5896` test).
     /// (frankenredis-p94tu)
     fn score_bound_count_adaptive(&mut self, min: ScoreBound, max: ScoreBound) -> usize {
-        if let SortedSetInner::Full(full) = self.inner_mut() {
+        if let SortedSetViewMut::Full(full) = self.0.view_mut() {
             full.maybe_warm_rank_tree_for_count();
         }
         self.score_bound_count(min, max)
@@ -3907,7 +4584,7 @@ impl SortedSet {
     /// `score_bound_count_adaptive`. Byte-identical result (see
     /// `lex_count_warm_treap_rank_diff_isomorphic_7uonw`). (frankenredis-p94tu)
     fn lex_count_adaptive(&mut self, min: &[u8], max: &[u8]) -> usize {
-        if let SortedSetInner::Full(full) = self.inner_mut() {
+        if let SortedSetViewMut::Full(full) = self.0.view_mut() {
             full.maybe_warm_rank_tree_for_count();
         }
         self.lex_count(min, max)
@@ -3917,28 +4594,28 @@ impl SortedSet {
         // A retained record is only ever built inside the listpack thresholds, so
         // it materializes to `Packed`. Answering without decoding keeps this off
         // the eager-reader list.
-        if let SortedSetRepr::Pending(p) = &self.repr
+        if let SortedSetView::Pending(p) = self.0.view()
             && p.decoded.get().is_none()
         {
             return true;
         }
-        matches!(self.inner(), SortedSetInner::Packed(_))
+        matches!(self.resolved(), SortedSetResolved::Packed(_))
     }
 
     #[cfg(test)]
     fn is_full_storage(&self) -> bool {
-        if let SortedSetRepr::Pending(p) = &self.repr
+        if let SortedSetView::Pending(p) = self.0.view()
             && p.decoded.get().is_none()
         {
             return false;
         }
-        matches!(self.inner(), SortedSetInner::Full(_))
+        matches!(self.resolved(), SortedSetResolved::Full(_))
     }
 
     #[cfg(test)]
     fn insert_min_score_sentinel(&mut self, score: f64) {
         self.promote();
-        if let SortedSetInner::Full(full) = self.inner_mut() {
+        if let SortedSetViewMut::Full(full) = self.0.view_mut() {
             full.ordered.insert(ScoreMember::min_for_score(score));
         }
     }
@@ -3946,7 +4623,7 @@ impl SortedSet {
     #[cfg(test)]
     fn insert_max_score_sentinel(&mut self, score: f64) {
         self.promote();
-        if let SortedSetInner::Full(full) = self.inner_mut() {
+        if let SortedSetViewMut::Full(full) = self.0.view_mut() {
             full.ordered.insert(ScoreMember::max_for_score(score));
         }
     }
@@ -3954,8 +4631,8 @@ impl SortedSet {
     #[cfg(test)]
     fn contains_min_score_sentinel(&self, score: f64) -> bool {
         matches!(
-            self.inner(),
-            SortedSetInner::Full(full)
+            self.resolved(),
+            SortedSetResolved::Full(full)
                 if full.ordered.contains(&ScoreMember::min_for_score(score))
         )
     }
@@ -3963,8 +4640,8 @@ impl SortedSet {
     #[cfg(test)]
     fn contains_max_score_sentinel(&self, score: f64) -> bool {
         matches!(
-            self.inner(),
-            SortedSetInner::Full(full)
+            self.resolved(),
+            SortedSetResolved::Full(full)
                 if full.ordered.contains(&ScoreMember::max_for_score(score))
         )
     }
@@ -4051,6 +4728,19 @@ struct ZRankTreapNode {
 const ZRANK_TREAP_NIL: usize = usize::MAX;
 
 impl ZRankTreap {
+    fn inner_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(
+            self.nodes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ZRankTreapNode>()),
+        )
+        .saturating_add(packed_set::mimalloc_size_class(
+            self.free
+                .capacity()
+                .saturating_mul(std::mem::size_of::<usize>()),
+        ))
+    }
+
     fn with_capacity(cap: usize) -> Self {
         Self {
             nodes: Vec::with_capacity(cap),
@@ -5066,22 +5756,253 @@ fn merge_sorted_unique_with_added<T: Ord + Copy>(
     (out, added)
 }
 
-/// This is the foundational storage type for the intset memory optimisation
-/// (frankenredis-hjob8); it is verified in isolation here and wired into
-/// `Value::Set` in a follow-up.
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub enum SetValue {
-    /// Sorted-ascending, unique integer members at adaptive width (i16/i32/i64).
-    Int(IntSet),
-    /// Insertion-ordered byte-string members (generic encoding).
-    Generic(GenericSet),
+impl IntSet {
+    #[must_use]
+    pub(crate) fn inner_heap_bytes(&self) -> usize {
+        match self {
+            Self::I16(v) => packed_set::mimalloc_size_class(v.capacity().saturating_mul(2)),
+            Self::I32(v) => packed_set::mimalloc_size_class(v.capacity().saturating_mul(4)),
+            Self::I64(v) => packed_set::mimalloc_size_class(v.capacity().saturating_mul(8)),
+        }
+    }
 }
 
+static EMPTY_INTSET: IntSet = IntSet::I16(Vec::new());
+
+/// Zero-sized marker for an empty generic (non-intset) set.
+#[derive(Clone, Copy, Debug, Default)]
+struct EmptyGenericSlab;
+
+enum SetView<'a> {
+    Int(&'a IntSet),
+    EmptyGeneric,
+    Packed {
+        header: packed_set::PackedHeader,
+        data: &'a [u8],
+        payload_bytes: usize,
+    },
+    Hash(&'a packed_set::CompactStrSet),
+    Pending(&'a packed_set::PendingGenericSet),
+}
+
+enum SetViewMut<'a> {
+    EmptyInt,
+    Int(&'a mut IntSet),
+    EmptyGeneric,
+    PackedSlab {
+        header: &'a mut packed_set::PackedHeader,
+        data: &'a mut [u8],
+    },
+    Fallback(&'a mut packed_set::FallbackPacked),
+    Hash(&'a mut packed_set::CompactStrSet),
+    Pending,
+}
+
+trait SetStorage: std::fmt::Debug {
+    fn view(&self) -> SetView<'_>;
+    fn view_mut(&mut self) -> SetViewMut<'_>;
+    fn clone_boxed(&self) -> Box<dyn SetStorage>;
+    fn allocated_heap_bytes(&self) -> usize;
+    fn into_pending(self: Box<Self>) -> Option<Box<packed_set::PendingGenericSet>> {
+        None
+    }
+}
+
+impl SetStorage for packed_set::EmptySlab {
+    #[inline]
+    fn view(&self) -> SetView<'_> {
+        SetView::Int(&EMPTY_INTSET)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SetViewMut<'_> {
+        SetViewMut::EmptyInt
+    }
+    fn clone_boxed(&self) -> Box<dyn SetStorage> {
+        Box::new(packed_set::EmptySlab)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl SetStorage for EmptyGenericSlab {
+    #[inline]
+    fn view(&self) -> SetView<'_> {
+        SetView::EmptyGeneric
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SetViewMut<'_> {
+        SetViewMut::EmptyGeneric
+    }
+    fn clone_boxed(&self) -> Box<dyn SetStorage> {
+        Box::new(EmptyGenericSlab)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl SetStorage for IntSet {
+    #[inline]
+    fn view(&self) -> SetView<'_> {
+        SetView::Int(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SetViewMut<'_> {
+        SetViewMut::Int(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn SetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(self.inner_heap_bytes())
+    }
+}
+
+impl<const N: usize> SetStorage for packed_set::PackedSlab<N> {
+    #[inline]
+    fn view(&self) -> SetView<'_> {
+        SetView::Packed {
+            header: self.header,
+            data: &self.data[..usize::from(self.header.byte_len)],
+            payload_bytes: usize::from(self.header.aux),
+        }
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SetViewMut<'_> {
+        SetViewMut::PackedSlab {
+            header: &mut self.header,
+            data: &mut self.data,
+        }
+    }
+    fn clone_boxed(&self) -> Box<dyn SetStorage> {
+        Box::new(*self)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+impl SetStorage for packed_set::FallbackPacked {
+    #[inline]
+    fn view(&self) -> SetView<'_> {
+        SetView::Packed {
+            header: self.header,
+            data: &self.data,
+            payload_bytes: self.total_payload_bytes,
+        }
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SetViewMut<'_> {
+        SetViewMut::Fallback(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn SetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(packed_set::mimalloc_size_class(self.data.capacity()))
+    }
+}
+
+impl SetStorage for packed_set::CompactStrSet {
+    #[inline]
+    fn view(&self) -> SetView<'_> {
+        SetView::Hash(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SetViewMut<'_> {
+        SetViewMut::Hash(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn SetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(self.inner_heap_bytes())
+    }
+}
+
+impl SetStorage for packed_set::PendingGenericSet {
+    #[inline]
+    fn view(&self) -> SetView<'_> {
+        SetView::Pending(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> SetViewMut<'_> {
+        SetViewMut::Pending
+    }
+    fn clone_boxed(&self) -> Box<dyn SetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        packed_set::mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(self.inner_heap_bytes())
+    }
+    fn into_pending(self: Box<Self>) -> Option<Box<packed_set::PendingGenericSet>> {
+        Some(self)
+    }
+}
+
+packed_set::define_packed_slab_allocator!(alloc_set_packed_slab, SetStorage);
+
+fn build_packed_set_storage<M: AsRef<[u8]>>(members: &[M]) -> Box<dyn SetStorage> {
+    if members.is_empty() {
+        return Box::new(EmptyGenericSlab);
+    }
+    let (needed, header, payload_bytes, all_fixed) = packed_set::plan_packed_set_members(members);
+    alloc_set_packed_slab(needed, header, payload_bytes, |dst| {
+        packed_set::fill_packed_set_members(dst, members, all_fixed);
+    })
+}
+
+/// Single-indirection 16-byte set handle (`Box<dyn SetStorage>`), stored inline
+/// in `Value::Set` without an outer `Box` while keeping `size_of::<Value>() == 24`.
+/// Small non-integer string sets live in a single mimalloc-aligned `PackedSlab<N>`
+/// with uniform-length zero-varint packing and automatic varint fallback.
+pub struct SetValue(Box<dyn SetStorage>);
+
 const _: () = assert!(
-    std::mem::size_of::<IntSet>() <= 32 && std::mem::size_of::<SetValue>() <= 40,
-    "IntSet (<= 32 B) and SetValue (<= 40 B) must stay compact so intsets and small packed sets avoid oversized Boxes"
+    std::mem::size_of::<SetValue>() == 16,
+    "SetValue must be a 16-byte single-indirection handle so Value::Set fits inline in 24 B"
 );
+
+impl Clone for SetValue {
+    fn clone(&self) -> Self {
+        Self(self.0.clone_boxed())
+    }
+}
+
+impl std::fmt::Debug for SetValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.view() {
+            SetView::Int(i) => f.debug_tuple("SetValue::Int").field(i).finish(),
+            SetView::EmptyGeneric => f.write_str("SetValue::Generic(empty)"),
+            SetView::Packed { header, .. } => f
+                .debug_struct("SetValue::Packed")
+                .field("len", &header.count)
+                .field("byte_len", &header.byte_len)
+                .field("fixed_elem_len", &header.arg0)
+                .finish(),
+            SetView::Hash(h) => f.debug_tuple("SetValue::Hash").field(h).finish(),
+            SetView::Pending(p) => f.debug_tuple("SetValue::Pending").field(p).finish(),
+        }
+    }
+}
+
+impl Default for SetValue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Canonical decimal bytes for `n` (round-trips through `parse_i64`).
 #[allow(dead_code)]
@@ -5139,70 +6060,122 @@ impl<'a> Iterator for SetValueIter<'a> {
 
 #[allow(dead_code)]
 impl SetValue {
-    /// A new empty set (starts in the intset encoding).
+    /// A new empty set (starts in the intset encoding with zero heap bytes).
     pub(crate) fn new() -> Self {
-        SetValue::Int(IntSet::new())
+        Self(Box::new(packed_set::EmptySlab))
     }
 
-    /// The members as BORROWED slices when generically encoded; `None` for the
-    /// intset encoding, whose members exist only as `i64` and would have to be
-    /// rendered.
-    ///
-    /// (BlackThrush 2026-08-26) `iter()` yields `Cow`, and the RDB save path
-    /// called `.into_owned()` on every one -- allocating a `Vec<u8>` per member
-    /// out of a `Cow::Borrowed` that already pointed at this set's own buffer.
-    /// One `Vec` of slices replaces N `Vec`s of bytes.
+    #[must_use]
+    pub fn from_int(ints: IntSet) -> Self {
+        if ints.is_empty() {
+            Self(Box::new(packed_set::EmptySlab))
+        } else {
+            Self(Box::new(ints))
+        }
+    }
+
+    #[must_use]
+    pub fn pending(raw: Vec<u8>, len: usize, max_member_len: usize) -> Self {
+        Self(Box::new(packed_set::PendingGenericSet::new(
+            raw,
+            len,
+            max_member_len,
+        )))
+    }
+
+    #[must_use]
+    pub fn from_generic(g: GenericSet) -> Self {
+        match g.into_owned_parts() {
+            packed_set::GenericSetOwned::Empty => Self(Box::new(EmptyGenericSlab)),
+            packed_set::GenericSetOwned::Packed {
+                header,
+                payload_bytes,
+                data,
+            } => Self(alloc_set_packed_slab(
+                data.len(),
+                header,
+                payload_bytes,
+                |dst| dst.copy_from_slice(&data),
+            )),
+            packed_set::GenericSetOwned::Hash(h) => Self(h),
+            packed_set::GenericSetOwned::Pending(p) => Self(p),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn allocated_heap_bytes(&self) -> usize {
+        self.0.allocated_heap_bytes()
+    }
+
+    #[must_use]
+    pub fn is_packed_storage(&self) -> bool {
+        match self.0.view() {
+            SetView::Int(_) => false,
+            SetView::EmptyGeneric | SetView::Packed { .. } => true,
+            SetView::Hash(_) => false,
+            SetView::Pending(p) => {
+                p.retained_rdb_string().is_some() || p.decoded().is_packed_storage()
+            }
+        }
+    }
+
+    fn materialize_pending(&mut self) {
+        if matches!(self.0.view(), SetView::Pending(_)) {
+            let old = std::mem::replace(&mut self.0, Box::new(EmptyGenericSlab));
+            if let Some(p) = old.into_pending() {
+                *self = Self::from_generic(p.into_decoded());
+            }
+        }
+    }
+
     #[must_use]
     pub fn borrowed_generic_members(&self) -> Option<Vec<&[u8]>> {
-        match self {
-            SetValue::Int(_) => None,
-            SetValue::Generic(g) => Some(g.iter().collect()),
-        }
+        self.generic_iter().map(Iterator::collect)
     }
 
-    /// Borrowed members iterator for generically encoded sets without materializing a Vec.
     #[must_use]
     pub fn generic_iter(&self) -> Option<packed_set::GenericSetIter<'_>> {
-        match self {
-            SetValue::Int(_) => None,
-            SetValue::Generic(g) => Some(g.iter()),
+        match self.0.view() {
+            SetView::Int(_) => None,
+            SetView::EmptyGeneric => Some(packed_set::GenericSetIter::Packed(
+                packed_set::PackedStrSetIter {
+                    buf: &[],
+                    pos: 0,
+                    remaining: 0,
+                    fixed_elem_len: packed_set::PACKED_VARINT_MODE,
+                },
+            )),
+            SetView::Packed { header, data, .. } => Some(packed_set::GenericSetIter::Packed(
+                packed_set::packed_set_iter(header, data),
+            )),
+            SetView::Hash(h) => Some(packed_set::GenericSetIter::Hash(h.iter())),
+            SetView::Pending(p) => Some(p.decoded().iter()),
         }
     }
 
-    /// For a packed generic set, returns the exact sum of all member byte lengths in O(1) time.
     #[must_use]
     pub fn packed_total_bytes(&self) -> Option<usize> {
-        match self {
-            SetValue::Int(_) => None,
-            SetValue::Generic(g) => g.packed_total_bytes(),
+        match self.0.view() {
+            SetView::EmptyGeneric => Some(0),
+            SetView::Packed { payload_bytes, .. } => Some(payload_bytes),
+            SetView::Int(_) | SetView::Hash(_) | SetView::Pending(_) => None,
         }
     }
 
-    /// The adaptive sorted-ascending integer set when intset-encoded; `None` for the
-    /// generic encoding.
     #[must_use]
     pub fn as_int_set(&self) -> Option<&IntSet> {
-        match self {
-            SetValue::Int(v) => Some(v),
-            SetValue::Generic(_) => None,
+        match self.0.view() {
+            SetView::Int(v) => Some(v),
+            _ => None,
         }
     }
 
-    /// Borrowed slice view of the adaptive intset for zero-allocation RDB/DUMP encoding.
     #[must_use]
     pub fn as_int_view(&self) -> Option<IntSetSlice<'_>> {
-        match self {
-            SetValue::Int(v) => Some(v.as_slice()),
-            SetValue::Generic(_) => None,
-        }
+        self.as_int_set().map(IntSet::as_slice)
     }
 
-    /// (CrimsonHawk) Visit every member's bytes in iteration order, WITHOUT the
-    /// per-int `Vec` alloc that `iter()` pays for the intset encoding (its
-    /// `Cow::Owned(set_int_to_bytes(n))` materializes a heap `Vec` per member).
-    /// Ints are formatted into a reused stack buffer; the generic encoding streams
-    /// its borrowed members unchanged. Byte-identical order + bytes to
-    /// `for m in self.iter() { f(m.as_ref()) }`.
     fn each_member_bytes(&self, mut f: impl FnMut(&[u8])) {
         match self.as_int_set() {
             Some(ints) => {
@@ -5213,8 +6186,10 @@ impl SetValue {
                 }
             }
             None => {
-                for m in self.iter() {
-                    f(m.as_ref());
+                if let Some(it) = self.generic_iter() {
+                    for m in it {
+                        f(m);
+                    }
                 }
             }
         }
@@ -5224,37 +6199,16 @@ impl SetValue {
         if max_intset_entries > 0
             && let Some(n) = Self::canonical_int(member)
         {
-            return SetValue::Int(IntSet::from_single(n));
+            return Self::from_int(IntSet::from_single(n));
         }
-        let mut set =
-            GenericSet::with_capacity_and_hasher(1, foldhash::quality::RandomState::default());
-        set.insert_borrowed(member);
-        SetValue::Generic(set)
+        if member.len() > packed_set::PACKED_MAX_VALUE {
+            let mut h = packed_set::CompactStrSet::new();
+            h.insert(member);
+            return Self(Box::new(h));
+        }
+        Self(build_packed_set_storage(&[member]))
     }
 
-    /// (frankenredis-saddbulk) Fast bulk-build for a fresh-key SADD / RDB-load
-    /// whose members are all NON-integer byte strings — the common large
-    /// string-set case (an intset loads as `Int` and is already O(n); a small set
-    /// is cheap either way). When every member fails `canonical_int`, the
-    /// incremental `insert_borrowed` loop promotes the empty intset to the generic
-    /// encoding on the very first member and then appends each member in arrival
-    /// order, so the final set is exactly `GenericSet::from_unique_str_members`
-    /// over the de-duplicated members (first occurrence kept) — with no intset
-    /// sorting to reproduce and no per-insert O(n) listpack scan. Returns `None`
-    /// (caller falls back to the exact loop) when any member is a canonical integer
-    /// — where intset ordering/promotion would diverge — or the set is small enough
-    /// that the O(n) pre-scan is not worth replacing the loop. The de-dup, encoding
-    /// choice, and iteration order are byte-identical to the loop's result.
-    ///
-    /// (BlackThrush 2026-08-26) `KNOWN_UNIQUE` is the RDB / AOF LOAD route saying
-    /// it has ALREADY established that these members are distinct, so the `seen`
-    /// set below is answering a question with no answer left in it. Measured on a
-    /// 200-key x 40-member set DEBUG RELOAD, `HashSet<&[u8]>::insert` reached from
-    /// here costs 787,819 instructions per RELOAD -- 8,000 calls, one per member,
-    /// 98 instructions each, 7.6 pct of fr's whole set reload. The caller only
-    /// passes `true` after proving uniqueness with the allocation-free stack probe,
-    /// and falls back to `false` otherwise, so the de-duplicated result, the
-    /// insertion order and `added` are unchanged in every case.
     fn try_bulk_unique_strings<M: AsRef<[u8]>, const KNOWN_UNIQUE: bool>(
         members: &[M],
     ) -> Option<(SetValue, u64)> {
@@ -5267,13 +6221,8 @@ impl SetValue {
         {
             return None;
         }
-        // (frankenredis-saddnodbl) For a genuine hashtable-sized set the target
-        // CompactStrSet already dedups on insert, so the separate uniqueness
-        // HashSet below (which re-hashes every member a second time) is pure
-        // overhead - build straight into the set. Byte-identical: same
-        // first-occurrence insertion order, same de-duplicated `added`.
         if let Some((set, added)) = GenericSet::try_from_str_members_hash_dedup(members) {
-            return Some((SetValue::Generic(set), added));
+            return Some((SetValue::from_generic(set), added));
         }
         let unique: Vec<&[u8]> = if KNOWN_UNIQUE {
             members.iter().map(AsRef::as_ref).collect()
@@ -5293,21 +6242,21 @@ impl SetValue {
             unique
         };
         let added = unique.len() as u64;
-        Some((
-            SetValue::Generic(GenericSet::from_unique_str_members(&unique)),
-            added,
-        ))
+        let packed = unique.len() <= packed_set::PACKED_MAX_ENTRIES
+            && unique.iter().all(|m| m.len() <= packed_set::PACKED_MAX_VALUE);
+        let sv = if packed {
+            Self(build_packed_set_storage(&unique))
+        } else {
+            let bytes: usize = unique.iter().map(|m| m.len() + 2).sum();
+            let mut h = packed_set::CompactStrSet::with_capacity(unique.len(), bytes);
+            for m in unique {
+                h.insert(m);
+            }
+            Self(Box::new(h))
+        };
+        Some((sv, added))
     }
 
-    /// Bulk-build the intset encoding when every member is a canonical i64 and the
-    /// set still fits the intset encoding (count <= max_intset_entries). Collect +
-    /// sort + dedup is O(n log n); the incremental `insert_borrowed` path instead
-    /// does a sorted-Vec insert per member (O(n) shift each => O(n^2) total), which
-    /// dominated RESTORE / large bulk SADD of an integer set (the decoded i64s were
-    /// re-inserted one at a time). Byte-identical to the loop's result: `SetValue::
-    /// Int` holds the sorted unique i64s, and `added` is the de-duplicated count.
-    /// Above `max_intset_entries` the loop's int->hashtable promotion applies, so we
-    /// bail and let the existing path handle it.
     fn try_bulk_unique_ints<M: AsRef<[u8]>>(
         members: &[M],
         max_intset_entries: usize,
@@ -5322,13 +6271,16 @@ impl SetValue {
         ints.sort_unstable();
         ints.dedup();
         let added = ints.len() as u64;
-        Some((SetValue::Int(IntSet::from_sorted_unique_i64s(ints)), added))
+        Some((SetValue::from_int(IntSet::from_sorted_unique_i64s(ints)), added))
     }
 
     pub fn len(&self) -> usize {
-        match self {
-            SetValue::Int(v) => v.len(),
-            SetValue::Generic(s) => s.len(),
+        match self.0.view() {
+            SetView::Int(v) => v.len(),
+            SetView::EmptyGeneric => 0,
+            SetView::Packed { header, .. } => usize::from(header.count),
+            SetView::Hash(h) => h.len(),
+            SetView::Pending(p) => p.len(),
         }
     }
 
@@ -5336,121 +6288,294 @@ impl SetValue {
         self.len() == 0
     }
 
-    /// Whether the set is currently in the intset encoding.
     pub fn is_intset(&self) -> bool {
-        matches!(self, SetValue::Int(_))
+        matches!(self.0.view(), SetView::Int(_))
     }
 
-    /// (frankenredis-v4ba8) True when every member is intset-eligible (a canonical
-    /// i64), regardless of cardinality. An `Int` set is all-integer by
-    /// construction; a `Generic` set is all-integer only if every member parses
-    /// via the same `canonical_int` rule the encoder uses to build intsets. Used
-    /// by the set-algebra STORE path to mirror redis's incremental intset overflow
-    /// (an all-int result over set-max-intset-entries converts to hashtable, not
-    /// listpack).
     pub(crate) fn all_integers(&self) -> bool {
-        match self {
-            SetValue::Int(_) => true,
-            SetValue::Generic(g) => g.iter().all(|m| Self::canonical_int(m).is_some()),
+        match self.generic_iter() {
+            None => true,
+            Some(mut it) => it.all(|m| Self::canonical_int(m).is_some()),
         }
     }
 
-    /// The canonical i64 for `member`, or `None` if it is not a canonical
-    /// integer (and therefore can never live in an intset).
-    // (BlackThrush 2026-08-26) `#[inline(always)]`, not `#[inline]`: once per
-    // ELEMENT on the RDB path; the plain hint is declined at this body size
-    // (9d7be9b44).
     #[inline(always)]
     fn canonical_int(member: &[u8]) -> Option<i64> {
         parse_i64(member).ok()
     }
 
     pub fn contains(&self, member: &[u8]) -> bool {
-        match self {
-            SetValue::Int(v) => Self::canonical_int(member).is_some_and(|n| v.contains_i64(n)),
-            SetValue::Generic(s) => s.contains(member),
+        match self.0.view() {
+            SetView::Int(v) => Self::canonical_int(member).is_some_and(|n| v.contains_i64(n)),
+            SetView::EmptyGeneric => false,
+            SetView::Packed { header, data, .. } => {
+                packed_set::packed_set_contains(header, data, member)
+            }
+            SetView::Hash(h) => h.contains(member),
+            SetView::Pending(p) => p.decoded().contains(member),
         }
     }
 
-    /// Batch membership probe hoisting set-variant dispatch once across all `members`.
     #[inline]
     pub fn for_each_contains<M: AsRef<[u8]>>(&self, members: &[M], mut f: impl FnMut(bool)) {
-        match self {
-            SetValue::Int(v) => {
+        match self.0.view() {
+            SetView::Int(v) => {
                 for m in members {
                     f(Self::canonical_int(m.as_ref()).is_some_and(|n| v.contains_i64(n)));
                 }
             }
-            SetValue::Generic(s) => s.for_each_contains(members, f),
+            SetView::EmptyGeneric => {
+                for _ in members {
+                    f(false);
+                }
+            }
+            SetView::Packed { header, data, .. } => {
+                for m in members {
+                    f(packed_set::packed_set_contains(header, data, m.as_ref()));
+                }
+            }
+            SetView::Hash(h) => h.for_each_contains(members, f),
+            SetView::Pending(p) => p.decoded().for_each_contains(members, f),
         }
     }
 
     fn promote_to_generic(&mut self) {
-        if let SetValue::Int(v) = self {
-            let mut set = GenericSet::with_capacity_and_hasher(
-                v.len(),
-                foldhash::quality::RandomState::default(),
-            );
-            for n in v.iter() {
-                set.insert(set_int_to_bytes(n));
+        let converted = match self.0.view() {
+            SetView::Int(v) => {
+                if v.is_empty() {
+                    Some(Box::new(EmptyGenericSlab) as Box<dyn SetStorage>)
+                } else {
+                    let rendered: Vec<Vec<u8>> = v.iter().map(set_int_to_bytes).collect();
+                    let packed = rendered.len() <= packed_set::PACKED_MAX_ENTRIES
+                        && rendered.iter().all(|m| m.len() <= packed_set::PACKED_MAX_VALUE);
+                    if packed {
+                        Some(build_packed_set_storage(&rendered))
+                    } else {
+                        let bytes: usize = rendered.iter().map(|m| m.len() + 2).sum();
+                        let mut h = packed_set::CompactStrSet::with_capacity(rendered.len(), bytes);
+                        for m in &rendered {
+                            h.insert(m);
+                        }
+                        Some(Box::new(h) as Box<dyn SetStorage>)
+                    }
+                }
             }
-            *self = SetValue::Generic(set);
+            _ => None,
+        };
+        if let Some(storage) = converted {
+            self.0 = storage;
         }
     }
 
-    /// Insert `member`, returning true if it was newly added. Promotes to the
-    /// generic encoding when `member` is not a canonical integer or the intset
-    /// would exceed `max_intset_entries`.
+    fn promote_packed_to_hash(&mut self) {
+        self.materialize_pending();
+        let promoted = match self.0.view() {
+            SetView::EmptyGeneric => packed_set::CompactStrSet::new(),
+            SetView::Packed { header, data, .. } => {
+                let mut h = packed_set::CompactStrSet::new();
+                for m in packed_set::packed_set_iter(header, data) {
+                    h.insert(m);
+                }
+                h
+            }
+            _ => return,
+        };
+        self.0 = Box::new(promoted);
+    }
+
+    fn insert_generic_borrowed(&mut self, member: &[u8]) -> bool {
+        self.materialize_pending();
+        if let SetViewMut::Hash(h) = self.0.view_mut() {
+            return h.insert(member);
+        }
+        if matches!(self.0.view(), SetView::EmptyGeneric) {
+            if member.len() > packed_set::PACKED_MAX_VALUE {
+                let mut h = packed_set::CompactStrSet::new();
+                h.insert(member);
+                self.0 = Box::new(h);
+                return true;
+            }
+            self.0 = build_packed_set_storage(&[member]);
+            return true;
+        }
+
+        enum Action {
+            Done(bool),
+            PromoteAndInsert,
+            ReallocFixed,
+            ReallocVarint {
+                new_buf: Vec<u8>,
+                new_count: u16,
+                new_payload_bytes: usize,
+            },
+        }
+
+        let action = match self.0.view_mut() {
+            SetViewMut::PackedSlab { header, data } => {
+                let active_len = usize::from(header.byte_len);
+                if packed_set::packed_set_contains(*header, &data[..active_len], member) {
+                    Action::Done(false)
+                } else if usize::from(header.count) >= packed_set::PACKED_MAX_ENTRIES
+                    || member.len() > packed_set::PACKED_MAX_VALUE
+                {
+                    Action::PromoteAndInsert
+                } else if header.arg0 != packed_set::PACKED_VARINT_MODE
+                    && member.len() == usize::from(header.arg0)
+                {
+                    let new_active = active_len + member.len();
+                    if new_active <= data.len() {
+                        data[active_len..new_active].copy_from_slice(member);
+                        header.byte_len = new_active as u16;
+                        header.count += 1;
+                        header.aux += member.len() as u16;
+                        Action::Done(true)
+                    } else {
+                        Action::ReallocFixed
+                    }
+                } else if header.arg0 == packed_set::PACKED_VARINT_MODE {
+                    let (prefix, plen) = packed_set::encode_varint_array(member.len());
+                    let new_active = active_len + plen + member.len();
+                    let new_payload_bytes = usize::from(header.aux) + member.len();
+                    if new_active <= data.len() && new_payload_bytes <= usize::from(u16::MAX) {
+                        data[active_len..active_len + plen].copy_from_slice(&prefix[..plen]);
+                        data[active_len + plen..new_active].copy_from_slice(member);
+                        header.byte_len = new_active as u16;
+                        header.count += 1;
+                        header.aux = new_payload_bytes as u16;
+                        Action::Done(true)
+                    } else {
+                        let mut new_buf = Vec::with_capacity(new_active);
+                        new_buf.extend_from_slice(&data[..active_len]);
+                        new_buf.extend_from_slice(&prefix[..plen]);
+                        new_buf.extend_from_slice(member);
+                        Action::ReallocVarint {
+                            new_buf,
+                            new_count: header.count + 1,
+                            new_payload_bytes,
+                        }
+                    }
+                } else {
+                    let mut new_buf =
+                        packed_set::packed_set_to_varint_bytes(*header, &data[..active_len]);
+                    packed_set::write_varint(&mut new_buf, member.len());
+                    new_buf.extend_from_slice(member);
+                    let new_payload_bytes = usize::from(header.aux) + member.len();
+                    Action::ReallocVarint {
+                        new_buf,
+                        new_count: header.count + 1,
+                        new_payload_bytes,
+                    }
+                }
+            }
+            SetViewMut::Fallback(fb) => {
+                if packed_set::packed_set_contains(fb.header, &fb.data, member) {
+                    Action::Done(false)
+                } else if usize::from(fb.header.count) >= packed_set::PACKED_MAX_ENTRIES
+                    || member.len() > packed_set::PACKED_MAX_VALUE
+                {
+                    Action::PromoteAndInsert
+                } else {
+                    packed_set::write_varint(&mut fb.data, member.len());
+                    fb.data.extend_from_slice(member);
+                    fb.header.count += 1;
+                    fb.total_payload_bytes += member.len();
+                    fb.header.byte_len = u16::try_from(fb.data.len()).unwrap_or(u16::MAX);
+                    fb.header.aux = u16::try_from(fb.total_payload_bytes).unwrap_or(u16::MAX);
+                    Action::Done(true)
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        match action {
+            Action::Done(added) => added,
+            Action::PromoteAndInsert => {
+                self.promote_packed_to_hash();
+                let SetViewMut::Hash(h) = self.0.view_mut() else {
+                    unreachable!();
+                };
+                h.insert(member)
+            }
+            Action::ReallocFixed => {
+                let SetView::Packed { header, data, .. } = self.0.view() else {
+                    unreachable!();
+                };
+                let new_len = data.len() + member.len();
+                let new_payload = usize::from(header.aux) + member.len();
+                let new_header = packed_set::PackedHeader {
+                    byte_len: u16::try_from(new_len).unwrap_or(u16::MAX),
+                    count: header.count + 1,
+                    arg0: header.arg0,
+                    arg1: 0,
+                    aux: u16::try_from(new_payload).unwrap_or(u16::MAX),
+                };
+                self.0 = alloc_set_packed_slab(new_len, new_header, new_payload, |dst| {
+                    dst[..data.len()].copy_from_slice(data);
+                    dst[data.len()..].copy_from_slice(member);
+                });
+                true
+            }
+            Action::ReallocVarint {
+                new_buf,
+                new_count,
+                new_payload_bytes,
+            } => {
+                let new_header = packed_set::PackedHeader {
+                    byte_len: u16::try_from(new_buf.len()).unwrap_or(u16::MAX),
+                    count: new_count,
+                    arg0: packed_set::PACKED_VARINT_MODE,
+                    arg1: 0,
+                    aux: u16::try_from(new_payload_bytes).unwrap_or(u16::MAX),
+                };
+                self.0 = alloc_set_packed_slab(
+                    new_buf.len(),
+                    new_header,
+                    new_payload_bytes,
+                    |dst| dst.copy_from_slice(&new_buf),
+                );
+                true
+            }
+        }
+    }
+
     pub(crate) fn insert(&mut self, member: Vec<u8>, max_intset_entries: usize) -> bool {
-        match self {
-            SetValue::Int(v) => match Self::canonical_int(&member) {
-                Some(n) => match v.insert_i64(n, max_intset_entries) {
-                    Ok(added) => added,
-                    Err(()) => {
-                        self.promote_to_generic();
-                        self.insert(member, max_intset_entries)
-                    }
-                },
-                None => {
-                    self.promote_to_generic();
-                    self.insert(member, max_intset_entries)
-                }
-            },
-            SetValue::Generic(s) => s.insert(member),
-        }
+        self.insert_borrowed(&member, max_intset_entries)
     }
 
-    /// (frankenredis-saddfast) Borrowed-member variant of [`Self::insert`].
-    /// Result and final state are byte-identical to `insert(member.to_vec(), ..)`
-    /// for every input, but no owned member is allocated on the hot path: the
-    /// intset branch never materializes the bytes, and the generic branch defers
-    /// to [`GenericSet::insert_borrowed`], which allocates only on a true
-    /// hashtable miss. This is the asymmetry that made `SADD` pay a `Vec<u8>`
-    /// allocation on every (mostly duplicate) member while redis allocates none.
     pub(crate) fn insert_borrowed(&mut self, member: &[u8], max_intset_entries: usize) -> bool {
-        match self {
-            SetValue::Int(v) => match Self::canonical_int(member) {
-                Some(n) => match v.insert_i64(n, max_intset_entries) {
-                    Ok(added) => added,
-                    Err(()) => {
-                        self.promote_to_generic();
-                        self.insert_borrowed(member, max_intset_entries)
+        if self.is_intset() {
+            match Self::canonical_int(member) {
+                Some(n) => {
+                    if matches!(self.0.view_mut(), SetViewMut::EmptyInt) {
+                        if max_intset_entries == 0 {
+                            self.promote_to_generic();
+                            return self.insert_generic_borrowed(member);
+                        }
+                        self.0 = Box::new(IntSet::from_single(n));
+                        return true;
                     }
-                },
+                    let res = match self.0.view_mut() {
+                        SetViewMut::Int(v) => v.insert_i64(n, max_intset_entries),
+                        _ => unreachable!(),
+                    };
+                    match res {
+                        Ok(added) => added,
+                        Err(()) => {
+                            self.promote_to_generic();
+                            self.insert_generic_borrowed(member)
+                        }
+                    }
+                }
                 None => {
                     self.promote_to_generic();
-                    self.insert_borrowed(member, max_intset_entries)
+                    self.insert_generic_borrowed(member)
                 }
-            },
-            SetValue::Generic(s) => s.insert_borrowed(member),
+            }
+        } else {
+            self.insert_generic_borrowed(member)
         }
     }
 
-    /// (CrimsonHawk) Batch-merge fast path for bulk integer SADD into an EXISTING
-    /// intset: replaces K individual `insert_borrowed` calls — each an O(n)
-    /// `Vec::insert` shift, so O(k·n) total — with a single sort-then-merge, O(n +
-    /// k·log k). Returns `Some(added)` (byte-identical to summing `insert_borrowed`)
-    /// iff it applied, else `None` (the caller runs the individual loop).
     fn try_sadd_int_batch_merge<M: AsRef<[u8]>>(
         &mut self,
         members: &[M],
@@ -5459,7 +6584,7 @@ impl SetValue {
         if members.len() < SADD_INT_MERGE_MIN {
             return None;
         }
-        let SetValue::Int(v) = self else {
+        let SetViewMut::Int(v) = self.0.view_mut() else {
             return None;
         };
         if members.len().saturating_mul(members.len()) < v.len() {
@@ -5478,30 +6603,68 @@ impl SetValue {
         Some(v.merge_sorted_unique_i64s(&new_vals))
     }
 
-    /// Remove `member`, returning true if it was present. (Generic removal keeps
-    /// insertion order, matching `IndexSet::shift_remove`.)
     pub(crate) fn shift_remove(&mut self, member: &[u8]) -> bool {
-        match self {
-            SetValue::Int(v) => Self::canonical_int(member).is_some_and(|n| v.remove_i64(n)),
-            SetValue::Generic(s) => s.shift_remove(member),
+        self.materialize_pending();
+        let mut became_empty_generic = false;
+        let removed = match self.0.view_mut() {
+            SetViewMut::EmptyInt | SetViewMut::EmptyGeneric => false,
+            SetViewMut::Int(v) => Self::canonical_int(member).is_some_and(|n| v.remove_i64(n)),
+            SetViewMut::Hash(h) => h.shift_remove(member),
+            SetViewMut::PackedSlab { header, data } => {
+                let active_len = usize::from(header.byte_len);
+                if let Some((start, end)) =
+                    packed_set::packed_set_locate(*header, &data[..active_len], member)
+                {
+                    data.copy_within(end..active_len, start);
+                    header.byte_len = (active_len - (end - start)) as u16;
+                    header.count -= 1;
+                    header.aux = header.aux.saturating_sub(member.len() as u16);
+                    if header.count == 0 {
+                        became_empty_generic = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            SetViewMut::Fallback(fb) => {
+                if let Some((start, end)) =
+                    packed_set::packed_set_locate(fb.header, &fb.data, member)
+                {
+                    fb.data.drain(start..end);
+                    fb.header.count -= 1;
+                    fb.total_payload_bytes = fb.total_payload_bytes.saturating_sub(member.len());
+                    fb.header.byte_len = u16::try_from(fb.data.len()).unwrap_or(u16::MAX);
+                    fb.header.aux = u16::try_from(fb.total_payload_bytes).unwrap_or(u16::MAX);
+                    if fb.header.count == 0 {
+                        became_empty_generic = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            SetViewMut::Pending => unreachable!(),
+        };
+        if became_empty_generic {
+            self.0 = Box::new(EmptyGenericSlab);
         }
+        removed
     }
 
-    /// (frankenredis-sremfast) Remove `member`, returning whether it was present,
-    /// WITHOUT preserving iteration order for the hashtable encoding.
     pub(crate) fn swap_remove(&mut self, member: &[u8]) -> bool {
-        match self {
-            SetValue::Int(_) => self.shift_remove(member),
-            SetValue::Generic(s) => s.swap_remove(member),
+        self.materialize_pending();
+        if let SetViewMut::Hash(h) = self.0.view_mut() {
+            return h.swap_remove(member);
         }
+        self.shift_remove(member)
     }
 
-    /// (CrimsonHawk) Batch-retain fast path for bulk integer SREM from an intset.
     fn try_srem_int_batch_retain<M: AsRef<[u8]>>(&mut self, members: &[M]) -> Option<u64> {
         if members.len() < SREM_INT_BATCH_MIN {
             return None;
         }
-        let SetValue::Int(v) = self else {
+        let SetViewMut::Int(v) = self.0.view_mut() else {
             return None;
         };
         if members
@@ -5524,32 +6687,26 @@ impl SetValue {
     }
 
     pub fn iter(&self) -> SetValueIter<'_> {
-        match self {
-            SetValue::Int(v) => SetValueIter::Int(v.iter()),
-            SetValue::Generic(s) => SetValueIter::Generic(s.iter()),
+        match self.0.view() {
+            SetView::Int(v) => SetValueIter::Int(v.iter()),
+            _ => SetValueIter::Generic(self.generic_iter().expect("non-int set has generic_iter")),
         }
     }
 
-    /// The member at encoding index `idx` (ascending-numeric for intset,
-    /// insertion-order for generic), matching `iter().nth(idx)`.
     pub fn get_index(&self, idx: usize) -> Option<Cow<'_, [u8]>> {
-        match self {
-            SetValue::Int(v) => v.get(idx).map(|n| Cow::Owned(set_int_to_bytes(n))),
-            SetValue::Generic(s) => s.get_index(idx).map(Cow::Borrowed),
+        match self.0.view() {
+            SetView::Int(v) => v.get(idx).map(|n| Cow::Owned(set_int_to_bytes(n))),
+            SetView::EmptyGeneric => None,
+            SetView::Packed { header, data, .. } => {
+                packed_set::packed_set_get_index(header, data, idx).map(Cow::Borrowed)
+            }
+            SetView::Hash(h) => h.get_index(idx).map(Cow::Borrowed),
+            SetView::Pending(p) => p.decoded().get_index(idx).map(Cow::Borrowed),
         }
     }
 
     pub(crate) fn pop_index(&mut self, idx: usize) -> Option<Vec<u8>> {
-        match self {
-            SetValue::Int(v) => {
-                if idx < v.len() {
-                    Some(set_int_to_bytes(v.remove_at(idx)))
-                } else {
-                    None
-                }
-            }
-            SetValue::Generic(s) => s.pop_index(idx),
-        }
+        self.pop_index_with(idx, |m| m.map(<[u8]>::to_vec))
     }
 
     pub(crate) fn pop_index_with<R>(
@@ -5557,47 +6714,99 @@ impl SetValue {
         idx: usize,
         f: impl FnOnce(Option<&[u8]>) -> R,
     ) -> R {
-        match self {
-            SetValue::Int(v) => {
+        self.materialize_pending();
+        let mut became_empty_generic = false;
+        let out = match self.0.view_mut() {
+            SetViewMut::EmptyInt | SetViewMut::EmptyGeneric => return f(None),
+            SetViewMut::Int(v) => {
                 if idx < v.len() {
                     let n = v.remove_at(idx);
                     let mut buf = [0u8; 21];
                     let len = integer_decimal_into(&mut buf, n);
-                    f(Some(&buf[..len]))
-                } else {
-                    f(None)
+                    return f(Some(&buf[..len]));
                 }
+                return f(None);
             }
-            SetValue::Generic(s) => s.pop_index_with(idx, f),
+            SetViewMut::Hash(h) => {
+                let member = h.swap_remove_index(idx);
+                return f(member.as_deref());
+            }
+            SetViewMut::PackedSlab { header, data } => {
+                let active_len = usize::from(header.byte_len);
+                let Some((rs, ds, de)) =
+                    packed_set::packed_set_bounds(*header, &data[..active_len], idx)
+                else {
+                    return f(None);
+                };
+                let mlen = de - ds;
+                let out = f(Some(&data[ds..de]));
+                data.copy_within(de..active_len, rs);
+                header.byte_len = (active_len - (de - rs)) as u16;
+                header.count -= 1;
+                header.aux = header.aux.saturating_sub(mlen as u16);
+                if header.count == 0 {
+                    became_empty_generic = true;
+                }
+                out
+            }
+            SetViewMut::Fallback(fb) => {
+                let Some((rs, ds, de)) = packed_set::packed_set_bounds(fb.header, &fb.data, idx)
+                else {
+                    return f(None);
+                };
+                let mlen = de - ds;
+                let out = f(Some(&fb.data[ds..de]));
+                fb.data.drain(rs..de);
+                fb.header.count -= 1;
+                fb.total_payload_bytes = fb.total_payload_bytes.saturating_sub(mlen);
+                fb.header.byte_len = u16::try_from(fb.data.len()).unwrap_or(u16::MAX);
+                fb.header.aux = u16::try_from(fb.total_payload_bytes).unwrap_or(u16::MAX);
+                if fb.header.count == 0 {
+                    became_empty_generic = true;
+                }
+                out
+            }
+            SetViewMut::Pending => unreachable!(),
+        };
+        if became_empty_generic {
+            self.0 = Box::new(EmptyGenericSlab);
         }
+        out
     }
 
     #[must_use]
     pub fn retained_rdb_string(&self) -> Option<(&[u8], usize, usize)> {
-        self.as_generic()?.retained_rdb_string()
-    }
-
-    pub(crate) fn as_generic(&self) -> Option<&GenericSet> {
-        match self {
-            SetValue::Generic(s) => Some(s),
-            SetValue::Int(_) => None,
+        match self.0.view() {
+            SetView::Pending(p) => p.retained_rdb_string(),
+            _ => None,
         }
     }
 
     /// Reset to an empty set (back to the intset encoding).
     pub(crate) fn clear(&mut self) {
-        *self = SetValue::Int(IntSet::new());
+        self.0 = Box::new(packed_set::EmptySlab);
     }
 
-    /// Keep only members for which `keep` returns true.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&[u8]) -> bool) {
-        match self {
-            SetValue::Int(v) => v.retain_i64(|n| keep(&set_int_to_bytes(n))),
-            SetValue::Generic(s) => s.retain(|m| keep(m)),
+        self.materialize_pending();
+        match self.0.view_mut() {
+            SetViewMut::EmptyInt | SetViewMut::EmptyGeneric => {}
+            SetViewMut::Int(v) => v.retain_i64(|n| keep(&set_int_to_bytes(n))),
+            SetViewMut::Hash(h) => h.retain(keep),
+            SetViewMut::PackedSlab { .. } | SetViewMut::Fallback(_) => {
+                let survivors: Vec<Vec<u8>> = self
+                    .generic_iter()
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| keep(m))
+                    .map(<[u8]>::to_vec)
+                    .collect();
+                self.0 = build_packed_set_storage(&survivors);
+            }
+            SetViewMut::Pending => unreachable!(),
         }
     }
 
-    /// Insert every member of `members` (promoting to generic as needed).
     pub(crate) fn extend<I: IntoIterator<Item = Vec<u8>>>(
         &mut self,
         members: I,
@@ -5608,54 +6817,58 @@ impl SetValue {
         }
     }
 
-    /// Build the optimal encoding (intset when all members are canonical
-    /// integers within the limit) from an existing `IndexSet`.
     pub(crate) fn from_index_set(set: GenericSet, max_intset_entries: usize) -> Self {
-        // (BlackThrush) A result with more members than the intset cap can never
-        // encode as an intset, and the only other encoding is Generic — so
-        // extend()'s member-by-member re-insertion would just rebuild an identical
-        // Generic (hashtable) set, a wasted O(n) pass on every large set-algebra
-        // *STORE destination (the SINTERSTORE/SDIFFSTORE large-set residual). The
-        // input GenericSet already holds exactly those (de-duplicated) members, so
-        // wrap it directly. Encoding flags are (re)derived by the caller afterward.
         if set.len() > max_intset_entries {
-            // (cc_fr) The set-algebra build pre-sizes this map to an upper bound (the smallest
-            // input's cardinality) to avoid O(log n) incremental rehashes; release the slack now
-            // that the final membership is known, so a stored `*STORE` result keeps RAM at parity
-            // with redis's incrementally-grown dst dict. Byte-identical (order/membership unchanged).
             let mut set = set;
             set.shrink_to_fit();
-            return SetValue::Generic(set);
+            return SetValue::from_generic(set);
         }
         let mut sv = SetValue::new();
         sv.extend(set, max_intset_entries);
         sv
     }
 
-    /// Retain only members also present in `other` (in-place set intersection).
-    /// When both sets are intset-encoded, the intersection is computed directly
-    /// on the sorted `i64` arrays (binary search per element) — no per-member
-    /// string materialisation or re-parse, unlike the generic `contains` path.
-    /// Identical result to `self.retain(|m| other.contains(m))`. (frankenredis-jk9dq)
-    pub(crate) fn retain_intersect(&mut self, other: &SetValue) {
-        match (&mut *self, other) {
-            (SetValue::Int(a), SetValue::Int(b)) => {
-                *a = a.intersect(b);
+    pub(crate) fn normalize_encoding(mut self, max_intset_entries: usize) -> Self {
+        if self.is_intset() {
+            return self;
+        }
+        if self.len() > max_intset_entries {
+            self.materialize_pending();
+            if let SetViewMut::Hash(h) = self.0.view_mut() {
+                h.shrink_to_fit();
             }
-            _ => self.retain(|m| other.contains(m)),
+            return self;
+        }
+        let members: Vec<Vec<u8>> = self.iter().map(|m| m.into_owned()).collect();
+        let mut sv = SetValue::new();
+        sv.extend(members, max_intset_entries);
+        sv
+    }
+
+    pub(crate) fn retain_intersect(&mut self, other: &SetValue) {
+        let intersected = match (self.as_int_set(), other.as_int_set()) {
+            (Some(a), Some(b)) => Some(a.intersect(b)),
+            _ => None,
+        };
+        if let Some(res) = intersected {
+            *self = SetValue::from_int(res);
+        } else {
+            self.retain(|m| other.contains(m));
         }
     }
 
     pub(crate) fn retain_diff(&mut self, other: &SetValue) {
-        match (&mut *self, other) {
-            (SetValue::Int(a), SetValue::Int(b)) => {
-                *a = a.diff(b);
-            }
-            _ => self.retain(|m| !other.contains(m)),
+        let diffed = match (self.as_int_set(), other.as_int_set()) {
+            (Some(a), Some(b)) => Some(a.diff(b)),
+            _ => None,
+        };
+        if let Some(res) = diffed {
+            *self = SetValue::from_int(res);
+        } else {
+            self.retain(|m| !other.contains(m));
         }
     }
 
-    /// Add every member of `other` (in-place set union).
     pub(crate) fn union_with(&mut self, other: &SetValue, max_intset_entries: usize) {
         let merged = match (self.as_int_set(), other.as_int_set()) {
             (Some(a), Some(b)) => Some(a.union(b)),
@@ -5670,9 +6883,9 @@ impl SetValue {
                 for n in merged.iter() {
                     generic.insert(set_int_to_bytes(n));
                 }
-                *self = SetValue::Generic(generic);
+                *self = SetValue::from_generic(generic);
             } else {
-                *self = SetValue::Int(merged);
+                *self = SetValue::from_int(merged);
             }
             return;
         }
@@ -5810,24 +7023,18 @@ impl PartialEq for SetValue {
 pub enum Value {
     String(SmallStr),
     Integer(i64),
-    /// Hash: uses IndexMap to preserve insertion order like Redis listpack.
-    /// Boxed (64B inner) so it doesn't size every `Value`/`Entry`. (w2t01)
-    Hash(Box<HashFieldMap>),
-    /// List: a packed buffer when small (one allocation), promoting to a
-    /// `VecDeque` (O(1) ends) past the threshold. Boxed so the inner enum
-    /// doesn't size every `Value`/`Entry`. (frankenredis-9mh3o)
-    List(Box<ListValue>),
-    /// Set: intset (sorted packed i64) for integer-only sets, else a hash-backed
-    /// IndexSet (generic). See [`SetValue`]. (frankenredis-hjob8)
-    /// Boxed (64B inner) so it doesn't size every `Value`/`Entry`. (w2t01)
-    Set(Box<SetValue>),
-    /// Sorted set: dual-indexed for efficiency. Boxed because `SortedSet` is by
-    /// far the largest variant (dict + ordered BTreeMap + rank treap = 120B),
-    /// and an un-boxed variant forces EVERY `Value` (hence every keyspace
-    /// `Entry`, even a 3-byte string) to that size. Boxing it shrinks `Value`
-    /// 120B->64B and `Entry` 168B->~112B — a ~33% cut in per-key overhead, with
-    /// behaviour unchanged (zset ops auto-deref the box). (frankenredis-w2t01)
-    SortedSet(Box<SortedSet>),
+    /// Hash: 16-byte single-indirection handle (`Box<dyn HashStorage>`),
+    /// stored inline without an outer `Box` while keeping `size_of::<Value>() == 24`.
+    Hash(HashFieldMap),
+    /// List: 16-byte single-indirection handle (`Box<dyn ListStorage>`),
+    /// stored inline without an outer `Box` while keeping `size_of::<Value>() == 24`.
+    List(ListValue),
+    /// Set: 16-byte single-indirection handle (`Box<dyn SetStorage>`),
+    /// stored inline without an outer `Box` while keeping `size_of::<Value>() == 24`.
+    Set(SetValue),
+    /// Sorted set: 16-byte single-indirection handle (`Box<dyn SortedSetStorage>`),
+    /// stored inline without an outer `Box` while keeping `size_of::<Value>() == 24`.
+    SortedSet(SortedSet),
     /// Stream entries keyed by `(milliseconds, sequence)` stream IDs.
     /// Boxed because [`PackedStreamLog`] (arena, field dictionary, grouped
     /// B-tree directory, and active tail) would otherwise size every
@@ -5835,6 +7042,11 @@ pub enum Value {
     /// (frankenredis-p8wd1)
     Stream(Box<StreamEntries>),
 }
+
+const _: () = assert!(
+    std::mem::size_of::<Value>() == 24,
+    "Value must remain 24 bytes so Entry stays tightly packed at 40 bytes"
+);
 
 const SMALL_STR_INLINE_CAP: usize = 15;
 
@@ -6027,8 +7239,8 @@ enum ZSetAlgebraInput<'a> {
 impl<'a> ZSetAlgebraInput<'a> {
     fn from_value(value: &'a Value) -> Option<Self> {
         match value {
-            Value::SortedSet(zs) => Some(Self::SortedSet(zs.as_ref())),
-            Value::Set(s) => Some(Self::Set(s.as_ref())),
+            Value::SortedSet(zs) => Some(Self::SortedSet(zs)),
+            Value::Set(s) => Some(Self::Set(s)),
             _ => None,
         }
     }
@@ -11639,12 +12851,10 @@ impl Store {
         max_listpack_entries: usize,
         max_listpack_value: usize,
     ) -> bool {
-        match set.as_generic() {
-            Some(generic) => {
-                generic.len() <= max_listpack_entries
-                    && generic
-                        .iter()
-                        .all(|member| member.len() <= max_listpack_value)
+        match set.generic_iter() {
+            Some(mut it) => {
+                set.len() <= max_listpack_entries
+                    && it.all(|member| member.len() <= max_listpack_value)
             }
             None => false, // an intset is never listpack-encoded
         }
@@ -11703,9 +12913,9 @@ impl Store {
         if Self::set_fits_intset(set, max_intset_entries) {
             return;
         }
-        let fits_listpack = set.as_generic().is_some_and(|generic| {
-            generic.len() <= max_listpack_entries && max_member_len <= max_listpack_value
-        });
+        let fits_listpack = !set.is_intset()
+            && set.len() <= max_listpack_entries
+            && max_member_len <= max_listpack_value;
         if fits_listpack {
             entry.set_flag(ENTRY_FORCE_SET_LISTPACK_ENCODING, true);
             return;
@@ -12005,11 +13215,8 @@ impl Store {
     /// just like the prior `Vec -> GenericSet -> from_index_set` path — but
     /// without the intermediate sorted Vec or the extra re-hash pass.
     fn set_value_entry(&self, value: SetValue, now_ms: u64) -> Entry {
-        let normalized = match value {
-            SetValue::Int(_) => value,
-            SetValue::Generic(g) => SetValue::from_index_set(g, self.set_max_intset_entries),
-        };
-        let mut entry = Entry::new(Value::Set(Box::new(normalized)), now_ms);
+        let normalized = value.normalize_encoding(self.set_max_intset_entries);
+        let mut entry = Entry::new(Value::Set(normalized), now_ms);
         Self::refresh_set_encoding_flags(
             &mut entry,
             self.set_max_intset_entries,
@@ -12057,7 +13264,7 @@ impl Store {
     /// reported `listpack` where redis (whose dest is rebuilt member-by-member)
     /// reports `skiplist`.
     fn zset_dest_entry(&self, zs: SortedSet, now_ms: u64) -> Entry {
-        let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+        let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
         Self::refresh_zset_encoding_flag(
             &mut entry,
             self.zset_max_listpack_entries,
@@ -21015,7 +22222,7 @@ impl Store {
                     None => {
                         self.internal_entries_insert(
                             key,
-                            Entry::new(Value::Hash(Box::default()), now_ms),
+                            Entry::new(Value::Hash(HashFieldMap::default()), now_ms),
                         );
                         self.entries
                             .get_mut(key)
@@ -21031,7 +22238,7 @@ impl Store {
                     .get_mut(key)
                     .expect("hash entry present at LFU probe is still present")
             } else {
-                self.internal_entries_insert(key, Entry::new(Value::Hash(Box::default()), now_ms));
+                self.internal_entries_insert(key, Entry::new(Value::Hash(HashFieldMap::default()), now_ms));
                 self.entries
                     .get_mut(key)
                     .expect("hash entry inserted above must exist")
@@ -21039,7 +22246,7 @@ impl Store {
         } else {
             // No LFU: the `&&` short-circuited the presence probe above, so let
             // `internal_entry` do its own single get-or-create.
-            self.internal_entry(key, || Value::Hash(Box::default()), now_ms)
+            self.internal_entry(key, || Value::Hash(HashFieldMap::default()), now_ms)
         };
         if should_bump_lfu {
             entry.bump_lfu_freq(now_ms, lfu_decay, lfu_log_factor, rand_sample);
@@ -21116,7 +22323,7 @@ impl Store {
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
         let count = fields.len() as u64;
-        let entry = self.internal_entry(key, || Value::Hash(Box::default()), now_ms);
+        let entry = self.internal_entry(key, || Value::Hash(HashFieldMap::default()), now_ms);
         let Value::Hash(m) = &mut entry.value else {
             return Err(StoreError::WrongType);
         };
@@ -21137,7 +22344,7 @@ impl Store {
             let unique = fields.iter().all(|(f, _)| seen.insert(f.as_slice()));
             drop(seen);
             if unique {
-                **m = HashFieldMap::from_unique_pairs(fields);
+                *m = HashFieldMap::from_unique_pairs(fields);
             } else {
                 for (field, value) in fields {
                     m.insert(field, value);
@@ -21210,7 +22417,7 @@ impl Store {
             Err(raw) => return Ok(Some(raw)),
         };
         let count = pair_count as u64;
-        let entry = self.internal_entry(key, || Value::Hash(Box::new(map)), now_ms);
+        let entry = self.internal_entry(key, || Value::Hash(map), now_ms);
         entry.touch_lru(now_ms);
         entry.modification_count = entry.modification_count.wrapping_add(count);
         // Same O(1) refresh and the same argument as the eager twin: the constructor
@@ -21258,7 +22465,7 @@ impl Store {
         let count = map.len() as u64;
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
-        let entry = self.internal_entry(key, || Value::Hash(Box::new(map)), now_ms);
+        let entry = self.internal_entry(key, || Value::Hash(map), now_ms);
         entry.touch_lru(now_ms);
         entry.modification_count = entry.modification_count.wrapping_add(count);
         // (BlackThrush 2026-08-26) The O(n) re-walk here could only ever answer
@@ -21343,7 +22550,7 @@ impl Store {
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
         let count = (pairs.len() / 2) as u64;
-        let entry = self.internal_entry(key, || Value::Hash(Box::default()), now_ms);
+        let entry = self.internal_entry(key, || Value::Hash(HashFieldMap::default()), now_ms);
         let Value::Hash(m) = &mut entry.value else {
             return Err(StoreError::WrongType);
         };
@@ -21443,7 +22650,7 @@ impl Store {
                 .get_mut(key)
                 .expect("hash entry present at read is still present")
         } else {
-            self.internal_entries_insert(key, Entry::new(Value::Hash(Box::default()), now_ms));
+            self.internal_entries_insert(key, Entry::new(Value::Hash(HashFieldMap::default()), now_ms));
             self.entries
                 .get_mut(key)
                 .expect("hash entry inserted above must exist")
@@ -21517,7 +22724,7 @@ impl Store {
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
         let count = (pairs.len() / 2) as u64;
-        let entry = self.internal_entry(key, || Value::Hash(Box::default()), now_ms);
+        let entry = self.internal_entry(key, || Value::Hash(HashFieldMap::default()), now_ms);
         let Value::Hash(m) = &mut entry.value else {
             return Err(StoreError::WrongType);
         };
@@ -21624,7 +22831,7 @@ impl Store {
                 _ => Err(StoreError::WrongType),
             },
             None => {
-                let mut entry = Entry::new(Value::Hash(Box::default()), now_ms);
+                let mut entry = Entry::new(Value::Hash(HashFieldMap::default()), now_ms);
                 let is_new = match &mut entry.value {
                     Value::Hash(hash) => hash.insert_borrowed_slice(field, final_value),
                     _ => unreachable!("freshly created Hash value"),
@@ -21735,7 +22942,7 @@ impl Store {
                     }
                 }
                 None => {
-                    let mut entry = Entry::new(Value::Hash(Box::default()), now_ms);
+                    let mut entry = Entry::new(Value::Hash(HashFieldMap::default()), now_ms);
                     let is_new = match &mut entry.value {
                         Value::Hash(m) => m.insert_borrowed_slice(field, value),
                         _ => unreachable!("freshly created Hash value"),
@@ -21759,7 +22966,7 @@ impl Store {
             return result;
         }
         if !lfu_tracking_enabled {
-            let entry = self.internal_entry(key, || Value::Hash(Box::default()), now_ms);
+            let entry = self.internal_entry(key, || Value::Hash(HashFieldMap::default()), now_ms);
             let result = match &mut entry.value {
                 Value::Hash(m) => {
                     let is_new = m.insert_borrowed_slice(field, value);
@@ -21792,7 +22999,7 @@ impl Store {
                 .get_mut(key)
                 .expect("hash entry present at LFU probe is still present")
         } else {
-            self.internal_entries_insert(key, Entry::new(Value::Hash(Box::default()), now_ms));
+            self.internal_entries_insert(key, Entry::new(Value::Hash(HashFieldMap::default()), now_ms));
             self.entries
                 .get_mut(key)
                 .expect("hash entry inserted above must exist")
@@ -23171,7 +24378,7 @@ impl Store {
                     apply(entry)
                 }
                 None => {
-                    let mut entry = Entry::new(Value::Hash(Box::default()), now_ms);
+                    let mut entry = Entry::new(Value::Hash(HashFieldMap::default()), now_ms);
                     let r = apply(&mut entry);
                     self.internal_entries_insert(key, entry);
                     r
@@ -23182,18 +24389,18 @@ impl Store {
         } else if GETMUT_FIRST {
             // (perf) Fuse ensure-exists + mutate into one `get_mut`-first probe on the common
             // stale-digest path (saves the `ensure_entry` contains_key). Byte-identical.
-            self.with_mutated_or_created_entry(key, || Value::Hash(Box::default()), now_ms, apply)
+            self.with_mutated_or_created_entry(key, || Value::Hash(HashFieldMap::default()), now_ms, apply)
         } else {
             // Reference: pre-`get_mut`-first ensure_entry + with_mutated_entry (two probes).
             if lfu_tracking_enabled {
                 if !should_bump_lfu {
                     self.internal_entries_insert(
                         key,
-                        Entry::new(Value::Hash(Box::default()), now_ms),
+                        Entry::new(Value::Hash(HashFieldMap::default()), now_ms),
                     );
                 }
             } else {
-                self.ensure_entry(key, || Value::Hash(Box::default()), now_ms);
+                self.ensure_entry(key, || Value::Hash(HashFieldMap::default()), now_ms);
             }
             self.with_mutated_entry(key, apply)
                 .expect("hash entry was ensured")
@@ -23330,7 +24537,7 @@ impl Store {
                 None => {
                     self.internal_entries_insert(
                         key,
-                        Entry::new(Value::Hash(Box::default()), now_ms),
+                        Entry::new(Value::Hash(HashFieldMap::default()), now_ms),
                     );
                     let entry = self
                         .entries
@@ -23343,17 +24550,17 @@ impl Store {
             self.bump_digest_mutations();
             result
         } else if GETMUT_FIRST {
-            self.with_mutated_or_created_entry(key, || Value::Hash(Box::default()), now_ms, apply)
+            self.with_mutated_or_created_entry(key, || Value::Hash(HashFieldMap::default()), now_ms, apply)
         } else {
             if lfu_tracking_enabled {
                 if !should_bump_lfu {
                     self.internal_entries_insert(
                         key,
-                        Entry::new(Value::Hash(Box::default()), now_ms),
+                        Entry::new(Value::Hash(HashFieldMap::default()), now_ms),
                     );
                 }
             } else {
-                self.ensure_entry(key, || Value::Hash(Box::default()), now_ms);
+                self.ensure_entry(key, || Value::Hash(HashFieldMap::default()), now_ms);
             }
             self.with_mutated_entry(key, apply)
                 .expect("hash entry was ensured")
@@ -23591,7 +24798,7 @@ impl Store {
                     apply(entry)
                 }
                 None => {
-                    let mut entry = Entry::new(Value::Hash(Box::default()), now_ms);
+                    let mut entry = Entry::new(Value::Hash(HashFieldMap::default()), now_ms);
                     let r = apply(&mut entry);
                     self.internal_entries_insert(key, entry);
                     r
@@ -23600,17 +24807,17 @@ impl Store {
             self.bump_digest_mutations();
             result
         } else if GETMUT_FIRST {
-            self.with_mutated_or_created_entry(key, || Value::Hash(Box::default()), now_ms, apply)
+            self.with_mutated_or_created_entry(key, || Value::Hash(HashFieldMap::default()), now_ms, apply)
         } else {
             if lfu_tracking_enabled {
                 if !should_bump_lfu {
                     self.internal_entries_insert(
                         key,
-                        Entry::new(Value::Hash(Box::default()), now_ms),
+                        Entry::new(Value::Hash(HashFieldMap::default()), now_ms),
                     );
                 }
             } else {
-                self.ensure_entry(key, || Value::Hash(Box::default()), now_ms);
+                self.ensure_entry(key, || Value::Hash(HashFieldMap::default()), now_ms);
             }
             self.with_mutated_entry(key, apply)
                 .expect("hash entry was ensured")
@@ -24161,40 +25368,48 @@ impl Store {
                 }
             }
             None => {
-                let (mut l, stays_packed) = ListValue::with_packed_capacity_for(values);
-                l.adopt_fill(self.list_max_listpack_size);
-                let mut raw_add = 0u64;
-                if BORROW && DIRECT_PREPEND && stays_packed {
-                    // Fresh-key LPUSH [v0, v1, ..., vn-1] produces [vn-1, ..., v1, v0];
-                    // appending in reverse into the exact-sized packed buffer is O(N) with
-                    // one allocation and zero shifts, byte-identical to repeated push_front.
-                    for v in values.iter().rev() {
-                        let bytes = v.as_ref();
-                        raw_add += bytes.len() as u64;
-                        l.push_back_borrowed(bytes);
-                    }
+                let (mut l, raw_add) = if BORROW && DIRECT_PREPEND
+                    && let Some(built) = ListValue::try_from_packed_slice(
+                        values,
+                        self.list_max_listpack_size,
+                        true,
+                    )
+                {
+                    built
                 } else {
-                    for v in values {
-                        let bytes = v.as_ref();
-                        raw_add += bytes.len() as u64;
-                        if BORROW {
-                            if DIRECT_PREPEND {
-                                l.push_front_borrowed(bytes);
+                    let (mut l, stays_packed) = ListValue::with_packed_capacity_for(values);
+                    l.adopt_fill(self.list_max_listpack_size);
+                    let mut raw_add = 0u64;
+                    if BORROW && DIRECT_PREPEND && stays_packed {
+                        for v in values.iter().rev() {
+                            let bytes = v.as_ref();
+                            raw_add += bytes.len() as u64;
+                            l.push_back_borrowed(bytes);
+                        }
+                    } else {
+                        for v in values {
+                            let bytes = v.as_ref();
+                            raw_add += bytes.len() as u64;
+                            if BORROW {
+                                if DIRECT_PREPEND {
+                                    l.push_front_borrowed(bytes);
+                                } else {
+                                    l.push_front_borrowed_splice_bench(bytes);
+                                }
                             } else {
-                                l.push_front_borrowed_splice_bench(bytes);
+                                l.push_front(bytes.to_vec());
                             }
-                        } else {
-                            l.push_front(bytes.to_vec());
                         }
                     }
-                }
+                    (l, raw_add)
+                };
                 l.note_command_grow(
                     ListValue::empty_listpack_bytes(),
                     raw_add,
                     self.list_max_listpack_size,
                 );
                 let len = l.len();
-                self.internal_entries_insert(key, Entry::new(Value::List(Box::new(l)), now_ms));
+                self.internal_entries_insert(key, Entry::new(Value::List(l), now_ms));
                 self.dirty = self.dirty.saturating_add(values.len() as u64);
                 Ok(len)
             }
@@ -24287,13 +25502,22 @@ impl Store {
                 }
             }
             None => {
-                let (mut l, _) = ListValue::with_packed_capacity_for(values);
-                let mut raw_add = 0u64;
-                for v in values {
-                    let bytes = v.as_ref();
-                    raw_add += bytes.len() as u64;
-                    l.push_back_borrowed(bytes);
-                }
+                let (mut l, raw_add) = if let Some(built) = ListValue::try_from_packed_slice(
+                    values,
+                    self.list_max_listpack_size,
+                    false,
+                ) {
+                    built
+                } else {
+                    let (mut l, _) = ListValue::with_packed_capacity_for(values);
+                    let mut raw_add = 0u64;
+                    for v in values {
+                        let bytes = v.as_ref();
+                        raw_add += bytes.len() as u64;
+                        l.push_back_borrowed(bytes);
+                    }
+                    (l, raw_add)
+                };
                 l.note_rpush_command_grow(
                     ListValue::empty_listpack_bytes(),
                     raw_add,
@@ -24301,7 +25525,7 @@ impl Store {
                     self.list_max_listpack_size,
                 );
                 let len = l.len();
-                self.internal_entries_insert(key, Entry::new(Value::List(Box::new(l)), now_ms));
+                self.internal_entries_insert(key, Entry::new(Value::List(l), now_ms));
                 self.dirty = self.dirty.saturating_add(values.len() as u64);
                 Ok(len)
             }
@@ -24408,7 +25632,7 @@ impl Store {
                     self.list_max_listpack_size,
                 );
                 let len = l.len();
-                self.internal_entries_insert(key, Entry::new(Value::List(Box::new(l)), now_ms));
+                self.internal_entries_insert(key, Entry::new(Value::List(l), now_ms));
                 self.dirty = self.dirty.saturating_add(n as u64);
                 Ok(len)
             }
@@ -24504,7 +25728,7 @@ impl Store {
             return Err(StoreError::InvalidDumpPayload);
         };
         let len = list.len();
-        let entry = Entry::new(Value::List(Box::new(list)), now_ms);
+        let entry = Entry::new(Value::List(list), now_ms);
         self.internal_entries_insert(key, entry);
         Self::mark_digest_stale_fields(&mut self.digest_stale, &mut self.digest_mutations);
         self.dirty = self.dirty.saturating_add(len as u64);
@@ -24552,7 +25776,7 @@ impl Store {
             return Err(StoreError::InvalidDumpPayload);
         }
         let len = list.len();
-        self.internal_entries_insert(key, Entry::new(Value::List(Box::new(list)), now_ms));
+        self.internal_entries_insert(key, Entry::new(Value::List(list), now_ms));
         self.dirty = self.dirty.saturating_add(len as u64);
         Ok(len)
     }
@@ -26516,7 +27740,7 @@ impl Store {
                 );
                 self.internal_entries_insert_preserving_expiry(
                     destination,
-                    Entry::new(Value::List(Box::new(l)), now_ms),
+                    Entry::new(Value::List(l), now_ms),
                     source_ttl,
                 );
                 if source_expiry_is_local {
@@ -27021,7 +28245,7 @@ impl Store {
                 );
                 self.internal_entries_insert_preserving_expiry(
                     destination,
-                    Entry::new(Value::List(Box::new(l)), now_ms),
+                    Entry::new(Value::List(l), now_ms),
                     source_ttl,
                 );
                 if source_expiry_is_local {
@@ -27162,8 +28386,8 @@ impl Store {
             return Err(raw);
         }
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
-        let s = SetValue::Generic(GenericSet::pending(raw, member_count, max_member_len));
-        let mut entry = Entry::new(Value::Set(Box::new(s)), now_ms);
+        let s = SetValue::pending(raw, member_count, max_member_len);
+        let mut entry = Entry::new(Value::Set(s), now_ms);
         entry.touch_write(now_ms, lfu_tracking_enabled);
         Self::refresh_set_encoding_flags_from_max_len(
             &mut entry,
@@ -27211,9 +28435,9 @@ impl Store {
         } else {
             let added = u64::try_from(members.len()).unwrap_or(u64::MAX);
             let entry = Entry::new(
-                Value::Set(Box::new(SetValue::Int(IntSet::from_sorted_unique_i64s(
+                Value::Set(SetValue::from_int(IntSet::from_sorted_unique_i64s(
                     members,
-                )))),
+                ))),
                 now_ms,
             );
             self.internal_entries_insert(key, entry);
@@ -27376,7 +28600,7 @@ impl Store {
                     }
                     (s, added)
                 };
-                let mut entry = Entry::new(Value::Set(Box::new(s)), now_ms);
+                let mut entry = Entry::new(Value::Set(s), now_ms);
                 // (BlackThrush 2026-08-26) Take the longest member from the INPUT,
                 // whose lengths are already sitting in front of us, rather than
                 // letting the refresh walk the set we just built. That walk went
@@ -27916,41 +29140,20 @@ impl Store {
         };
         // (frankenredis-gein3) no longer `mut`: the reply is returned exactly as the
         // survivor walk produced it, because the sort that used to mutate it is gone.
-        let out: Vec<Vec<u8>> = match smallest.as_generic() {
-            // String smallest set: walk it once, keep members present in every
-            // other set, copy survivors directly into the output Vec (no result
-            // set). Byte-identical to the prior path after the shared sort.
-            Some(base) if keys.len() >= 2 => {
+        let out: Vec<Vec<u8>> = match smallest.generic_iter() {
+            Some(base_iter) if keys.len() >= 2 => {
                 let mut other_sets: Vec<&SetValue> = keys
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| *i != min_idx)
                     .filter_map(|(_, key)| match &self.entries.get(key.as_ref())?.value {
-                        Value::Set(s) => Some(s.as_ref()),
+                        Value::Set(s) => Some(s),
                         _ => None,
                     })
                     .collect();
-                // (frankenredis-804l1) Probe the other sets SMALLEST-FIRST, which is
-                // what upstream does and fr did not: t_set.c sinterGenericCommand
-                // runs `qsort(sets, setnum, sizeof(robj*), qsortCompareSetsByCardinality)`
-                // over ALL the sets, so after it picks sets[0] as the iteration base
-                // the REMAINING probes also run in ascending-cardinality order. fr
-                // picked the smallest set to iterate but then probed the rest in the
-                // order the user happened to name them.
-                //
-                // The inner loop rejects a member on the FIRST set that does not
-                // contain it, so probe order decides how many of the other sets are
-                // touched per member. Cardinality is upstream's selectivity proxy: a
-                // smaller set rejects a larger fraction, so testing it first
-                // short-circuits sooner. With two keys there is one other set and this
-                // is a no-op; the win is entirely in the >=3-source shapes.
-                //
-                // Output is unchanged: intersection is commutative, a survivor must be
-                // in ALL other sets, and emission order is still the base set's
-                // iteration order. Only the number of `contains` calls moves.
                 other_sets.sort_by_key(|s| s.len());
-                let mut v: Vec<Vec<u8>> = Vec::with_capacity(base.len());
-                'member: for member in base.iter() {
+                let mut v: Vec<Vec<u8>> = Vec::with_capacity(smallest.len());
+                'member: for member in base_iter {
                     for other in &other_sets {
                         if !other.contains(member) {
                             continue 'member;
@@ -27960,10 +29163,8 @@ impl Store {
                 }
                 v
             }
-            // Intset (or single-key) smallest: keep the galloping clone+retain on
-            // the sorted-i64 representation, then flatten to the Vec.
             _ => {
-                let mut res = smallest.as_ref().clone();
+                let mut res = smallest.clone();
                 for (i, key) in keys.iter().enumerate() {
                     if i == min_idx || res.is_empty() {
                         continue;
@@ -28019,38 +29220,20 @@ impl Store {
             sink(SmembersScanEvent::Len(0));
             return Ok(());
         };
-        match smallest.as_generic() {
-            Some(base) if keys.len() >= 2 => {
+        match smallest.generic_iter() {
+            Some(base_iter) if keys.len() >= 2 => {
                 let mut other_sets: Vec<&SetValue> = keys
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| *i != min_idx)
                     .filter_map(|(_, key)| match &self.entries.get(key.as_ref())?.value {
-                        Value::Set(s) => Some(s.as_ref()),
+                        Value::Set(s) => Some(s),
                         _ => None,
                     })
                     .collect();
-                // (frankenredis-804l1) Probe the other sets SMALLEST-FIRST, which is
-                // what upstream does and fr did not: t_set.c sinterGenericCommand
-                // runs `qsort(sets, setnum, sizeof(robj*), qsortCompareSetsByCardinality)`
-                // over ALL the sets, so after it picks sets[0] as the iteration base
-                // the REMAINING probes also run in ascending-cardinality order. fr
-                // picked the smallest set to iterate but then probed the rest in the
-                // order the user happened to name them.
-                //
-                // The inner loop rejects a member on the FIRST set that does not
-                // contain it, so probe order decides how many of the other sets are
-                // touched per member. Cardinality is upstream's selectivity proxy: a
-                // smaller set rejects a larger fraction, so testing it first
-                // short-circuits sooner. With two keys there is one other set and this
-                // is a no-op; the win is entirely in the >=3-source shapes.
-                //
-                // Output is unchanged: intersection is commutative, a survivor must be
-                // in ALL other sets, and emission order is still the base set's
-                // iteration order. Only the number of `contains` calls moves.
                 other_sets.sort_by_key(|s| s.len());
-                let mut survivors: Vec<&[u8]> = Vec::with_capacity(base.len());
-                'member: for member in base.iter() {
+                let mut survivors: Vec<&[u8]> = Vec::with_capacity(smallest.len());
+                'member: for member in base_iter {
                     for other in &other_sets {
                         if !other.contains(member) {
                             continue 'member;
@@ -28058,14 +29241,13 @@ impl Store {
                     }
                     survivors.push(member);
                 }
-                // (frankenredis-gein3) see `sinter`: redis sorts no SINTER result.
                 sink(SmembersScanEvent::Len(survivors.len()));
                 for m in survivors {
                     sink(SmembersScanEvent::Member(m));
                 }
             }
             _ => {
-                let mut res = smallest.as_ref().clone();
+                let mut res = smallest.clone();
                 for (i, key) in keys.iter().enumerate() {
                     if i == min_idx || res.is_empty() {
                         continue;
@@ -28207,7 +29389,7 @@ impl Store {
         &mut self,
         keys: &[K],
         now_ms: u64,
-    ) -> Result<Option<Box<SetValue>>, StoreError> {
+    ) -> Result<Option<SetValue>, StoreError> {
         let Some(min_idx) = self.sinter_prepare(keys, now_ms)? else {
             return Ok(None);
         };
@@ -28233,73 +29415,34 @@ impl Store {
         else {
             return Ok(None);
         };
-        let result: Box<SetValue> = match smallest.as_generic() {
-            // Fresh-build: walk the smallest set once, test membership in every
-            // other set, and copy just the survivors into a right-sized set —
-            // avoiding both the full clone of the smallest set and the retain
-            // rebuild the clone+retain path materialises per other set. Output
-            // order is the smallest set's iteration order (byte-identical; verified
-            // fr-vs-fr 0-diff). (frankenredis-sinterfresh)
-            // (CrimsonHawk) Extended from >=3 to >=2 keys: the 2-key clone+retain
-            // was MEASURED 0.61-0.65x vs redis 7.2.4 on two 5000-member string sets
-            // (perf: ~22% in CompactFieldMap insert/rehash/append_entry — clone
-            // rebuilds the whole map, then retain_intersect rebuilds it again). The
-            // fresh-build does neither. Only intset smallest sets (as_generic None)
-            // keep the galloping clone+retain path below.
-            Some(base) if keys.len() >= 2 => {
-                // (BlackThrush) Hoist the other-set references out of the per-member
-                // loop. The previous code re-probed the key-dict (self.entries.get)
-                // for EVERY member of the smallest set times EVERY other set —
-                // O(min_card * (k-1)) redundant HashMap lookups (each hashing the key
-                // name + probing the whole keyspace dict, a likely cache miss on a
-                // large keyspace). All keys exist + were type-checked above, so fetch
-                // each other set's &SetValue ONCE here; the loop then only does the
-                // necessary s.contains(member) membership tests. Byte-identical output
-                // (same smallest-set iteration order, same survivors).
+        let result: SetValue = match smallest.generic_iter() {
+            Some(base_iter) if keys.len() >= 2 => {
                 let mut other_sets: Vec<&SetValue> = keys
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| *i != min_idx)
                     .filter_map(|(_, key)| match &self.entries.get(key.as_ref())?.value {
-                        Value::Set(s) => Some(s.as_ref()),
+                        Value::Set(s) => Some(s),
                         _ => None,
                     })
                     .collect();
-                // (frankenredis-804l1) Probe the other sets SMALLEST-FIRST, which is
-                // what upstream does and fr did not: t_set.c sinterGenericCommand
-                // runs `qsort(sets, setnum, sizeof(robj*), qsortCompareSetsByCardinality)`
-                // over ALL the sets, so after it picks sets[0] as the iteration base
-                // the REMAINING probes also run in ascending-cardinality order. fr
-                // picked the smallest set to iterate but then probed the rest in the
-                // order the user happened to name them.
-                //
-                // The inner loop rejects a member on the FIRST set that does not
-                // contain it, so probe order decides how many of the other sets are
-                // touched per member. Cardinality is upstream's selectivity proxy: a
-                // smaller set rejects a larger fraction, so testing it first
-                // short-circuits sooner. With two keys there is one other set and this
-                // is a no-op; the win is entirely in the >=3-source shapes.
-                //
-                // Output is unchanged: intersection is commutative, a survivor must be
-                // in ALL other sets, and emission order is still the base set's
-                // iteration order. Only the number of `contains` calls moves.
                 other_sets.sort_by_key(|s| s.len());
                 let mut out = GenericSet::with_capacity_and_hasher(
-                    base.len(),
+                    smallest.len(),
                     foldhash::quality::RandomState::default(),
                 );
-                'member: for member in base.iter() {
+                'member: for member in base_iter {
                     for other in &other_sets {
                         if !other.contains(member) {
                             continue 'member;
                         }
                     }
-                    out.insert(member.to_vec());
+                    out.insert_borrowed(member);
                 }
-                Box::new(SetValue::Generic(out))
+                SetValue::from_generic(out)
             }
             _ => {
-                let mut res = smallest.as_ref().clone();
+                let mut res = smallest.clone();
                 for (i, key) in keys.iter().enumerate() {
                     if i == min_idx || res.is_empty() {
                         continue;
@@ -28311,7 +29454,7 @@ impl Store {
                         res.retain_intersect(s);
                     }
                 }
-                Box::new(res)
+                res
             }
         };
         if result.is_empty() {
@@ -28509,7 +29652,7 @@ impl Store {
             }
             match self.entries.get(key.as_ref()) {
                 Some(entry) => match &entry.value {
-                    Value::Set(s) => other_sets.push(s.as_ref()),
+                    Value::Set(s) => other_sets.push(s),
                     _ => return Err(StoreError::WrongType),
                 },
                 None => return Ok(0),
@@ -28627,22 +29770,19 @@ impl Store {
             sink(SmembersScanEvent::Len(0));
             return Ok(());
         };
-        match &result {
-            SetValue::Generic(g) => {
-                let mut refs: Vec<&[u8]> = g.iter().collect();
-                refs.sort_unstable();
-                sink(SmembersScanEvent::Len(refs.len()));
-                for r in refs {
-                    sink(SmembersScanEvent::Member(r));
-                }
+        if let Some(it) = result.generic_iter() {
+            let mut refs: Vec<&[u8]> = it.collect();
+            refs.sort_unstable();
+            sink(SmembersScanEvent::Len(refs.len()));
+            for r in refs {
+                sink(SmembersScanEvent::Member(r));
             }
-            SetValue::Int(_) => {
-                let mut v: Vec<Vec<u8>> = result.iter().map(|m| m.into_owned()).collect();
-                v.sort_unstable();
-                sink(SmembersScanEvent::Len(v.len()));
-                for m in &v {
-                    sink(SmembersScanEvent::Member(m));
-                }
+        } else {
+            let mut v: Vec<Vec<u8>> = result.iter().map(|m| m.into_owned()).collect();
+            v.sort_unstable();
+            sink(SmembersScanEvent::Len(v.len()));
+            for m in &v {
+                sink(SmembersScanEvent::Member(m));
             }
         }
         Ok(())
@@ -28705,7 +29845,7 @@ impl Store {
 
         let mut result = match self.entries.get(keys[base_idx].as_ref()) {
             Some(entry) => match &entry.value {
-                Value::Set(s) => s.as_ref().clone(),
+                Value::Set(s) => s.clone(),
                 _ => return Err(StoreError::WrongType),
             },
             None => return Ok(None),
@@ -28758,22 +29898,19 @@ impl Store {
             sink(SmembersScanEvent::Len(0));
             return Ok(());
         };
-        match result.as_ref() {
-            SetValue::Generic(g) => {
-                let mut refs: Vec<&[u8]> = g.iter().collect();
-                refs.sort_unstable();
-                sink(SmembersScanEvent::Len(refs.len()));
-                for r in refs {
-                    sink(SmembersScanEvent::Member(r));
-                }
+        if let Some(it) = result.generic_iter() {
+            let mut refs: Vec<&[u8]> = it.collect();
+            refs.sort_unstable();
+            sink(SmembersScanEvent::Len(refs.len()));
+            for r in refs {
+                sink(SmembersScanEvent::Member(r));
             }
-            SetValue::Int(_) => {
-                let mut v: Vec<Vec<u8>> = result.iter().map(|m| m.into_owned()).collect();
-                v.sort_unstable();
-                sink(SmembersScanEvent::Len(v.len()));
-                for m in &v {
-                    sink(SmembersScanEvent::Member(m));
-                }
+        } else {
+            let mut v: Vec<Vec<u8>> = result.iter().map(|m| m.into_owned()).collect();
+            v.sort_unstable();
+            sink(SmembersScanEvent::Len(v.len()));
+            for m in &v {
+                sink(SmembersScanEvent::Member(m));
             }
         }
         Ok(())
@@ -28789,7 +29926,7 @@ impl Store {
         &mut self,
         keys: &[K],
         now_ms: u64,
-    ) -> Result<Option<Box<SetValue>>, StoreError> {
+    ) -> Result<Option<SetValue>, StoreError> {
         let Some(first_key) = keys.first().map(K::as_ref) else {
             return Ok(None);
         };
@@ -28848,42 +29985,33 @@ impl Store {
         }) else {
             return Ok(None);
         };
-        let result: Box<SetValue> = match first.as_generic() {
-            Some(base) if keys.len() >= 3 => {
-                // (BlackThrush) Hoist the other-set references out of the per-member
-                // loop — same redundant-keyspace-dict-probe fix as sinter_value
-                // (part 79). The previous code re-probed self.entries.get(key) for
-                // every member of the first set times every other set. All other keys
-                // were type-checked above (skip-1 pass), so fetch each other set's
-                // &SetValue ONCE; the loop then only does s.contains(member). The
-                // membership test follows the missing-key semantics of the original
-                // (a missing other set contributed `false` = not in_other), so absent
-                // others are simply omitted from other_sets here. Byte-identical.
+        let result: SetValue = match first.generic_iter() {
+            Some(base_iter) if keys.len() >= 3 => {
                 let other_sets: Vec<&SetValue> = keys
                     .iter()
                     .skip(1)
                     .filter(|key| !self.retained_key_is_hidden(key.as_ref(), now_ms))
                     .filter_map(|key| match &self.entries.get(key.as_ref())?.value {
-                        Value::Set(s) => Some(s.as_ref()),
+                        Value::Set(s) => Some(s),
                         _ => None,
                     })
                     .collect();
                 let mut out = GenericSet::with_capacity_and_hasher(
-                    base.len(),
+                    first.len(),
                     foldhash::quality::RandomState::default(),
                 );
-                'member: for member in base.iter() {
+                'member: for member in base_iter {
                     for other in &other_sets {
                         if other.contains(member) {
                             continue 'member;
                         }
                     }
-                    out.insert(member.to_vec());
+                    out.insert_borrowed(member);
                 }
-                Box::new(SetValue::Generic(out))
+                SetValue::from_generic(out)
             }
             _ => {
-                let mut res = first.as_ref().clone();
+                let mut res = first.clone();
                 for key in keys.iter().skip(1) {
                     if res.is_empty() {
                         break;
@@ -28898,7 +30026,7 @@ impl Store {
                         res.retain_diff(s);
                     }
                 }
-                Box::new(res)
+                res
             }
         };
         if result.is_empty() {
@@ -29593,7 +30721,7 @@ impl Store {
         // set_value_entry re-derives the encoding from membership, so OBJECT
         // ENCODING is byte-identical to the prior Vec->GenericSet->from_index_set.
         let value = self.sinter_value(keys, now_ms)?;
-        Ok(self.store_set_algebra_value(destination, value.map(|v| *v), now_ms))
+        Ok(self.store_set_algebra_value(destination, value, now_ms))
     }
 
     pub fn sunionstore<K: AsRef<[u8]>>(
@@ -29668,7 +30796,7 @@ impl Store {
         // Vec<Vec<u8>> round-trip + re-collect. set_value_entry re-derives the
         // encoding from membership => OBJECT ENCODING byte-identical.
         let value = self.sdiff_value(keys, now_ms)?;
-        Ok(self.store_set_algebra_value(destination, value.map(|v| *v), now_ms))
+        Ok(self.store_set_algebra_value(destination, value, now_ms))
     }
 
     // ── Sorted Set (ZSet) operations ─────────────────────────────
@@ -29794,7 +30922,7 @@ impl Store {
         }
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let zs = SortedSet::pending(raw, len, max_member_len);
-        let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+        let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
         entry.touch_write(now_ms, lfu_tracking_enabled);
         Self::refresh_zset_encoding_flag_from_max_len(
             &mut entry,
@@ -29847,7 +30975,7 @@ impl Store {
             let added = pairs.len();
             let zs =
                 SortedSet::from_unique_pairs_with_limits(pairs, zset_max_entries, zset_max_value);
-            let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+            let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
             entry.touch_write(now_ms, lfu_tracking_enabled);
             Self::refresh_zset_encoding_flag_from_max_len(
                 &mut entry,
@@ -29950,7 +31078,7 @@ impl Store {
                 max_entries,
                 max_value,
             );
-            let mut entry = Entry::new(Value::SortedSet(Box::new(zset)), now_ms);
+            let mut entry = Entry::new(Value::SortedSet(zset), now_ms);
             entry.touch_lru(now_ms);
             entry.modification_count = mutations;
             Self::refresh_zset_encoding_flag(&mut entry, max_entries, max_value);
@@ -30093,7 +31221,7 @@ impl Store {
                     zset_max_entries,
                     zset_max_value,
                 );
-                let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+                let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
                 entry.touch_write(now_ms, lfu_tracking_enabled);
                 Self::refresh_zset_encoding_flag(&mut entry, zset_max_entries, zset_max_value);
                 self.internal_entries_insert(key, entry);
@@ -30180,7 +31308,7 @@ impl Store {
                     zset_max_entries,
                     zset_max_value,
                 );
-                let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+                let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
                 entry.touch_write(now_ms, lfu_tracking_enabled);
                 Self::refresh_zset_encoding_flag(&mut entry, zset_max_entries, zset_max_value);
                 self.internal_entries_insert(key, entry);
@@ -30188,7 +31316,7 @@ impl Store {
                 self.dirty = self.dirty.saturating_add((added + changed) as u64);
                 return Ok(added);
             };
-            let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+            let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
             entry.touch_write(now_ms, lfu_tracking_enabled);
             Self::refresh_zset_encoding_flag(&mut entry, zset_max_entries, zset_max_value);
             self.internal_entries_insert(key, entry);
@@ -30257,7 +31385,7 @@ impl Store {
                     zset_max_entries,
                     zset_max_value,
                 );
-                let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+                let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
                 entry.touch_write(now_ms, lfu_tracking_enabled);
                 Self::refresh_zset_encoding_flag_from_max_len(
                     &mut entry,
@@ -30297,7 +31425,7 @@ impl Store {
                     zset_max_entries,
                     zset_max_value,
                 );
-                let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+                let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
                 entry.touch_write(now_ms, lfu_tracking_enabled);
                 Self::refresh_zset_encoding_flag_from_max_len(
                     &mut entry,
@@ -30339,7 +31467,7 @@ impl Store {
                 zset_max_entries,
                 zset_max_value,
             );
-            let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+            let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
             entry.touch_write(now_ms, lfu_tracking_enabled);
             Self::refresh_zset_encoding_flag_from_max_len(
                 &mut entry,
@@ -30482,7 +31610,7 @@ impl Store {
                 zset_max_entries,
                 zset_max_value,
             );
-            let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+            let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
             entry.touch_write(now_ms, lfu_tracking_enabled);
             Self::refresh_zset_encoding_flag_from_max_len(
                 &mut entry,
@@ -30527,7 +31655,7 @@ impl Store {
                     zset_max_entries,
                     zset_max_value,
                 );
-                let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+                let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
                 entry.touch_write(now_ms, lfu_tracking_enabled);
                 Self::refresh_zset_encoding_flag_from_max_len(
                     &mut entry,
@@ -30577,7 +31705,7 @@ impl Store {
                     zset_max_entries,
                     zset_max_value,
                 );
-                let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+                let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
                 entry.touch_write(now_ms, lfu_tracking_enabled);
                 Self::refresh_zset_encoding_flag_from_max_len(
                     &mut entry,
@@ -30605,7 +31733,7 @@ impl Store {
             zset_max_value,
         );
         if !zs.is_empty() {
-            let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+            let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
             if added > 0 || changed > 0 {
                 entry.touch_write(now_ms, lfu_tracking_enabled);
                 Self::refresh_zset_encoding_flag_after_insert(
@@ -33234,7 +34362,7 @@ impl Store {
         let zset_max_value = self.zset_max_listpack_value;
         let zs = SortedSet::from_unique_pairs_with_limits(pairs, zset_max_entries, zset_max_value);
         self.drop_stream_side_metadata(key);
-        let mut entry = Entry::new(Value::SortedSet(Box::new(zs)), now_ms);
+        let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
         // (frankenredis-t8rma) Upstream ZRANGESTORE pre-creates the destination
         // via zsetTypeCreate(length, 0). For BYSCORE / BYLEX the result count is
         // unknown so upstream passes length = -1, which as size_t is SIZE_MAX and
@@ -33576,7 +34704,7 @@ impl Store {
                     }
                     self.internal_entries_insert(
                         key,
-                        Entry::new(Value::SortedSet(Box::new(SortedSet::new())), now_ms),
+                        Entry::new(Value::SortedSet(SortedSet::new()), now_ms),
                     );
                     let entry = self
                         .entries
@@ -33611,7 +34739,7 @@ impl Store {
             } else {
                 self.internal_entries_insert(
                     key,
-                    Entry::new(Value::SortedSet(Box::new(SortedSet::new())), now_ms),
+                    Entry::new(Value::SortedSet(SortedSet::new()), now_ms),
                 );
                 self.entries
                     .get_mut(key)
@@ -33632,7 +34760,7 @@ impl Store {
             )
         } else {
             let entry =
-                self.internal_entry(key, || Value::SortedSet(Box::new(SortedSet::new())), now_ms);
+                self.internal_entry(key, || Value::SortedSet(SortedSet::new()), now_ms);
             Self::zincrby_apply_entry(
                 entry,
                 member,
@@ -42453,7 +43581,7 @@ impl Store {
         let stored = elements.len() as u64;
         self.internal_entries_insert(
             key,
-            Entry::new(Value::List(Box::new(elements.into_iter().collect())), 0),
+            Entry::new(Value::List(elements.into_iter().collect()), 0),
         );
         self.dirty = self.dirty.saturating_add(stored.max(1));
     }
@@ -45216,7 +46344,7 @@ impl Store {
                     cursor += consumed;
                     list.push_back(item);
                 }
-                Value::List(Box::new(list.into()))
+                Value::List(list.into())
             }
             RDB_TYPE_SET => {
                 // Set
@@ -45244,10 +46372,10 @@ impl Store {
                 // picks listpack vs hashtable by the configured thresholds. Completes
                 // nom8d on the RESTORE path; the old 39is8 force-hashtable premise
                 // ("sets keep the type-byte mapping") was wrong vs redis 7.2.4.
-                Value::Set(Box::new(SetValue::from_index_set(
+                Value::Set(SetValue::from_index_set(
                     set,
                     self.set_max_intset_entries,
-                )))
+                ))
             }
             RDB_TYPE_HASH => {
                 // Hash
@@ -45282,13 +46410,13 @@ impl Store {
                     return Err(StoreError::InvalidDumpPayload);
                 }
                 restored_max_element_len = Some(max_element_len);
-                Value::Hash(Box::new(
+                Value::Hash(
                     HashFieldMap::from_unique_borrowed_pairs_with_shape(
                         &pairs,
                         max_element_len,
                         total_bytes,
                     ),
-                ))
+                )
             }
             RDB_TYPE_ZSET | RDB_TYPE_ZSET_2 => {
                 // Sorted set
@@ -45361,7 +46489,7 @@ impl Store {
                         zset_max_value,
                     )
                 };
-                Value::SortedSet(Box::new(zs))
+                Value::SortedSet(zs)
             }
             RDB_TYPE_STREAM_LISTPACKS
             | RDB_TYPE_STREAM_LISTPACKS_2
@@ -45424,7 +46552,7 @@ impl Store {
                 if list.is_empty() {
                     return Err(StoreError::InvalidDumpPayload);
                 }
-                Value::List(Box::new(list.into()))
+                Value::List(list.into())
             }
             RDB_TYPE_LIST_QUICKLIST_2 => {
                 // (BlackThrush 2026-08-27) RETAIN, the way the RDB-FILE route does since
@@ -45493,7 +46621,7 @@ impl Store {
                         body,
                     )
                     .ok_or(StoreError::InvalidDumpPayload)?;
-                    Value::List(Box::new(list))
+                    Value::List(list)
                 } else {
                     cursor = body_start;
                     let (node_count, consumed) = decode_length(payload, cursor)?;
@@ -45535,7 +46663,7 @@ impl Store {
                     if list.is_empty() {
                         return Err(StoreError::InvalidDumpPayload);
                     }
-                    Value::List(Box::new(list))
+                    Value::List(list)
                 }
             }
             RDB_TYPE_LIST_QUICKLIST => {
@@ -45550,7 +46678,7 @@ impl Store {
                 if list.is_empty() {
                     return Err(StoreError::InvalidDumpPayload);
                 }
-                Value::List(Box::new(list.into()))
+                Value::List(list.into())
             }
             RDB_TYPE_HASH_LISTPACK => {
                 let raw_start = cursor;
@@ -45588,14 +46716,14 @@ impl Store {
                 };
                 if let Some(hash) = retained {
                     restored_max_element_len = Some(0);
-                    Value::Hash(Box::new(hash))
+                    Value::Hash(hash)
                 } else {
                     let (hash, max_element_len) = hash_from_listpack_spans(listpack)?;
                     if hash.is_empty() {
                         return Err(StoreError::InvalidDumpPayload);
                     }
                     restored_max_element_len = Some(max_element_len);
-                    Value::Hash(Box::new(hash))
+                    Value::Hash(hash)
                 }
             }
             RDB_TYPE_HASH_ZIPLIST => {
@@ -45605,7 +46733,7 @@ impl Store {
                 if hash.is_empty() {
                     return Err(StoreError::InvalidDumpPayload);
                 }
-                Value::Hash(Box::new(hash))
+                Value::Hash(hash)
             }
             RDB_TYPE_HASH_ZIPMAP => {
                 let (zipmap, consumed) = decode_rdb_string_cow(payload, cursor, data_end)?;
@@ -45614,7 +46742,7 @@ impl Store {
                 if hash.is_empty() {
                     return Err(StoreError::InvalidDumpPayload);
                 }
-                Value::Hash(Box::new(hash))
+                Value::Hash(hash)
             }
             RDB_TYPE_SET_INTSET => {
                 let (intset, consumed) = decode_rdb_string_cow(payload, cursor, data_end)?;
@@ -45630,7 +46758,7 @@ impl Store {
                 if ints.is_empty() {
                     return Err(StoreError::InvalidDumpPayload);
                 }
-                Value::Set(Box::new(SetValue::Int(ints)))
+                Value::Set(SetValue::from_int(ints))
             }
             RDB_TYPE_SET_LISTPACK => {
                 let raw_start = cursor;
@@ -45658,23 +46786,23 @@ impl Store {
                     && shape.max_member_len <= self.set_max_listpack_value
                     && GenericSet::shape_lands_packed(shape.member_count, shape.max_member_len)
                 {
-                    Value::Set(Box::new(SetValue::Generic(GenericSet::pending(
+                    Value::Set(SetValue::pending(
                         payload[raw_start..cursor].to_vec(),
                         shape.member_count,
                         shape.max_member_len,
-                    ))))
+                    ))
                 } else {
                     let spans = fr_persist::listpack::decode_value_spans(listpack)
                         .map_err(|_| StoreError::InvalidDumpPayload)?;
                     let total_member_bytes: usize = spans.iter().map(|s| s.byte_len()).sum();
-                    Value::Set(Box::new(SetValue::Generic(
+                    Value::Set(SetValue::from_generic(
                         GenericSet::from_unique_str_iter_with_shape(
                             spans.len(),
                             shape.max_member_len,
                             total_member_bytes,
                             spans.iter().map(|s| s.as_bytes(listpack)),
                         ),
-                    )))
+                    ))
                 }
             }
             RDB_TYPE_ZSET_LISTPACK => {
@@ -45701,17 +46829,17 @@ impl Store {
                     && shape.max_member_len <= self.zset_max_listpack_value
                     && SortedSet::shape_lands_packed(shape.pair_count, shape.max_member_len)
                 {
-                    Value::SortedSet(Box::new(SortedSet::pending(
+                    Value::SortedSet(SortedSet::pending(
                         payload[raw_start..cursor].to_vec(),
                         shape.pair_count,
                         shape.max_member_len,
-                    )))
+                    ))
                 } else {
                     let (zs, _) = zset_from_listpack_spans(listpack)?;
                     if zs.is_empty() {
                         return Err(StoreError::InvalidDumpPayload);
                     }
-                    Value::SortedSet(Box::new(zs))
+                    Value::SortedSet(zs)
                 }
             }
             RDB_TYPE_ZSET_ZIPLIST => {
@@ -45721,7 +46849,7 @@ impl Store {
                 if zs.is_empty() {
                     return Err(StoreError::InvalidDumpPayload);
                 }
-                Value::SortedSet(Box::new(zs))
+                Value::SortedSet(zs)
             }
             _ => return Err(StoreError::InvalidDumpPayload),
         };
@@ -47749,7 +48877,7 @@ pub struct BenchSetListpackDump(SetValue);
 #[doc(hidden)]
 #[must_use]
 pub fn bench_set_listpack_dump_strings(members: &[Vec<u8>]) -> BenchSetListpackDump {
-    BenchSetListpackDump(SetValue::Generic(GenericSet::from_unique_str_members(
+    BenchSetListpackDump(SetValue::from_generic(GenericSet::from_unique_str_members(
         members,
     )))
 }
@@ -47757,7 +48885,7 @@ pub fn bench_set_listpack_dump_strings(members: &[Vec<u8>]) -> BenchSetListpackD
 #[doc(hidden)]
 #[must_use]
 pub fn bench_set_listpack_dump_ints(ints: Vec<i64>) -> BenchSetListpackDump {
-    BenchSetListpackDump(SetValue::Int(IntSet::from_sorted_unique_i64s(ints)))
+    BenchSetListpackDump(SetValue::from_int(IntSet::from_sorted_unique_i64s(ints)))
 }
 
 impl BenchSetListpackDump {
@@ -53495,7 +54623,7 @@ mod tests {
         let lp = encode_listpack_strings(&[b"f1", &at_limit, b"f2", b"v2"]).expect("listpack");
         let (hash, _) = super::hash_from_listpack_spans(&lp).expect("packed-tier payload");
         assert!(
-            matches!(hash, HashFieldMap::Packed(_)),
+            hash.is_packed(),
             "a 64-byte value is AT the limit, not over it: must stay on the packed tier"
         );
         assert_eq!(hash.get(b"f1"), Some(at_limit.as_slice()));
@@ -53503,7 +54631,7 @@ mod tests {
         let lp = encode_listpack_strings(&[b"f1", &over_limit, b"f2", b"v2"]).expect("listpack");
         let (hash, _) = super::hash_from_listpack_spans(&lp).expect("hashtable-tier payload");
         assert!(
-            matches!(hash, HashFieldMap::Hash(_)),
+            hash.is_hash(),
             "a 65-byte value is over the limit and must promote to the hashtable tier"
         );
         assert_eq!(hash.get(b"f1"), Some(over_limit.as_slice()));
@@ -53803,7 +54931,7 @@ mod tests {
         };
         fn set_of<'a>(store: &'a Store, k: &[u8]) -> &'a SetValue {
             match &store.entries.get(k).expect("seeded").value {
-                Value::Set(s) => s.as_ref(),
+                Value::Set(s) => s,
                 _ => panic!("not a set"),
             }
         }
@@ -56903,28 +58031,28 @@ mod tests {
         };
         // {1,2,3}: all fit i16 -> width 2 -> 16 + alloc(14)=16 -> 32
         assert_eq!(
-            estimate_set_memory_usage_bytes(&SetValue::Int(IntSet::from_sorted_unique_i64s(vec![
+            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![
                 1, 2, 3
             ]))),
             val(2, 3)
         );
         // 10 small ints -> width 2 -> 16 + alloc(28)=32 -> 48
         assert_eq!(
-            estimate_set_memory_usage_bytes(&SetValue::Int(IntSet::from_sorted_unique_i64s(
+            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(
                 (0..10).collect()
             ))),
             val(2, 10)
         );
         // a value needing INT32 -> width 4
         assert_eq!(
-            estimate_set_memory_usage_bytes(&SetValue::Int(IntSet::from_sorted_unique_i64s(vec![
+            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![
                 1, 100_000
             ]))),
             val(4, 2)
         );
         // a value needing INT64 -> width 8
         assert_eq!(
-            estimate_set_memory_usage_bytes(&SetValue::Int(IntSet::from_sorted_unique_i64s(vec![
+            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![
                 1,
                 5_000_000_000
             ]))),
@@ -56932,7 +58060,7 @@ mod tests {
         );
         // sanity: small-int width is strictly smaller than the old 8-wide model
         assert!(
-            estimate_set_memory_usage_bytes(&SetValue::Int(IntSet::from_sorted_unique_i64s(vec![
+            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![
                 1, 2, 3
             ]))) < REDIS_OBJECT_OVERHEAD_BYTES + redis_allocation_size(8 + 3 * REDIS_SCORE_BYTES)
         );
@@ -57085,7 +58213,7 @@ mod tests {
                 for m in members {
                     set.insert_borrowed(m, mi);
                 }
-                let mut e = Entry::new(Value::Set(Box::new(set)), 0);
+                let mut e = Entry::new(Value::Set(set), 0);
                 // The set was listpack before the add (the invariant the fast path relies on).
                 e.set_flag(super::ENTRY_FORCE_SET_LISTPACK_ENCODING, true);
                 e
@@ -61380,7 +62508,7 @@ mod tests {
         // Inline strings and collections stay on the exact fallback tier.
         for seed in [
             Value::String(SmallStr::from_slice(b"inline")),
-            Value::List(Box::default()),
+            Value::List(super::ListValue::default()),
         ] {
             let build = || {
                 let mut store = Store::new();
@@ -74882,7 +76010,7 @@ mod tests {
             let mut sink = 0u64;
             let t0 = std::time::Instant::now();
             for _ in 0..reps {
-                let mut s = SetValue::Int(IntSet::from_sorted_unique_i64s(base.clone()));
+                let mut s = SetValue::from_int(IntSet::from_sorted_unique_i64s(base.clone()));
                 for m in &refs {
                     if s.swap_remove(m) {
                         sink += 1;
@@ -74969,14 +76097,14 @@ mod tests {
                 })
                 .collect();
             let refs: Vec<&[u8]> = members.iter().map(|m| m.as_slice()).collect();
-            let mut set_ind = SetValue::Int(IntSet::from_sorted_unique_i64s(existing.clone()));
+            let mut set_ind = SetValue::from_int(IntSet::from_sorted_unique_i64s(existing.clone()));
             let mut removed_ind = 0u64;
             for m in &refs {
                 if set_ind.swap_remove(m) {
                     removed_ind += 1;
                 }
             }
-            let mut set_rt = SetValue::Int(IntSet::from_sorted_unique_i64s(existing.clone()));
+            let mut set_rt = SetValue::from_int(IntSet::from_sorted_unique_i64s(existing.clone()));
             // Retain now also has a 2·k·k>=n SIZE gate, so it may decline for small-k/large-n; when it
             // DOES apply it must be byte-identical to the individual loop.
             if let Some(removed_rt) = set_rt.try_srem_int_batch_retain(&refs) {
@@ -74995,14 +76123,14 @@ mod tests {
                 .map(|x| (x * 6).to_string().into_bytes()) // spread present + some absent
                 .collect();
             let refs: Vec<&[u8]> = members.iter().map(|m| m.as_slice()).collect();
-            let mut si = SetValue::Int(IntSet::from_sorted_unique_i64s(existing.clone()));
+            let mut si = SetValue::from_int(IntSet::from_sorted_unique_i64s(existing.clone()));
             let mut ri = 0u64;
             for m in &refs {
                 if si.swap_remove(m) {
                     ri += 1;
                 }
             }
-            let mut sr = SetValue::Int(IntSet::from_sorted_unique_i64s(existing.clone()));
+            let mut sr = SetValue::from_int(IntSet::from_sorted_unique_i64s(existing.clone()));
             let rr = sr
                 .try_srem_int_batch_retain(&refs)
                 .expect("2·k·k>=n ⇒ retain must apply");
@@ -75023,7 +76151,7 @@ mod tests {
         let mut sink = 0u64;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
-            let mut set = SetValue::Int(IntSet::from_sorted_unique_i64s(base.clone()));
+            let mut set = SetValue::from_int(IntSet::from_sorted_unique_i64s(base.clone()));
             for m in &refs {
                 if set.swap_remove(m) {
                     sink += 1;
@@ -75034,7 +76162,7 @@ mod tests {
         let ind_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
         let t1 = std::time::Instant::now();
         for _ in 0..reps {
-            let mut set = SetValue::Int(IntSet::from_sorted_unique_i64s(base.clone()));
+            let mut set = SetValue::from_int(IntSet::from_sorted_unique_i64s(base.clone()));
             sink += set.try_srem_int_batch_retain(&refs).unwrap_or(0);
             sink += set.as_int_set().map_or(0, |s| s.len() as u64);
         }
@@ -75858,7 +76986,7 @@ mod tests {
             let mut sink = 0u64;
             let t0 = std::time::Instant::now();
             for _ in 0..reps {
-                let mut s = SetValue::Int(IntSet::from_sorted_unique_i64s(base.clone()));
+                let mut s = SetValue::from_int(IntSet::from_sorted_unique_i64s(base.clone()));
                 for m in &refs {
                     if s.insert_borrowed(m, 100_000) {
                         sink += 1;
@@ -75961,14 +77089,14 @@ mod tests {
             let members: Vec<Vec<u8>> = (0..k)
                 .map(|_| ((next() % 500) as i64 - 250).to_string().into_bytes())
                 .collect();
-            let mut set_ind = SetValue::Int(IntSet::from_sorted_unique_i64s(existing.clone()));
+            let mut set_ind = SetValue::from_int(IntSet::from_sorted_unique_i64s(existing.clone()));
             let mut added_ind = 0u64;
             for m in &members {
                 if set_ind.insert_borrowed(m, max_intset) {
                     added_ind += 1;
                 }
             }
-            let mut set_mrg = SetValue::Int(IntSet::from_sorted_unique_i64s(existing.clone()));
+            let mut set_mrg = SetValue::from_int(IntSet::from_sorted_unique_i64s(existing.clone()));
             // The merge now also has a k·k>=n SIZE gate, so it may decline for small-k/large-n; when it
             // DOES apply it must be byte-identical to the individual loop.
             if let Some(added_mrg) = set_mrg.try_sadd_int_batch_merge(&members, max_intset) {
@@ -75986,14 +77114,14 @@ mod tests {
             let members: Vec<Vec<u8>> = (0..k as i64)
                 .map(|x| (x * 5 - 7).to_string().into_bytes())
                 .collect();
-            let mut si = SetValue::Int(IntSet::from_sorted_unique_i64s(existing.clone()));
+            let mut si = SetValue::from_int(IntSet::from_sorted_unique_i64s(existing.clone()));
             let mut ai = 0u64;
             for m in &members {
                 if si.insert_borrowed(m, 100_000) {
                     ai += 1;
                 }
             }
-            let mut sm = SetValue::Int(IntSet::from_sorted_unique_i64s(existing.clone()));
+            let mut sm = SetValue::from_int(IntSet::from_sorted_unique_i64s(existing.clone()));
             let am = sm
                 .try_sadd_int_batch_merge(&members, 100_000)
                 .expect("k*k>=n ⇒ merge must apply");
@@ -76014,7 +77142,7 @@ mod tests {
         let mut sink = 0u64;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
-            let mut set = SetValue::Int(IntSet::from_sorted_unique_i64s(base.clone()));
+            let mut set = SetValue::from_int(IntSet::from_sorted_unique_i64s(base.clone()));
             for m in &members {
                 if set.insert_borrowed(m, 512) {
                     sink += 1;
@@ -76025,7 +77153,7 @@ mod tests {
         let ind_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
         let t1 = std::time::Instant::now();
         for _ in 0..reps {
-            let mut set = SetValue::Int(IntSet::from_sorted_unique_i64s(base.clone()));
+            let mut set = SetValue::from_int(IntSet::from_sorted_unique_i64s(base.clone()));
             sink += set.try_sadd_int_batch_merge(&members, 512).unwrap_or(0);
             sink += set.as_int_set().map_or(0, |s| s.len() as u64);
         }
@@ -76120,7 +77248,7 @@ mod tests {
     fn intset_each_member_bytes_matches_iter_and_reports_ab() {
         use crate::SetValue;
         // Byte-identity vs the Cow iter() path across tricky ints (MIN/MAX/negative/zero).
-        let intset = SetValue::Int(IntSet::from_sorted_unique_i64s(vec![
+        let intset = SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![
             i64::MIN,
             -100,
             -1,
@@ -76134,7 +77262,7 @@ mod tests {
         intset.each_member_bytes(|m| via_helper.push(m.to_vec()));
         assert_eq!(via_iter, via_helper);
         // A/B: 1000-member intset — old materializes a Vec per member, new uses a stack buffer.
-        let big = SetValue::Int(IntSet::from_sorted_unique_i64s((0..1000i64).collect()));
+        let big = SetValue::from_int(IntSet::from_sorted_unique_i64s((0..1000i64).collect()));
         let reps = 20_000u64;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
@@ -88033,7 +89161,7 @@ mod tests {
         assert_eq!(direct, encode_listpack_strings(&refs).unwrap());
         assert_eq!(decode_listpack_strings(&direct).unwrap(), owned);
 
-        let intset = SetValue::Int(IntSet::from_sorted_unique_i64s(vec![-2, 0, 127, 4095]));
+        let intset = SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![-2, 0, 127, 4095]));
         let direct = encode_set_listpack_dump(&intset).expect("intset listpack");
         let owned: Vec<Vec<u8>> = intset.iter().map(|member| member.into_owned()).collect();
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
@@ -88094,9 +89222,9 @@ mod tests {
         assert!(matches!(restored.as_int_view(), Some(IntSetSlice::I16(v)) if v.len() == 50));
 
         // Cross-width set algebra (I16 with I32 and I64)
-        let mut a = SetValue::Int(IntSet::from_sorted_unique_i64s(vec![1, 2, 3, 4]));
-        let b = SetValue::Int(IntSet::from_sorted_unique_i64s(vec![2, 4, 100_000]));
-        let c = SetValue::Int(IntSet::from_sorted_unique_i64s(vec![3, 4, 5_000_000_000]));
+        let mut a = SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![1, 2, 3, 4]));
+        let b = SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![2, 4, 100_000]));
+        let c = SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![3, 4, 5_000_000_000]));
         let mut inter = a.clone();
         inter.retain_intersect(&b);
         assert_eq!(inter.as_int_set().unwrap().to_i64_vec(), vec![2, 4]);
@@ -89506,7 +90634,7 @@ mod tests {
                 for max_value in [0_usize, 1, 32, 33, 40, 64] {
                     let build = || {
                         let map = HashFieldMap::from_unique_pairs_borrowed(&borrowed);
-                        Entry::new(Value::Hash(Box::new(map)), 100)
+                        Entry::new(Value::Hash(map), 100)
                     };
 
                     let mut scanned = build();
@@ -89584,7 +90712,7 @@ mod tests {
         assert_eq!(dst.object_encoding(b"h", 100), Some("listpack"));
         assert!(matches!(
             &dst.entries.get(b"h" as &[u8]).expect("restored key").value,
-            Value::Hash(map) if matches!(map.as_ref(), HashFieldMap::Listpack(_))
+            Value::Hash(map) if map.is_listpack()
         ));
     }
 
@@ -90480,11 +91608,8 @@ mod tests {
             let Value::Set(s) = &s_entry.value else {
                 panic!("expected Set");
             };
-            let Some(generic) = s.as_generic() else {
-                panic!("expected Generic");
-            };
-            assert!(generic.retained_rdb_string().is_some());
-            assert_eq!(generic.len(), 2);
+            assert!(s.retained_rdb_string().is_some());
+            assert_eq!(s.len(), 2);
 
             let z_entry = restored.entries.get(b"z".as_slice()).unwrap();
             let Value::SortedSet(zs) = &z_entry.value else {
@@ -90511,7 +91636,7 @@ mod tests {
             let Value::Set(s) = &s_entry.value else {
                 panic!("expected Set");
             };
-            assert!(s.as_generic().unwrap().retained_rdb_string().is_some());
+            assert!(s.retained_rdb_string().is_some());
 
             let z_entry = restored.entries.get(b"z".as_slice()).unwrap();
             let Value::SortedSet(zs) = &z_entry.value else {
@@ -90540,7 +91665,7 @@ mod tests {
             let Value::Set(s) = &s_entry.value else {
                 panic!("expected Set");
             };
-            assert!(s.as_generic().unwrap().retained_rdb_string().is_some());
+            assert!(s.retained_rdb_string().is_some());
 
             let z_entry = restored.entries.get(b"z".as_slice()).unwrap();
             let Value::SortedSet(zs) = &z_entry.value else {
@@ -90575,7 +91700,7 @@ mod tests {
             let Value::Set(s) = &s_entry.value else {
                 panic!("expected Set");
             };
-            assert!(s.as_generic().unwrap().retained_rdb_string().is_none());
+            assert!(s.retained_rdb_string().is_none());
 
             let z_entry = restored.entries.get(b"z".as_slice()).unwrap();
             let Value::SortedSet(zs) = &z_entry.value else {

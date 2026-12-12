@@ -15,6 +15,210 @@
 //! order, removal preserves the order of the survivors — so SMEMBERS/SSCAN/SPOP
 //! output is byte-for-byte unchanged.
 
+// ─────────────── single-indirection mimalloc-aligned PackedSlab ──────────────
+
+/// Mode sentinel in [`PackedHeader::arg0`] / [`PackedHeader::arg1`] indicating
+/// variable-length varint-framed records rather than fixed-width stride packing.
+pub(crate) const PACKED_VARINT_MODE: u8 = u8::MAX;
+
+/// Round a requested heap allocation size up to mimalloc's actual committed block
+/// size class (x86_64 64-bit word = 8 B). Returns 0 for zero-sized allocations.
+#[must_use]
+#[inline]
+pub(crate) fn mimalloc_size_class(bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    if bytes <= 8 {
+        return 8;
+    }
+    if bytes <= 64 {
+        return bytes.div_ceil(8) * 8;
+    }
+    if bytes <= 128 {
+        return bytes.div_ceil(16) * 16;
+    }
+    if bytes <= 256 {
+        return bytes.div_ceil(32) * 32;
+    }
+    if bytes <= 512 {
+        return bytes.div_ceil(64) * 64;
+    }
+    if bytes <= 1024 {
+        return bytes.div_ceil(128) * 128;
+    }
+    if bytes <= 2048 {
+        return bytes.div_ceil(256) * 256;
+    }
+    if bytes <= 4096 {
+        return bytes.div_ceil(512) * 512;
+    }
+    if bytes <= 8192 {
+        return bytes.div_ceil(1024) * 1024;
+    }
+    if bytes <= 16_384 {
+        return bytes.div_ceil(2048) * 2048;
+    }
+    if bytes <= 32_768 {
+        return bytes.div_ceil(4096) * 4096;
+    }
+    if bytes <= 65_536 {
+        return bytes.div_ceil(8192) * 8192;
+    }
+    if bytes <= 131_072 {
+        return bytes.div_ceil(16_384) * 16_384;
+    }
+    bytes.div_ceil(4096) * 4096
+}
+
+/// Compact 8-byte header stored inline at the start of every single-allocation
+/// [`PackedSlab<N>`]. Alignment is 2 so `size_of::<PackedSlab<N>>() == 8 + N`
+/// for every even `N` with zero interior or trailing padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackedHeader {
+    /// Active payload bytes used inside `data[..byte_len as usize]`.
+    pub(crate) byte_len: u16,
+    /// Element count (entries for List/Set/ZSet; field-value pairs for Hash).
+    pub(crate) count: u16,
+    /// Fixed-length mode tag 0:
+    /// - [`PACKED_VARINT_MODE`] (`255`): varint-framed records
+    /// - `0..=64`: every element (or Hash field) has exact length `arg0`
+    pub(crate) arg0: u8,
+    /// Mode tag 1:
+    /// - Hash: `fixed_vlen` (`0..=64` or [`PACKED_VARINT_MODE`])
+    /// - List: flags (`bit 0 = decided_by_write`)
+    /// - ZSet: `max_member_len` (`0..=64`)
+    /// - Set: unused (`0`)
+    pub(crate) arg1: u8,
+    /// Auxiliary metadata:
+    /// - Hash: `total_payload_bytes` (exact sum of all field + value byte lengths)
+    /// - List: `lp_bytes` (exact single-listpack `lpBytes`, `<= u16::MAX`)
+    /// - Set / ZSet: unused (`0`)
+    pub(crate) aux: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<PackedHeader>() == 8);
+
+/// Zero-sized empty collection marker. `Box::new(EmptySlab)` performs zero heap
+/// allocations while satisfying the 16-byte `Box<dyn Storage>` handle.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EmptySlab;
+
+/// Single-allocation packed collection slab sized directly to mimalloc size
+/// classes (`8 + N` bytes total).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PackedSlab<const N: usize> {
+    pub(crate) header: PackedHeader,
+    pub(crate) data: [u8; N],
+}
+
+/// Arbitrary-size fallback for packed representations that exceed the largest
+/// fixed slab class (16,376 payload bytes), e.g. updating an existing field in
+/// a packed hash with a large value.
+#[derive(Clone, Debug)]
+pub(crate) struct FallbackPacked {
+    pub(crate) header: PackedHeader,
+    pub(crate) total_payload_bytes: usize,
+    pub(crate) data: Vec<u8>,
+}
+
+/// Largest payload capacity served by a single-allocation [`PackedSlab`].
+pub(crate) const MAX_PACKED_SLAB_DATA: usize = 16_376;
+
+/// Allocate the tightest mimalloc-aligned [`PackedSlab<N>`] holding at least
+/// `needed` bytes and populate `slab.data[..needed]` via `fill`.
+/// Falls back to [`FallbackPacked`] if `needed > MAX_PACKED_SLAB_DATA`.
+macro_rules! define_packed_slab_allocator {
+    ($fn_name:ident, $trait_name:ident) => {
+        #[inline]
+        fn $fn_name<F>(
+            needed: usize,
+            header: crate::packed_set::PackedHeader,
+            total_payload_bytes: usize,
+            fill: F,
+        ) -> Box<dyn $trait_name>
+        where
+            F: FnOnce(&mut [u8]),
+        {
+            #[inline]
+            fn alloc_small<const N: usize, F: FnOnce(&mut [u8])>(
+                needed: usize,
+                header: crate::packed_set::PackedHeader,
+                fill: F,
+            ) -> Box<dyn $trait_name> {
+                let mut slab = Box::new(crate::packed_set::PackedSlab::<N> {
+                    header,
+                    data: [0u8; N],
+                });
+                fill(&mut slab.data[..needed]);
+                slab
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn alloc_large<const N: usize, F: FnOnce(&mut [u8])>(
+                needed: usize,
+                header: crate::packed_set::PackedHeader,
+                fill: F,
+            ) -> Box<dyn $trait_name> {
+                let mut slab = Box::new(crate::packed_set::PackedSlab::<N> {
+                    header,
+                    data: [0u8; N],
+                });
+                fill(&mut slab.data[..needed]);
+                slab
+            }
+
+            match needed {
+                0..=8 => alloc_small::<8, _>(needed, header, fill),
+                9..=16 => alloc_small::<16, _>(needed, header, fill),
+                17..=24 => alloc_small::<24, _>(needed, header, fill),
+                25..=40 => alloc_small::<40, _>(needed, header, fill),
+                41..=56 => alloc_small::<56, _>(needed, header, fill),
+                57..=72 => alloc_small::<72, _>(needed, header, fill),
+                73..=88 => alloc_small::<88, _>(needed, header, fill),
+                89..=104 => alloc_small::<104, _>(needed, header, fill),
+                105..=120 => alloc_small::<120, _>(needed, header, fill),
+                121..=152 => alloc_small::<152, _>(needed, header, fill),
+                153..=184 => alloc_small::<184, _>(needed, header, fill),
+                185..=216 => alloc_small::<216, _>(needed, header, fill),
+                217..=248 => alloc_small::<248, _>(needed, header, fill),
+                249..=312 => alloc_small::<312, _>(needed, header, fill),
+                313..=376 => alloc_small::<376, _>(needed, header, fill),
+                377..=440 => alloc_small::<440, _>(needed, header, fill),
+                441..=504 => alloc_small::<504, _>(needed, header, fill),
+                505..=632 => alloc_small::<632, _>(needed, header, fill),
+                633..=760 => alloc_small::<760, _>(needed, header, fill),
+                761..=888 => alloc_small::<888, _>(needed, header, fill),
+                889..=1016 => alloc_small::<1016, _>(needed, header, fill),
+                1017..=1272 => alloc_large::<1272, _>(needed, header, fill),
+                1273..=1528 => alloc_large::<1528, _>(needed, header, fill),
+                1529..=1784 => alloc_large::<1784, _>(needed, header, fill),
+                1785..=2040 => alloc_large::<2040, _>(needed, header, fill),
+                2041..=2552 => alloc_large::<2552, _>(needed, header, fill),
+                2553..=3064 => alloc_large::<3064, _>(needed, header, fill),
+                3065..=4088 => alloc_large::<4088, _>(needed, header, fill),
+                4089..=5112 => alloc_large::<5112, _>(needed, header, fill),
+                5113..=6136 => alloc_large::<6136, _>(needed, header, fill),
+                6137..=8184 => alloc_large::<8184, _>(needed, header, fill),
+                8185..=10_232 => alloc_large::<10_232, _>(needed, header, fill),
+                10_233..=12_280 => alloc_large::<12_280, _>(needed, header, fill),
+                12_281..=16_376 => alloc_large::<16_376, _>(needed, header, fill),
+                _ => {
+                    let mut data = vec![0u8; needed];
+                    fill(&mut data);
+                    Box::new(crate::packed_set::FallbackPacked {
+                        header,
+                        total_payload_bytes,
+                        data,
+                    })
+                }
+            }
+        }
+    };
+}
+pub(crate) use define_packed_slab_allocator;
+
 /// A set of byte-string members packed into one buffer as a sequence of
 /// `[varint length][raw bytes]` records, in insertion order.
 ///
@@ -52,6 +256,11 @@ impl PackedStrSet {
 
     /// Size of the packed payload in bytes (varint headers + member bytes).
     #[must_use]
+    pub(crate) fn inner_heap_bytes(&self) -> usize {
+        mimalloc_size_class(self.buf.capacity())
+    }
+
+    #[must_use]
     pub fn byte_len(&self) -> usize {
         self.buf.len()
     }
@@ -63,6 +272,7 @@ impl PackedStrSet {
             buf: &self.buf,
             pos: 0,
             remaining: self.len as usize,
+            fixed_elem_len: PACKED_VARINT_MODE,
         }
     }
 
@@ -152,15 +362,27 @@ impl<'a> FromIterator<&'a [u8]> for PackedStrSet {
 
 /// Borrowing iterator over packed members, in insertion order.
 pub struct PackedStrSetIter<'a> {
-    buf: &'a [u8],
-    pos: usize,
-    remaining: usize,
+    pub(crate) buf: &'a [u8],
+    pub(crate) pos: usize,
+    pub(crate) remaining: usize,
+    pub(crate) fixed_elem_len: u8,
 }
 
 impl<'a> Iterator for PackedStrSetIter<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<&'a [u8]> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.fixed_elem_len != PACKED_VARINT_MODE {
+            let flen = usize::from(self.fixed_elem_len);
+            let start = self.pos;
+            let end = start + flen;
+            self.pos = end;
+            self.remaining -= 1;
+            return Some(&self.buf[start..end]);
+        }
         if self.pos >= self.buf.len() {
             return None;
         }
@@ -182,7 +404,7 @@ impl<'a> ExactSizeIterator for PackedStrSetIter<'a> {}
 /// LEB128 unsigned varint: 1 byte for lengths < 128 (the common case for
 /// listpack-eligible members ≤ 64 bytes), growing 7 bits at a time.
 #[inline]
-const fn varint_len(mut n: usize) -> usize {
+pub(crate) const fn varint_len(mut n: usize) -> usize {
     let mut len = 1;
     while n >= 0x80 {
         n >>= 7;
@@ -192,7 +414,7 @@ const fn varint_len(mut n: usize) -> usize {
 }
 
 #[inline]
-fn write_varint(buf: &mut Vec<u8>, n: usize) {
+pub(crate) fn write_varint(buf: &mut Vec<u8>, n: usize) {
     write_varint_impl::<true, false>(buf, n);
 }
 
@@ -286,7 +508,7 @@ fn write_varint_impl<const FAST: bool, const WIDE: bool>(buf: &mut Vec<u8>, mut 
     }
 }
 
-fn encode_varint_array(mut n: usize) -> ([u8; 10], usize) {
+pub(crate) fn encode_varint_array(mut n: usize) -> ([u8; 10], usize) {
     let mut buf = [0u8; 10];
     let mut len = 0usize;
     loop {
@@ -306,7 +528,7 @@ fn encode_varint_array(mut n: usize) -> ([u8; 10], usize) {
 
 /// Read a LEB128 varint starting at `pos`; returns `(value, index_after_varint)`.
 #[inline]
-fn read_varint(buf: &[u8], pos: usize) -> (usize, usize) {
+pub(crate) fn read_varint(buf: &[u8], pos: usize) -> (usize, usize) {
     read_varint_impl::<true>(buf, pos)
 }
 
@@ -347,279 +569,562 @@ fn read_varint_impl<const FAST: bool>(buf: &[u8], mut pos: usize) -> (usize, usi
 /// the O(n) packed scan grows — the observable OBJECT ENCODING `listpack`/
 /// `hashtable` flag is tracked separately (and stickily) by the Store from the
 /// *configured* thresholds, so the exact storage-promotion point is unobservable.
-const PACKED_MAX_ENTRIES: usize = 128;
-const PACKED_MAX_VALUE: usize = 64;
-
-/// Storage for a generic (non-integer) set: a packed listpack-style buffer while
-/// small, promoting to an `IndexSet` hashtable past the threshold. Drop-in for
-/// the former `IndexSet` alias — same insertion-ordered iteration and identical
-/// insert/contains/remove semantics (the PackedStrSet proptest above proves the
-/// packed half), so SMEMBERS/SSCAN/SPOP output is byte-for-byte unchanged.
-/// (frankenredis-9mh3o)
-#[derive(Clone, Debug)]
-pub enum GenericSetInner {
-    Packed(PackedStrSet),
-    /// Boxed so small packed sets and intsets do not pay for `CompactStrSet`'s
-    /// 152-byte hash-table header on every key.
-    Hash(Box<CompactStrSet>),
-}
-
-const _: () = assert!(
-    std::mem::size_of::<GenericSetInner>() <= 32,
-    "GenericSetInner::Hash must stay boxed so packed sets remain <= 32 B"
-);
-
-/// Wraps the decoded forms so a RETAINED (undecoded) RDB set listpack can become a
-/// third case without every set method learning about it.
-///
-/// Redis writes a set listpack back verbatim and never decodes it; fr decodes into
-/// `PackedStrSet` and re-encodes, which on the 200-key reload arm is ~2.8M Ir/op with
-/// no counterpart PLUS a 1,513,200 Ir/op `lzf_compress` a verbatim save deletes
-/// outright. Same shape that took zset reload 2.3747x -> 0.8261x (3f6e8c0b9) and stream
-/// reload 2.5495x -> 0.8790x (5d06ac9aa).
-#[derive(Clone, Debug)]
-pub struct GenericSet {
-    repr: GenericSetRepr,
-}
-
-#[derive(Clone, Debug)]
-enum GenericSetRepr {
-    Ready(GenericSetInner),
-    /// BOXED. Inline this variant is a `Box<[u8]>` + a `OnceCell<GenericSetInner>` +
-    /// two `usize`, and an enum is as wide as its widest variant -- it would set the
-    /// size of EVERY set in the keyspace, retained or not, on paths this lever never
-    /// touches. Behind one pointer the enum is the width it was, which the `const`
-    /// assert below pins. (Learned on the zset port, 3f6e8c0b9.)
-    Pending(Box<PendingGenericSet>),
-}
-
-// Lock the boxing in. Nothing else would fail if a later edit inlined it.
-const _: () = assert!(
-    std::mem::size_of::<GenericSet>() == std::mem::size_of::<GenericSetInner>(),
-    "GenericSetRepr::Pending must stay behind a Box: a retained set must not widen \
-     every set in the keyspace"
-);
+pub(crate) const PACKED_MAX_ENTRIES: usize = 128;
+pub(crate) const PACKED_MAX_VALUE: usize = 64;
 
 /// A set loaded from RDB and not yet decoded.
 #[derive(Debug, Clone)]
-struct PendingGenericSet {
-    /// The RDB-ENCODED string (length prefix, LZF framing and all), verbatim -- NOT
-    /// the decompressed listpack. Retaining the decompressed form would still leave
-    /// the save calling `rdb_encode_string`, which IS `lzf_compress`; the bytes on
-    /// disk are the bytes to write back.
+pub(crate) struct PendingGenericSet {
     raw: Box<[u8]>,
-    /// Filled by `inner()`. A `OnceCell` and not a `RefCell` because a read only ever
-    /// needs a shared borrow and the value is written exactly once.
-    decoded: std::cell::OnceCell<GenericSetInner>,
-    /// Member count, as the decoder counted it. Answers `len()` without materializing
-    /// -- load-bearing, not a convenience: the store asks a value its length while
-    /// storing it, which on the stream port materialized every retained record the
-    /// moment it landed and cost +31.7 pct (9e8536f11).
+    decoded: std::cell::OnceCell<GenericSet>,
     len: usize,
-    /// Longest member in bytes, so the save side can re-check the encoding thresholds
-    /// in O(1) rather than walking the members.
     max_member_len: usize,
 }
 
-/// Decode a retained RDB string into the packed form.
-///
-/// The expects are sound HERE and only here: `RdbValue::SetListpackRetained` is built
-/// only after `listpack::set_listpack_shape` has accepted the decompressed payload,
-/// and `GenericSet::pending` is only reached from the apply path that carries such a
-/// value. Nothing else may build a `Pending`.
-///
-/// It ends in `from_unique_str_members`, which is EXACTLY the constructor the eager
-/// load path reaches for this shape (`SetValue::try_bulk_unique_strings`'s tail), so
-/// the two routes cannot produce different sets -- same members, same insertion order,
-/// same tier.
-fn materialize_pending_set(raw: &[u8]) -> GenericSetInner {
+impl PendingGenericSet {
+    #[must_use]
+    pub(crate) fn new(raw: Vec<u8>, len: usize, max_member_len: usize) -> Self {
+        Self {
+            raw: raw.into_boxed_slice(),
+            decoded: std::cell::OnceCell::new(),
+            len,
+            max_member_len,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub(crate) fn retained_rdb_string(&self) -> Option<(&[u8], usize, usize)> {
+        if self.decoded.get().is_none() {
+            Some((&self.raw, self.len, self.max_member_len))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn decoded(&self) -> &GenericSet {
+        self.decoded
+            .get_or_init(|| materialize_pending_set(&self.raw))
+    }
+
+    #[inline]
+    pub(crate) fn into_decoded(mut self) -> GenericSet {
+        self.decoded
+            .take()
+            .unwrap_or_else(|| materialize_pending_set(&self.raw))
+    }
+
+    #[must_use]
+    pub(crate) fn inner_heap_bytes(&self) -> usize {
+        let mut total = mimalloc_size_class(self.raw.len());
+        if let Some(d) = self.decoded.get() {
+            total = total.saturating_add(d.allocated_heap_bytes());
+        }
+        total
+    }
+}
+
+fn materialize_pending_set(raw: &[u8]) -> GenericSet {
     let (listpack, _) = fr_persist::rdb_decode_string_payload(raw)
         .expect("validated retained set must decode its rdb string");
     let spans = fr_persist::listpack::decode_value_spans(&listpack)
         .expect("validated retained set must decode its listpack");
-    let mut total_bytes = 0_usize;
-    for s in &spans {
-        total_bytes += s.byte_len();
+    let mut stack = [&[][..]; PACKED_MAX_ENTRIES];
+    if spans.len() <= PACKED_MAX_ENTRIES {
+        for (slot, s) in stack.iter_mut().zip(spans.iter()) {
+            *slot = s.as_bytes(&listpack);
+        }
+        GenericSet::from_unique_str_members(&stack[..spans.len()])
+    } else {
+        let slices: Vec<&[u8]> = spans.iter().map(|s| s.as_bytes(&listpack)).collect();
+        GenericSet::from_unique_str_members(&slices)
     }
-    let mut p = PackedStrSet::with_capacity(total_bytes + spans.len());
-    for s in &spans {
-        p.append(s.as_bytes(&listpack));
-    }
-    GenericSetInner::Packed(p)
 }
 
-impl GenericSet {
-    /// Every READ of the decoded form goes through here -- the single place the lazy
-    /// variant materializes.
-    #[inline]
-    fn inner(&self) -> &GenericSetInner {
-        match &self.repr {
-            GenericSetRepr::Ready(inner) => inner,
-            GenericSetRepr::Pending(pending) => pending
-                .decoded
-                .get_or_init(|| materialize_pending_set(&pending.raw)),
+/// Shared packed-set operations over `(PackedHeader, &[u8])` used by both
+/// [`GenericSet`] and `SetValue`.
+#[inline]
+pub(crate) fn packed_set_iter(header: PackedHeader, data: &[u8]) -> PackedStrSetIter<'_> {
+    PackedStrSetIter {
+        buf: data,
+        pos: 0,
+        remaining: usize::from(header.count),
+        fixed_elem_len: header.arg0,
+    }
+}
+
+#[inline]
+pub(crate) fn packed_set_contains(header: PackedHeader, data: &[u8], member: &[u8]) -> bool {
+    if header.arg0 != PACKED_VARINT_MODE {
+        let flen = usize::from(header.arg0);
+        if member.len() != flen {
+            return false;
         }
-    }
-
-    #[inline]
-    fn inner_mut(&mut self) -> &mut GenericSetInner {
-        // A write collapses the representation for good: take the already-decoded
-        // value if a read produced one, otherwise decode now. No clone either way,
-        // and the retained bytes are dropped with the old repr.
-        if let GenericSetRepr::Pending(pending) = &mut self.repr {
-            let inner = pending
-                .decoded
-                .take()
-                .unwrap_or_else(|| materialize_pending_set(&pending.raw));
-            self.repr = GenericSetRepr::Ready(inner);
+        if flen == 0 {
+            return header.count > 0;
         }
-        match &mut self.repr {
-            GenericSetRepr::Ready(inner) => inner,
-            GenericSetRepr::Pending(_) => unreachable!("collapsed above"),
-        }
-    }
-
-    #[inline]
-    fn from_inner(inner: GenericSetInner) -> Self {
-        Self {
-            repr: GenericSetRepr::Ready(inner),
-        }
-    }
-
-    #[inline]
-    fn into_inner(self) -> GenericSetInner {
-        match self.repr {
-            GenericSetRepr::Ready(inner) => inner,
-            GenericSetRepr::Pending(pending) => pending
-                .decoded
-                .into_inner()
-                .unwrap_or_else(|| materialize_pending_set(&pending.raw)),
-        }
-    }
-
-    /// Retain an RDB-encoded set listpack string UNDECODED.
-    ///
-    /// CALLER CONTRACT: `listpack::set_listpack_shape` must already have accepted the
-    /// decompressed payload and reported neither a repeated member nor a
-    /// possibly-integer one, and the caller must have checked `len`/`max_member_len`
-    /// against the listpack thresholds. See [`materialize_pending_set`].
-    #[must_use]
-    pub fn pending(raw: Vec<u8>, len: usize, max_member_len: usize) -> Self {
-        Self {
-            repr: GenericSetRepr::Pending(Box::new(PendingGenericSet {
-                raw: raw.into_boxed_slice(),
-                decoded: std::cell::OnceCell::new(),
-                len,
-                max_member_len,
-            })),
-        }
-    }
-
-    /// The retained RDB string, when this set has not been decoded yet.
-    ///
-    /// `None` once anything has read or written it: a read fills the `OnceCell` and a
-    /// write collapses to `Ready`, so a `Some` here means the members are exactly as
-    /// the record spelled them. That is an OWNERSHIP guarantee, not a convention --
-    /// `inner()` / `inner_mut()` are the only doors to the value.
-    ///
-    /// Returns `(raw, len, max_member_len)`; the last two let a caller re-check the
-    /// encoding thresholds without walking a single member.
-    /// Is this set on the PACKED (listpack) tier rather than the hashtable one?
-    ///
-    /// Inherent and non-materializing: a retained record is only ever built inside
-    /// the listpack thresholds, so it decodes to `Packed` and can answer without
-    /// touching the payload. Keeps this off the eager-reader list.
-    #[must_use]
-    pub fn is_packed_storage(&self) -> bool {
-        if let GenericSetRepr::Pending(p) = &self.repr
-            && p.decoded.get().is_none()
-        {
-            return true;
-        }
-        matches!(self.inner(), GenericSetInner::Packed(_))
-    }
-
-    /// Would a set of exactly this shape land on the PACKED tier?
-    ///
-    /// The retention guard: `pending()` reports `is_packed_storage()` without looking
-    /// inside, so it may only be built for a shape `from_unique_str_members` would put
-    /// on that tier. Same conjunction that function uses, evaluated from the count and
-    /// longest member the record already carries.
-    #[must_use]
-    pub fn shape_lands_packed(member_count: usize, max_member_len: usize) -> bool {
-        member_count <= PACKED_MAX_ENTRIES && max_member_len <= PACKED_MAX_VALUE
-    }
-
-    /// Bench-only: the un-presized hashtable arm of `bench_build_set_algebra_hash`.
-    /// Exists because the variant it used to name directly is now behind the wrapper.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn unpresized_hash_for_bench() -> Self {
-        Self::from_inner(GenericSetInner::Hash(Box::new(CompactStrSet::new())))
-    }
-
-    #[must_use]
-    pub fn retained_rdb_string(&self) -> Option<(&[u8], usize, usize)> {
-        match &self.repr {
-            GenericSetRepr::Pending(p) if p.decoded.get().is_none() => {
-                Some((&p.raw, p.len, p.max_member_len))
+        let mut pos = 0;
+        for _ in 0..header.count {
+            if data[pos..pos + flen] == *member {
+                return true;
             }
-            _ => None,
+            pos += flen;
+        }
+        return false;
+    }
+    packed_set_iter(header, data).any(|m| m == member)
+}
+
+#[inline]
+pub(crate) fn packed_set_get_index(header: PackedHeader, data: &[u8], idx: usize) -> Option<&[u8]> {
+    if idx >= usize::from(header.count) {
+        return None;
+    }
+    if header.arg0 != PACKED_VARINT_MODE {
+        let flen = usize::from(header.arg0);
+        let start = idx * flen;
+        return Some(&data[start..start + flen]);
+    }
+    packed_set_iter(header, data).nth(idx)
+}
+
+pub(crate) fn packed_set_locate(
+    header: PackedHeader,
+    data: &[u8],
+    member: &[u8],
+) -> Option<(usize, usize)> {
+    if header.arg0 != PACKED_VARINT_MODE {
+        let flen = usize::from(header.arg0);
+        if member.len() != flen {
+            return None;
+        }
+        if flen == 0 {
+            return (header.count > 0).then_some((0, 0));
+        }
+        let mut pos = 0;
+        for _ in 0..header.count {
+            if data[pos..pos + flen] == *member {
+                return Some((pos, pos + flen));
+            }
+            pos += flen;
+        }
+        return None;
+    }
+    let mut pos = 0;
+    while pos < data.len() {
+        let (mlen, data_start) = read_varint(data, pos);
+        let data_end = data_start + mlen;
+        if data[data_start..data_end] == *member {
+            return Some((pos, data_end));
+        }
+        pos = data_end;
+    }
+    None
+}
+
+pub(crate) fn packed_set_bounds(
+    header: PackedHeader,
+    data: &[u8],
+    idx: usize,
+) -> Option<(usize, usize, usize)> {
+    if idx >= usize::from(header.count) {
+        return None;
+    }
+    if header.arg0 != PACKED_VARINT_MODE {
+        let flen = usize::from(header.arg0);
+        let start = idx * flen;
+        return Some((start, start, start + flen));
+    }
+    let mut pos = 0;
+    for _ in 0..idx {
+        let (mlen, ds) = read_varint(data, pos);
+        pos = ds + mlen;
+    }
+    let (mlen, ds) = read_varint(data, pos);
+    Some((pos, ds, ds + mlen))
+}
+
+pub(crate) fn packed_set_to_varint_bytes(header: PackedHeader, data: &[u8]) -> Vec<u8> {
+    if header.arg0 == PACKED_VARINT_MODE {
+        return data.to_vec();
+    }
+    let flen = usize::from(header.arg0);
+    let count = usize::from(header.count);
+    let mut out = Vec::with_capacity(data.len() + count);
+    let mut pos = 0;
+    for _ in 0..count {
+        write_varint(&mut out, flen);
+        out.extend_from_slice(&data[pos..pos + flen]);
+        pos += flen;
+    }
+    out
+}
+
+/// Owned representation extracted from a [`GenericSet`] when moving into `SetValue`.
+pub(crate) enum GenericSetOwned {
+    Empty,
+    Packed {
+        header: PackedHeader,
+        payload_bytes: usize,
+        data: Vec<u8>,
+    },
+    Hash(Box<CompactStrSet>),
+    Pending(Box<PendingGenericSet>),
+}
+
+enum GenericSetView<'a> {
+    Empty,
+    Packed {
+        header: PackedHeader,
+        data: &'a [u8],
+        payload_bytes: usize,
+    },
+    Hash(&'a CompactStrSet),
+    Pending(&'a PendingGenericSet),
+}
+
+enum GenericSetViewMut<'a> {
+    Empty,
+    PackedSlab {
+        header: &'a mut PackedHeader,
+        data: &'a mut [u8],
+    },
+    Fallback(&'a mut FallbackPacked),
+    Hash(&'a mut CompactStrSet),
+    Pending,
+}
+
+trait GenericSetStorage: std::fmt::Debug {
+    fn view(&self) -> GenericSetView<'_>;
+    fn view_mut(&mut self) -> GenericSetViewMut<'_>;
+    fn clone_boxed(&self) -> Box<dyn GenericSetStorage>;
+    fn allocated_heap_bytes(&self) -> usize;
+    fn into_owned(self: Box<Self>) -> GenericSetOwned;
+}
+
+impl GenericSetStorage for EmptySlab {
+    #[inline]
+    fn view(&self) -> GenericSetView<'_> {
+        GenericSetView::Empty
+    }
+    #[inline]
+    fn view_mut(&mut self) -> GenericSetViewMut<'_> {
+        GenericSetViewMut::Empty
+    }
+    fn clone_boxed(&self) -> Box<dyn GenericSetStorage> {
+        Box::new(EmptySlab)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        0
+    }
+    fn into_owned(self: Box<Self>) -> GenericSetOwned {
+        GenericSetOwned::Empty
+    }
+}
+
+impl<const N: usize> GenericSetStorage for PackedSlab<N> {
+    #[inline]
+    fn view(&self) -> GenericSetView<'_> {
+        GenericSetView::Packed {
+            header: self.header,
+            data: &self.data[..usize::from(self.header.byte_len)],
+            payload_bytes: usize::from(self.header.aux),
+        }
+    }
+    #[inline]
+    fn view_mut(&mut self) -> GenericSetViewMut<'_> {
+        GenericSetViewMut::PackedSlab {
+            header: &mut self.header,
+            data: &mut self.data,
+        }
+    }
+    fn clone_boxed(&self) -> Box<dyn GenericSetStorage> {
+        Box::new(*self)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+    fn into_owned(self: Box<Self>) -> GenericSetOwned {
+        GenericSetOwned::Packed {
+            header: self.header,
+            payload_bytes: usize::from(self.header.aux),
+            data: self.data[..usize::from(self.header.byte_len)].to_vec(),
         }
     }
 }
 
-impl Default for GenericSetInner {
-    fn default() -> Self {
-        GenericSetInner::Packed(PackedStrSet::new())
+impl GenericSetStorage for FallbackPacked {
+    #[inline]
+    fn view(&self) -> GenericSetView<'_> {
+        GenericSetView::Packed {
+            header: self.header,
+            data: &self.data,
+            payload_bytes: self.total_payload_bytes,
+        }
+    }
+    #[inline]
+    fn view_mut(&mut self) -> GenericSetViewMut<'_> {
+        GenericSetViewMut::Fallback(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn GenericSetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(mimalloc_size_class(self.data.capacity()))
+    }
+    fn into_owned(self: Box<Self>) -> GenericSetOwned {
+        GenericSetOwned::Packed {
+            header: self.header,
+            payload_bytes: self.total_payload_bytes,
+            data: self.data,
+        }
+    }
+}
+
+impl GenericSetStorage for CompactStrSet {
+    #[inline]
+    fn view(&self) -> GenericSetView<'_> {
+        GenericSetView::Hash(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> GenericSetViewMut<'_> {
+        GenericSetViewMut::Hash(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn GenericSetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        mimalloc_size_class(std::mem::size_of::<Self>()).saturating_add(self.inner_heap_bytes())
+    }
+    fn into_owned(self: Box<Self>) -> GenericSetOwned {
+        GenericSetOwned::Hash(self)
+    }
+}
+
+impl GenericSetStorage for PendingGenericSet {
+    #[inline]
+    fn view(&self) -> GenericSetView<'_> {
+        GenericSetView::Pending(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> GenericSetViewMut<'_> {
+        GenericSetViewMut::Pending
+    }
+    fn clone_boxed(&self) -> Box<dyn GenericSetStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        mimalloc_size_class(std::mem::size_of::<Self>()).saturating_add(self.inner_heap_bytes())
+    }
+    fn into_owned(self: Box<Self>) -> GenericSetOwned {
+        GenericSetOwned::Pending(self)
+    }
+}
+
+define_packed_slab_allocator!(alloc_generic_set_packed_slab, GenericSetStorage);
+
+/// Inspect a unique slice of small members (`<= PACKED_MAX_ENTRIES`, each
+/// `<= PACKED_MAX_VALUE`) and compute `(needed_bytes, PackedHeader, payload_bytes, all_fixed)`.
+pub(crate) fn plan_packed_set_members<M: AsRef<[u8]>>(
+    members: &[M],
+) -> (usize, PackedHeader, usize, bool) {
+    let first_len = members[0].as_ref().len();
+    let mut all_fixed = first_len <= PACKED_MAX_VALUE;
+    let mut payload_bytes = 0_usize;
+    let mut varint_bytes = 0_usize;
+    for m in members {
+        let len = m.as_ref().len();
+        if len != first_len {
+            all_fixed = false;
+        }
+        payload_bytes += len;
+        varint_bytes += varint_len(len) + len;
+    }
+    let count = u16::try_from(members.len()).unwrap_or(u16::MAX);
+    if all_fixed && payload_bytes <= MAX_PACKED_SLAB_DATA {
+        (
+            payload_bytes,
+            PackedHeader {
+                byte_len: payload_bytes as u16,
+                count,
+                arg0: first_len as u8,
+                arg1: 0,
+                aux: payload_bytes as u16,
+            },
+            payload_bytes,
+            true,
+        )
+    } else {
+        (
+            varint_bytes,
+            PackedHeader {
+                byte_len: u16::try_from(varint_bytes).unwrap_or(u16::MAX),
+                count,
+                arg0: PACKED_VARINT_MODE,
+                arg1: 0,
+                aux: u16::try_from(payload_bytes).unwrap_or(u16::MAX),
+            },
+            payload_bytes,
+            false,
+        )
+    }
+}
+
+pub(crate) fn fill_packed_set_members<M: AsRef<[u8]>>(
+    dst: &mut [u8],
+    members: &[M],
+    all_fixed: bool,
+) {
+    let mut pos = 0;
+    if all_fixed {
+        for m in members {
+            let b = m.as_ref();
+            dst[pos..pos + b.len()].copy_from_slice(b);
+            pos += b.len();
+        }
+    } else {
+        for m in members {
+            let b = m.as_ref();
+            pos = write_varint_into(dst, pos, b.len());
+            dst[pos..pos + b.len()].copy_from_slice(b);
+            pos += b.len();
+        }
+    }
+}
+
+fn build_packed_generic_set_storage<M: AsRef<[u8]>>(members: &[M]) -> Box<dyn GenericSetStorage> {
+    if members.is_empty() {
+        return Box::new(EmptySlab);
+    }
+    let (needed, header, payload_bytes, all_fixed) = plan_packed_set_members(members);
+    alloc_generic_set_packed_slab(needed, header, payload_bytes, |dst| {
+        fill_packed_set_members(dst, members, all_fixed);
+    })
+}
+
+/// Single-indirection 16-byte generic string set (`Box<dyn GenericSetStorage>`).
+pub struct GenericSet(Box<dyn GenericSetStorage>);
+
+const _: () = assert!(
+    std::mem::size_of::<GenericSet>() == 16,
+    "GenericSet must be a 16-byte single-indirection handle"
+);
+
+impl Clone for GenericSet {
+    fn clone(&self) -> Self {
+        Self(self.0.clone_boxed())
+    }
+}
+
+impl std::fmt::Debug for GenericSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.view() {
+            GenericSetView::Empty => f.write_str("GenericSet::Packed(empty)"),
+            GenericSetView::Packed { header, .. } => f
+                .debug_struct("GenericSet::Packed")
+                .field("len", &header.count)
+                .field("byte_len", &header.byte_len)
+                .field("fixed_elem_len", &header.arg0)
+                .finish(),
+            GenericSetView::Hash(h) => f.debug_tuple("GenericSet::Hash").field(h).finish(),
+            GenericSetView::Pending(p) => f.debug_tuple("GenericSet::Pending").field(p).finish(),
+        }
     }
 }
 
 impl Default for GenericSet {
     fn default() -> Self {
-        Self::from_inner(GenericSetInner::default())
+        Self(Box::new(EmptySlab))
     }
 }
 
 impl GenericSet {
     #[must_use]
+    pub(crate) fn into_owned_parts(self) -> GenericSetOwned {
+        self.0.into_owned()
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn allocated_heap_bytes(&self) -> usize {
+        self.0.allocated_heap_bytes()
+    }
+
+    fn materialize_pending(&mut self) {
+        if matches!(self.0.view(), GenericSetView::Pending(_)) {
+            let old = std::mem::replace(&mut self.0, Box::new(EmptySlab));
+            if let GenericSetOwned::Pending(p) = old.into_owned() {
+                *self = p.into_decoded();
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn pending(raw: Vec<u8>, len: usize, max_member_len: usize) -> Self {
+        Self(Box::new(PendingGenericSet::new(raw, len, max_member_len)))
+    }
+
+    #[must_use]
+    pub fn is_packed_storage(&self) -> bool {
+        match self.0.view() {
+            GenericSetView::Empty | GenericSetView::Packed { .. } => true,
+            GenericSetView::Hash(_) => false,
+            GenericSetView::Pending(p) => {
+                if p.decoded.get().is_none() {
+                    true
+                } else {
+                    p.decoded().is_packed_storage()
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn shape_lands_packed(member_count: usize, max_member_len: usize) -> bool {
+        member_count <= PACKED_MAX_ENTRIES && max_member_len <= PACKED_MAX_VALUE
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn unpresized_hash_for_bench() -> Self {
+        Self(Box::new(CompactStrSet::new()))
+    }
+
+    #[must_use]
+    pub fn retained_rdb_string(&self) -> Option<(&[u8], usize, usize)> {
+        match self.0.view() {
+            GenericSetView::Pending(p) => p.retained_rdb_string(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn with_capacity_and_hasher(n: usize, _hasher: foldhash::quality::RandomState) -> Self {
         if n > PACKED_MAX_ENTRIES {
-            // (cc_fr) Actually honor the hint. The previous `CompactStrSet::new()` ignored `n`, so a
-            // large set-algebra `*STORE` destination rehashed O(log n) times building the result
-            // (`CompactFieldMap::rehash` was 8% self on SINTERSTORE of two 5000-member sets). Reserve
-            // the slot table for `n` entries; the STORE path calls `shrink_to_fit` before storing
-            // (`SetValue::from_index_set`), so RAM stays at parity with redis's incrementally-grown
-            // dst dict and transient (non-STORE) callers free the reservation on drop. `buf_bytes = 0`
-            // lets the arena grow to exactly the members (no over-reserved payload).
-            Self::from_inner(GenericSetInner::Hash(Box::new(
-                CompactStrSet::with_capacity(n, 0),
-            )))
+            Self(Box::new(CompactStrSet::with_capacity(n, 0)))
         } else {
-            Self::from_inner(GenericSetInner::Packed(PackedStrSet::with_capacity(
-                n.saturating_mul(8),
-            )))
+            Self::default()
         }
     }
 
-    /// Release capacity reserved past the live members. Preserves membership and iteration order,
-    /// so any reply built from the set is byte-identical. Used on set-algebra `*STORE` results,
-    /// which are pre-sized to an upper bound during the build. (cc_fr)
     pub(crate) fn shrink_to_fit(&mut self) {
-        match self.inner_mut() {
-            GenericSetInner::Hash(h) => h.shrink_to_fit(),
-            GenericSetInner::Packed(_) => {}
+        self.materialize_pending();
+        if let GenericSetViewMut::Hash(h) = self.0.view_mut() {
+            h.shrink_to_fit();
         }
     }
 
-    /// (frankenredis-saddnodbl) Build a hashtable set directly from
-    /// possibly-duplicate borrowed members, deduping via the set's OWN `insert`
-    /// (first occurrence kept, insertion order preserved) and returning the
-    /// unique/added count. Only applies when the result is unambiguously a
-    /// hashtable (`> PACKED_MAX_ENTRIES` members); returns `None` otherwise so the
-    /// caller's small/large-value-aware path handles it. This lets the bulk SADD
-    /// builder skip the separate throwaway uniqueness `HashSet` (which re-hashes
-    /// every member a second time) — byte-identical result to dedup-then-build.
     #[must_use]
     pub fn try_from_str_members_hash_dedup<M: AsRef<[u8]>>(members: &[M]) -> Option<(Self, u64)> {
         if members.len() <= PACKED_MAX_ENTRIES {
@@ -633,27 +1138,16 @@ impl GenericSet {
                 added += 1;
             }
         }
-        Some((Self::from_inner(GenericSetInner::Hash(Box::new(h))), added))
+        Some((Self(Box::new(h)), added))
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        // Answered from the record's own count while the value is still retained.
-        // Routing this through `inner()` materializes every RDB-loaded set the moment
-        // the store asks how big it is -- and the store asks while STORING it, and
-        // again on the save side's threshold check. Measured: with `len()` going
-        // through `inner()`, the whole retention lever produced NO change at all
-        // (2.3403x -> 2.3631x, inside noise) because nothing was ever still retained
-        // by the time the save looked. Third time this exact trap has been paid
-        // (streams 9e8536f11, zset 3f6e8c0b9).
-        if let GenericSetRepr::Pending(p) = &self.repr
-            && p.decoded.get().is_none()
-        {
-            return p.len;
-        }
-        match self.inner() {
-            GenericSetInner::Packed(p) => p.len(),
-            GenericSetInner::Hash(h) => h.len(),
+        match self.0.view() {
+            GenericSetView::Empty => 0,
+            GenericSetView::Packed { header, .. } => usize::from(header.count),
+            GenericSetView::Hash(h) => h.len(),
+            GenericSetView::Pending(p) => p.len(),
         }
     }
 
@@ -662,111 +1156,238 @@ impl GenericSet {
         self.len() == 0
     }
 
-    // (frankenredis-gein3) SINTER probes this once PER MEMBER of the base set, and a
-    // callgrind profile of a 512-member intersection showed it as its OWN frame at 96.3M
-    // instructions -- i.e. the enum match was costing a real call per probe rather than
-    // folding into the caller's loop. Nothing here forbade inlining; it simply was not
-    // hinted. `#[inline]` is a hint with no semantics, so the guard against it is the
-    // differential test below plus the suite, not a mutation.
     #[must_use]
     #[inline]
     pub fn contains(&self, member: &[u8]) -> bool {
-        match self.inner() {
-            GenericSetInner::Packed(p) => p.contains(member),
-            GenericSetInner::Hash(h) => h.contains(member),
+        match self.0.view() {
+            GenericSetView::Empty => false,
+            GenericSetView::Packed { header, data, .. } => {
+                packed_set_contains(header, data, member)
+            }
+            GenericSetView::Hash(h) => h.contains(member),
+            GenericSetView::Pending(p) => p.decoded().contains(member),
         }
     }
 
-    /// Batch membership probe hoisting `self.inner()` and variant dispatch once
-    /// across all `members`. Byte-identical to calling `contains` per member.
     #[inline]
     pub fn for_each_contains<M: AsRef<[u8]>>(&self, members: &[M], mut f: impl FnMut(bool)) {
-        match self.inner() {
-            GenericSetInner::Packed(p) => {
-                for m in members {
-                    f(p.contains(m.as_ref()));
+        match self.0.view() {
+            GenericSetView::Empty => {
+                for _ in members {
+                    f(false);
                 }
             }
-            GenericSetInner::Hash(h) => h.for_each_contains(members, f),
+            GenericSetView::Packed { header, data, .. } => {
+                for m in members {
+                    f(packed_set_contains(header, data, m.as_ref()));
+                }
+            }
+            GenericSetView::Hash(h) => h.for_each_contains(members, f),
+            GenericSetView::Pending(p) => p.decoded().for_each_contains(members, f),
         }
     }
 
-    /// nth member in insertion order (powers SPOP/SRANDMEMBER index selection).
     #[must_use]
     pub fn get_index(&self, idx: usize) -> Option<&[u8]> {
-        match self.inner() {
-            GenericSetInner::Packed(p) => p.iter().nth(idx),
-            GenericSetInner::Hash(h) => h.get_index(idx),
+        match self.0.view() {
+            GenericSetView::Empty => None,
+            GenericSetView::Packed { header, data, .. } => packed_set_get_index(header, data, idx),
+            GenericSetView::Hash(h) => h.get_index(idx),
+            GenericSetView::Pending(p) => p.decoded().get_index(idx),
         }
     }
 
     fn promote(&mut self) {
-        if let GenericSetInner::Packed(p) = self.inner_mut() {
-            let mut h = CompactStrSet::new();
-            for m in p.iter() {
-                h.insert(m);
+        self.materialize_pending();
+        let promoted = match self.0.view() {
+            GenericSetView::Empty => CompactStrSet::new(),
+            GenericSetView::Packed { header, data, .. } => {
+                let mut h = CompactStrSet::new();
+                for m in packed_set_iter(header, data) {
+                    h.insert(m);
+                }
+                h
             }
-            self.repr = GenericSetRepr::Ready(GenericSetInner::Hash(Box::new(h)));
-        }
+            GenericSetView::Hash(_) | GenericSetView::Pending(_) => return,
+        };
+        self.0 = Box::new(promoted);
     }
 
     pub fn insert(&mut self, member: Vec<u8>) -> bool {
-        if let GenericSetInner::Packed(p) = self.inner()
-            && (p.len() >= PACKED_MAX_ENTRIES || member.len() > PACKED_MAX_VALUE)
-        {
-            self.promote();
-        }
-        match self.inner_mut() {
-            GenericSetInner::Packed(p) => p.insert(&member),
-            GenericSetInner::Hash(h) => h.insert(&member),
-        }
+        self.insert_borrowed(&member)
     }
 
-    /// (frankenredis-saddfast) Borrowed-member insert: byte-identical in result
-    /// and final state to [`Self::insert`] with `member.to_vec()`, but allocates
-    /// an owned member only on a genuine `Hash`-encoding miss. The `Packed`
-    /// listpack already copies the bytes into its backing buffer, and a `Hash`
-    /// duplicate add (the overwhelmingly common case in `SADD myset element`
-    /// once the keyspace saturates) needs no allocation at all — matching redis's
-    /// `dict`, which never allocates an sds on a duplicate `setTypeAdd`. The
-    /// promotion check fires under the identical condition as `insert`, so the
-    /// observable encoding transition is unchanged.
     pub fn insert_borrowed(&mut self, member: &[u8]) -> bool {
-        if let GenericSetInner::Packed(p) = self.inner()
-            && (p.len() >= PACKED_MAX_ENTRIES || member.len() > PACKED_MAX_VALUE)
-        {
-            self.promote();
+        self.materialize_pending();
+        if let GenericSetViewMut::Hash(h) = self.0.view_mut() {
+            return h.insert(member);
         }
-        match self.inner_mut() {
-            GenericSetInner::Packed(p) => p.insert(member),
-            // CompactStrSet::insert returns true iff newly added — exactly the
-            // IndexSet contains-then-insert split, byte-for-byte.
-            GenericSetInner::Hash(h) => h.insert(member),
+        if matches!(self.0.view(), GenericSetView::Empty) {
+            if member.len() > PACKED_MAX_VALUE {
+                let mut h = CompactStrSet::new();
+                h.insert(member);
+                self.0 = Box::new(h);
+                return true;
+            }
+            self.0 = build_packed_generic_set_storage(&[member]);
+            return true;
+        }
+
+        enum Action {
+            Done(bool),
+            PromoteAndInsert,
+            ReallocFixed,
+            ReallocVarint {
+                new_buf: Vec<u8>,
+                new_count: u16,
+                new_payload_bytes: usize,
+            },
+        }
+
+        let action = match self.0.view_mut() {
+            GenericSetViewMut::PackedSlab { header, data } => {
+                let active_len = usize::from(header.byte_len);
+                if packed_set_contains(*header, &data[..active_len], member) {
+                    Action::Done(false)
+                } else if usize::from(header.count) >= PACKED_MAX_ENTRIES
+                    || member.len() > PACKED_MAX_VALUE
+                {
+                    Action::PromoteAndInsert
+                } else if header.arg0 != PACKED_VARINT_MODE
+                    && member.len() == usize::from(header.arg0)
+                {
+                    let new_active = active_len + member.len();
+                    if new_active <= data.len() {
+                        data[active_len..new_active].copy_from_slice(member);
+                        header.byte_len = new_active as u16;
+                        header.count += 1;
+                        header.aux += member.len() as u16;
+                        Action::Done(true)
+                    } else {
+                        Action::ReallocFixed
+                    }
+                } else if header.arg0 == PACKED_VARINT_MODE {
+                    let (prefix, plen) = encode_varint_array(member.len());
+                    let new_active = active_len + plen + member.len();
+                    let new_payload_bytes = usize::from(header.aux) + member.len();
+                    if new_active <= data.len() && new_payload_bytes <= usize::from(u16::MAX) {
+                        data[active_len..active_len + plen].copy_from_slice(&prefix[..plen]);
+                        data[active_len + plen..new_active].copy_from_slice(member);
+                        header.byte_len = new_active as u16;
+                        header.count += 1;
+                        header.aux = new_payload_bytes as u16;
+                        Action::Done(true)
+                    } else {
+                        let mut new_buf = Vec::with_capacity(new_active);
+                        new_buf.extend_from_slice(&data[..active_len]);
+                        new_buf.extend_from_slice(&prefix[..plen]);
+                        new_buf.extend_from_slice(member);
+                        Action::ReallocVarint {
+                            new_buf,
+                            new_count: header.count + 1,
+                            new_payload_bytes,
+                        }
+                    }
+                } else {
+                    let mut new_buf = packed_set_to_varint_bytes(*header, &data[..active_len]);
+                    write_varint(&mut new_buf, member.len());
+                    new_buf.extend_from_slice(member);
+                    let new_payload_bytes = usize::from(header.aux) + member.len();
+                    Action::ReallocVarint {
+                        new_buf,
+                        new_count: header.count + 1,
+                        new_payload_bytes,
+                    }
+                }
+            }
+            GenericSetViewMut::Fallback(fb) => {
+                if packed_set_contains(fb.header, &fb.data, member) {
+                    Action::Done(false)
+                } else if usize::from(fb.header.count) >= PACKED_MAX_ENTRIES
+                    || member.len() > PACKED_MAX_VALUE
+                {
+                    Action::PromoteAndInsert
+                } else {
+                    write_varint(&mut fb.data, member.len());
+                    fb.data.extend_from_slice(member);
+                    fb.header.count += 1;
+                    fb.total_payload_bytes += member.len();
+                    fb.header.byte_len = u16::try_from(fb.data.len()).unwrap_or(u16::MAX);
+                    fb.header.aux = u16::try_from(fb.total_payload_bytes).unwrap_or(u16::MAX);
+                    Action::Done(true)
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        match action {
+            Action::Done(added) => added,
+            Action::PromoteAndInsert => {
+                self.promote();
+                let GenericSetViewMut::Hash(h) = self.0.view_mut() else {
+                    unreachable!();
+                };
+                h.insert(member)
+            }
+            Action::ReallocFixed => {
+                let GenericSetView::Packed { header, data, .. } = self.0.view() else {
+                    unreachable!();
+                };
+                let new_len = data.len() + member.len();
+                let new_payload = usize::from(header.aux) + member.len();
+                let new_header = PackedHeader {
+                    byte_len: u16::try_from(new_len).unwrap_or(u16::MAX),
+                    count: header.count + 1,
+                    arg0: header.arg0,
+                    arg1: 0,
+                    aux: u16::try_from(new_payload).unwrap_or(u16::MAX),
+                };
+                self.0 = alloc_generic_set_packed_slab(new_len, new_header, new_payload, |dst| {
+                    dst[..data.len()].copy_from_slice(data);
+                    dst[data.len()..].copy_from_slice(member);
+                });
+                true
+            }
+            Action::ReallocVarint {
+                new_buf,
+                new_count,
+                new_payload_bytes,
+            } => {
+                let new_header = PackedHeader {
+                    byte_len: u16::try_from(new_buf.len()).unwrap_or(u16::MAX),
+                    count: new_count,
+                    arg0: PACKED_VARINT_MODE,
+                    arg1: 0,
+                    aux: u16::try_from(new_payload_bytes).unwrap_or(u16::MAX),
+                };
+                self.0 = alloc_generic_set_packed_slab(
+                    new_buf.len(),
+                    new_header,
+                    new_payload_bytes,
+                    |dst| dst.copy_from_slice(&new_buf),
+                );
+                true
+            }
         }
     }
 
-    /// Bulk-build a generic set from already-unique members (NO duplicate check),
-    /// choosing the final Packed-vs-Hash encoding once and filling it in a single
-    /// O(total bytes) pass. Byte-identical (members + iteration order + encoding)
-    /// to inserting `members` in order via [`Self::insert_borrowed`] starting from
-    /// an empty set — the loop's mid-stream Packed→Hash promotion preserves
-    /// insertion order, and the final encoding is `Hash` iff `count > PACKED_MAX_ENTRIES`
-    /// or some member exceeds `PACKED_MAX_VALUE`, the same predicate decided here.
-    /// Builds a `GenericSet` from unique members when max member length and total member bytes
-    /// are already known (e.g. computed during span extraction on RESTORE/RDB load),
-    /// skipping the member inspection traversal completely.
     #[must_use]
     pub fn from_unique_str_members_with_shape<M: AsRef<[u8]>>(
         members: &[M],
         max_member_len: usize,
         total_member_bytes: usize,
     ) -> Self {
-        Self::from_unique_str_iter_with_shape(
-            members.len(),
-            max_member_len,
-            total_member_bytes,
-            members.iter().map(AsRef::as_ref),
-        )
+        let packed = members.len() <= PACKED_MAX_ENTRIES && max_member_len <= PACKED_MAX_VALUE;
+        if packed {
+            Self(build_packed_generic_set_storage(members))
+        } else {
+            let bytes = total_member_bytes + members.len() * (varint_len(max_member_len) + 1);
+            let mut h = CompactStrSet::with_capacity(members.len(), bytes);
+            for m in members {
+                h.insert(m.as_ref());
+            }
+            Self(Box::new(h))
+        }
     }
 
     #[must_use]
@@ -778,34 +1399,31 @@ impl GenericSet {
     ) -> Self {
         let packed = member_count <= PACKED_MAX_ENTRIES && max_member_len <= PACKED_MAX_VALUE;
         if packed {
-            // Every member is <= PACKED_MAX_VALUE (64 < 128), so every varint is exactly 1 byte.
-            let mut p = PackedStrSet::with_capacity(total_member_bytes + member_count);
+            let mut stack = [&[][..]; PACKED_MAX_ENTRIES];
+            let mut n = 0_usize;
             for m in members {
-                p.append(m);
+                if n < PACKED_MAX_ENTRIES {
+                    stack[n] = m;
+                }
+                n += 1;
             }
-            Self::from_inner(GenericSetInner::Packed(p))
+            debug_assert!(n <= PACKED_MAX_ENTRIES);
+            Self(build_packed_generic_set_storage(
+                &stack[..n.min(PACKED_MAX_ENTRIES)],
+            ))
         } else {
             let bytes = total_member_bytes + member_count * (varint_len(max_member_len) + 1);
             let mut h = CompactStrSet::with_capacity(member_count, bytes);
             for m in members {
                 h.insert(m);
             }
-            Self::from_inner(GenericSetInner::Hash(Box::new(h)))
+            Self(Box::new(h))
         }
     }
 
-    /// Skips the per-insert O(n) `PackedStrSet::contains` scan, so an N-member
-    /// build is O(N) instead of O(N²). Callers must guarantee uniqueness.
     #[must_use]
     pub fn from_unique_str_members<M: AsRef<[u8]>>(members: &[M]) -> Self {
         let n = members.len();
-        // (frankenredis-33832) ONE inspection pass instead of two. This ran an `all`
-        // over every member length to choose the tier, then a `map(...).sum()` over
-        // every member length AGAIN for the byte budget — and both branches computed
-        // the identical sum, so the second walk was unconditional. On the
-        // RESTORE hot path that is a whole extra traversal of the member list before
-        // any bytes move. Byte-identical: `packed` is the same conjunction and
-        // `payload_bytes` the exact payload total.
         let mut packed = n <= PACKED_MAX_ENTRIES;
         let mut payload_bytes = 0_usize;
         for m in members {
@@ -814,99 +1432,159 @@ impl GenericSet {
             payload_bytes += len;
         }
         if packed {
-            // Every member is <= PACKED_MAX_VALUE (64 < 128), so every varint is 1 byte.
-            let mut p = PackedStrSet::with_capacity(payload_bytes + n);
-            for m in members {
-                p.append(m.as_ref());
-            }
-            Self::from_inner(GenericSetInner::Packed(p))
+            Self(build_packed_generic_set_storage(members))
         } else {
             let mut h = CompactStrSet::with_capacity(n, payload_bytes + n * 2);
             for m in members {
                 h.insert(m.as_ref());
             }
-            Self::from_inner(GenericSetInner::Hash(Box::new(h)))
+            Self(Box::new(h))
         }
     }
 
     pub fn shift_remove(&mut self, member: &[u8]) -> bool {
-        match self.inner_mut() {
-            GenericSetInner::Packed(p) => p.remove(member),
-            GenericSetInner::Hash(h) => h.shift_remove(member),
+        self.materialize_pending();
+        let mut became_empty = false;
+        let removed = match self.0.view_mut() {
+            GenericSetViewMut::Empty => false,
+            GenericSetViewMut::Hash(h) => h.shift_remove(member),
+            GenericSetViewMut::PackedSlab { header, data } => {
+                let active_len = usize::from(header.byte_len);
+                if let Some((start, end)) = packed_set_locate(*header, &data[..active_len], member) {
+                    data.copy_within(end..active_len, start);
+                    header.byte_len = (active_len - (end - start)) as u16;
+                    header.count -= 1;
+                    header.aux = header.aux.saturating_sub(member.len() as u16);
+                    if header.count == 0 {
+                        became_empty = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            GenericSetViewMut::Fallback(fb) => {
+                if let Some((start, end)) = packed_set_locate(fb.header, &fb.data, member) {
+                    fb.data.drain(start..end);
+                    fb.header.count -= 1;
+                    fb.total_payload_bytes = fb.total_payload_bytes.saturating_sub(member.len());
+                    fb.header.byte_len = u16::try_from(fb.data.len()).unwrap_or(u16::MAX);
+                    fb.header.aux = u16::try_from(fb.total_payload_bytes).unwrap_or(u16::MAX);
+                    if fb.header.count == 0 {
+                        became_empty = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            GenericSetViewMut::Pending => unreachable!(),
+        };
+        if became_empty {
+            self.0 = Box::new(EmptySlab);
         }
+        removed
     }
 
-    /// (frankenredis-spopfast) Remove and return the member at `idx`. For the
-    /// `Hash` (hashtable) encoding this is an O(1) `swap_remove_index` instead
-    /// of an O(n) shift: a hashtable-encoded set's iteration order is already
-    /// unspecified (redis's `dict` is unordered too), so SPOP's random removal
-    /// need not preserve order — turning SPOP on a large set from O(n) into O(1)
-    /// per element. The `Packed` (listpack) encoding keeps the order-preserving
-    /// remove, matching redis's ordered listpack delete on small sets.
     pub fn pop_index(&mut self, idx: usize) -> Option<Vec<u8>> {
-        match self.inner_mut() {
-            GenericSetInner::Packed(p) => p.pop_index(idx),
-            GenericSetInner::Hash(h) => h.swap_remove_index(idx),
-        }
+        self.pop_index_with(idx, |m| m.map(<[u8]>::to_vec))
     }
 
     pub fn pop_index_with<R>(&mut self, idx: usize, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
-        match self.inner_mut() {
-            GenericSetInner::Packed(p) => p.pop_index_with(idx, f),
-            GenericSetInner::Hash(h) => {
+        self.materialize_pending();
+        let mut became_empty = false;
+        let out = match self.0.view_mut() {
+            GenericSetViewMut::Empty => return f(None),
+            GenericSetViewMut::Hash(h) => {
                 let member = h.swap_remove_index(idx);
-                f(member.as_deref())
+                return f(member.as_deref());
             }
+            GenericSetViewMut::PackedSlab { header, data } => {
+                let active_len = usize::from(header.byte_len);
+                let Some((rs, ds, de)) = packed_set_bounds(*header, &data[..active_len], idx)
+                else {
+                    return f(None);
+                };
+                let mlen = de - ds;
+                let out = f(Some(&data[ds..de]));
+                data.copy_within(de..active_len, rs);
+                header.byte_len = (active_len - (de - rs)) as u16;
+                header.count -= 1;
+                header.aux = header.aux.saturating_sub(mlen as u16);
+                if header.count == 0 {
+                    became_empty = true;
+                }
+                out
+            }
+            GenericSetViewMut::Fallback(fb) => {
+                let Some((rs, ds, de)) = packed_set_bounds(fb.header, &fb.data, idx) else {
+                    return f(None);
+                };
+                let mlen = de - ds;
+                let out = f(Some(&fb.data[ds..de]));
+                fb.data.drain(rs..de);
+                fb.header.count -= 1;
+                fb.total_payload_bytes = fb.total_payload_bytes.saturating_sub(mlen);
+                fb.header.byte_len = u16::try_from(fb.data.len()).unwrap_or(u16::MAX);
+                fb.header.aux = u16::try_from(fb.total_payload_bytes).unwrap_or(u16::MAX);
+                if fb.header.count == 0 {
+                    became_empty = true;
+                }
+                out
+            }
+            GenericSetViewMut::Pending => unreachable!(),
+        };
+        if became_empty {
+            self.0 = Box::new(EmptySlab);
         }
+        out
     }
 
-    /// (frankenredis-sremfast) Remove `member` without preserving iteration
-    /// order for the `Hash` encoding — an O(1) `swap_remove` rather than the
-    /// O(n) `shift_remove`. Safe because a hashtable-encoded set's order is
-    /// unspecified (redis's `dict` is unordered). `Packed` (listpack) keeps the
-    /// order-preserving remove to match redis's small-set listpack delete.
     pub fn swap_remove(&mut self, member: &[u8]) -> bool {
-        match self.inner_mut() {
-            GenericSetInner::Packed(p) => p.remove(member),
-            GenericSetInner::Hash(h) => h.swap_remove(member),
+        self.materialize_pending();
+        if let GenericSetViewMut::Hash(h) = self.0.view_mut() {
+            return h.swap_remove(member);
         }
+        self.shift_remove(member)
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&[u8]) -> bool) {
-        match self.inner_mut() {
-            GenericSetInner::Packed(p) => {
-                let survivors: Vec<Vec<u8>> =
-                    p.iter().filter(|m| keep(m)).map(|m| m.to_vec()).collect();
-                let mut np = PackedStrSet::with_capacity(p.byte_len());
-                for m in &survivors {
-                    // These came from one existing packed set, whose insertion
-                    // invariant already guarantees uniqueness. Re-scanning the
-                    // partially rebuilt buffer via `insert` made retain O(n²).
-                    np.append(m);
-                }
-                *p = np;
-            }
-            GenericSetInner::Hash(h) => h.retain(keep),
+        self.materialize_pending();
+        if let GenericSetViewMut::Hash(h) = self.0.view_mut() {
+            h.retain(keep);
+            return;
         }
+        let survivors: Vec<Vec<u8>> = self
+            .iter()
+            .filter(|m| keep(m))
+            .map(<[u8]>::to_vec)
+            .collect();
+        self.0 = build_packed_generic_set_storage(&survivors);
     }
 
     #[must_use]
     pub fn iter(&self) -> GenericSetIter<'_> {
-        match self.inner() {
-            GenericSetInner::Packed(p) => GenericSetIter::Packed(p.iter()),
-            GenericSetInner::Hash(h) => GenericSetIter::Hash(h.iter()),
+        match self.0.view() {
+            GenericSetView::Empty => GenericSetIter::Packed(PackedStrSetIter {
+                buf: &[],
+                pos: 0,
+                remaining: 0,
+                fixed_elem_len: PACKED_VARINT_MODE,
+            }),
+            GenericSetView::Packed { header, data, .. } => {
+                GenericSetIter::Packed(packed_set_iter(header, data))
+            }
+            GenericSetView::Hash(h) => GenericSetIter::Hash(h.iter()),
+            GenericSetView::Pending(p) => p.decoded().iter(),
         }
     }
 
-    /// For a packed set, returns the exact sum of all member byte lengths in O(1) time.
-    /// Returns `None` for hashtable and listpack representations.
     #[must_use]
     pub fn packed_total_bytes(&self) -> Option<usize> {
-        match &self.repr {
-            GenericSetRepr::Ready(GenericSetInner::Packed(p)) => {
-                Some(p.byte_len().saturating_sub(p.len()))
-            }
-            _ => None,
+        match self.0.view() {
+            GenericSetView::Empty => Some(0),
+            GenericSetView::Packed { payload_bytes, .. } => Some(payload_bytes),
+            GenericSetView::Hash(_) | GenericSetView::Pending(_) => None,
         }
     }
 }
@@ -934,10 +1612,7 @@ impl IntoIterator for GenericSet {
     type Item = Vec<u8>;
     type IntoIter = std::vec::IntoIter<Vec<u8>>;
     fn into_iter(self) -> Self::IntoIter {
-        let owned: Vec<Vec<u8>> = match self.into_inner() {
-            GenericSetInner::Packed(p) => p.iter().map(<[u8]>::to_vec).collect(),
-            GenericSetInner::Hash(h) => h.iter().map(<[u8]>::to_vec).collect(),
-        };
+        let owned: Vec<Vec<u8>> = self.iter().map(<[u8]>::to_vec).collect();
         owned.into_iter()
     }
 }
@@ -1038,6 +1713,24 @@ pub struct VerbatimListpackHash {
 }
 
 impl VerbatimListpackHash {
+    #[must_use]
+    pub fn inner_heap_bytes(&self) -> usize {
+        let mut bytes = self.raw.as_ref().map_or(0, |r| mimalloc_size_class(r.len()));
+        if let Some(d) = self.decoded.get() {
+            bytes = bytes
+                .saturating_add(mimalloc_size_class(d.bytes.capacity()))
+                .saturating_add(mimalloc_size_class(
+                    d.entries.capacity().saturating_mul(std::mem::size_of::<ListpackValueSpan>()),
+                ));
+            if let Some(slots) = d.slots.get() {
+                bytes = bytes.saturating_add(mimalloc_size_class(
+                    slots.len().saturating_mul(std::mem::size_of::<u32>()),
+                ));
+            }
+        }
+        bytes
+    }
+
     fn field_hash(field: &[u8]) -> u64 {
         // The table is bounded by the configured small-hash ceiling, so even a
         // deliberately colliding payload has bounded work. The final byte compare
@@ -1256,34 +1949,401 @@ impl<'a> Iterator for VerbatimListpackHashIter<'a> {
 
 impl<'a> ExactSizeIterator for VerbatimListpackHashIter<'a> {}
 
-/// Storage for a hash's field→value map: a packed listpack-style buffer while
-/// small, promoting to an `IndexMap` hashtable past the threshold. Drop-in for
-/// the former `IndexMap` alias — same insertion-ordered iteration and identical
-/// get/insert/contains/remove semantics, so HGETALL/HKEYS/HVALS/HSCAN output is
-/// byte-for-byte unchanged. (frankenredis-9mh3o step 3)
-#[derive(Clone, Debug)]
-pub enum HashFieldMap {
-    Packed(PackedStrMap),
-    /// Boxed so small packed hashes do not pay for `CompactFieldMap`'s 152-byte
-    /// hash-table header on every key.
-    Hash(Box<CompactFieldMap>),
-    /// Boxed so small packed hashes do not pay for `VerbatimListpackHash`'s
-    /// lazy-decode OnceCell header on every key.
-    Listpack(Box<VerbatimListpackHash>),
-}
+/// Storage for a hash's field→value map: a single-allocation mimalloc-aligned
+/// [`PackedSlab`] while small (with fixed-stride zero-varint packing when all
+/// fields share a length and all values share a length, falling back seamlessly
+/// to varint-framed records), promoting to a [`CompactFieldMap`] hashtable past
+/// the threshold, or retaining an immutable [`VerbatimListpackHash`] from RDB.
+///
+/// `size_of::<HashFieldMap>() == 16` (`Box<dyn HashStorage>`), so `Value::Hash`
+/// stores it inline without an outer `Box`, keeping `size_of::<Value>() == 24`
+/// and eliminating one heap allocation + 32 B per small hash key.
+pub struct HashFieldMap(Box<dyn HashStorage>);
 
 const _: () = assert!(
-    std::mem::size_of::<HashFieldMap>() <= 32,
-    "HashFieldMap::Hash and Listpack must stay boxed so packed hashes remain <= 32 B"
+    std::mem::size_of::<HashFieldMap>() == 16,
+    "HashFieldMap must be a 16-byte single-indirection handle so Value::Hash fits inline in 24 B"
 );
+
+enum HashView<'a> {
+    Empty,
+    Packed {
+        header: PackedHeader,
+        data: &'a [u8],
+        payload_bytes: usize,
+    },
+    Hash(&'a CompactFieldMap),
+    Listpack(&'a VerbatimListpackHash),
+}
+
+enum HashViewMut<'a> {
+    Empty,
+    PackedSlab {
+        header: &'a mut PackedHeader,
+        data: &'a mut [u8],
+    },
+    Fallback(&'a mut FallbackPacked),
+    Hash(&'a mut CompactFieldMap),
+    Listpack,
+}
+
+trait HashStorage: std::fmt::Debug {
+    fn view(&self) -> HashView<'_>;
+    fn view_mut(&mut self) -> HashViewMut<'_>;
+    fn clone_boxed(&self) -> Box<dyn HashStorage>;
+    fn allocated_heap_bytes(&self) -> usize;
+}
+
+impl HashStorage for EmptySlab {
+    #[inline]
+    fn view(&self) -> HashView<'_> {
+        HashView::Empty
+    }
+    #[inline]
+    fn view_mut(&mut self) -> HashViewMut<'_> {
+        HashViewMut::Empty
+    }
+    fn clone_boxed(&self) -> Box<dyn HashStorage> {
+        Box::new(EmptySlab)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl<const N: usize> HashStorage for PackedSlab<N> {
+    #[inline]
+    fn view(&self) -> HashView<'_> {
+        HashView::Packed {
+            header: self.header,
+            data: &self.data[..usize::from(self.header.byte_len)],
+            payload_bytes: usize::from(self.header.aux),
+        }
+    }
+    #[inline]
+    fn view_mut(&mut self) -> HashViewMut<'_> {
+        HashViewMut::PackedSlab {
+            header: &mut self.header,
+            data: &mut self.data,
+        }
+    }
+    fn clone_boxed(&self) -> Box<dyn HashStorage> {
+        Box::new(*self)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+impl HashStorage for FallbackPacked {
+    #[inline]
+    fn view(&self) -> HashView<'_> {
+        HashView::Packed {
+            header: self.header,
+            data: &self.data,
+            payload_bytes: self.total_payload_bytes,
+        }
+    }
+    #[inline]
+    fn view_mut(&mut self) -> HashViewMut<'_> {
+        HashViewMut::Fallback(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn HashStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(mimalloc_size_class(self.data.capacity()))
+    }
+}
+
+impl HashStorage for CompactFieldMap {
+    #[inline]
+    fn view(&self) -> HashView<'_> {
+        HashView::Hash(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> HashViewMut<'_> {
+        HashViewMut::Hash(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn HashStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        mimalloc_size_class(std::mem::size_of::<Self>()).saturating_add(self.inner_heap_bytes())
+    }
+}
+
+impl HashStorage for VerbatimListpackHash {
+    #[inline]
+    fn view(&self) -> HashView<'_> {
+        HashView::Listpack(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> HashViewMut<'_> {
+        HashViewMut::Listpack
+    }
+    fn clone_boxed(&self) -> Box<dyn HashStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        mimalloc_size_class(std::mem::size_of::<Self>()).saturating_add(self.inner_heap_bytes())
+    }
+}
+
+define_packed_slab_allocator!(alloc_hash_packed_slab, HashStorage);
+
+#[inline]
+fn packed_hash_is_fixed(h: PackedHeader) -> bool {
+    h.arg0 != PACKED_VARINT_MODE && h.arg1 != PACKED_VARINT_MODE
+}
+
+#[inline]
+pub(crate) fn write_varint_into(dst: &mut [u8], mut pos: usize, mut n: usize) -> usize {
+    if n < 0x80 {
+        dst[pos] = n as u8;
+        return pos + 1;
+    }
+    loop {
+        let mut b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n != 0 {
+            b |= 0x80;
+        }
+        dst[pos] = b;
+        pos += 1;
+        if n == 0 {
+            return pos;
+        }
+    }
+}
+
+fn packed_hash_locate(header: PackedHeader, data: &[u8], field: &[u8]) -> Option<Located> {
+    if packed_hash_is_fixed(header) {
+        let fk = usize::from(header.arg0);
+        if field.len() != fk {
+            return None;
+        }
+        let fv = usize::from(header.arg1);
+        let stride = fk + fv;
+        if stride == 0 {
+            return if header.count > 0 {
+                Some(Located {
+                    record_start: 0,
+                    value_enc_start: 0,
+                    value_start: 0,
+                    value_end: 0,
+                })
+            } else {
+                None
+            };
+        }
+        let mut pos = 0;
+        for _ in 0..header.count {
+            if data[pos..pos + fk] == *field {
+                return Some(Located {
+                    record_start: pos,
+                    value_enc_start: pos + fk,
+                    value_start: pos + fk,
+                    value_end: pos + stride,
+                });
+            }
+            pos += stride;
+        }
+        return None;
+    }
+    let mut pos = 0;
+    while pos < data.len() {
+        let record_start = pos;
+        let (klen, k_start) = read_varint(data, pos);
+        let k_end = k_start + klen;
+        let (vlen, v_start) = read_varint(data, k_end);
+        let v_end = v_start + vlen;
+        if data[k_start..k_end] == *field {
+            return Some(Located {
+                record_start,
+                value_enc_start: k_end,
+                value_start: v_start,
+                value_end: v_end,
+            });
+        }
+        pos = v_end;
+    }
+    None
+}
+
+fn packed_hash_get_index(header: PackedHeader, data: &[u8], idx: usize) -> Option<(&[u8], &[u8])> {
+    if idx >= usize::from(header.count) {
+        return None;
+    }
+    if packed_hash_is_fixed(header) {
+        let fk = usize::from(header.arg0);
+        let fv = usize::from(header.arg1);
+        let off = idx * (fk + fv);
+        return Some((&data[off..off + fk], &data[off + fk..off + fk + fv]));
+    }
+    PackedStrMapIter {
+        buf: data,
+        pos: 0,
+        remaining: usize::from(header.count),
+        fixed_klen: PACKED_VARINT_MODE,
+        fixed_vlen: PACKED_VARINT_MODE,
+    }
+    .nth(idx)
+}
+
+fn packed_hash_iter(header: PackedHeader, data: &[u8]) -> PackedStrMapIter<'_> {
+    PackedStrMapIter {
+        buf: data,
+        pos: 0,
+        remaining: usize::from(header.count),
+        fixed_klen: header.arg0,
+        fixed_vlen: header.arg1,
+    }
+}
+
+fn packed_hash_to_varint_bytes(header: PackedHeader, data: &[u8]) -> Vec<u8> {
+    if !packed_hash_is_fixed(header) {
+        return data.to_vec();
+    }
+    let fk = usize::from(header.arg0);
+    let fv = usize::from(header.arg1);
+    let count = usize::from(header.count);
+    let stride = fk + fv;
+    let mut out = Vec::with_capacity(data.len() + count * 2);
+    let mut pos = 0;
+    for _ in 0..count {
+        write_varint(&mut out, fk);
+        out.extend_from_slice(&data[pos..pos + fk]);
+        write_varint(&mut out, fv);
+        out.extend_from_slice(&data[pos + fk..pos + stride]);
+        pos += stride;
+    }
+    out
+}
+
+fn build_packed_hash_storage(pairs: &[(&[u8], &[u8])]) -> Box<dyn HashStorage> {
+    if pairs.is_empty() {
+        return Box::new(EmptySlab);
+    }
+    let first_k = pairs[0].0.len();
+    let first_v = pairs[0].1.len();
+    let mut all_fixed = first_k <= PACKED_MAX_VALUE && first_v <= PACKED_MAX_VALUE;
+    let mut total_payload_bytes = 0_usize;
+    let mut varint_bytes = 0_usize;
+    for &(k, v) in pairs {
+        if k.len() != first_k || v.len() != first_v {
+            all_fixed = false;
+        }
+        total_payload_bytes = total_payload_bytes.saturating_add(k.len() + v.len());
+        varint_bytes = varint_bytes
+            .saturating_add(varint_len(k.len()) + k.len() + varint_len(v.len()) + v.len());
+    }
+    let count = u16::try_from(pairs.len()).unwrap_or(u16::MAX);
+    if all_fixed && total_payload_bytes <= MAX_PACKED_SLAB_DATA {
+        let header = PackedHeader {
+            byte_len: total_payload_bytes as u16,
+            count,
+            arg0: first_k as u8,
+            arg1: first_v as u8,
+            aux: total_payload_bytes as u16,
+        };
+        return alloc_hash_packed_slab(total_payload_bytes, header, total_payload_bytes, |dst| {
+            let mut pos = 0;
+            for &(k, v) in pairs {
+                dst[pos..pos + first_k].copy_from_slice(k);
+                pos += first_k;
+                dst[pos..pos + first_v].copy_from_slice(v);
+                pos += first_v;
+            }
+        });
+    }
+    let header = PackedHeader {
+        byte_len: u16::try_from(varint_bytes).unwrap_or(u16::MAX),
+        count,
+        arg0: PACKED_VARINT_MODE,
+        arg1: PACKED_VARINT_MODE,
+        aux: u16::try_from(total_payload_bytes).unwrap_or(u16::MAX),
+    };
+    alloc_hash_packed_slab(varint_bytes, header, total_payload_bytes, |dst| {
+        let mut pos = 0;
+        for &(k, v) in pairs {
+            pos = write_varint_into(dst, pos, k.len());
+            dst[pos..pos + k.len()].copy_from_slice(k);
+            pos += k.len();
+            pos = write_varint_into(dst, pos, v.len());
+            dst[pos..pos + v.len()].copy_from_slice(v);
+            pos += v.len();
+        }
+    })
+}
+
+impl Clone for HashFieldMap {
+    fn clone(&self) -> Self {
+        Self(self.0.clone_boxed())
+    }
+}
+
+impl std::fmt::Debug for HashFieldMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.view() {
+            HashView::Empty => f.write_str("HashFieldMap::Packed(empty)"),
+            HashView::Packed { header, .. } => f
+                .debug_struct("HashFieldMap::Packed")
+                .field("len", &header.count)
+                .field("byte_len", &header.byte_len)
+                .field("fixed_klen", &header.arg0)
+                .field("fixed_vlen", &header.arg1)
+                .finish(),
+            HashView::Hash(h) => f.debug_tuple("HashFieldMap::Hash").field(h).finish(),
+            HashView::Listpack(l) => f.debug_tuple("HashFieldMap::Listpack").field(l).finish(),
+        }
+    }
+}
 
 impl Default for HashFieldMap {
     fn default() -> Self {
-        HashFieldMap::Packed(PackedStrMap::new())
+        Self(Box::new(EmptySlab))
     }
 }
 
 impl HashFieldMap {
+    #[must_use]
+    pub fn from_compact_hash(map: CompactFieldMap) -> Self {
+        Self(Box::new(map))
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_packed(&self) -> bool {
+        matches!(self.0.view(), HashView::Empty | HashView::Packed { .. })
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_hash(&self) -> bool {
+        matches!(self.0.view(), HashView::Hash(_))
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_listpack(&self) -> bool {
+        matches!(self.0.view(), HashView::Listpack(_))
+    }
+
+    /// Exact mimalloc-rounded heap bytes owned by this hash map (excluding the
+    /// 16-byte inline handle stored inside `Value::Hash`).
+    #[must_use]
+    #[inline]
+    pub fn allocated_heap_bytes(&self) -> usize {
+        self.0.allocated_heap_bytes()
+    }
+
     /// Build the immutable RDB-load representation when the raw listpack remains
     /// within the current small-hash thresholds and has unique fields.
     pub fn try_from_rdb_listpack(
@@ -1292,7 +2352,7 @@ impl HashFieldMap {
         max_value: usize,
     ) -> Result<Result<Self, Vec<u8>>, fr_persist::listpack::ListpackError> {
         VerbatimListpackHash::try_from_rdb(bytes, max_entries, max_value)
-            .map(|map| map.map(|lp| HashFieldMap::Listpack(Box::new(lp))))
+            .map(|map| map.map(|lp| Self(Box::new(lp))))
     }
 
     /// Retain an RDB-encoded hash listpack string UNDECODED, when its shape is one
@@ -1321,18 +2381,20 @@ impl HashFieldMap {
         {
             return Err(raw);
         }
-        Ok(HashFieldMap::Listpack(Box::new(
-            VerbatimListpackHash::pending(raw, pair_count, max_entry_len),
-        )))
+        Ok(Self(Box::new(VerbatimListpackHash::pending(
+            raw,
+            pair_count,
+            max_entry_len,
+        ))))
     }
 
     /// The retained RDB string, when this hash was loaded from an RDB file and
     /// nothing has read it since. `None` for every other tier and every decoded one.
     #[must_use]
     pub fn retained_rdb_string(&self) -> Option<(&[u8], usize, usize)> {
-        match self {
-            HashFieldMap::Listpack(l) => l.retained_rdb_string(),
-            HashFieldMap::Packed(_) | HashFieldMap::Hash(_) => None,
+        match self.0.view() {
+            HashView::Listpack(l) => l.retained_rdb_string(),
+            HashView::Empty | HashView::Packed { .. } | HashView::Hash(_) => None,
         }
     }
 
@@ -1340,24 +2402,14 @@ impl HashFieldMap {
     /// Returns `None` for hashtable and listpack representations.
     #[must_use]
     pub fn packed_total_bytes(&self) -> Option<usize> {
-        match self {
-            HashFieldMap::Packed(p) => Some(p.byte_len().saturating_sub(p.len().saturating_mul(2))),
-            _ => None,
+        match self.0.view() {
+            HashView::Empty => Some(0),
+            HashView::Packed { payload_bytes, .. } => Some(payload_bytes),
+            HashView::Hash(_) | HashView::Listpack(_) => None,
         }
     }
 
-    /// (frankenredis-qxfmr) Build a map from already-unique pairs in ONE O(n)
-    /// pass, instead of N incremental `insert`s that each do an O(n) `locate` /
-    /// `contains_key` scan (O(n²) total) plus a mid-stream Packed→Hash promotion
-    /// copy. Used by the RDB / bulk-load path where the input fields are unique.
-    ///
-    /// Byte-identical to inserting the same unique pairs one at a time: the
-    /// `Packed`-vs-`Hash` choice is the SAME predicate `insert` reaches —
-    /// `Packed` iff `len <= PACKED_MAX_ENTRIES` and every field/value
-    /// `<= PACKED_MAX_VALUE`, else `Hash` — and both variants keep insertion
-    /// order (the `PackedStrMap` buffer order, the `IndexMap` insertion order),
-    /// exactly as the incremental path's final state. Caller MUST guarantee the
-    /// pairs have no duplicate fields.
+    /// (frankenredis-qxfmr) Build a map from already-unique pairs in ONE O(n) pass.
     #[must_use]
     pub fn from_unique_pairs(pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
         let to_hash = pairs.len() > PACKED_MAX_ENTRIES
@@ -1373,21 +2425,18 @@ impl HashFieldMap {
             for (field, value) in pairs {
                 h.insert(&field, &value);
             }
-            HashFieldMap::Hash(Box::new(h))
+            Self(Box::new(h))
         } else {
-            // Every field and value is <= PACKED_MAX_VALUE (64 < 128), so each pair adds exactly 2 varint bytes.
-            let bytes: usize = pairs.iter().map(|(f, v)| f.len() + v.len() + 2).sum();
-            let mut p = PackedStrMap::with_capacity(bytes);
-            for (field, value) in pairs {
-                p.append(&field, &value);
+            let mut stack = [(&[][..], &[][..]); PACKED_MAX_ENTRIES];
+            for (slot, (f, v)) in stack.iter_mut().zip(pairs.iter()) {
+                *slot = (f.as_slice(), v.as_slice());
             }
-            HashFieldMap::Packed(p)
+            Self(build_packed_hash_storage(&stack[..pairs.len()]))
         }
     }
 
     /// Specialized twin of [`Self::from_unique_pairs`] when caller has already tracked
     /// the maximum element length and total payload bytes during decode/ingestion.
-    /// Eliminates both the threshold scan (`.any(...)`) and the capacity pre-sizing pass (`.map(...).sum()`).
     #[allow(dead_code)]
     #[must_use]
     pub fn from_unique_pairs_with_shape(
@@ -1406,19 +2455,17 @@ impl HashFieldMap {
             for (field, value) in pairs {
                 h.insert(&field, &value);
             }
-            HashFieldMap::Hash(Box::new(h))
+            Self(Box::new(h))
         } else {
-            let bytes = total_payload_bytes.saturating_add(pairs.len().saturating_mul(2));
-            let mut p = PackedStrMap::with_capacity(bytes);
-            for (field, value) in pairs {
-                p.append(&field, &value);
+            let mut stack = [(&[][..], &[][..]); PACKED_MAX_ENTRIES];
+            for (slot, (f, v)) in stack.iter_mut().zip(pairs.iter()) {
+                *slot = (f.as_slice(), v.as_slice());
             }
-            HashFieldMap::Packed(p)
+            Self(build_packed_hash_storage(&stack[..pairs.len()]))
         }
     }
 
     /// Borrowed-input specialized twin when caller has pre-tracked max element length and total payload bytes.
-    /// Avoids intermediate `Vec<u8>` allocations for fields and values on RESTORE.
     #[must_use]
     pub fn from_unique_borrowed_pairs_with_shape<F: AsRef<[u8]>, V: AsRef<[u8]>>(
         pairs: &[(F, V)],
@@ -1449,49 +2496,21 @@ impl HashFieldMap {
             for (field, value) in pairs {
                 h.append_known_absent(field, value);
             }
-            HashFieldMap::Hash(Box::new(h))
+            Self(Box::new(h))
         } else {
-            let bytes = total_payload_bytes.saturating_add(pair_count.saturating_mul(2));
-            let mut p = PackedStrMap::with_capacity(bytes);
-            for (field, value) in pairs {
-                p.append(field, value);
+            let mut stack = [(&[][..], &[][..]); PACKED_MAX_ENTRIES];
+            let mut n = 0_usize;
+            for pair in pairs {
+                if n < PACKED_MAX_ENTRIES {
+                    stack[n] = pair;
+                }
+                n += 1;
             }
-            HashFieldMap::Packed(p)
+            debug_assert!(n <= PACKED_MAX_ENTRIES);
+            Self(build_packed_hash_storage(&stack[..n.min(PACKED_MAX_ENTRIES)]))
         }
     }
 
-    /// Borrowed-input twin of [`Self::from_unique_pairs`] for the RESTORE/RDB-load
-    /// path: the field/value bytes are COPIED into the packed/hash storage by
-    /// `append`/`insert` either way, so taking borrowed slices (e.g. zero-copy
-    /// listpack spans) avoids materialising N transient owned `Vec<u8>` per hash
-    /// just to drop them after the copy. Byte-identical to building the owned
-    /// `Vec<(Vec<u8>,Vec<u8>)>` and calling `from_unique_pairs`.
-    /// Caller MUST guarantee the pairs have no duplicate fields.
-    /// (BlackThrush: RESTORE decode zero-copy span build)
-    /// Does this pair set land on the HASHTABLE tier rather than the packed one?
-    ///
-    /// The tier test lives here, next to the build that performs it, so the two cannot
-    /// drift. `hash_from_listpack_spans` needs it to decide whether a RESTORE payload's
-    /// duplicate fields are survivable: the packed representation carries a duplicate
-    /// exactly as redis's listpack does (proven by
-    /// `packed_hash_representation_carries_a_duplicate_field_like_redis_does`), while the
-    /// hashtable tier is built with `append_known_absent`, which SKIPS the existence probe
-    /// because the caller promised uniqueness -- feeding it a duplicate corrupts the map.
-    /// (frankenredis-fosf1)
-    ///
-    /// (frankenredis-33832) The tier test in closed form: it depends on the pair COUNT
-    /// and the LONGEST element and on nothing else, so any caller that already knows
-    /// both can decide the tier without touching the pairs again.
-    ///
-    /// `hash_from_listpack_spans` is exactly such a caller — it computes
-    /// `max_element_len` while it builds the pair list, then used to call
-    /// `borrowed_pairs_need_hashtable`, which walked all of them a second time to
-    /// recompute what the first walk already knew. On the packed tier that walk never
-    /// short-circuits (nothing exceeds the threshold, so `any` runs to the end), which
-    /// is the common RESTORE case and the worst one.
-    ///
-    /// The two entry points share this one predicate so the threshold logic cannot
-    /// drift between the O(1) and the walking form.
     #[must_use]
     pub fn tier_needs_hashtable(pair_count: usize, max_element_len: usize) -> bool {
         pair_count > PACKED_MAX_ENTRIES || max_element_len > PACKED_MAX_VALUE
@@ -1509,20 +2528,6 @@ impl HashFieldMap {
 
     #[must_use]
     pub fn from_unique_pairs_borrowed(pairs: &[(&[u8], &[u8])]) -> Self {
-        // (frankenredis-33832) Same fuse as `from_unique_str_members`: the tier test
-        // and the byte budget each walked every pair, and both branches summed the
-        // identical `f.len() + v.len() + 10`, so the second walk ran unconditionally.
-        // One pass now yields both. Byte-identical — same conjunction, same total.
-        //
-        // (frankenredis-33832, second pass) The tier decision goes through
-        // `tier_needs_hashtable` rather than repeating the comparison inline, because
-        // this was the SECOND independent copy of that rule. `hash_from_listpack_spans`
-        // decides with the same rule whether to run the duplicate-field check, and only
-        // the HASHTABLE tier performs it — the packed tier keeps a duplicate verbatim,
-        // as redis does. If the two copies ever disagreed in the direction "dup check
-        // says packed, builder says hashtable", the builder would call
-        // `append_known_absent` on a duplicate that nothing had rejected and silently
-        // corrupt the map. One predicate, so they cannot disagree.
         let mut max_element_len = 0_usize;
         let mut payload_bytes = 0_usize;
         for (f, v) in pairs {
@@ -1538,34 +2543,14 @@ impl HashFieldMap {
             );
             let mut h = CompactFieldMap::with_capacity(pairs.len(), bytes);
             for (field, value) in pairs {
-                // (frankenredis-33832) The pairs are unique by this function's
-                // contract, so `insert`'s existence probe can only ever miss —
-                // it walked tags and compared full field bytes to rediscover
-                // that. Above the listpack threshold that probe measured 8,718
-                // instructions per op on a 160-field RESTORE.
                 h.append_known_absent(field, value);
             }
-            HashFieldMap::Hash(Box::new(h))
+            Self(Box::new(h))
         } else {
-            // Every field and value is <= PACKED_MAX_VALUE (64 < 128), so each pair adds exactly 2 varint bytes.
-            let bytes = payload_bytes.saturating_add(pairs.len().saturating_mul(2));
-            let mut p = PackedStrMap::with_capacity(bytes);
-            for (field, value) in pairs {
-                p.append(field, value);
-            }
-            HashFieldMap::Packed(p)
+            Self(build_packed_hash_storage(pairs))
         }
     }
 
-    /// (frankenredis-saddnodbl) Build a hashtable hash directly from a FLAT
-    /// borrowed `[f0,v0,f1,v1,…]` slice, de-duping/last-wins via the map's OWN
-    /// `insert` and returning the added (new-field) count. Only applies when the
-    /// result is unambiguously a hashtable (`> PACKED_MAX_ENTRIES` pairs); returns
-    /// `None` otherwise so the caller's Packed-capable path handles it. Lets the
-    /// bulk HSET/HMSET builder skip its separate uniqueness `HashSet` (a second
-    /// hash of every field). Byte-identical to dedup-then-build: `CompactFieldMap`
-    /// keeps insertion order and overwrites on a repeat field exactly like the
-    /// incremental loop.
     #[must_use]
     pub fn try_from_flat_pairs_hash_dedup(flat: &[&[u8]]) -> Option<(Self, usize)> {
         let npairs = flat.len() / 2;
@@ -1581,27 +2566,21 @@ impl HashFieldMap {
                 added += 1;
             }
         }
-        Some((HashFieldMap::Hash(Box::new(h)), added))
+        Some((Self(Box::new(h)), added))
     }
 
-    /// Apply a borrowed flat HSET payload to an existing packed hash by building
-    /// a transient overlay of the command fields, then rebuilding the final
-    /// map once. This avoids K repeated listpack scans for variadic HSET against
-    /// small-but-nonempty hashes while preserving insertion order exactly:
-    /// existing fields keep their current slots, new fields append in first
-    /// command occurrence order, and duplicate command fields use the last value.
     #[must_use]
     pub fn try_update_existing_packed_borrowed(&mut self, flat: &[&[u8]]) -> Option<usize> {
         self.materialize_listpack();
         let pair_count = flat.len() / 2;
-        let HashFieldMap::Packed(packed) = self else {
-            return None;
+        let (header, data) = match self.0.view() {
+            HashView::Packed { header, data, .. } => (header, data),
+            HashView::Empty | HashView::Hash(_) | HashView::Listpack(_) => return None,
         };
-        if packed.is_empty() || pair_count < 8 {
+        if header.count == 0 || pair_count < 8 {
             return None;
         }
-        if packed
-            .iter()
+        if packed_hash_iter(header, data)
             .any(|(field, value)| field.len() > PACKED_MAX_VALUE || value.len() > PACKED_MAX_VALUE)
             || flat
                 .as_chunks::<2>()
@@ -1645,8 +2624,9 @@ impl HashFieldMap {
 
         let mut added = 0_usize;
         let rebuilt = {
-            let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(packed.len() + pending.len());
-            for (field, value) in packed.iter() {
+            let mut pairs: Vec<(&[u8], &[u8])> =
+                Vec::with_capacity(usize::from(header.count) + pending.len());
+            for (field, value) in packed_hash_iter(header, data) {
                 if let Some(&idx) = field_to_pending.get(field) {
                     pending[idx].existed = true;
                     pairs.push((field, pending[idx].value));
@@ -1668,10 +2648,11 @@ impl HashFieldMap {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        match self {
-            HashFieldMap::Packed(p) => p.len(),
-            HashFieldMap::Hash(h) => h.len(),
-            HashFieldMap::Listpack(l) => l.len(),
+        match self.0.view() {
+            HashView::Empty => 0,
+            HashView::Packed { header, .. } => usize::from(header.count),
+            HashView::Hash(h) => h.len(),
+            HashView::Listpack(l) => l.len(),
         }
     }
 
@@ -1682,222 +2663,531 @@ impl HashFieldMap {
 
     #[must_use]
     pub fn get(&self, field: &[u8]) -> Option<&[u8]> {
-        match self {
-            HashFieldMap::Packed(p) => p.get(field),
-            HashFieldMap::Hash(h) => h.get(field),
-            HashFieldMap::Listpack(l) => l.get(field),
+        match self.0.view() {
+            HashView::Empty => None,
+            HashView::Packed { header, data, .. } => {
+                packed_hash_locate(header, data, field).map(|l| &data[l.value_start..l.value_end])
+            }
+            HashView::Hash(h) => h.get(field),
+            HashView::Listpack(l) => l.get(field),
         }
     }
 
     #[must_use]
     pub fn contains_key(&self, field: &[u8]) -> bool {
-        match self {
-            HashFieldMap::Packed(p) => p.contains_key(field),
-            HashFieldMap::Hash(h) => h.contains_key(field),
-            HashFieldMap::Listpack(l) => l.get(field).is_some(),
+        match self.0.view() {
+            HashView::Empty => false,
+            HashView::Packed { header, data, .. } => {
+                packed_hash_locate(header, data, field).is_some()
+            }
+            HashView::Hash(h) => h.contains_key(field),
+            HashView::Listpack(l) => l.get(field).is_some(),
         }
     }
 
     #[must_use]
     pub fn get_index(&self, idx: usize) -> Option<(&[u8], &[u8])> {
-        match self {
-            HashFieldMap::Packed(p) => p.get_index(idx),
-            HashFieldMap::Hash(h) => h.get_index(idx),
-            HashFieldMap::Listpack(l) => l.get_index(idx),
+        match self.0.view() {
+            HashView::Empty => None,
+            HashView::Packed { header, data, .. } => packed_hash_get_index(header, data, idx),
+            HashView::Hash(h) => h.get_index(idx),
+            HashView::Listpack(l) => l.get_index(idx),
         }
     }
 
     fn materialize_listpack(&mut self) {
-        let HashFieldMap::Listpack(listpack) = self else {
-            return;
+        let rebuilt = {
+            let HashView::Listpack(listpack) = self.0.view() else {
+                return;
+            };
+            let d = listpack.decoded();
+            let pair_count = listpack.len;
+            let max_element_len = listpack.max_entry_len;
+            let total_payload_bytes: usize = d.entries.iter().map(ListpackValueSpan::byte_len).sum();
+            HashFieldMap::from_unique_pair_iter_with_shape(
+                pair_count,
+                max_element_len,
+                total_payload_bytes,
+                d.entries
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[field, value]| (field.as_bytes(&d.bytes), value.as_bytes(&d.bytes))),
+            )
         };
-        let d = listpack.decoded();
-        let pair_count = listpack.len;
-        let max_element_len = listpack.max_entry_len;
-        let total_payload_bytes: usize = d.entries.iter().map(ListpackValueSpan::byte_len).sum();
-        *self = HashFieldMap::from_unique_pair_iter_with_shape(
-            pair_count,
-            max_element_len,
-            total_payload_bytes,
-            d.entries
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|[field, value]| (field.as_bytes(&d.bytes), value.as_bytes(&d.bytes))),
-        );
+        *self = rebuilt;
     }
 
     fn promote(&mut self) {
-        match self {
-            HashFieldMap::Packed(p) => {
+        let promoted = match self.0.view() {
+            HashView::Empty => CompactFieldMap::new(),
+            HashView::Packed { header, data, .. } => {
                 let mut h = CompactFieldMap::new();
-                for (k, v) in p.iter() {
+                for (k, v) in packed_hash_iter(header, data) {
                     h.insert(k, v);
                 }
-                *self = HashFieldMap::Hash(Box::new(h));
+                h
             }
-            HashFieldMap::Listpack(_) => self.materialize_listpack(),
-            HashFieldMap::Hash(_) => {}
+            HashView::Listpack(_) => {
+                self.materialize_listpack();
+                return;
+            }
+            HashView::Hash(_) => return,
+        };
+        self.0 = Box::new(promoted);
+    }
+
+    fn packed_upsert(&mut self, field: &[u8], value: &[u8], capture_old: bool) -> (bool, Option<Vec<u8>>) {
+        // Fast path: empty slab -> single-entry fixed slab (or promote if oversized).
+        if matches!(self.0.view(), HashView::Empty) {
+            if field.len() > PACKED_MAX_VALUE || value.len() > PACKED_MAX_VALUE {
+                let mut h = CompactFieldMap::new();
+                h.append_known_absent(field, value);
+                self.0 = Box::new(h);
+                return (true, None);
+            }
+            self.0 = build_packed_hash_storage(&[(field, value)]);
+            return (true, None);
+        }
+
+        // Check in-place mutation possibilities on PackedSlab / FallbackPacked.
+        enum Action {
+            Done(bool, Option<Vec<u8>>),
+            PromoteAndInsert,
+            ReallocFixedAppend,
+            ReallocVarintUpdate {
+                old_val: Option<Vec<u8>>,
+                new_buf: Vec<u8>,
+                new_count: u16,
+                new_payload_bytes: usize,
+            },
+            ReallocVarintAppend {
+                new_buf: Vec<u8>,
+                new_count: u16,
+                new_payload_bytes: usize,
+            },
+        }
+
+        let action = match self.0.view_mut() {
+            HashViewMut::PackedSlab { header, data } => {
+                let active_len = usize::from(header.byte_len);
+                if let Some(l) = packed_hash_locate(*header, &data[..active_len], field) {
+                    let old_val = capture_old.then(|| data[l.value_start..l.value_end].to_vec());
+                    let old_vlen = l.value_end - l.value_start;
+                    let new_payload_bytes =
+                        usize::from(header.aux).saturating_sub(old_vlen) + value.len();
+                    if packed_hash_is_fixed(*header) {
+                        if value.len() == usize::from(header.arg1) {
+                            data[l.value_start..l.value_end].copy_from_slice(value);
+                            Action::Done(false, old_val)
+                        } else {
+                            // Convert from fixed stride to varint and replace this field's value.
+                            let mut varint = Vec::with_capacity(
+                                active_len + usize::from(header.count) * 2 + value.len() + 2,
+                            );
+                            let fk = usize::from(header.arg0);
+                            let fv = usize::from(header.arg1);
+                            let stride = fk + fv;
+                            let mut pos = 0;
+                            let mut replaced = false;
+                            for _ in 0..header.count {
+                                let k = &data[pos..pos + fk];
+                                let v = if !replaced && pos == l.record_start {
+                                    replaced = true;
+                                    value
+                                } else {
+                                    &data[pos + fk..pos + stride]
+                                };
+                                write_varint(&mut varint, k.len());
+                                varint.extend_from_slice(k);
+                                write_varint(&mut varint, v.len());
+                                varint.extend_from_slice(v);
+                                pos += stride;
+                            }
+                            Action::ReallocVarintUpdate {
+                                old_val,
+                                new_buf: varint,
+                                new_count: header.count,
+                                new_payload_bytes,
+                            }
+                        }
+                    } else {
+                        let (vlen_prefix, vlen_prefix_len) = encode_varint_array(value.len());
+                        let new_enc_len = vlen_prefix_len + value.len();
+                        let old_enc_len = l.value_end - l.value_enc_start;
+                        let new_active = active_len - old_enc_len + new_enc_len;
+                        if new_active <= data.len() && new_payload_bytes <= usize::from(u16::MAX) {
+                            if new_enc_len > old_enc_len {
+                                let grow = new_enc_len - old_enc_len;
+                                data.copy_within(l.value_end..active_len, l.value_end + grow);
+                            } else if new_enc_len < old_enc_len {
+                                data.copy_within(
+                                    l.value_end..active_len,
+                                    l.value_enc_start + new_enc_len,
+                                );
+                            }
+                            let vs = l.value_enc_start + vlen_prefix_len;
+                            data[l.value_enc_start..vs]
+                                .copy_from_slice(&vlen_prefix[..vlen_prefix_len]);
+                            data[vs..l.value_enc_start + new_enc_len].copy_from_slice(value);
+                            header.byte_len = new_active as u16;
+                            header.aux = new_payload_bytes as u16;
+                            Action::Done(false, old_val)
+                        } else {
+                            let mut new_buf = Vec::with_capacity(new_active);
+                            new_buf.extend_from_slice(&data[..l.value_enc_start]);
+                            new_buf.extend_from_slice(&vlen_prefix[..vlen_prefix_len]);
+                            new_buf.extend_from_slice(value);
+                            new_buf.extend_from_slice(&data[l.value_end..active_len]);
+                            Action::ReallocVarintUpdate {
+                                old_val,
+                                new_buf,
+                                new_count: header.count,
+                                new_payload_bytes,
+                            }
+                        }
+                    }
+                } else {
+                    // Absent field: check promotion threshold before appending.
+                    if usize::from(header.count) >= PACKED_MAX_ENTRIES
+                        || field.len() > PACKED_MAX_VALUE
+                        || value.len() > PACKED_MAX_VALUE
+                    {
+                        Action::PromoteAndInsert
+                    } else if packed_hash_is_fixed(*header)
+                        && field.len() == usize::from(header.arg0)
+                        && value.len() == usize::from(header.arg1)
+                    {
+                        let add = field.len() + value.len();
+                        let new_active = active_len + add;
+                        if new_active <= data.len() {
+                            data[active_len..active_len + field.len()].copy_from_slice(field);
+                            data[active_len + field.len()..new_active].copy_from_slice(value);
+                            header.byte_len = new_active as u16;
+                            header.count += 1;
+                            header.aux += add as u16;
+                            Action::Done(true, None)
+                        } else {
+                            Action::ReallocFixedAppend
+                        }
+                    } else if !packed_hash_is_fixed(*header) {
+                        let (kp, kpl) = encode_varint_array(field.len());
+                        let (vp, vpl) = encode_varint_array(value.len());
+                        let rec_len = kpl + field.len() + vpl + value.len();
+                        let new_active = active_len + rec_len;
+                        let new_payload_bytes =
+                            usize::from(header.aux) + field.len() + value.len();
+                        if new_active <= data.len() && new_payload_bytes <= usize::from(u16::MAX) {
+                            let mut p = active_len;
+                            data[p..p + kpl].copy_from_slice(&kp[..kpl]);
+                            p += kpl;
+                            data[p..p + field.len()].copy_from_slice(field);
+                            p += field.len();
+                            data[p..p + vpl].copy_from_slice(&vp[..vpl]);
+                            p += vpl;
+                            data[p..p + value.len()].copy_from_slice(value);
+                            header.byte_len = new_active as u16;
+                            header.count += 1;
+                            header.aux = new_payload_bytes as u16;
+                            Action::Done(true, None)
+                        } else {
+                            let mut new_buf = Vec::with_capacity(new_active);
+                            new_buf.extend_from_slice(&data[..active_len]);
+                            new_buf.extend_from_slice(&kp[..kpl]);
+                            new_buf.extend_from_slice(field);
+                            new_buf.extend_from_slice(&vp[..vpl]);
+                            new_buf.extend_from_slice(value);
+                            Action::ReallocVarintAppend {
+                                new_buf,
+                                new_count: header.count + 1,
+                                new_payload_bytes,
+                            }
+                        }
+                    } else {
+                        // Currently fixed-stride, but new pair has different length -> convert to varint.
+                        let mut new_buf = packed_hash_to_varint_bytes(*header, &data[..active_len]);
+                        write_varint(&mut new_buf, field.len());
+                        new_buf.extend_from_slice(field);
+                        write_varint(&mut new_buf, value.len());
+                        new_buf.extend_from_slice(value);
+                        let new_payload_bytes =
+                            usize::from(header.aux) + field.len() + value.len();
+                        Action::ReallocVarintAppend {
+                            new_buf,
+                            new_count: header.count + 1,
+                            new_payload_bytes,
+                        }
+                    }
+                }
+            }
+            HashViewMut::Fallback(fb) => {
+                if let Some(l) = packed_hash_locate(fb.header, &fb.data, field) {
+                    let old_val = capture_old.then(|| fb.data[l.value_start..l.value_end].to_vec());
+                    let old_vlen = l.value_end - l.value_start;
+                    fb.total_payload_bytes =
+                        fb.total_payload_bytes.saturating_sub(old_vlen) + value.len();
+                    let (vlen_prefix, vlen_prefix_len) = encode_varint_array(value.len());
+                    let mut encoded = Vec::with_capacity(vlen_prefix_len + value.len());
+                    encoded.extend_from_slice(&vlen_prefix[..vlen_prefix_len]);
+                    encoded.extend_from_slice(value);
+                    fb.data.splice(l.value_enc_start..l.value_end, encoded);
+                    fb.header.byte_len = u16::try_from(fb.data.len()).unwrap_or(u16::MAX);
+                    fb.header.aux = u16::try_from(fb.total_payload_bytes).unwrap_or(u16::MAX);
+                    Action::Done(false, old_val)
+                } else if usize::from(fb.header.count) >= PACKED_MAX_ENTRIES
+                    || field.len() > PACKED_MAX_VALUE
+                    || value.len() > PACKED_MAX_VALUE
+                {
+                    Action::PromoteAndInsert
+                } else {
+                    write_varint(&mut fb.data, field.len());
+                    fb.data.extend_from_slice(field);
+                    write_varint(&mut fb.data, value.len());
+                    fb.data.extend_from_slice(value);
+                    fb.header.count += 1;
+                    fb.total_payload_bytes += field.len() + value.len();
+                    fb.header.byte_len = u16::try_from(fb.data.len()).unwrap_or(u16::MAX);
+                    fb.header.aux = u16::try_from(fb.total_payload_bytes).unwrap_or(u16::MAX);
+                    Action::Done(true, None)
+                }
+            }
+            HashViewMut::Empty | HashViewMut::Hash(_) | HashViewMut::Listpack => {
+                unreachable!("packed_upsert called on non-packed storage")
+            }
+        };
+
+        match action {
+            Action::Done(added, old) => (added, old),
+            Action::PromoteAndInsert => {
+                self.promote();
+                let HashViewMut::Hash(h) = self.0.view_mut() else {
+                    unreachable!("promoted hash must be Hash variant");
+                };
+                if capture_old {
+                    let old = h.insert(field, value);
+                    (old.is_none(), old)
+                } else {
+                    (h.insert_borrowed(field, value), None)
+                }
+            }
+            Action::ReallocFixedAppend => {
+                let HashView::Packed { header, data, .. } = self.0.view() else {
+                    unreachable!("fixed append expects packed view");
+                };
+                let new_len = data.len() + field.len() + value.len();
+                let new_payload_bytes = usize::from(header.aux) + field.len() + value.len();
+                let new_header = PackedHeader {
+                    byte_len: u16::try_from(new_len).unwrap_or(u16::MAX),
+                    count: header.count + 1,
+                    arg0: header.arg0,
+                    arg1: header.arg1,
+                    aux: u16::try_from(new_payload_bytes).unwrap_or(u16::MAX),
+                };
+                let new_storage =
+                    alloc_hash_packed_slab(new_len, new_header, new_payload_bytes, |dst| {
+                        let base = data.len();
+                        dst[..base].copy_from_slice(data);
+                        dst[base..base + field.len()].copy_from_slice(field);
+                        dst[base + field.len()..new_len].copy_from_slice(value);
+                    });
+                self.0 = new_storage;
+                (true, None)
+            }
+            Action::ReallocVarintUpdate {
+                old_val,
+                new_buf,
+                new_count,
+                new_payload_bytes,
+            } => {
+                let new_header = PackedHeader {
+                    byte_len: u16::try_from(new_buf.len()).unwrap_or(u16::MAX),
+                    count: new_count,
+                    arg0: PACKED_VARINT_MODE,
+                    arg1: PACKED_VARINT_MODE,
+                    aux: u16::try_from(new_payload_bytes).unwrap_or(u16::MAX),
+                };
+                self.0 =
+                    alloc_hash_packed_slab(new_buf.len(), new_header, new_payload_bytes, |dst| {
+                        dst.copy_from_slice(&new_buf);
+                    });
+                (false, old_val)
+            }
+            Action::ReallocVarintAppend {
+                new_buf,
+                new_count,
+                new_payload_bytes,
+            } => {
+                let new_header = PackedHeader {
+                    byte_len: u16::try_from(new_buf.len()).unwrap_or(u16::MAX),
+                    count: new_count,
+                    arg0: PACKED_VARINT_MODE,
+                    arg1: PACKED_VARINT_MODE,
+                    aux: u16::try_from(new_payload_bytes).unwrap_or(u16::MAX),
+                };
+                self.0 =
+                    alloc_hash_packed_slab(new_buf.len(), new_header, new_payload_bytes, |dst| {
+                        dst.copy_from_slice(&new_buf);
+                    });
+                (true, None)
+            }
         }
     }
 
     /// Insert/overwrite, returning the previous value (matches `IndexMap::insert`).
     pub fn insert(&mut self, field: Vec<u8>, value: Vec<u8>) -> Option<Vec<u8>> {
         self.materialize_listpack();
-        // (cc_fr) Test the O(1) promotion PRECONDITION (at entry cap / oversized field or value)
-        // before the O(n) `contains_key` locate scan: promotion is impossible below all caps, so a
-        // steady-state small-hash HSET short-circuits and skips this scan entirely — collapsing the
-        // packed HSET's two locate scans (this guard + insert's own) to one. `&&` reorder;
-        // `contains_key` is a pure read, so the promotion decision is byte-identical.
-        if let HashFieldMap::Packed(p) = self
-            && (p.len() >= PACKED_MAX_ENTRIES
-                || field.len() > PACKED_MAX_VALUE
-                || value.len() > PACKED_MAX_VALUE)
-            && !p.contains_key(&field)
-        {
-            self.promote();
+        if let HashViewMut::Hash(h) = self.0.view_mut() {
+            return h.insert(&field, &value);
         }
-        match self {
-            HashFieldMap::Packed(p) => p.insert(field, value),
-            HashFieldMap::Hash(h) => h.insert(&field, &value),
-            HashFieldMap::Listpack(_) => unreachable!("listpack was materialized before mutation"),
-        }
+        self.packed_upsert(&field, &value, true).1
     }
 
-    /// (frankenredis-hsetfast) Borrowed-field upsert: returns `true` iff the
-    /// field was newly added. Byte-identical in result and final state to
-    /// `insert(field.to_vec(), value).is_none()`, but does NOT allocate an owned
-    /// field key when the field already exists — it overwrites the value slot in
-    /// place. Redis's `hashTypeSet` on an existing field likewise keeps the field
-    /// sds and frees/replaces only the value sds, so a `HSET myhash f v` against a
-    /// saturated keyspace (the duplicate-field steady state) allocates a field
-    /// key in fr exactly where redis allocates none. The `Hash` (hashtable)
-    /// overwrite also collapses the old contains_key-then-insert double probe into
-    /// a single `get_mut`. The promotion check fires under the identical condition
-    /// as `insert` (new field only), so the encoding transition is unchanged.
     pub fn insert_borrowed(&mut self, field: &[u8], value: Vec<u8>) -> bool {
         self.insert_borrowed_slice(field, &value)
     }
 
     pub fn insert_borrowed_slice(&mut self, field: &[u8], value: &[u8]) -> bool {
         self.materialize_listpack();
-        // (cc_fr) O(1) promotion precondition before the O(n) `contains_key` locate scan (see
-        // `insert`): the steady-state small-hash HSET (below all caps) short-circuits and skips
-        // this scan, so a packed HSET does ONE locate (insert_borrowed's) instead of two. `&&`
-        // reorder; `contains_key` is a pure read ⇒ byte-identical promotion decision.
-        if let HashFieldMap::Packed(p) = self
-            && (p.len() >= PACKED_MAX_ENTRIES
-                || field.len() > PACKED_MAX_VALUE
-                || value.len() > PACKED_MAX_VALUE)
-            && !p.contains_key(field)
-        {
-            self.promote();
+        if let HashViewMut::Hash(h) = self.0.view_mut() {
+            return h.insert_borrowed(field, value);
         }
-        match self {
-            HashFieldMap::Packed(p) => p.insert_borrowed_slice(field, value),
-            // CompactFieldMap::insert_borrowed keeps an existing field's
-            // position and reports "newly added" directly, matching the IndexMap
-            // get_mut/insert split byte-for-byte while avoiding old-value
-            // allocation on duplicate-field HSET.
-            HashFieldMap::Hash(h) => h.insert_borrowed(field, value),
-            HashFieldMap::Listpack(_) => unreachable!("listpack was materialized before mutation"),
-        }
+        self.packed_upsert(field, value, false).0
     }
 
     /// Borrowed `HSETNX` primitive: inserts `(field, value)` iff `field` is absent,
-    /// returning `true` when inserted and `false` when already present. Avoids
-    /// materializing a retained listpack or allocating `Vec<u8>` on an existing field,
-    /// and avoids a second scan/probe when inserting a new field.
+    /// returning `true` when inserted and `false` when already present.
     pub fn insert_if_absent(&mut self, field: &[u8], value: &[u8]) -> bool {
-        match self {
-            HashFieldMap::Listpack(l) => {
+        match self.0.view() {
+            HashView::Listpack(l) => {
                 if l.get(field).is_some() {
                     return false;
                 }
                 self.materialize_listpack();
-                self.append_known_absent_after_materialize(field, value);
+                self.insert_borrowed_slice(field, value)
+            }
+            HashView::Empty => {
+                self.packed_upsert(field, value, false);
                 true
             }
-            HashFieldMap::Packed(p) => {
-                if p.contains_key(field) {
+            HashView::Packed { header, data, .. } => {
+                if packed_hash_locate(header, data, field).is_some() {
                     return false;
                 }
-                self.append_known_absent_after_materialize(field, value);
+                self.packed_upsert(field, value, false);
                 true
             }
-            HashFieldMap::Hash(h) => h.insert_if_absent(field, value),
+            HashView::Hash(_) => {
+                let HashViewMut::Hash(h) = self.0.view_mut() else {
+                    unreachable!("hash view must match hash mut view");
+                };
+                h.insert_if_absent(field, value)
+            }
         }
     }
 
-    fn append_known_absent_after_materialize(&mut self, field: &[u8], value: &[u8]) {
-        if let HashFieldMap::Packed(p) = self
-            && (p.len() >= PACKED_MAX_ENTRIES
-                || field.len() > PACKED_MAX_VALUE
-                || value.len() > PACKED_MAX_VALUE)
-        {
-            self.promote();
+    fn packed_remove(&mut self, field: &[u8], capture_old: bool) -> (bool, Option<Vec<u8>>) {
+        let mut became_empty = false;
+        let out = match self.0.view_mut() {
+            HashViewMut::Empty => return (false, None),
+            HashViewMut::PackedSlab { header, data } => {
+                let active_len = usize::from(header.byte_len);
+                let Some(l) = packed_hash_locate(*header, &data[..active_len], field) else {
+                    return (false, None);
+                };
+                let old = capture_old.then(|| data[l.value_start..l.value_end].to_vec());
+                let removed_payload = field.len() + (l.value_end - l.value_start);
+                let rec_len = l.value_end - l.record_start;
+                data.copy_within(l.value_end..active_len, l.record_start);
+                header.byte_len = (active_len - rec_len) as u16;
+                header.count -= 1;
+                header.aux = header.aux.saturating_sub(removed_payload as u16);
+                if header.count == 0 {
+                    became_empty = true;
+                }
+                (true, old)
+            }
+            HashViewMut::Fallback(fb) => {
+                let Some(l) = packed_hash_locate(fb.header, &fb.data, field) else {
+                    return (false, None);
+                };
+                let old = capture_old.then(|| fb.data[l.value_start..l.value_end].to_vec());
+                let removed_payload = field.len() + (l.value_end - l.value_start);
+                fb.data.drain(l.record_start..l.value_end);
+                fb.header.count -= 1;
+                fb.total_payload_bytes = fb.total_payload_bytes.saturating_sub(removed_payload);
+                fb.header.byte_len = u16::try_from(fb.data.len()).unwrap_or(u16::MAX);
+                fb.header.aux = u16::try_from(fb.total_payload_bytes).unwrap_or(u16::MAX);
+                if fb.header.count == 0 {
+                    became_empty = true;
+                }
+                (true, old)
+            }
+            HashViewMut::Hash(_) | HashViewMut::Listpack => {
+                unreachable!("packed_remove called on non-packed storage")
+            }
+        };
+        if became_empty {
+            self.0 = Box::new(EmptySlab);
         }
-        match self {
-            HashFieldMap::Packed(p) => p.append(field, value),
-            HashFieldMap::Hash(h) => h.append_known_absent(field, value),
-            HashFieldMap::Listpack(_) => unreachable!("listpack was materialized before mutation"),
-        }
+        out
     }
 
     pub fn shift_remove(&mut self, field: &[u8]) -> Option<Vec<u8>> {
         self.materialize_listpack();
-        match self {
-            HashFieldMap::Packed(p) => p.shift_remove(field),
-            HashFieldMap::Hash(h) => h.shift_remove(field),
-            HashFieldMap::Listpack(_) => unreachable!("listpack was materialized before mutation"),
+        if let HashViewMut::Hash(h) = self.0.view_mut() {
+            return h.shift_remove(field);
         }
+        self.packed_remove(field, true).1
     }
 
-    /// (frankenredis-sremfast) Remove `field` without preserving iteration order
-    /// for the `Hash` encoding — an O(1) `swap_remove` rather than the O(n)
-    /// `shift_remove`. HDEL of k fields from a large hashtable-encoded hash was
-    /// O(k·n) on the insertion-ordered `IndexMap`; redis's `dict` does O(k). A
-    /// hashtable-encoded hash's field order is unspecified (redis's `dict` is
-    /// unordered too), so swapping is safe. `Packed` (listpack) keeps the
-    /// order-preserving remove to match redis's small-hash listpack delete.
     pub fn swap_remove(&mut self, field: &[u8]) -> Option<Vec<u8>> {
         self.materialize_listpack();
-        match self {
-            HashFieldMap::Packed(p) => p.shift_remove(field),
-            HashFieldMap::Hash(h) => h.swap_remove(field),
-            HashFieldMap::Listpack(_) => unreachable!("listpack was materialized before mutation"),
+        if let HashViewMut::Hash(h) = self.0.view_mut() {
+            return h.swap_remove(field);
         }
+        self.packed_remove(field, true).1
     }
 
-    /// (frankenredis-ym6ih) Remove `field`, returning only whether it existed —
-    /// for HDEL, which counts removed fields and discards the value. Avoids the
-    /// owned-value allocation that `swap_remove` makes on the hashtable path.
-    /// Same final state and order semantics as `swap_remove(field).is_some()`.
     pub fn delete(&mut self, field: &[u8]) -> bool {
         self.materialize_listpack();
-        match self {
-            HashFieldMap::Packed(p) => p.shift_remove(field).is_some(),
-            HashFieldMap::Hash(h) => h.delete(field),
-            HashFieldMap::Listpack(_) => unreachable!("listpack was materialized before mutation"),
+        if let HashViewMut::Hash(h) = self.0.view_mut() {
+            return h.delete(field);
         }
+        self.packed_remove(field, false).0
     }
 
     #[must_use]
     pub fn iter(&self) -> HashFieldMapIter<'_> {
-        match self {
-            HashFieldMap::Packed(p) => HashFieldMapIter::Packed(p.iter()),
-            HashFieldMap::Hash(h) => HashFieldMapIter::Hash(h.iter()),
-            HashFieldMap::Listpack(l) => HashFieldMapIter::Listpack(l.iter()),
+        match self.0.view() {
+            HashView::Empty => HashFieldMapIter::Packed(PackedStrMapIter {
+                buf: &[],
+                pos: 0,
+                remaining: 0,
+                fixed_klen: PACKED_VARINT_MODE,
+                fixed_vlen: PACKED_VARINT_MODE,
+            }),
+            HashView::Packed { header, data, .. } => {
+                HashFieldMapIter::Packed(packed_hash_iter(header, data))
+            }
+            HashView::Hash(h) => HashFieldMapIter::Hash(h.iter()),
+            HashView::Listpack(l) => HashFieldMapIter::Listpack(l.iter()),
         }
     }
 
     pub fn keys(&self) -> HashFieldMapKeyIter<'_> {
-        match self {
-            // Packed hashes are tiny (<= PACKED_MAX_ENTRIES); the value decode is
-            // negligible. The hashtable-range variant skips the value entirely.
-            HashFieldMap::Packed(p) => HashFieldMapKeyIter::Packed(p.iter()),
-            HashFieldMap::Hash(h) => HashFieldMapKeyIter::Hash(h.field_iter()),
-            HashFieldMap::Listpack(l) => HashFieldMapKeyIter::Listpack(l.iter()),
+        match self.0.view() {
+            HashView::Empty => HashFieldMapKeyIter::Packed(PackedStrMapIter {
+                buf: &[],
+                pos: 0,
+                remaining: 0,
+                fixed_klen: PACKED_VARINT_MODE,
+                fixed_vlen: PACKED_VARINT_MODE,
+            }),
+            HashView::Packed { header, data, .. } => {
+                HashFieldMapKeyIter::Packed(packed_hash_iter(header, data))
+            }
+            HashView::Hash(h) => HashFieldMapKeyIter::Hash(h.field_iter()),
+            HashView::Listpack(l) => HashFieldMapKeyIter::Listpack(l.iter()),
         }
     }
 
@@ -2035,6 +3325,25 @@ pub struct CompactFieldMap {
     /// Tombstone slot count (for the rehash-on-load trigger).
     tombs: usize,
     state: foldhash::quality::RandomState,
+}
+
+impl CompactFieldMap {
+    #[must_use]
+    pub fn inner_heap_bytes(&self) -> usize {
+        mimalloc_size_class(self.buf.capacity())
+            .saturating_add(mimalloc_size_class(
+                self.order.capacity().saturating_mul(std::mem::size_of::<u32>()),
+            ))
+            .saturating_add(mimalloc_size_class(
+                self.slot_of
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            ))
+            .saturating_add(mimalloc_size_class(
+                self.slots.capacity().saturating_mul(std::mem::size_of::<u32>()),
+            ))
+            .saturating_add(mimalloc_size_class(self.tags.capacity()))
+    }
 }
 
 #[allow(dead_code)]
@@ -2721,6 +4030,11 @@ pub struct CompactStrSet {
 
 impl CompactStrSet {
     #[must_use]
+    pub(crate) fn inner_heap_bytes(&self) -> usize {
+        self.inner.inner_heap_bytes()
+    }
+
+    #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -3014,10 +4328,22 @@ impl StreamNode {
     }
 
     fn with_entry_cap(id: (u64, u64), span: FieldSpan, node_max_entries: usize) -> Self {
-        let mut entries =
-            Vec::with_capacity(node_max_entries.clamp(1, PACKED_STREAM_NODE_MAX_ENTRIES));
+        let initial_cap = node_max_entries.clamp(1, 4);
+        let mut entries = Vec::with_capacity(initial_cap);
         entries.push(StreamNodeEntry { id, span });
         Self { entries }
+    }
+
+    fn push_capped(&mut self, entry: StreamNodeEntry, node_max_entries: usize) {
+        if self.entries.len() == self.entries.capacity() {
+            let cap_limit = node_max_entries.clamp(1, PACKED_STREAM_NODE_MAX_ENTRIES);
+            let remaining = cap_limit.saturating_sub(self.entries.len());
+            if remaining > 0 {
+                let grow_by = self.entries.len().max(4).min(remaining);
+                self.entries.reserve_exact(grow_by);
+            }
+        }
+        self.entries.push(entry);
     }
 
     fn first_id(&self) -> Option<(u64, u64)> {
@@ -3445,7 +4771,7 @@ impl PackedStreamLog {
             if id > last_id {
                 strictly_after_last = true;
                 if node.entries.len() < node_max {
-                    node.entries.push(StreamNodeEntry { id, span });
+                    node.push_capped(StreamNodeEntry { id, span }, node_max);
                     true
                 } else {
                     false
@@ -3579,8 +4905,7 @@ impl PackedStreamLog {
     {
         let mut log = Self::new();
         log.arena.reserve(arena_hint);
-        let mut node_entries: Vec<StreamNodeEntry> =
-            Vec::with_capacity(PACKED_STREAM_NODE_MAX_ENTRIES);
+        let mut node_entries: Vec<StreamNodeEntry> = Vec::with_capacity(4);
         let mut node_first: Option<(u64, u64)> = None;
         let mut total = 0usize;
         // Field names repeat verbatim across entries: upstream sets its SAMEFIELDS
@@ -3673,10 +4998,7 @@ impl PackedStreamLog {
             total += 1;
             if node_entries.len() == PACKED_STREAM_NODE_MAX_ENTRIES {
                 let key = node_first.take().expect("node_first set on first push");
-                let full = std::mem::replace(
-                    &mut node_entries,
-                    Vec::with_capacity(PACKED_STREAM_NODE_MAX_ENTRIES),
-                );
+                let full = std::mem::replace(&mut node_entries, Vec::with_capacity(4));
                 log.nodes.insert(key, StreamNode { entries: full });
             }
         }
@@ -4413,6 +5735,7 @@ struct Located {
     value_end: usize,
 }
 
+#[allow(dead_code)]
 impl PackedStrMap {
     #[must_use]
     pub fn new() -> Self {
@@ -4438,6 +5761,11 @@ impl PackedStrMap {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[must_use]
+    pub(crate) fn inner_heap_bytes(&self) -> usize {
+        mimalloc_size_class(self.buf.capacity())
     }
 
     #[must_use]
@@ -4585,6 +5913,8 @@ impl PackedStrMap {
             buf: &self.buf,
             pos: 0,
             remaining: self.len as usize,
+            fixed_klen: PACKED_VARINT_MODE,
+            fixed_vlen: PACKED_VARINT_MODE,
         }
     }
 }
@@ -4604,11 +5934,26 @@ pub struct PackedStrMapIter<'a> {
     buf: &'a [u8],
     pos: usize,
     remaining: usize,
+    fixed_klen: u8,
+    fixed_vlen: u8,
 }
 
 impl<'a> Iterator for PackedStrMapIter<'a> {
     type Item = (&'a [u8], &'a [u8]);
     fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.fixed_klen != PACKED_VARINT_MODE && self.fixed_vlen != PACKED_VARINT_MODE {
+            let fk = usize::from(self.fixed_klen);
+            let fv = usize::from(self.fixed_vlen);
+            let k_start = self.pos;
+            let k_end = k_start + fk;
+            let v_end = k_end + fv;
+            self.pos = v_end;
+            self.remaining -= 1;
+            return Some((&self.buf[k_start..k_end], &self.buf[k_end..v_end]));
+        }
         if self.pos >= self.buf.len() {
             return None;
         }
@@ -4975,6 +6320,7 @@ impl PackedList {
             buf: &self.buf,
             pos: 0,
             remaining: self.len,
+            fixed_elem_len: PACKED_VARINT_MODE,
         }
     }
 
@@ -5007,11 +6353,23 @@ pub struct PackedListIter<'a> {
     buf: &'a [u8],
     pos: usize,
     remaining: usize,
+    fixed_elem_len: u8,
 }
 
 impl<'a> Iterator for PackedListIter<'a> {
     type Item = &'a [u8];
     fn next(&mut self) -> Option<&'a [u8]> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.fixed_elem_len != PACKED_VARINT_MODE {
+            let flen = usize::from(self.fixed_elem_len);
+            let start = self.pos;
+            let end = start + flen;
+            self.pos = end;
+            self.remaining -= 1;
+            return Some(&self.buf[start..end]);
+        }
         if self.pos >= self.buf.len() {
             return None;
         }
@@ -6704,11 +8062,11 @@ fn list_lp_entry_bytes(elem: &[u8]) -> u64 {
     }
 }
 
-/// A list value plus the incrementally-maintained state backing its OBJECT
-/// ENCODING report. The public method surface (push/pop/insert/set/remove/
-/// retain/iter/...) is unchanged, so callers are unaffected. (frankenredis-rc49s)
+/// Full list state used when a list promotes past single-allocation `PackedSlab`
+/// (quicklist/deque chunks, pending RDB quicklist2, non-default `fill != -2`,
+/// sticky `forced_quicklist`, or `lp_bytes > u16::MAX`).
 #[derive(Clone, Debug)]
-pub struct ListValue {
+struct ListValueFull {
     repr_state: ListReprState,
     /// Exact `lpBytes` of this list encoded as a single listpack.
     lp_bytes: u64,
@@ -6726,20 +8084,12 @@ pub struct ListValue {
     fill: i64,
     /// True once a grow-WRITE (`note_command_grow` / `note_lset_grow`) has
     /// evaluated `forced_quicklist` under a real `list-max-listpack-size`.
-    /// Upstream decides listpack↔quicklist only at write time and the result is
-    /// sticky, so for a write-decided list OBJECT ENCODING must trust the tracked
-    /// flag REGARDLESS of a later bare `CONFIG SET list-max-listpack-size` (a
-    /// threshold change with no intervening write must not flip the reported
-    /// encoding). Bulk-built lists (load / RESTORE / COPY, via `From`/
-    /// `FromIterator`) have no write-time decision under a non-default fill, so
-    /// they keep `false` and the non-default report re-derives from current
-    /// content. (frankenredis-a0p5p)
     decided_by_write: bool,
 }
 
-impl Default for ListValue {
+impl Default for ListValueFull {
     fn default() -> Self {
-        ListValue {
+        ListValueFull {
             repr_state: ListReprState::Ready(ListRepr::default()),
             lp_bytes: LIST_LP_OVERHEAD,
             forced_quicklist: false,
@@ -6749,40 +8099,82 @@ impl Default for ListValue {
     }
 }
 
-impl ListValue {
-    /// Pre-size a fresh `ListValue` to the exact packed byte length when `values`
-    /// will stay in the `Packed` tier, avoiding geometric `Vec` growth and excess
-    /// capacity on fresh-key multi-element `RPUSH`/`LPUSH`. Returns `(list, stays_packed)`.
-    #[must_use]
-    pub fn with_packed_capacity_for<M: AsRef<[u8]>>(values: &[M]) -> (Self, bool) {
-        if values.len() <= PACKED_MAX_ENTRIES {
-            let mut packed_bytes = 0_usize;
-            let mut all_small = true;
-            for v in values {
-                let len = v.as_ref().len();
-                if len > PACKED_MAX_VALUE {
-                    all_small = false;
-                    break;
+impl ListValueFull {
+    fn inner_heap_bytes(&self) -> usize {
+        match &self.repr_state {
+            ListReprState::Pending(p) => {
+                let mut total = mimalloc_size_class(std::mem::size_of::<PendingQuicklist2>())
+                    .saturating_add(mimalloc_size_class(p.raw.len()));
+                if let Some(repr) = p.decoded.get() {
+                    total = total.saturating_add(Self::repr_heap_bytes(repr));
                 }
-                // Every element is <= PACKED_MAX_VALUE (64 < 128), so its varint is 1 byte.
-                packed_bytes += len + 1;
+                total
             }
-            if all_small {
-                return (
-                    ListValue {
-                        repr_state: ListReprState::Ready(ListRepr::Packed(
-                            PackedList::with_capacity(packed_bytes),
-                        )),
-                        lp_bytes: LIST_LP_OVERHEAD,
-                        forced_quicklist: false,
-                        fill: -2,
-                        decided_by_write: false,
-                    },
-                    true,
-                );
+            ListReprState::Ready(repr) => Self::repr_heap_bytes(repr),
+        }
+    }
+
+    fn repr_heap_bytes(repr: &ListRepr) -> usize {
+        match repr {
+            ListRepr::Packed(p) => mimalloc_size_class(p.buf.capacity()),
+            ListRepr::Deque(d) => {
+                let mut total = mimalloc_size_class(std::mem::size_of::<ChunkedList>() + 16)
+                    .saturating_add(mimalloc_size_class(
+                        d.chunks.capacity().saturating_mul(std::mem::size_of::<ListChunk>()),
+                    ));
+                for chunk in &d.chunks {
+                    match chunk {
+                        ListChunk::Owned { elems, .. } => {
+                            total = total
+                                .saturating_add(mimalloc_size_class(
+                                    std::mem::size_of::<Vec<Vec<u8>>>() + 16,
+                                ))
+                                .saturating_add(mimalloc_size_class(
+                                    elems.capacity().saturating_mul(std::mem::size_of::<Vec<u8>>()),
+                                ));
+                            for e in elems.iter() {
+                                total = total.saturating_add(mimalloc_size_class(e.capacity()));
+                            }
+                        }
+                        ListChunk::Listpack {
+                            bytes,
+                            entries,
+                            integer_bytes,
+                        } => {
+                            total = total
+                                .saturating_add(mimalloc_size_class(bytes.capacity()))
+                                .saturating_add(mimalloc_size_class(
+                                    entries
+                                        .capacity()
+                                        .saturating_mul(std::mem::size_of::<RetainedListpackValueSpan>()),
+                                ))
+                                .saturating_add(mimalloc_size_class(integer_bytes.capacity()));
+                        }
+                    }
+                }
+                total
             }
         }
-        (Self::default(), false)
+    }
+
+    fn from_packed_slab(header: PackedHeader, data: &[u8]) -> Self {
+        let mut p = PackedList::with_capacity(
+            if header.arg0 != PACKED_VARINT_MODE {
+                data.len() + usize::from(header.count)
+            } else {
+                data.len()
+            },
+        );
+        for elem in packed_list_iter(header, data) {
+            p.push_back(elem);
+        }
+        Self {
+            repr_state: ListReprState::Ready(ListRepr::Packed(p)),
+            lp_bytes: u64::from(header.aux),
+            forced_quicklist: false,
+            fill: -2,
+            decided_by_write: (header.arg1 & 1) != 0,
+        }
     }
 }
 
@@ -6808,13 +8200,10 @@ fn materialize_pending_quicklist2(raw: &[u8]) -> ListRepr {
             integer_bytes,
         });
     }
-    // Same builder the eager route uses, so the chunks are the chunks it would have
-    // produced. Its derived totals are discarded here because the `ListValue` already
-    // carries them, computed by this very function at LOAD time.
-    ListValue::from_restored_quicklist2_nodes(restored).into_repr()
+    ListValueFull::from_restored_quicklist2_nodes(restored).into_repr()
 }
 
-impl ListValue {
+impl ListValueFull {
     /// Every READ of the decoded form goes through here -- the single place a retained
     /// record materialises.
     #[inline]
@@ -6918,7 +8307,7 @@ impl ListValue {
     }
 }
 
-impl ListValue {
+impl ListValueFull {
     /// Add `elem`'s encoded size to the running `lpBytes`. The sticky
     /// listpack→quicklist decision is NOT made here — redis decides once per
     /// command over the batch's RAW total via `note_command_grow`, so that
@@ -7220,7 +8609,7 @@ impl ListValue {
     }
 
     pub fn bulk_from_back(values: Vec<Vec<u8>>, fill: i64) -> (Self, u64) {
-        let mut list = ListValue::default();
+        let mut list = ListValueFull::default();
         // (frankenredis-qj6jn) Chunk against the CURRENT `list-max-listpack-size`. This used to
         // run at `ListValue::default()`'s `-2`, because `note_rpush_command_grow` adopts the
         // real fill only AFTER the batch is built — the same late-fill ordering `8c3376c09`
@@ -7745,7 +9134,7 @@ impl ListValue {
     }
 
     pub fn clear(&mut self) {
-        *self = ListValue::default();
+        *self = ListValueFull::default();
     }
 
     pub(crate) fn from_restored_quicklist2_nodes(nodes: Vec<RestoredListNode>) -> Self {
@@ -7765,7 +9154,7 @@ impl ListValue {
         // full walk over every restored element. The assignments below are exactly
         // what that fold would have written. (frankenredis-c92f6)
         let (chunks, raw_total, enc_total) = ChunkedList::from_restored_nodes(nodes);
-        let mut list = ListValue {
+        let mut list = ListValueFull {
             repr_state: ListReprState::Ready(ListRepr::Deque(Arc::new(chunks))),
             lp_bytes: LIST_LP_OVERHEAD + enc_total,
             forced_quicklist: LIST_LP_OVERHEAD + raw_total > LIST_DEFAULT_BUDGET,
@@ -8088,8 +9477,1181 @@ impl<'a> Iterator for ListValueRevIter<'a> {
     }
 }
 
+/// Single-indirection 16-byte list handle (`Box<dyn ListStorage>`), stored
+/// inline inside `Value::List` without an outer `Box`. Small default-fill lists
+/// live in one mimalloc-aligned [`PackedSlab`] (with uniform-length zero-varint
+/// stride packing when all elements share one length `<= 64`, seamlessly
+/// switching to varint mode on mixed lengths), promoting to [`ListValueFull`]
+/// when thresholds or non-default quicklist metadata are needed.
+pub struct ListValue(Box<dyn ListStorage>);
+
+const _: () = assert!(
+    std::mem::size_of::<ListValue>() == 16,
+    "ListValue must be a 16-byte single-indirection handle so Value::List fits inline in 24 B"
+);
+
+enum ListView<'a> {
+    Empty,
+    Packed {
+        header: PackedHeader,
+        data: &'a [u8],
+    },
+    Full(&'a ListValueFull),
+}
+
+enum ListViewMut<'a> {
+    Empty,
+    PackedSlab {
+        header: &'a mut PackedHeader,
+        data: &'a mut [u8],
+    },
+    Full(&'a mut ListValueFull),
+}
+
+trait ListStorage: std::fmt::Debug {
+    fn view(&self) -> ListView<'_>;
+    fn view_mut(&mut self) -> ListViewMut<'_>;
+    fn clone_boxed(&self) -> Box<dyn ListStorage>;
+    fn allocated_heap_bytes(&self) -> usize;
+}
+
+impl ListStorage for EmptySlab {
+    #[inline]
+    fn view(&self) -> ListView<'_> {
+        ListView::Empty
+    }
+    #[inline]
+    fn view_mut(&mut self) -> ListViewMut<'_> {
+        ListViewMut::Empty
+    }
+    fn clone_boxed(&self) -> Box<dyn ListStorage> {
+        Box::new(EmptySlab)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl<const N: usize> ListStorage for PackedSlab<N> {
+    #[inline]
+    fn view(&self) -> ListView<'_> {
+        ListView::Packed {
+            header: self.header,
+            data: &self.data[..usize::from(self.header.byte_len)],
+        }
+    }
+    #[inline]
+    fn view_mut(&mut self) -> ListViewMut<'_> {
+        ListViewMut::PackedSlab {
+            header: &mut self.header,
+            data: &mut self.data,
+        }
+    }
+    fn clone_boxed(&self) -> Box<dyn ListStorage> {
+        Box::new(*self)
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+impl ListStorage for FallbackPacked {
+    #[inline]
+    fn view(&self) -> ListView<'_> {
+        ListView::Packed {
+            header: self.header,
+            data: &self.data,
+        }
+    }
+    #[inline]
+    fn view_mut(&mut self) -> ListViewMut<'_> {
+        unreachable!("FallbackPacked is never used directly for ListValue")
+    }
+    fn clone_boxed(&self) -> Box<dyn ListStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        mimalloc_size_class(std::mem::size_of::<Self>())
+            .saturating_add(mimalloc_size_class(self.data.capacity()))
+    }
+}
+
+impl ListStorage for ListValueFull {
+    #[inline]
+    fn view(&self) -> ListView<'_> {
+        ListView::Full(self)
+    }
+    #[inline]
+    fn view_mut(&mut self) -> ListViewMut<'_> {
+        ListViewMut::Full(self)
+    }
+    fn clone_boxed(&self) -> Box<dyn ListStorage> {
+        Box::new(self.clone())
+    }
+    #[inline]
+    fn allocated_heap_bytes(&self) -> usize {
+        mimalloc_size_class(std::mem::size_of::<Self>()).saturating_add(self.inner_heap_bytes())
+    }
+}
+
+define_packed_slab_allocator!(alloc_list_packed_slab, ListStorage);
+
+#[inline]
+fn packed_list_iter(header: PackedHeader, data: &[u8]) -> PackedListIter<'_> {
+    PackedListIter {
+        buf: data,
+        pos: 0,
+        remaining: usize::from(header.count),
+        fixed_elem_len: header.arg0,
+    }
+}
+
+#[inline]
+fn packed_list_iter_from(header: PackedHeader, data: &[u8], start: usize) -> PackedListIter<'_> {
+    let count = usize::from(header.count);
+    if start >= count {
+        return PackedListIter {
+            buf: &[],
+            pos: 0,
+            remaining: 0,
+            fixed_elem_len: header.arg0,
+        };
+    }
+    if header.arg0 != PACKED_VARINT_MODE {
+        let flen = usize::from(header.arg0);
+        return PackedListIter {
+            buf: data,
+            pos: start * flen,
+            remaining: count - start,
+            fixed_elem_len: header.arg0,
+        };
+    }
+    let mut it = packed_list_iter(header, data);
+    for _ in 0..start {
+        if it.next().is_none() {
+            break;
+        }
+    }
+    it
+}
+
+fn packed_list_bounds(header: PackedHeader, data: &[u8], idx: usize) -> Option<(usize, usize, usize)> {
+    if idx >= usize::from(header.count) {
+        return None;
+    }
+    if header.arg0 != PACKED_VARINT_MODE {
+        let flen = usize::from(header.arg0);
+        let start = idx * flen;
+        return Some((start, start, start + flen));
+    }
+    let mut pos = 0;
+    for _ in 0..idx {
+        let (elen, e_start) = read_varint(data, pos);
+        pos = e_start + elen;
+    }
+    let record_start = pos;
+    let (elen, e_start) = read_varint(data, pos);
+    Some((record_start, e_start, e_start + elen))
+}
+
+fn packed_list_to_varint_bytes(header: PackedHeader, data: &[u8]) -> Vec<u8> {
+    if header.arg0 == PACKED_VARINT_MODE {
+        return data.to_vec();
+    }
+    let flen = usize::from(header.arg0);
+    let count = usize::from(header.count);
+    let mut out = Vec::with_capacity(data.len() + count);
+    let mut pos = 0;
+    for _ in 0..count {
+        write_varint(&mut out, flen);
+        out.extend_from_slice(&data[pos..pos + flen]);
+        pos += flen;
+    }
+    out
+}
+
+impl Clone for ListValue {
+    fn clone(&self) -> Self {
+        Self(self.0.clone_boxed())
+    }
+}
+
+impl std::fmt::Debug for ListValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.view() {
+            ListView::Empty => f.write_str("ListValue::Packed(empty)"),
+            ListView::Packed { header, .. } => f
+                .debug_struct("ListValue::Packed")
+                .field("len", &header.count)
+                .field("byte_len", &header.byte_len)
+                .field("fixed_elem_len", &header.arg0)
+                .field("lp_bytes", &header.aux)
+                .finish(),
+            ListView::Full(full) => full.fmt(f),
+        }
+    }
+}
+
+impl Default for ListValue {
+    fn default() -> Self {
+        Self(Box::new(EmptySlab))
+    }
+}
+
+impl ListValue {
+    #[must_use]
+    #[inline]
+    pub fn is_packed(&self) -> bool {
+        match self.0.view() {
+            ListView::Empty | ListView::Packed { .. } => true,
+            ListView::Full(f) => matches!(f.repr(), ListRepr::Packed(_)),
+        }
+    }
+
+    #[cfg(test)]
+    fn full_ref(&self) -> Option<&ListValueFull> {
+        match self.0.view() {
+            ListView::Full(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn rebuild_growth_state(&mut self) {
+        self.materialize_full().rebuild_growth_state();
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_deque(&self) -> bool {
+        match self.0.view() {
+            ListView::Empty | ListView::Packed { .. } => false,
+            ListView::Full(f) => matches!(f.repr(), ListRepr::Deque(_)),
+        }
+    }
+
+    /// Exact mimalloc-rounded heap bytes owned by this list value (excluding
+    /// the 16-byte inline handle stored inside `Value::List`).
+    #[must_use]
+    #[inline]
+    pub fn allocated_heap_bytes(&self) -> usize {
+        self.0.allocated_heap_bytes()
+    }
+
+    fn materialize_full(&mut self) -> &mut ListValueFull {
+        let converted = match self.0.view() {
+            ListView::Empty => Some(ListValueFull::default()),
+            ListView::Packed { header, data } => Some(ListValueFull::from_packed_slab(header, data)),
+            ListView::Full(_) => None,
+        };
+        if let Some(full) = converted {
+            self.0 = Box::new(full);
+        }
+        match self.0.view_mut() {
+            ListViewMut::Full(full) => full,
+            _ => unreachable!("list was materialized to ListValueFull"),
+        }
+    }
+
+    /// Build a fresh `ListValue` in a single mimalloc-aligned `PackedSlab` when
+    /// `values` fit the small default-fill packed tier, returning `(list, raw_add)`.
+    #[must_use]
+    pub fn try_from_packed_slice<M: AsRef<[u8]>>(
+        values: &[M],
+        fill: i64,
+        reverse: bool,
+    ) -> Option<(Self, u64)> {
+        if fill != -2 || values.len() > PACKED_MAX_ENTRIES {
+            return None;
+        }
+        if values.is_empty() {
+            return Some((Self::default(), 0));
+        }
+        let first_len = values[0].as_ref().len();
+        let mut all_fixed = first_len <= PACKED_MAX_VALUE;
+        let mut raw_add = 0_u64;
+        let mut lp_bytes = LIST_LP_OVERHEAD;
+        for v in values {
+            let b = v.as_ref();
+            if b.len() > PACKED_MAX_VALUE {
+                return None;
+            }
+            if b.len() != first_len {
+                all_fixed = false;
+            }
+            raw_add += b.len() as u64;
+            lp_bytes += list_lp_entry_bytes(b);
+        }
+        if lp_bytes > u64::from(u16::MAX)
+            || list_node_exceeds_limit(-2, LIST_LP_OVERHEAD + raw_add, values.len() as u64)
+        {
+            return None;
+        }
+        let raw_usize = raw_add as usize;
+        let needed = if all_fixed {
+            raw_usize
+        } else {
+            raw_usize + values.len()
+        };
+        if needed > MAX_PACKED_SLAB_DATA {
+            return None;
+        }
+        let header = PackedHeader {
+            byte_len: needed as u16,
+            count: values.len() as u16,
+            arg0: if all_fixed {
+                first_len as u8
+            } else {
+                PACKED_VARINT_MODE
+            },
+            arg1: 0,
+            aux: lp_bytes as u16,
+        };
+        let storage = alloc_list_packed_slab(needed, header, raw_usize, |dst| {
+            let mut pos = 0;
+            if all_fixed {
+                if reverse {
+                    for v in values.iter().rev() {
+                        let b = v.as_ref();
+                        dst[pos..pos + first_len].copy_from_slice(b);
+                        pos += first_len;
+                    }
+                } else {
+                    for v in values {
+                        let b = v.as_ref();
+                        dst[pos..pos + first_len].copy_from_slice(b);
+                        pos += first_len;
+                    }
+                }
+            } else if reverse {
+                for v in values.iter().rev() {
+                    let b = v.as_ref();
+                    dst[pos] = b.len() as u8;
+                    pos += 1;
+                    dst[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+            } else {
+                for v in values {
+                    let b = v.as_ref();
+                    dst[pos] = b.len() as u8;
+                    pos += 1;
+                    dst[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+            }
+        });
+        Some((Self(storage), raw_add))
+    }
+
+    #[must_use]
+    pub fn with_packed_capacity_for<M: AsRef<[u8]>>(values: &[M]) -> (Self, bool) {
+        if values.len() <= PACKED_MAX_ENTRIES {
+            let mut raw_bytes = 0_usize;
+            let mut first_len: Option<usize> = None;
+            let mut all_fixed = true;
+            for v in values {
+                let len = v.as_ref().len();
+                if len > PACKED_MAX_VALUE {
+                    return (Self::default(), false);
+                }
+                match first_len {
+                    None => first_len = Some(len),
+                    Some(fl) if fl != len => all_fixed = false,
+                    _ => {}
+                }
+                raw_bytes += len;
+            }
+            let needed = if all_fixed {
+                raw_bytes
+            } else {
+                raw_bytes + values.len()
+            };
+            if needed == 0 {
+                return (Self::default(), true);
+            }
+            if needed <= MAX_PACKED_SLAB_DATA {
+                let header = PackedHeader {
+                    byte_len: 0,
+                    count: 0,
+                    arg0: if all_fixed {
+                        first_len.unwrap_or(0) as u8
+                    } else {
+                        PACKED_VARINT_MODE
+                    },
+                    arg1: 0,
+                    aux: LIST_LP_OVERHEAD as u16,
+                };
+                let storage = alloc_list_packed_slab(needed, header, 0, |_| {});
+                return (Self(storage), true);
+            }
+        }
+        (Self::default(), false)
+    }
+
+    #[must_use]
+    pub fn retained_rdb_body(&self) -> Option<&[u8]> {
+        match self.0.view() {
+            ListView::Full(f) => f.retained_rdb_body(),
+            ListView::Empty | ListView::Packed { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn retained_quicklist2_from_totals(
+        raw_total: u64,
+        enc_total: u64,
+        len: usize,
+        multi_node: bool,
+        raw: Vec<u8>,
+    ) -> Option<Self> {
+        ListValueFull::retained_quicklist2_from_totals(raw_total, enc_total, len, multi_node, raw)
+            .map(|f| Self(Box::new(f)))
+    }
+
+    #[must_use]
+    pub const fn empty_listpack_bytes() -> u64 {
+        LIST_LP_OVERHEAD
+    }
+
+    pub fn adopt_fill(&mut self, fill: i64) {
+        if fill == -2 && !matches!(self.0.view(), ListView::Full(_)) {
+            return;
+        }
+        self.materialize_full().adopt_fill(fill);
+    }
+
+    pub fn note_command_grow(&mut self, lp_before_command: u64, raw_add: u64, fill: i64) {
+        if fill == -2 {
+            let count = self.len() as u64;
+            if !list_node_exceeds_limit(-2, lp_before_command + raw_add, count) {
+                match self.0.view_mut() {
+                    ListViewMut::PackedSlab { header, .. } => {
+                        header.arg1 |= 1;
+                        return;
+                    }
+                    ListViewMut::Empty => {
+                        // Preserve decided_by_write on non-empty or materialize only if needed.
+                        self.materialize_full()
+                            .note_command_grow(lp_before_command, raw_add, fill);
+                        return;
+                    }
+                    ListViewMut::Full(f) => {
+                        f.note_command_grow(lp_before_command, raw_add, fill);
+                        return;
+                    }
+                }
+            }
+        }
+        self.materialize_full()
+            .note_command_grow(lp_before_command, raw_add, fill);
+    }
+
+    pub fn note_rpush_command_grow(
+        &mut self,
+        lp_before_command: u64,
+        raw_add: u64,
+        added_count: usize,
+        fill: i64,
+    ) {
+        if fill == -2 {
+            let count = self.len() as u64;
+            if !list_node_exceeds_limit(-2, lp_before_command + raw_add, count) {
+                if let ListViewMut::PackedSlab { header, .. } = self.0.view_mut() {
+                    header.arg1 |= 1;
+                    return;
+                }
+            }
+        }
+        self.materialize_full()
+            .note_rpush_command_grow(lp_before_command, raw_add, added_count, fill);
+    }
+
+    pub fn note_lset_grow(&mut self, value_raw_len: u64, fill: i64) {
+        if fill == -2 {
+            let lp_now = self.listpack_byte_len();
+            let count = self.len() as u64 + 1;
+            if !list_node_exceeds_limit(-2, lp_now + value_raw_len, count) {
+                if let ListViewMut::PackedSlab { header, .. } = self.0.view_mut() {
+                    header.arg1 |= 1;
+                    return;
+                }
+            }
+        }
+        self.materialize_full().note_lset_grow(value_raw_len, fill);
+    }
+
+    pub fn note_lset_shrink(&mut self) {
+        if let ListViewMut::Full(f) = self.0.view_mut() {
+            f.note_lset_shrink();
+        }
+    }
+
+    #[must_use]
+    pub fn forced_for_fill(&self, fill: i64) -> bool {
+        match self.0.view() {
+            ListView::Empty | ListView::Packed { .. } => false,
+            ListView::Full(f) => f.forced_for_fill(fill),
+        }
+    }
+
+    #[must_use]
+    pub fn reports_quicklist_default(&self) -> bool {
+        match self.0.view() {
+            ListView::Empty | ListView::Packed { .. } => false,
+            ListView::Full(f) => f.reports_quicklist_default(),
+        }
+    }
+
+    #[must_use]
+    pub fn encoding_decided_by_write(&self) -> bool {
+        match self.0.view() {
+            ListView::Empty => false,
+            ListView::Packed { header, .. } => (header.arg1 & 1) != 0,
+            ListView::Full(f) => f.encoding_decided_by_write(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_forced_quicklist(&self) -> bool {
+        match self.0.view() {
+            ListView::Empty | ListView::Packed { .. } => false,
+            ListView::Full(f) => f.is_forced_quicklist(),
+        }
+    }
+
+    #[must_use]
+    pub fn listpack_byte_len(&self) -> u64 {
+        match self.0.view() {
+            ListView::Empty => LIST_LP_OVERHEAD,
+            ListView::Packed { header, .. } => u64::from(header.aux),
+            ListView::Full(f) => f.listpack_byte_len(),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self.0.view() {
+            ListView::Empty => 0,
+            ListView::Packed { header, .. } => usize::from(header.count),
+            ListView::Full(f) => f.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn get(&self, idx: usize) -> Option<&[u8]> {
+        match self.0.view() {
+            ListView::Empty => None,
+            ListView::Packed { header, data } => {
+                packed_list_bounds(header, data, idx).map(|(_, es, ee)| &data[es..ee])
+            }
+            ListView::Full(f) => f.get(idx),
+        }
+    }
+
+    pub fn bulk_from_back(values: Vec<Vec<u8>>, fill: i64) -> (Self, u64) {
+        if let Some(res) = Self::try_from_packed_slice(&values, fill, false) {
+            return res;
+        }
+        let (full, raw) = ListValueFull::bulk_from_back(values, fill);
+        (Self(Box::new(full)), raw)
+    }
+
+    fn packed_push(&mut self, elem: &[u8], front: bool) {
+        let entry_bytes = list_lp_entry_bytes(elem);
+        if matches!(self.0.view(), ListView::Empty) {
+            if elem.len() > PACKED_MAX_VALUE || LIST_LP_OVERHEAD + entry_bytes > u64::from(u16::MAX) {
+                let full = self.materialize_full();
+                if front {
+                    full.push_front_borrowed(elem);
+                } else {
+                    full.push_back_borrowed(elem);
+                }
+                return;
+            }
+            let header = PackedHeader {
+                byte_len: elem.len() as u16,
+                count: 1,
+                arg0: elem.len() as u8,
+                arg1: 0,
+                aux: (LIST_LP_OVERHEAD + entry_bytes) as u16,
+            };
+            self.0 = alloc_list_packed_slab(elem.len(), header, elem.len(), |dst| {
+                dst.copy_from_slice(elem);
+            });
+            return;
+        }
+
+        enum Action {
+            Done,
+            MaterializeFull,
+            ReallocFixed { new_lp: u16 },
+            ReallocVarint { new_buf: Vec<u8>, new_count: u16, new_lp: u16, flags: u8 },
+        }
+
+        let action = match self.0.view_mut() {
+            ListViewMut::PackedSlab { header, data } => {
+                let new_lp_u64 = u64::from(header.aux) + entry_bytes;
+                if usize::from(header.count) >= PACKED_MAX_ENTRIES
+                    || elem.len() > PACKED_MAX_VALUE
+                    || new_lp_u64 > u64::from(u16::MAX)
+                {
+                    Action::MaterializeFull
+                } else {
+                    let active_len = usize::from(header.byte_len);
+                    let new_lp = new_lp_u64 as u16;
+                    if header.arg0 != PACKED_VARINT_MODE {
+                        let flen = usize::from(header.arg0);
+                        if header.count == 0 {
+                            // Pre-sized empty slab from `with_packed_capacity_for`.
+                            if elem.len() == flen && elem.len() <= data.len() {
+                                data[..flen].copy_from_slice(elem);
+                                header.byte_len = flen as u16;
+                                header.count = 1;
+                                header.aux = new_lp;
+                                Action::Done
+                            } else if elem.len() <= data.len() {
+                                data[..elem.len()].copy_from_slice(elem);
+                                header.byte_len = elem.len() as u16;
+                                header.count = 1;
+                                header.arg0 = elem.len() as u8;
+                                header.aux = new_lp;
+                                Action::Done
+                            } else {
+                                Action::ReallocFixed { new_lp }
+                            }
+                        } else if elem.len() == flen {
+                            let new_active = active_len + flen;
+                            if new_active <= data.len() {
+                                if front {
+                                    data.copy_within(0..active_len, flen);
+                                    data[..flen].copy_from_slice(elem);
+                                } else {
+                                    data[active_len..new_active].copy_from_slice(elem);
+                                }
+                                header.byte_len = new_active as u16;
+                                header.count += 1;
+                                header.aux = new_lp;
+                                Action::Done
+                            } else {
+                                Action::ReallocFixed { new_lp }
+                            }
+                        } else {
+                            let mut new_buf =
+                                Vec::with_capacity(active_len + usize::from(header.count) + elem.len() + 2);
+                            if front {
+                                write_varint(&mut new_buf, elem.len());
+                                new_buf.extend_from_slice(elem);
+                            }
+                            let existing = packed_list_to_varint_bytes(*header, &data[..active_len]);
+                            new_buf.extend_from_slice(&existing);
+                            if !front {
+                                write_varint(&mut new_buf, elem.len());
+                                new_buf.extend_from_slice(elem);
+                            }
+                            if new_buf.len() > MAX_PACKED_SLAB_DATA {
+                                Action::MaterializeFull
+                            } else {
+                                Action::ReallocVarint {
+                                    new_buf,
+                                    new_count: header.count + 1,
+                                    new_lp,
+                                    flags: header.arg1,
+                                }
+                            }
+                        }
+                    } else {
+                        let (prefix, plen) = encode_varint_array(elem.len());
+                        let rec_len = plen + elem.len();
+                        let new_active = active_len + rec_len;
+                        if new_active <= data.len() {
+                            if front {
+                                data.copy_within(0..active_len, rec_len);
+                                data[..plen].copy_from_slice(&prefix[..plen]);
+                                data[plen..rec_len].copy_from_slice(elem);
+                            } else {
+                                data[active_len..active_len + plen].copy_from_slice(&prefix[..plen]);
+                                data[active_len + plen..new_active].copy_from_slice(elem);
+                            }
+                            header.byte_len = new_active as u16;
+                            header.count += 1;
+                            header.aux = new_lp;
+                            Action::Done
+                        } else if new_active > MAX_PACKED_SLAB_DATA {
+                            Action::MaterializeFull
+                        } else {
+                            let mut new_buf = Vec::with_capacity(new_active);
+                            if front {
+                                new_buf.extend_from_slice(&prefix[..plen]);
+                                new_buf.extend_from_slice(elem);
+                                new_buf.extend_from_slice(&data[..active_len]);
+                            } else {
+                                new_buf.extend_from_slice(&data[..active_len]);
+                                new_buf.extend_from_slice(&prefix[..plen]);
+                                new_buf.extend_from_slice(elem);
+                            }
+                            Action::ReallocVarint {
+                                new_buf,
+                                new_count: header.count + 1,
+                                new_lp,
+                                flags: header.arg1,
+                            }
+                        }
+                    }
+                }
+            }
+            ListViewMut::Full(_) | ListViewMut::Empty => unreachable!(),
+        };
+
+        match action {
+            Action::Done => {}
+            Action::MaterializeFull => {
+                let full = self.materialize_full();
+                if front {
+                    full.push_front_borrowed(elem);
+                } else {
+                    full.push_back_borrowed(elem);
+                }
+            }
+            Action::ReallocFixed { new_lp } => {
+                let ListView::Packed { header, data } = self.0.view() else {
+                    unreachable!();
+                };
+                let new_len = data.len() + elem.len();
+                let new_header = PackedHeader {
+                    byte_len: new_len as u16,
+                    count: header.count + 1,
+                    arg0: elem.len() as u8,
+                    arg1: header.arg1,
+                    aux: new_lp,
+                };
+                self.0 = alloc_list_packed_slab(new_len, new_header, new_len, |dst| {
+                    if front {
+                        dst[..elem.len()].copy_from_slice(elem);
+                        dst[elem.len()..].copy_from_slice(data);
+                    } else {
+                        dst[..data.len()].copy_from_slice(data);
+                        dst[data.len()..].copy_from_slice(elem);
+                    }
+                });
+            }
+            Action::ReallocVarint {
+                new_buf,
+                new_count,
+                new_lp,
+                flags,
+            } => {
+                let new_header = PackedHeader {
+                    byte_len: new_buf.len() as u16,
+                    count: new_count,
+                    arg0: PACKED_VARINT_MODE,
+                    arg1: flags,
+                    aux: new_lp,
+                };
+                self.0 = alloc_list_packed_slab(new_buf.len(), new_header, new_buf.len(), |dst| {
+                    dst.copy_from_slice(&new_buf);
+                });
+            }
+        }
+    }
+
+    pub fn push_back(&mut self, elem: Vec<u8>) {
+        if let ListViewMut::Full(f) = self.0.view_mut() {
+            f.push_back(elem);
+            return;
+        }
+        self.packed_push(&elem, false);
+    }
+
+    pub fn push_front(&mut self, elem: Vec<u8>) {
+        if let ListViewMut::Full(f) = self.0.view_mut() {
+            f.push_front(elem);
+            return;
+        }
+        self.packed_push(&elem, true);
+    }
+
+    pub fn push_back_borrowed(&mut self, elem: &[u8]) {
+        if let ListViewMut::Full(f) = self.0.view_mut() {
+            f.push_back_borrowed(elem);
+            return;
+        }
+        self.packed_push(elem, false);
+    }
+
+    pub fn push_front_borrowed(&mut self, elem: &[u8]) {
+        if let ListViewMut::Full(f) = self.0.view_mut() {
+            f.push_front_borrowed(elem);
+            return;
+        }
+        self.packed_push(elem, true);
+    }
+
+    #[doc(hidden)]
+    pub fn push_front_borrowed_splice_bench(&mut self, elem: &[u8]) {
+        self.materialize_full().push_front_borrowed_splice_bench(elem);
+    }
+
+    #[cfg(test)]
+    fn push_front_reference_qj6jn(&mut self, elem: Vec<u8>) {
+        self.materialize_full().push_front_reference_qj6jn(elem);
+    }
+
+    pub fn pop_front(&mut self) -> Option<Vec<u8>> {
+        self.pop_front_with(|e| e.map(<[u8]>::to_vec))
+    }
+
+    pub fn pop_front_with<R>(&mut self, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+        let mut became_empty = false;
+        let out = match self.0.view_mut() {
+            ListViewMut::Empty => return f(None),
+            ListViewMut::Full(full) => return full.pop_front_with(f),
+            ListViewMut::PackedSlab { header, data } => {
+                let active_len = usize::from(header.byte_len);
+                let Some((_, es, ee)) = packed_list_bounds(*header, &data[..active_len], 0) else {
+                    return f(None);
+                };
+                let eb = list_lp_entry_bytes(&data[es..ee]);
+                let out = f(Some(&data[es..ee]));
+                data.copy_within(ee..active_len, 0);
+                header.byte_len = (active_len - ee) as u16;
+                header.count -= 1;
+                if header.count == 0 {
+                    became_empty = true;
+                } else {
+                    header.aux = u64::from(header.aux)
+                        .saturating_sub(eb)
+                        .max(LIST_LP_OVERHEAD) as u16;
+                }
+                out
+            }
+        };
+        if became_empty {
+            self.0 = Box::new(EmptySlab);
+        }
+        out
+    }
+
+    pub fn pop_back(&mut self) -> Option<Vec<u8>> {
+        self.pop_back_with(|e| e.map(<[u8]>::to_vec))
+    }
+
+    pub fn pop_back_with<R>(&mut self, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+        let mut became_empty = false;
+        let out = match self.0.view_mut() {
+            ListViewMut::Empty => return f(None),
+            ListViewMut::Full(full) => return full.pop_back_with(f),
+            ListViewMut::PackedSlab { header, data } => {
+                if header.count == 0 {
+                    return f(None);
+                }
+                let active_len = usize::from(header.byte_len);
+                let last_idx = usize::from(header.count) - 1;
+                let Some((rs, es, ee)) = packed_list_bounds(*header, &data[..active_len], last_idx)
+                else {
+                    return f(None);
+                };
+                let eb = list_lp_entry_bytes(&data[es..ee]);
+                let out = f(Some(&data[es..ee]));
+                header.byte_len = rs as u16;
+                header.count -= 1;
+                if header.count == 0 {
+                    became_empty = true;
+                } else {
+                    header.aux = u64::from(header.aux)
+                        .saturating_sub(eb)
+                        .max(LIST_LP_OVERHEAD) as u16;
+                }
+                out
+            }
+        };
+        if became_empty {
+            self.0 = Box::new(EmptySlab);
+        }
+        out
+    }
+
+    pub fn pop_front_n(&mut self, count: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(count.min(self.len()));
+        self.pop_front_n_with(count, |e| out.push(e.to_vec()));
+        out
+    }
+
+    pub fn pop_front_n_with(&mut self, count: usize, mut on_elem: impl FnMut(&[u8])) -> usize {
+        if let ListViewMut::Full(full) = self.0.view_mut() {
+            return full.pop_front_n_with(count, on_elem);
+        }
+        let mut became_empty = false;
+        let popped = match self.0.view_mut() {
+            ListViewMut::Empty => 0,
+            ListViewMut::Full(_) => unreachable!(),
+            ListViewMut::PackedSlab { header, data } => {
+                let n = count.min(usize::from(header.count));
+                if n == 0 {
+                    return 0;
+                }
+                let active_len = usize::from(header.byte_len);
+                let mut pos = 0_usize;
+                let mut removed_lp = 0_u64;
+                if header.arg0 != PACKED_VARINT_MODE {
+                    let flen = usize::from(header.arg0);
+                    for _ in 0..n {
+                        let elem = &data[pos..pos + flen];
+                        removed_lp += list_lp_entry_bytes(elem);
+                        on_elem(elem);
+                        pos += flen;
+                    }
+                } else {
+                    for _ in 0..n {
+                        let (elen, es) = read_varint(&data[..active_len], pos);
+                        let ee = es + elen;
+                        let elem = &data[es..ee];
+                        removed_lp += list_lp_entry_bytes(elem);
+                        on_elem(elem);
+                        pos = ee;
+                    }
+                }
+                data.copy_within(pos..active_len, 0);
+                header.byte_len = (active_len - pos) as u16;
+                header.count -= n as u16;
+                if header.count == 0 {
+                    became_empty = true;
+                } else {
+                    header.aux = u64::from(header.aux)
+                        .saturating_sub(removed_lp)
+                        .max(LIST_LP_OVERHEAD) as u16;
+                }
+                n
+            }
+        };
+        if became_empty {
+            self.0 = Box::new(EmptySlab);
+        }
+        popped
+    }
+
+    pub fn pop_back_n(&mut self, count: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(count.min(self.len()));
+        self.pop_back_n_with(count, |e| out.push(e.to_vec()));
+        out
+    }
+
+    pub fn pop_back_n_with(&mut self, count: usize, mut on_elem: impl FnMut(&[u8])) -> usize {
+        if let ListViewMut::Full(full) = self.0.view_mut() {
+            return full.pop_back_n_with(count, on_elem);
+        }
+        let mut became_empty = false;
+        let popped = match self.0.view_mut() {
+            ListViewMut::Empty => 0,
+            ListViewMut::Full(_) => unreachable!(),
+            ListViewMut::PackedSlab { header, data } => {
+                let total = usize::from(header.count);
+                let n = count.min(total);
+                if n == 0 {
+                    return 0;
+                }
+                let keep = total - n;
+                let active_len = usize::from(header.byte_len);
+                let mut removed_lp = 0_u64;
+                let cut = if header.arg0 != PACKED_VARINT_MODE {
+                    let flen = usize::from(header.arg0);
+                    for i in (keep..total).rev() {
+                        let elem = &data[i * flen..(i + 1) * flen];
+                        removed_lp += list_lp_entry_bytes(elem);
+                        on_elem(elem);
+                    }
+                    keep * flen
+                } else {
+                    let mut pos = 0_usize;
+                    for _ in 0..keep {
+                        let (elen, es) = read_varint(&data[..active_len], pos);
+                        pos = es + elen;
+                    }
+                    let cut = pos;
+                    let mut spans = Vec::with_capacity(n);
+                    while pos < active_len {
+                        let (elen, es) = read_varint(&data[..active_len], pos);
+                        let ee = es + elen;
+                        spans.push((es, ee));
+                        pos = ee;
+                    }
+                    for (es, ee) in spans.into_iter().rev() {
+                        let elem = &data[es..ee];
+                        removed_lp += list_lp_entry_bytes(elem);
+                        on_elem(elem);
+                    }
+                    cut
+                };
+                header.byte_len = cut as u16;
+                header.count = keep as u16;
+                if keep == 0 {
+                    became_empty = true;
+                } else {
+                    header.aux = u64::from(header.aux)
+                        .saturating_sub(removed_lp)
+                        .max(LIST_LP_OVERHEAD) as u16;
+                }
+                n
+            }
+        };
+        if became_empty {
+            self.0 = Box::new(EmptySlab);
+        }
+        popped
+    }
+
+    pub fn set(&mut self, idx: usize, elem: Vec<u8>) -> bool {
+        self.set_slice(idx, &elem)
+    }
+
+    pub fn set_slice(&mut self, idx: usize, elem: &[u8]) -> bool {
+        if let ListViewMut::Full(f) = self.0.view_mut() {
+            return f.set_slice(idx, elem);
+        }
+        if idx >= self.len() {
+            return false;
+        }
+        // Fast in-place overwrite when fixed-width element length matches!
+        if let ListViewMut::PackedSlab { header, data } = self.0.view_mut()
+            && header.arg0 != PACKED_VARINT_MODE
+            && elem.len() == usize::from(header.arg0)
+        {
+            let flen = usize::from(header.arg0);
+            let start = idx * flen;
+            let old_eb = list_lp_entry_bytes(&data[start..start + flen]);
+            let new_eb = list_lp_entry_bytes(elem);
+            let new_lp = (u64::from(header.aux) - old_eb) + new_eb;
+            if new_lp <= u64::from(u16::MAX) {
+                data[start..start + flen].copy_from_slice(elem);
+                header.aux = new_lp as u16;
+                return true;
+            }
+        }
+        self.materialize_full().set_slice(idx, elem)
+    }
+
+    pub fn insert(&mut self, idx: usize, elem: Vec<u8>) {
+        self.materialize_full().insert(idx, elem);
+    }
+
+    pub fn insert_slice(&mut self, idx: usize, elem: &[u8]) {
+        self.materialize_full().insert_slice(idx, elem);
+    }
+
+    pub fn remove(&mut self, idx: usize) -> Option<Vec<u8>> {
+        self.materialize_full().remove(idx)
+    }
+
+    pub fn retain(&mut self, keep: impl FnMut(&[u8]) -> bool) {
+        self.materialize_full().retain(keep);
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = Box::new(EmptySlab);
+    }
+
+    pub(crate) fn from_restored_quicklist2_nodes(nodes: Vec<RestoredListNode>) -> Self {
+        Self(Box::new(ListValueFull::from_restored_quicklist2_nodes(nodes)))
+    }
+
+    pub(crate) fn for_each_borrowed<'a>(&'a self, mut f: impl FnMut(&'a [u8])) {
+        match self.0.view() {
+            ListView::Empty => {}
+            ListView::Packed { header, data } => {
+                for elem in packed_list_iter(header, data) {
+                    f(elem);
+                }
+            }
+            ListView::Full(full) => full.for_each_borrowed(f),
+        }
+    }
+
+    pub(crate) fn retained_listpack_chunks(&self) -> Option<Vec<RetainedListpackChunk<'_>>> {
+        match self.0.view() {
+            ListView::Full(f) => f.retained_listpack_chunks(),
+            ListView::Empty | ListView::Packed { .. } => None,
+        }
+    }
+
+    pub(crate) fn quicklist_packed_nodes(&self, fill: i64) -> Option<Vec<QuicklistPackedNode<'_>>> {
+        match self.0.view() {
+            ListView::Full(f) => f.quicklist_packed_nodes(fill),
+            ListView::Empty | ListView::Packed { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn quicklist_packed_node_blobs(&self, fill: i64) -> Option<Vec<Vec<u8>>> {
+        match self.0.view() {
+            ListView::Full(f) => f.quicklist_packed_node_blobs(fill),
+            ListView::Empty | ListView::Packed { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn quicklist_packed_node_cows(&self, fill: i64) -> Option<Vec<Cow<'_, [u8]>>> {
+        match self.0.view() {
+            ListView::Full(f) => f.quicklist_packed_node_cows(fill),
+            ListView::Empty | ListView::Packed { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn iter(&self) -> ListValueIter<'_> {
+        match self.0.view() {
+            ListView::Empty => ListValueIter::Packed(PackedListIter {
+                buf: &[],
+                pos: 0,
+                remaining: 0,
+                fixed_elem_len: PACKED_VARINT_MODE,
+            }),
+            ListView::Packed { header, data } => {
+                ListValueIter::Packed(packed_list_iter(header, data))
+            }
+            ListView::Full(f) => f.iter(),
+        }
+    }
+
+    pub fn iter_from(&self, start: usize) -> ListValueIter<'_> {
+        match self.0.view() {
+            ListView::Empty => ListValueIter::Packed(PackedListIter {
+                buf: &[],
+                pos: 0,
+                remaining: 0,
+                fixed_elem_len: PACKED_VARINT_MODE,
+            }),
+            ListView::Packed { header, data } => {
+                ListValueIter::Packed(packed_list_iter_from(header, data, start))
+            }
+            ListView::Full(f) => f.iter_from(start),
+        }
+    }
+
+    pub fn iter_rev(&self) -> ListValueRevIter<'_> {
+        match self.0.view() {
+            ListView::Empty => ListValueRevIter::Packed(Vec::new().into_iter().rev()),
+            ListView::Packed { header, data } => {
+                ListValueRevIter::Packed(packed_list_iter(header, data).collect::<Vec<&[u8]>>().into_iter().rev())
+            }
+            ListView::Full(f) => f.iter_rev(),
+        }
+    }
+}
+
 impl From<VecDeque<Vec<u8>>> for ListValue {
     fn from(d: VecDeque<Vec<u8>>) -> Self {
+        let slices: Vec<&[u8]> = d.iter().map(Vec::as_slice).collect();
+        if let Some((list, _)) = ListValue::try_from_packed_slice(&slices, -2, false) {
+            return list;
+        }
         let repr = if d.len() > PACKED_MAX_ENTRIES || d.iter().any(|e| e.len() > PACKED_MAX_VALUE) {
             ListRepr::Deque(Arc::new(ChunkedList::from(d)))
         } else {
@@ -8099,7 +10661,7 @@ impl From<VecDeque<Vec<u8>>> for ListValue {
             }
             ListRepr::Packed(p)
         };
-        let mut list = ListValue {
+        let mut list = ListValueFull {
             repr_state: ListReprState::Ready(repr),
             lp_bytes: LIST_LP_OVERHEAD,
             forced_quicklist: false,
@@ -8107,7 +10669,7 @@ impl From<VecDeque<Vec<u8>>> for ListValue {
             decided_by_write: false,
         };
         list.rebuild_growth_state();
-        list
+        Self(Box::new(list))
     }
 }
 
@@ -8156,7 +10718,7 @@ impl<'a> Iterator for ListValueIter<'a> {
 
 /// Redis treats `+0.0` and `-0.0` as the same score (zslParseRange / score
 /// comparisons). Mirror `Store::canonicalize_zero_score`.
-fn canon_zero(score: f64) -> f64 {
+pub(crate) fn canon_zero(score: f64) -> f64 {
     if score == 0.0 { 0.0 } else { score }
 }
 
@@ -8164,7 +10726,12 @@ fn canon_zero(score: f64) -> f64 {
 /// canonical score (`total_cmp`), then member bytes ascending. A `PackedZSet`
 /// kept in this order iterates identically to the `SortedSet.ordered` BTreeMap,
 /// so ZRANGE/ZRANK output is byte-for-byte unchanged.
-fn zset_cmp(score_a: f64, member_a: &[u8], score_b: f64, member_b: &[u8]) -> std::cmp::Ordering {
+pub(crate) fn zset_cmp(
+    score_a: f64,
+    member_a: &[u8],
+    score_b: f64,
+    member_b: &[u8],
+) -> std::cmp::Ordering {
     canon_zero(score_a)
         .total_cmp(&canon_zero(score_b))
         .then_with(|| member_a.cmp(member_b))
@@ -8204,7 +10771,7 @@ pub enum PackedZSetInsertResult {
 /// integer encoding is only emitted when the integer round-trips losslessly to
 /// the exact same IEEE-754 bit pattern.
 #[inline(always)]
-fn packed_score_encoded_len(score: f64) -> usize {
+pub(crate) fn packed_score_encoded_len(score: f64) -> usize {
     let score = canon_zero(score);
     if score.is_finite() && score.trunc() == score {
         if (0.0..=127.0).contains(&score) {
@@ -8221,7 +10788,7 @@ fn packed_score_encoded_len(score: f64) -> usize {
 }
 
 #[inline(always)]
-fn encode_packed_score_array(score: f64) -> ([u8; 9], usize) {
+pub(crate) fn encode_packed_score_array(score: f64) -> ([u8; 9], usize) {
     let score = canon_zero(score);
     let mut out = [0u8; 9];
     if score.is_finite() && score.trunc() == score {
@@ -8254,7 +10821,7 @@ fn push_packed_score(buf: &mut Vec<u8>, score: f64) {
 }
 
 #[inline(always)]
-fn packed_score_len_at(buf: &[u8], pos: usize) -> usize {
+pub(crate) fn packed_score_len_at(buf: &[u8], pos: usize) -> usize {
     let tag = buf[pos];
     if tag < 0x80 {
         1
@@ -8268,7 +10835,7 @@ fn packed_score_len_at(buf: &[u8], pos: usize) -> usize {
 }
 
 #[inline(always)]
-fn decode_packed_score_at(buf: &[u8], pos: usize) -> (f64, usize) {
+pub(crate) fn decode_packed_score_at(buf: &[u8], pos: usize) -> (f64, usize) {
     let tag = buf[pos];
     if tag < 0x80 {
         (f64::from(tag), 1)
@@ -8312,6 +10879,11 @@ impl PackedZSet {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[must_use]
+    pub(crate) fn inner_heap_bytes(&self) -> usize {
+        mimalloc_size_class(self.buf.capacity())
     }
 
     #[must_use]
@@ -8893,9 +11465,10 @@ impl PackedZSet {
     #[must_use]
     pub fn iter(&self) -> PackedZSetIter<'_> {
         PackedZSetIter {
-            zset: self,
+            buf: &self.buf,
             pos: 0,
             remaining: self.len,
+            fixed_elem_len: PACKED_VARINT_MODE,
         }
     }
 
@@ -9198,20 +11771,21 @@ impl PackedZSet {
 
 /// Borrowing iterator over `(member, score)` in ascending order.
 pub struct PackedZSetIter<'a> {
-    zset: &'a PackedZSet,
-    pos: usize,
-    remaining: usize,
+    pub(crate) buf: &'a [u8],
+    pub(crate) pos: usize,
+    pub(crate) remaining: usize,
+    pub(crate) fixed_elem_len: u8,
 }
 
 impl<'a> Iterator for PackedZSetIter<'a> {
     type Item = (&'a [u8], f64);
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pos >= self.zset.buf.len() {
+        if self.remaining == 0 {
             return None;
         }
-        let (m, s, end) = self.zset.record_at(self.pos);
+        let (m, s, end) = packed_zset_record_at(self.buf, self.pos, self.fixed_elem_len);
         self.pos = end;
-        self.remaining = self.remaining.saturating_sub(1);
+        self.remaining -= 1;
         Some((m, s))
     }
 
@@ -9222,6 +11796,404 @@ impl<'a> Iterator for PackedZSetIter<'a> {
 }
 
 impl<'a> ExactSizeIterator for PackedZSetIter<'a> {}
+
+#[inline(always)]
+pub(crate) fn packed_zset_record_at(buf: &[u8], pos: usize, fixed_elem_len: u8) -> (&[u8], f64, usize) {
+    let (m_start, m_end) = if fixed_elem_len != PACKED_VARINT_MODE {
+        (pos, pos + usize::from(fixed_elem_len))
+    } else {
+        let (mlen, ms) = read_varint(buf, pos);
+        (ms, ms + mlen)
+    };
+    let (score, slen) = decode_packed_score_at(buf, m_end);
+    (&buf[m_start..m_end], score, m_end + slen)
+}
+
+#[inline(always)]
+pub(crate) fn packed_zset_skip_record(buf: &[u8], pos: usize, fixed_elem_len: u8) -> usize {
+    let m_end = if fixed_elem_len != PACKED_VARINT_MODE {
+        pos + usize::from(fixed_elem_len)
+    } else {
+        let (mlen, ms) = read_varint(buf, pos);
+        ms + mlen
+    };
+    m_end + packed_score_len_at(buf, m_end)
+}
+
+pub(crate) fn packed_zset_locate(
+    buf: &[u8],
+    count: usize,
+    fixed_elem_len: u8,
+    member: &[u8],
+) -> Option<(usize, usize, f64)> {
+    if fixed_elem_len != PACKED_VARINT_MODE {
+        let flen = usize::from(fixed_elem_len);
+        if member.len() != flen {
+            return None;
+        }
+        let mut pos = 0;
+        for _ in 0..count {
+            let m_end = pos + flen;
+            let slen = packed_score_len_at(buf, m_end);
+            let end = m_end + slen;
+            if buf[pos..m_end] == *member {
+                let (score, _) = decode_packed_score_at(buf, m_end);
+                return Some((pos, end, score));
+            }
+            pos = end;
+        }
+        return None;
+    }
+    let mut pos = 0;
+    while pos < buf.len() {
+        let (mlen, m_start) = read_varint(buf, pos);
+        let m_end = m_start + mlen;
+        let slen = packed_score_len_at(buf, m_end);
+        let end = m_end + slen;
+        if buf[m_start..m_end] == *member {
+            let (score, _) = decode_packed_score_at(buf, m_end);
+            return Some((pos, end, score));
+        }
+        pos = end;
+    }
+    None
+}
+
+pub(crate) fn packed_zset_insert_offset(
+    buf: &[u8],
+    count: usize,
+    fixed_elem_len: u8,
+    member: &[u8],
+    score: f64,
+) -> usize {
+    let mut pos = 0;
+    for _ in 0..count {
+        let (m, s, end) = packed_zset_record_at(buf, pos, fixed_elem_len);
+        if zset_cmp(score, member, s, m) == std::cmp::Ordering::Less {
+            return pos;
+        }
+        pos = end;
+    }
+    buf.len()
+}
+
+pub(crate) fn packed_zset_to_varint_bytes(buf: &[u8], count: usize, fixed_elem_len: u8) -> Vec<u8> {
+    if fixed_elem_len == PACKED_VARINT_MODE {
+        return buf.to_vec();
+    }
+    let flen = usize::from(fixed_elem_len);
+    let mut out = Vec::with_capacity(buf.len() + count);
+    let mut pos = 0;
+    for _ in 0..count {
+        let m_end = pos + flen;
+        let slen = packed_score_len_at(buf, m_end);
+        write_varint(&mut out, flen);
+        out.extend_from_slice(&buf[pos..m_end + slen]);
+        pos = m_end + slen;
+    }
+    out
+}
+
+/// Plan single-slab layout for a sorted slice of unique small `(member, score)` pairs.
+/// Returns `(needed_bytes, header, total_member_bytes, all_fixed)`.
+pub(crate) fn plan_packed_zset_pairs(
+    pairs: &[(&[u8], f64)],
+) -> (usize, PackedHeader, usize, bool) {
+    let first_len = pairs[0].0.len();
+    let mut all_fixed = first_len <= PACKED_MAX_VALUE;
+    let mut max_member_len = 0_usize;
+    let mut total_member_bytes = 0_usize;
+    let mut fixed_bytes = 0_usize;
+    let mut varint_bytes = 0_usize;
+    for &(m, score) in pairs {
+        let mlen = m.len();
+        if mlen != first_len {
+            all_fixed = false;
+        }
+        max_member_len = max_member_len.max(mlen);
+        total_member_bytes += mlen;
+        let slen = packed_score_encoded_len(score);
+        fixed_bytes += mlen + slen;
+        varint_bytes += varint_len(mlen) + mlen + slen;
+    }
+    let count = u16::try_from(pairs.len()).unwrap_or(u16::MAX);
+    if all_fixed && fixed_bytes <= MAX_PACKED_SLAB_DATA {
+        (
+            fixed_bytes,
+            PackedHeader {
+                byte_len: fixed_bytes as u16,
+                count,
+                arg0: first_len as u8,
+                arg1: max_member_len.min(usize::from(u8::MAX)) as u8,
+                aux: u16::try_from(total_member_bytes).unwrap_or(u16::MAX),
+            },
+            total_member_bytes,
+            true,
+        )
+    } else {
+        (
+            varint_bytes,
+            PackedHeader {
+                byte_len: u16::try_from(varint_bytes).unwrap_or(u16::MAX),
+                count,
+                arg0: PACKED_VARINT_MODE,
+                arg1: max_member_len.min(usize::from(u8::MAX)) as u8,
+                aux: u16::try_from(total_member_bytes).unwrap_or(u16::MAX),
+            },
+            total_member_bytes,
+            false,
+        )
+    }
+}
+
+pub(crate) fn fill_packed_zset_pairs(dst: &mut [u8], pairs: &[(&[u8], f64)], all_fixed: bool) {
+    let mut pos = 0;
+    if all_fixed {
+        for &(m, score) in pairs {
+            dst[pos..pos + m.len()].copy_from_slice(m);
+            pos += m.len();
+            let (sbuf, slen) = encode_packed_score_array(score);
+            dst[pos..pos + slen].copy_from_slice(&sbuf[..slen]);
+            pos += slen;
+        }
+    } else {
+        for &(m, score) in pairs {
+            pos = write_varint_into(dst, pos, m.len());
+            dst[pos..pos + m.len()].copy_from_slice(m);
+            pos += m.len();
+            let (sbuf, slen) = encode_packed_score_array(score);
+            dst[pos..pos + slen].copy_from_slice(&sbuf[..slen]);
+            pos += slen;
+        }
+    }
+}
+
+/// Zero-copy read-only view over a packed sorted set (either a single-allocation
+/// `PackedSlab<N>` or a fallback `PackedZSet`).
+#[derive(Clone, Copy)]
+pub(crate) struct PackedZSetRef<'a> {
+    pub(crate) buf: &'a [u8],
+    pub(crate) len: usize,
+    pub(crate) fixed_elem_len: u8,
+    pub(crate) max_member_len: usize,
+    pub(crate) total_member_bytes: usize,
+}
+
+impl<'a> PackedZSetRef<'a> {
+    #[must_use]
+    #[inline]
+    pub(crate) fn from_packed(p: &'a PackedZSet) -> Self {
+        Self {
+            buf: &p.buf,
+            len: p.len,
+            fixed_elem_len: PACKED_VARINT_MODE,
+            max_member_len: p.max_member_len,
+            total_member_bytes: p.buf.len().saturating_sub(p.len.saturating_mul(2)),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn has_member_longer_than(&self, limit: usize) -> bool {
+        if self.max_member_len <= limit {
+            return false;
+        }
+        if self.fixed_elem_len != PACKED_VARINT_MODE {
+            return self.len > 0 && usize::from(self.fixed_elem_len) > limit;
+        }
+        let mut pos = 0;
+        while pos < self.buf.len() {
+            let (mlen, m_start) = read_varint(self.buf, pos);
+            if mlen > limit {
+                return true;
+            }
+            let m_end = m_start + mlen;
+            pos = m_end + packed_score_len_at(self.buf, m_end);
+        }
+        false
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn get_score(&self, member: &[u8]) -> Option<f64> {
+        packed_zset_locate(self.buf, self.len, self.fixed_elem_len, member).map(|(_, _, s)| s)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn contains(&self, member: &[u8]) -> bool {
+        packed_zset_locate(self.buf, self.len, self.fixed_elem_len, member).is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn rank(&self, member: &[u8]) -> Option<usize> {
+        self.rank_impl::<true>(member)
+    }
+
+    #[must_use]
+    pub(crate) fn rank_impl<const MEMBER_ONLY: bool>(&self, member: &[u8]) -> Option<usize> {
+        if self.fixed_elem_len != PACKED_VARINT_MODE {
+            let flen = usize::from(self.fixed_elem_len);
+            if member.len() != flen {
+                return None;
+            }
+            let mut pos = 0;
+            for idx in 0..self.len {
+                let m_end = pos + flen;
+                if self.buf[pos..m_end] == *member {
+                    return Some(idx);
+                }
+                pos = m_end + packed_score_len_at(self.buf, m_end);
+            }
+            return None;
+        }
+        let mut pos = 0;
+        let mut idx = 0;
+        while pos < self.buf.len() {
+            let (mlen, m_start) = read_varint(self.buf, pos);
+            let m_end = m_start + mlen;
+            if self.buf[m_start..m_end] == *member {
+                return Some(idx);
+            }
+            idx += 1;
+            pos = m_end + packed_score_len_at(self.buf, m_end);
+        }
+        None
+    }
+
+    #[must_use]
+    pub(crate) fn rank_with_score(&self, member: &[u8]) -> Option<(usize, f64)> {
+        if self.fixed_elem_len != PACKED_VARINT_MODE {
+            let flen = usize::from(self.fixed_elem_len);
+            if member.len() != flen {
+                return None;
+            }
+            let mut pos = 0;
+            for idx in 0..self.len {
+                let m_end = pos + flen;
+                if self.buf[pos..m_end] == *member {
+                    let (score, _) = decode_packed_score_at(self.buf, m_end);
+                    return Some((idx, score));
+                }
+                pos = m_end + packed_score_len_at(self.buf, m_end);
+            }
+            return None;
+        }
+        let mut pos = 0;
+        let mut idx = 0;
+        while pos < self.buf.len() {
+            let (mlen, m_start) = read_varint(self.buf, pos);
+            let m_end = m_start + mlen;
+            if self.buf[m_start..m_end] == *member {
+                let (score, _) = decode_packed_score_at(self.buf, m_end);
+                return Some((idx, score));
+            }
+            idx += 1;
+            pos = m_end + packed_score_len_at(self.buf, m_end);
+        }
+        None
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn iter(&self) -> PackedZSetIter<'a> {
+        PackedZSetIter {
+            buf: self.buf,
+            pos: 0,
+            remaining: self.len,
+            fixed_elem_len: self.fixed_elem_len,
+        }
+    }
+
+    pub(crate) fn iter_desc(&self) -> std::iter::Rev<std::vec::IntoIter<(&'a [u8], f64)>> {
+        self.iter().collect::<Vec<_>>().into_iter().rev()
+    }
+
+    pub(crate) fn for_each_index_slice_asc(
+        &self,
+        start_idx: usize,
+        count: usize,
+        mut f: impl FnMut(&'a [u8], f64),
+    ) {
+        if count == 0 || start_idx >= self.len {
+            return;
+        }
+        let take = count.min(self.len - start_idx);
+        let mut pos = 0;
+        for _ in 0..start_idx {
+            pos = packed_zset_skip_record(self.buf, pos, self.fixed_elem_len);
+        }
+        for _ in 0..take {
+            let (member, score, end) = packed_zset_record_at(self.buf, pos, self.fixed_elem_len);
+            f(member, score);
+            pos = end;
+        }
+    }
+
+    pub(crate) fn for_each_index_slice_desc(
+        &self,
+        start_idx: usize,
+        count: usize,
+        mut f: impl FnMut(&'a [u8], f64),
+    ) {
+        if count == 0 || start_idx >= self.len {
+            return;
+        }
+        let take = count.min(self.len - start_idx);
+        let asc_start = self.len - start_idx - take;
+        let mut pos = 0;
+        for _ in 0..asc_start {
+            pos = packed_zset_skip_record(self.buf, pos, self.fixed_elem_len);
+        }
+        let mut window = Vec::with_capacity(take);
+        for _ in 0..take {
+            let (member, score, end) = packed_zset_record_at(self.buf, pos, self.fixed_elem_len);
+            window.push((member, score));
+            pos = end;
+        }
+        for (member, score) in window.into_iter().rev() {
+            f(member, score);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn index_slice_asc(&self, start_idx: usize, count: usize) -> Vec<(Vec<u8>, f64)> {
+        let mut out = Vec::new();
+        self.for_each_index_slice_asc(start_idx, count, |m, s| out.push((m.to_vec(), s)));
+        out
+    }
+
+    #[must_use]
+    pub(crate) fn index_slice_desc(&self, start_idx: usize, count: usize) -> Vec<(Vec<u8>, f64)> {
+        let mut out = Vec::new();
+        self.for_each_index_slice_desc(start_idx, count, |m, s| out.push((m.to_vec(), s)));
+        out
+    }
+
+    pub(crate) fn for_each_in_score_range(
+        &self,
+        lo: f64,
+        hi: f64,
+        mut f: impl FnMut(&'a [u8], f64),
+    ) {
+        let (lo, hi) = (canon_zero(lo), canon_zero(hi));
+        for (member, score) in self.iter() {
+            let c = canon_zero(score);
+            if c.total_cmp(&hi) == std::cmp::Ordering::Greater {
+                break;
+            }
+            if c.total_cmp(&lo) != std::cmp::Ordering::Less {
+                f(member, score);
+            }
+        }
+    }
+}
 
 /// (frankenredis-ym6ih) Pre-optimization delete path, kept ONLY for the A/B
 /// micro-bench `swap_remove_perf_legacy_vs_new_ym6ih`. This is the original
@@ -9603,7 +12575,7 @@ mod tests {
         let pairs: Vec<(&[u8], &[u8])> = vec![(b"f1", b"v1"), (b"f1", b"v2")];
         let m = super::HashFieldMap::from_unique_pairs_borrowed(&pairs);
         assert!(
-            matches!(m, super::HashFieldMap::Packed(_)),
+            m.is_packed(),
             "a 2-field hash must take the packed path; this test says nothing about the \
              hashtable tier, whose append_known_absent genuinely requires uniqueness"
         );
@@ -9638,7 +12610,7 @@ mod tests {
         let mut map = super::HashFieldMap::try_from_rdb_listpack(blob, 512, 64)
             .expect("valid listpack")
             .expect("unique small listpack retains its raw payload");
-        assert!(matches!(map, super::HashFieldMap::Listpack(_)));
+        assert!(map.is_listpack());
         assert_eq!(map.get(b"alpha"), Some(&b"one"[..]));
         assert_eq!(map.get(b"beta"), Some(&b"2"[..]));
         assert_eq!(
@@ -9655,7 +12627,7 @@ mod tests {
             map.insert(b"alpha".to_vec(), b"replaced".to_vec()),
             Some(b"one".to_vec())
         );
-        assert!(matches!(map, super::HashFieldMap::Packed(_)));
+        assert!(map.is_packed());
         assert_eq!(map.get(b"alpha"), Some(&b"replaced"[..]));
         assert_eq!(map.get(b"beta"), Some(&b"2"[..]));
 
@@ -9749,7 +12721,7 @@ mod tests {
                     .any(|(f, v)| f.len() > PACKED_MAX_VALUE || v.len() > PACKED_MAX_VALUE);
             let map = HashFieldMap::from_unique_pairs_borrowed(&pairs);
             assert_eq!(
-                matches!(map, HashFieldMap::Hash(_)),
+                map.is_hash(),
                 expect_hash,
                 "{label}: hash tier diverged from the two-walk predicate"
             );
@@ -10728,8 +13700,8 @@ mod tests {
             // Same encoding variant (Packed vs Hash) — observable via OBJECT
             // ENCODING and the internal repr the incremental path would reach.
             assert_eq!(
-                std::mem::discriminant(&loop_map),
-                std::mem::discriminant(&bulk_map),
+                loop_map.is_hash(),
+                bulk_map.is_hash(),
                 "variant mismatch for {} pairs",
                 pairs.len()
             );
@@ -10824,7 +13796,7 @@ mod tests {
 
     #[test]
     fn hash_field_map_inline_hash_bytes_preserve_indexmap_semantics() {
-        let mut map = super::HashFieldMap::Hash(Box::new(super::CompactFieldMap::new()));
+        let mut map = super::HashFieldMap::from_compact_hash(super::CompactFieldMap::new());
         let mut oracle: IndexMap<Vec<u8>, Vec<u8>> = IndexMap::new();
         let long_field = b"abcdefghijklmnopqrstuvwxyz0123456789".to_vec();
         let long_value = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".to_vec();
@@ -10984,8 +13956,11 @@ mod tests {
         }
 
         let mut copy = source.clone();
-        let (source_deque, copy_deque) = match (source.repr(), copy.repr()) {
-            (ListRepr::Deque(source_deque), ListRepr::Deque(copy_deque)) => {
+        let (source_deque, copy_deque) = match (
+            source.full_ref().map(|f| f.repr()),
+            copy.full_ref().map(|f| f.repr()),
+        ) {
+            (Some(ListRepr::Deque(source_deque)), Some(ListRepr::Deque(copy_deque))) => {
                 (source_deque, copy_deque)
             }
             _ => {
@@ -10999,8 +13974,11 @@ mod tests {
         assert_eq!(source.get(0), Some(zero.as_slice()));
         assert_eq!(copy.get(0), Some(&b"changed"[..]));
 
-        let (source_deque, copy_deque) = match (source.repr(), copy.repr()) {
-            (ListRepr::Deque(source_deque), ListRepr::Deque(copy_deque)) => {
+        let (source_deque, copy_deque) = match (
+            source.full_ref().map(|f| f.repr()),
+            copy.full_ref().map(|f| f.repr()),
+        ) {
+            (Some(ListRepr::Deque(source_deque)), Some(ListRepr::Deque(copy_deque))) => {
                 (source_deque, copy_deque)
             }
             _ => {
@@ -11160,7 +14138,7 @@ mod tests {
                 list.push_back(elem.clone());
                 oracle.push_back(elem);
             }
-            prop_assert!(matches!(list.repr(), ListRepr::Deque(_)));
+            prop_assert!(list.is_deque());
 
             for (op, elem, raw_idx) in ops {
                 let n = oracle.len();
@@ -11294,9 +14272,9 @@ mod tests {
         }
 
         fn prefix_len(l: &ListValue) -> usize {
-            match l.repr() {
-                ListRepr::Deque(d) => d.rpush_conversion_prefix_len,
-                ListRepr::Packed(_) => 0,
+            match l.full_ref().map(|f| f.repr()) {
+                Some(ListRepr::Deque(d)) => d.rpush_conversion_prefix_len,
+                _ => 0,
             }
         }
 
@@ -12082,10 +15060,10 @@ mod tests {
         let value = ListValue::from_restored_quicklist2_nodes(vec![listpack_node(blob)]);
 
         assert!(
-            matches!(value.repr(), ListRepr::Deque(_)),
+            value.is_deque(),
             "a restored node must retain its listpack representation"
         );
-        let ListRepr::Deque(chunks) = value.repr() else {
+        let Some(ListRepr::Deque(chunks)) = value.full_ref().map(|f| f.repr()) else {
             return;
         };
         assert!(
@@ -12133,20 +15111,25 @@ mod tests {
     ) {
         let mut fused = ListValue::from_restored_quicklist2_nodes(make());
         let (lp_bytes, forced, decided) = (
-            fused.lp_bytes,
-            fused.forced_quicklist,
-            fused.decided_by_write,
+            fused.listpack_byte_len(),
+            fused.is_forced_quicklist(),
+            fused.encoding_decided_by_write(),
         );
         assert_eq!(fused.len(), expect_len, "{label}: element count");
 
         // Re-run the exact fold the old code performed.
         fused.rebuild_growth_state();
-        assert_eq!(fused.lp_bytes, lp_bytes, "{label}: lp_bytes drifted");
+        assert_eq!(
+            fused.listpack_byte_len(),
+            lp_bytes,
+            "{label}: lp_bytes drifted"
+        );
         // multi-node payloads pin forced_quicklist AFTER the fold, so compare the
         // fold's own verdict only where the constructor did not override it.
         if !decided {
             assert_eq!(
-                fused.forced_quicklist, forced,
+                fused.is_forced_quicklist(),
+                forced,
                 "{label}: forced_quicklist drifted"
             );
         }
@@ -12184,7 +15167,7 @@ mod tests {
         };
         let value = ListValue::from_restored_quicklist2_nodes(vec![listpack_node(lp)]);
         assert_eq!(
-            value.lp_bytes, expected,
+            value.listpack_byte_len(), expected,
             "the guard must surrender the derivation for canonical ints stored as strings, so \
              lp_bytes is the RE-ENCODED walk total, not the source blob length"
         );
@@ -12583,9 +15566,9 @@ mod tests {
 
     #[test]
     fn small_collections_stay_compact_and_zero_slack_on_bulk_create() {
-        assert!(std::mem::size_of::<super::HashFieldMap>() <= 32);
-        assert!(std::mem::size_of::<super::GenericSetInner>() <= 32);
-        assert!(std::mem::size_of::<super::GenericSet>() <= 32);
+        assert_eq!(std::mem::size_of::<super::HashFieldMap>(), 16);
+        assert_eq!(std::mem::size_of::<super::GenericSet>(), 16);
+        assert_eq!(std::mem::size_of::<super::ListValue>(), 16);
 
         // 10-field hash: exact packed buffer allocation with zero over-reservation.
         let owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..10)
@@ -12601,24 +15584,16 @@ mod tests {
             .map(|(k, v)| (k.as_slice(), v.as_slice()))
             .collect();
         let hmap = super::HashFieldMap::from_unique_pairs_borrowed(&borrowed_pairs);
-        match &hmap {
-            super::HashFieldMap::Packed(p) => {
-                assert_eq!(p.len(), 10);
-                assert_eq!(p.buf.capacity(), p.buf.len());
-            }
-            other => panic!("expected Packed hash, got {other:?}"),
-        }
+        assert!(hmap.is_packed(), "expected Packed hash, got {hmap:?}");
+        assert_eq!(hmap.len(), 10);
+        assert_eq!(hmap.allocated_heap_bytes(), 128);
 
-        // 50-member string set: exact packed buffer allocation.
+        // 50-member string set: single-allocation fixed-length slab (50x5=250B + 8B -> 320B).
         let members: Vec<Vec<u8>> = (0..50).map(|i| format!("m{i:04}").into_bytes()).collect();
         let gset = super::GenericSet::from_unique_str_members(&members);
-        match gset.inner() {
-            super::GenericSetInner::Packed(p) => {
-                assert_eq!(p.len(), 50);
-                assert_eq!(p.buf.capacity(), p.buf.len());
-            }
-            other => panic!("expected Packed set, got {other:?}"),
-        }
+        assert!(gset.is_packed_storage(), "expected Packed set, got {gset:?}");
+        assert_eq!(gset.len(), 50);
+        assert_eq!(gset.allocated_heap_bytes(), 320);
 
         // 50-member zset with scores 0..49: exact 1-byte compact score encoding (350 B vs 700 B raw f64).
         let zpairs: Vec<(&[u8], f64)> = members
@@ -12699,19 +15674,16 @@ mod tests {
             }
         }
 
-        // 50-element list: exact packed buffer allocation on fresh-key pre-size.
+        // 50-element list: exact packed single-slab allocation on fresh-key pre-size.
         let (mut l, stays_packed) = super::ListValue::with_packed_capacity_for(&members);
         assert!(stays_packed);
         for m in &members {
             l.push_back_borrowed(m);
         }
-        match l.repr() {
-            super::ListRepr::Packed(p) => {
-                assert_eq!(p.len(), 50);
-                assert_eq!(p.buf.capacity(), p.buf.len());
-            }
-            other => panic!("expected Packed list, got {other:?}"),
-        }
+        assert!(l.is_packed(), "expected Packed list, got {l:?}");
+        assert_eq!(l.len(), 50);
+        // 50 x 5B = 250B + 8B header = 258B -> 320B mimalloc slab!
+        assert_eq!(l.allocated_heap_bytes(), 320);
     }
 
     #[test]
