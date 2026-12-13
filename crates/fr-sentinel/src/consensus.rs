@@ -1,6 +1,88 @@
 #![forbid(unsafe_code)]
 
-use crate::{ASK_PERIOD_MS, SentinelRedisInstance, SentinelState};
+use std::collections::BTreeSet;
+
+use crate::{ASK_PERIOD_MS, SentinelRedisInstance, SentinelState, health};
+
+impl SentinelState {
+    /// Peer reachability is independent of master-down votes. A healthy primary
+    /// can go hours without an IS-MASTER-DOWN-BY-ADDR exchange. Keep the full
+    /// voter set for majority calculations, even while a peer is unreachable.
+    pub fn peer_health_tick(&mut self, now: u64) -> BTreeSet<(String, u16)> {
+        let mut pings = BTreeSet::new();
+        let mut events = Vec::new();
+        for master in self.masters.values_mut() {
+            for peer in master.sentinels.values_mut() {
+                let period = self.debug_config.ping_period.min(peer.down_after_period);
+                let link = &mut peer.link;
+                if link.disconnected && link.last_ping_time == 0
+                    || now.saturating_sub(link.last_pong_time) > period
+                        && now.saturating_sub(link.last_ping_time) > period / 2
+                {
+                    // A retry must not reset the first unanswered PING's clock.
+                    health::record_ping_sent(link, now);
+                    pings.insert((peer.addr.ip.clone(), peer.addr.port));
+                }
+                // Redis sentinelCheckSubjectivelyDown measures the outstanding
+                // PING, not the age of the last PONG (which includes idle time).
+                let down = link.act_ping_time != 0
+                    && now.saturating_sub(link.act_ping_time) > peer.down_after_period;
+                if self.tilt || down == peer.is_s_down() {
+                    continue;
+                }
+                peer.set_s_down(down, now);
+                let desc = format!(
+                    "sentinel {} {} {} @ {} {} {}",
+                    peer.runid.as_deref().unwrap_or(&peer.name),
+                    peer.addr.announced_host(self.announce_hostnames),
+                    peer.addr.port,
+                    master.name,
+                    master.addr.announced_host(self.announce_hostnames),
+                    master.addr.port,
+                );
+                events.push((
+                    master.name.clone(),
+                    if down { "+sdown" } else { "-sdown" },
+                    desc,
+                ));
+            }
+        }
+        for (master, event, desc) in events {
+            self.queue_notification_script(&master, event, &desc);
+        }
+        pings
+    }
+
+    /// A single authenticated link may monitor the same peer for several
+    /// primaries. A late PONG must not acknowledge a newer probe.
+    pub fn record_peer_pong(&mut self, key: &str, sent_at: u64, now: u64) {
+        for master in self.masters.values_mut() {
+            let Some(peer) = master.sentinels.get_mut(key) else {
+                continue;
+            };
+            let link = &mut peer.link;
+            if link.act_ping_time == 0 || sent_at < link.act_ping_time {
+                continue;
+            }
+            if link.disconnected {
+                health::record_reconnect(link, now);
+            }
+            health::record_pong(link, now);
+        }
+    }
+
+    pub fn record_peer_disconnect(&mut self, key: &str, now: u64) {
+        for master in self.masters.values_mut() {
+            if let Some(peer) = master.sentinels.get_mut(key) {
+                let link = &mut peer.link;
+                health::record_disconnect(link);
+                if link.act_ping_time == 0 {
+                    link.act_ping_time = now;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ODownVote {
@@ -550,6 +632,94 @@ mod tests {
         let mut o_down_master = make_master();
         o_down_master.flags.insert(InstanceFlags::O_DOWN);
         assert!(should_request_vote(&o_down_master, 1, 1000));
+    }
+
+    #[test]
+    fn peer_loss_changes_ckquorum_without_a_primary_failure_or_vote() {
+        use crate::commands::dispatch_sentinel_command;
+        use fr_protocol::RespFrame;
+
+        let mut state = SentinelState::new();
+        state.monitor("m", "127.0.0.1", 6379, 1).unwrap();
+        let master = state.get_master_mut("m").unwrap();
+        for port in [26380, 26381] {
+            let key = format!("127.0.0.1:{port}");
+            let mut peer =
+                SentinelRedisInstance::new_master(&key, SentinelAddr::new("127.0.0.1", port), 0);
+            peer.flags = InstanceFlags::SENTINEL;
+            peer.initialize_created_link_state(100);
+            peer.down_after_period = 1_200;
+            master.sentinels.insert(key, peer);
+        }
+        let _ = state.drain_pubsub_events();
+        assert!(peer_asks(&state, "m", 2_000).is_empty());
+        assert_eq!(state.peer_health_tick(1_101).len(), 2);
+        for port in [26380, 26381] {
+            state.record_peer_pong(&format!("127.0.0.1:{port}"), 1_101, 1_110);
+        }
+        assert!(state.peer_health_tick(2_110).is_empty());
+        assert_eq!(state.peer_health_tick(2_111).len(), 2);
+        assert_eq!(state.peer_health_tick(2_612).len(), 2);
+        state.record_peer_disconnect("127.0.0.1:26380", 2_700);
+        state.record_peer_pong("127.0.0.1:26380", 1_101, 3_000);
+        state.peer_health_tick(3_311);
+        assert!(state.drain_pubsub_events().is_empty());
+        state.peer_health_tick(3_312);
+        assert_eq!(state.drain_pubsub_events().len(), 2);
+        assert_eq!(
+            dispatch_sentinel_command(&mut state, &[b"CKQUORUM", b"m"]),
+            RespFrame::Error(
+                "NOQUORUM 1 usable Sentinels. Not enough available Sentinels to reach the majority and authorize a failover".into()
+            )
+        );
+        state.record_peer_pong("127.0.0.1:26380", 3_311, 3_313);
+        state.peer_health_tick(3_314);
+        assert_eq!(
+            state.drain_pubsub_events(),
+            vec![(
+                "-sdown".into(),
+                "sentinel 127.0.0.1:26380 127.0.0.1 26380 @ m 127.0.0.1 6379".into()
+            )]
+        );
+        assert!(matches!(
+            dispatch_sentinel_command(&mut state, &[b"CKQUORUM", b"m"]),
+            RespFrame::SimpleString(reply) if reply.starts_with("OK 2 usable")
+        ));
+        let master = state.get_master("m").unwrap();
+        assert_eq!(master.sentinels.len(), 2);
+        assert!(!master.is_s_down());
+        assert!(master.sentinels.values().all(|peer| peer.leader.is_none()));
+    }
+
+    #[test]
+    fn shared_peer_uses_one_ping_but_distinct_down_deadlines() {
+        let mut state = SentinelState::new();
+        let key = "127.0.0.1:26380";
+        for (name, port, period) in [("a", 6379, 500), ("b", 6380, 1_000)] {
+            state.monitor(name, "127.0.0.1", port, 1).unwrap();
+            let mut peer =
+                SentinelRedisInstance::new_master(key, SentinelAddr::new("127.0.0.1", 26380), 0);
+            peer.flags = InstanceFlags::SENTINEL;
+            peer.initialize_created_link_state(100);
+            peer.down_after_period = period;
+            let master = state.get_master_mut(name).unwrap();
+            master.sentinels.insert(key.into(), peer);
+        }
+        assert_eq!(state.peer_health_tick(101).len(), 1);
+        state.tilt = true;
+        state.peer_health_tick(601);
+        assert!(!state.masters["a"].sentinels[key].is_s_down());
+        state.tilt = false;
+        state.peer_health_tick(602);
+        assert!(state.masters["a"].sentinels[key].is_s_down());
+        assert!(!state.masters["b"].sentinels[key].is_s_down());
+        state.record_peer_pong(key, 601, 603);
+        state.peer_health_tick(604);
+        for master in state.masters.values() {
+            let peer = &master.sentinels[key];
+            assert!(!peer.is_s_down());
+            assert_eq!(peer.link.last_pong_time, 603);
+        }
     }
 
     #[test]

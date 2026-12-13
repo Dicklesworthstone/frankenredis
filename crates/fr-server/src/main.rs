@@ -43154,11 +43154,18 @@ fn handle_sentinel_hello_frame(frame: &RespFrame, runtime: &mut Runtime, now_ms:
 /// its own read timeout instead of answering the others, no answer ever came
 /// back, and a quorum above 1 never reached O_DOWN.
 struct SentinelPeerLink {
+    /// Same address key used by hello discovery and known-sentinel config.
+    sentinel_key: String,
     endpoint: sentinel_io::Endpoint,
     link: sentinel_io::Link,
     /// Retain the master and peer identity with each ordered reply, so a late
     /// vote about the old primary cannot affect an adopted topology.
-    pending: VecDeque<(fr_store::SentinelPeerAsk, u64, u64)>,
+    pending: VecDeque<(SentinelPeerRequest, u64)>,
+}
+
+enum SentinelPeerRequest {
+    Ping,
+    Ask(fr_store::SentinelPeerAsk, u64),
 }
 
 /// Questions a peer may leave unanswered on one link before we stop asking.
@@ -43166,22 +43173,39 @@ const SENTINEL_PEER_LINK_MAX_PENDING: usize = 8;
 /// A reply older than this is not coming: drop the link and reopen next period.
 const SENTINEL_PEER_REPLY_TIMEOUT_MS: u64 = 5_000;
 
-/// Put one question to a peer on its link, opening the link when needed. A
-/// write failure drops the link; the next ask period reopens it.
+/// PING and vote requests share the same bounded, authenticated FIFO.
+fn sentinel_peer_link(
+    links: &mut HashMap<SocketAddr, SentinelPeerLink>,
+    endpoint: sentinel_io::Endpoint,
+    now_ms: u64,
+) -> Option<&mut SentinelPeerLink> {
+    let link_key = endpoint.socket_addr().ok()?;
+    if links
+        .get(&link_key)
+        .is_some_and(|link| link.endpoint != endpoint)
+    {
+        links.remove(&link_key);
+    }
+    if let std::collections::hash_map::Entry::Vacant(entry) = links.entry(link_key) {
+        let link = sentinel_io::Link::connect(&endpoint, now_ms).ok()?;
+        entry.insert(SentinelPeerLink {
+            sentinel_key: format!("{}:{}", endpoint.ip, endpoint.port),
+            endpoint,
+            link,
+            pending: VecDeque::new(),
+        });
+    }
+    links
+        .get_mut(&link_key)
+        .filter(|link| link.pending.len() < SENTINEL_PEER_LINK_MAX_PENDING)
+}
+
 fn send_sentinel_peer_ask(
     links: &mut HashMap<SocketAddr, SentinelPeerLink>,
     ask: &fr_store::SentinelPeerAsk,
     runtime: &Runtime,
     now_ms: u64,
 ) {
-    let endpoint = sentinel_io::Endpoint {
-        ip: ask.ip.clone(),
-        port: ask.port,
-        auth: runtime.sentinel_peer_auth(),
-    };
-    let Ok(link_key) = endpoint.socket_addr() else {
-        return;
-    };
     let Some(master) = runtime
         .server_state()
         .store()
@@ -43191,28 +43215,14 @@ fn send_sentinel_peer_ask(
     else {
         return;
     };
-    if links
-        .get(&link_key)
-        .is_some_and(|link| link.endpoint != endpoint)
-    {
-        links.remove(&link_key);
-    }
-    if let std::collections::hash_map::Entry::Vacant(entry) = links.entry(link_key) {
-        let Ok(link) = sentinel_io::Link::connect(&endpoint, now_ms) else {
-            return;
-        };
-        entry.insert(SentinelPeerLink {
-            endpoint,
-            link,
-            pending: VecDeque::new(),
-        });
-    }
-    let link = links
-        .get_mut(&link_key)
-        .expect("inserted Sentinel peer link");
-    if link.pending.len() >= SENTINEL_PEER_LINK_MAX_PENDING {
+    let endpoint = sentinel_io::Endpoint {
+        ip: ask.ip.clone(),
+        port: ask.port,
+        auth: runtime.sentinel_peer_auth(),
+    };
+    let Some(link) = sentinel_peer_link(links, endpoint, now_ms) else {
         return;
-    }
+    };
     let epoch = ask.current_epoch.to_string();
     let master_port = ask.master_port.to_string();
     link.link.queue(&[
@@ -43223,8 +43233,10 @@ fn send_sentinel_peer_ask(
         epoch.as_bytes(),
         ask.runid_arg.as_bytes(),
     ]);
-    link.pending
-        .push_back((ask.clone(), master.config_epoch, now_ms));
+    link.pending.push_back((
+        SentinelPeerRequest::Ask(ask.clone(), master.config_epoch),
+        now_ms,
+    ));
 }
 
 /// Non-blocking drain of a peer link: every complete reply answers the oldest
@@ -43238,7 +43250,13 @@ fn drain_sentinel_peer_link(
 ) -> io::Result<()> {
     let limit = runtime.server.query_buffer_limit.min(1 << 16);
     for frame in link.link.advance(parser_config, limit, now_ms)? {
-        if let Some((ask, config_epoch, _)) = link.pending.pop_front() {
+        let Some((request, sent_at)) = link.pending.pop_front() else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "unexpected peer reply",
+            ));
+        };
+        if let SentinelPeerRequest::Ask(ask, config_epoch) = request {
             let sentinel_state = &runtime.server_state().store().sentinel_state;
             let announce_hostnames = sentinel_state.announce_hostnames;
             let current = sentinel_state
@@ -43261,9 +43279,17 @@ fn drain_sentinel_peer_link(
                     now_ms,
                 );
             }
+        } else if matches!(frame, RespFrame::SimpleString(reply) if reply == "PONG") {
+            runtime
+                .server_state_mut()
+                .store_mut()
+                .sentinel_state
+                .record_peer_pong(&link.sentinel_key, sent_at, now_ms);
+        } else {
+            return Err(io::Error::new(ErrorKind::InvalidData, "invalid peer PONG"));
         }
     }
-    if let Some((_, _, sent_at)) = link.pending.front()
+    if let Some((_, sent_at)) = link.pending.front()
         && now_ms.saturating_sub(*sent_at) > SENTINEL_PEER_REPLY_TIMEOUT_MS
     {
         return Err(io::Error::new(ErrorKind::TimedOut, "peer reply overdue"));
@@ -43407,13 +43433,16 @@ impl SentinelIoState {
                     .sentinel_state
                     .masters
                     .values()
-                    .any(|master| {
-                        master.sentinels.values().any(|instance| {
-                            instance.addr.ip == peer.endpoint.ip
-                                && instance.addr.port == peer.endpoint.port
-                        })
-                    });
-            current && drain_sentinel_peer_link(peer, runtime, &parser, now_ms).is_ok()
+                    .any(|master| master.sentinels.contains_key(&peer.sentinel_key));
+            if current && drain_sentinel_peer_link(peer, runtime, &parser, now_ms).is_ok() {
+                return true;
+            }
+            runtime
+                .server_state_mut()
+                .store_mut()
+                .sentinel_state
+                .record_peer_disconnect(&peer.sentinel_key, now_ms);
+            false
         });
         self.probes.retain(|_, probe| {
             if !probe.target.is_current(runtime) {
@@ -43524,6 +43553,22 @@ fn run_sentinel_monitoring_tick(runtime: &mut Runtime, now_ms: u64, state: &mut 
     // Advance the failover state machine at 10 Hz (matching upstream sentinelTimer)
     // so multi-step failovers complete in ~500ms rather than 5+ seconds.
     state.last_failover_step_ms = now_ms;
+    let pings = runtime
+        .server_state_mut()
+        .store_mut()
+        .sentinel_state
+        .peer_health_tick(now_ms);
+    for (ip, port) in pings {
+        let endpoint = sentinel_io::Endpoint {
+            ip,
+            port,
+            auth: runtime.sentinel_peer_auth(),
+        };
+        if let Some(link) = sentinel_peer_link(&mut state.peer_links, endpoint, now_ms) {
+            link.link.queue(&[b"PING"]);
+            link.pending.push_back((SentinelPeerRequest::Ping, now_ms));
+        }
+    }
     let failover_io = runtime.sentinel_failover_step(now_ms);
 
     if probe_due {
@@ -58925,6 +58970,69 @@ $1\r\n0\r\n$3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n
     }
 
     #[test]
+    fn sentinel_peer_ping_and_down_question_share_an_ordered_connection() {
+        let primary = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let primary_addr = primary.local_addr().unwrap();
+        let listener = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let mut runtime = Runtime::default_strict();
+        monitor_test_sentinel_target(&mut runtime, "m", primary_addr);
+        runtime.sentinel_process_hello(
+            &format!(
+                "127.0.0.1,{},{},0,m,127.0.0.1,{},0",
+                peer_addr.port(),
+                "b".repeat(40),
+                primary_addr.port()
+            ),
+            1_000,
+        );
+        let mut state = crate::SentinelIoState::default();
+        crate::run_sentinel_monitoring_tick(&mut runtime, 2_100, &mut state);
+        let mut peer = accept_sentinel_test_stream(&listener);
+        runtime
+            .server_state_mut()
+            .store_mut()
+            .sentinel_state
+            .get_master_mut("m")
+            .unwrap()
+            .set_s_down(true, 2_101);
+        let asks = runtime.sentinel_peer_asks(2_101);
+        assert_eq!(asks.len(), 1);
+        crate::send_sentinel_peer_ask(&mut state.peer_links, &asks[0], &runtime, 2_101);
+        state.advance(&mut runtime, 2_102);
+        let parser = ParserConfig::default();
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_frame_from_stream(&mut peer, &mut buf, &parser, usize::MAX).unwrap(),
+            replica_handshake_frame(&[b"PING"])
+        );
+        assert_eq!(
+            read_frame_from_stream(&mut peer, &mut buf, &parser, usize::MAX).unwrap(),
+            replica_handshake_frame(&[
+                b"SENTINEL",
+                b"IS-MASTER-DOWN-BY-ADDR",
+                b"127.0.0.1",
+                primary_addr.port().to_string().as_bytes(),
+                b"0",
+                b"*",
+            ])
+        );
+        peer.write_all(b"+PONG\r\n*3\r\n:1\r\n$1\r\n*\r\n:0\r\n")
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !state.peer_links[&peer_addr].pending.is_empty() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            state.advance(&mut runtime, 2_103);
+            thread::yield_now();
+        }
+        let master = &runtime.server_state().store().sentinel_state.masters["m"];
+        let instance = &master.sentinels[&asks[0].sentinel_key];
+        assert_eq!(instance.link.last_pong_time, 2_103);
+        assert_eq!(instance.last_master_down_reply_time, 2_103);
+        assert!(!instance.link.disconnected);
+    }
+
+    #[test]
     fn silent_sentinel_targets_leave_the_client_loop_and_votes_responsive() {
         let listeners: Vec<_> = (0..4)
             .map(|_| StdTcpListener::bind(("127.0.0.1", 0)).unwrap())
@@ -68651,7 +68759,7 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
 
     #[test]
     fn lazyfree_query_buffer_releases_idle_capacity_and_preserves_partial_frame() {
-        let mut runtime = Runtime::default_strict();
+        let runtime = Runtime::default_strict();
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_peer, _) = listener.accept().unwrap();
