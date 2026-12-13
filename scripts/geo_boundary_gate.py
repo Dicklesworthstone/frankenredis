@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import shlex
 import socket
 import subprocess
 import sys
@@ -148,7 +149,7 @@ def _check_pole_order(reply):
     return []
 
 
-def run_suite(od, fd):
+def run_suite(od, fd, wire=None):
     new_diffs = []
     known_diffs = []
     query_count = 0
@@ -161,11 +162,22 @@ def run_suite(od, fd):
     def both(known, *args, check_raw=True):
         nonlocal query_count
         query_count += 1
+        argv = []
         for a in args:
             b = a if isinstance(a, bytes) else str(a).encode("utf-8")
             input_hasher.update(b"%d:%s|" % (len(b), b))
+            if wire is not None:
+                argv.append(b.hex())
         o_val, o_raw = od.cmd_raw(*args)
         f_val, f_raw = fd.cmd_raw(*args)
+        if wire is not None:
+            # Only fixed public fixtures. Preserve binary member names, reply
+            # types and ordering without including host paths or addresses.
+            wire.write(json.dumps({
+                "index": query_count, "argv_hex": argv,
+                "comparison": "pb7zp" if known else "strict",
+                "oracle_resp_hex": o_raw.hex(), "candidate_resp_hex": f_raw.hex(),
+            }, separators=(",", ":")) + "\n")
         if known:
             known_oracle_hasher.update(o_raw)
             known_candidate_hasher.update(f_raw)
@@ -406,9 +418,13 @@ def _parse_extra_args(argv):
     return log_jsonl, remaining
 
 
-def _emit_report(result, *, log_jsonl=None, candidate_sha=None, oracle_sha=None, duration_ms=0):
+def _emit_report(result, *, log_jsonl=None, wire_path=None, candidate_sha=None,
+                 oracle_sha=None, duration_ms=0):
     known = result["known"]
     new = result["new"]
+    if result["query_count"] <= 0:
+        raise ValueError("GEO boundary suite executed no queries")
+    control_caught = _self_test() == 0
     print("=" * 60)
     for a, o, f in known[:5]:
         print(f"KNOWN-pb7zp {' '.join(map(str, a))}")
@@ -419,13 +435,7 @@ def _emit_report(result, *, log_jsonl=None, candidate_sha=None, oracle_sha=None,
     print("-" * 60)
 
     if log_jsonl is not None:
-        log_jsonl.parent.mkdir(parents=True, exist_ok=True)
         revision = _git_revision()
-        control_caught = bool(_check_any_multiset(
-            [b"wtc one", b"union square", b"central park n/q/r"],
-            [b"central park n/q/r", b"4545", b"union square"],
-            [b"wtc one", b"union square", b"central park n/q/r"],
-        )) and bool(_check_pole_order([b"n2", b"n1"]))
         records = [
             {
                 "schema_version": "fr_testlog_v1",
@@ -445,6 +455,9 @@ def _emit_report(result, *, log_jsonl=None, candidate_sha=None, oracle_sha=None,
                     "queries": result["query_count"],
                     "strict_divergences": len(new),
                     "known_pb7zp_exceptions": len(known),
+                    "pb7zp_expected_digest": result["known_expected_digest"],
+                    "pb7zp_actual_digest": result["known_actual_digest"],
+                    "wire_sha256": hashlib.sha256(wire_path.read_bytes()).hexdigest(),
                 },
                 "duration_ms": duration_ms,
                 "outcome": "pass" if not new else "fail",
@@ -455,8 +468,9 @@ def _emit_report(result, *, log_jsonl=None, candidate_sha=None, oracle_sha=None,
                     f"--redis-bin <redis-7.2.4-bin>"
                     + (f" --fr-sha256 {candidate_sha}" if candidate_sha else "")
                     + (f" --redis-sha256 {oracle_sha}" if oracle_sha else "")
+                    + f" --log-jsonl {shlex.quote(log_jsonl.name)}"
                 ),
-                "artifact_refs": ["<log-jsonl>"],
+                "artifact_refs": [wire_path.name],
             },
             {
                 "schema_version": "fr_testlog_v1",
@@ -478,19 +492,21 @@ def _emit_report(result, *, log_jsonl=None, candidate_sha=None, oracle_sha=None,
                 "reason_code": "planted_control_caught" if control_caught else "planted_control_missed",
                 "exit_code": 0 if control_caught else 1,
                 "replay_cmd": "python3 scripts/geo_boundary_gate.py --self-test",
-                "artifact_refs": ["<log-jsonl>"],
+                "artifact_refs": [log_jsonl.name],
             },
         ]
         with log_jsonl.open("w", encoding="utf-8") as fh:
             for rec in records:
                 fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
 
+    if not control_caught:
+        return 1
     if new:
         print(f"FAIL — {len(new)} NEW GEO boundary / COUNT ANY / pole divergence(s)")
         return 1
     print(
-        f"PASS — GEO boundary, COUNT ANY & pole scan byte-exact vs redis 7.2.4 "
-        f"({result['query_count']} queries, {len(known)} known-pb7zp near-global edge cases tracked)"
+        f"PASS — GEO boundary, COUNT ANY & pole scan strict comparisons vs Redis 7.2.4 "
+        f"({result['query_count']} queries, {len(known)} pb7zp differences tracked separately)"
     )
     return 0
 
@@ -514,17 +530,24 @@ def main():
         sys.exit(f"ERROR: {exc}")
 
     t0 = time.monotonic()
+    wire_path = None
     with ExitStack() as stack:
         fp_proc, fp = start(stack, "candidate", *candidate, False, None, False)
         rp_proc, rp = start(stack, "oracle", *oracle, False, None, False)
+        wire = None
+        if log_jsonl is not None:
+            log_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            wire_path = log_jsonl.with_name(log_jsonl.name + ".wire.jsonl")
+            wire = stack.enter_context(wire_path.open("w", encoding="ascii"))
         with RawRespClient(rp) as od, RawRespClient(fp) as fd:
-            result = run_suite(od, fd)
+            result = run_suite(od, fd, wire)
         for role, proc in (("candidate", fp_proc), ("oracle", rp_proc)):
             if proc.poll() is not None:
                 raise RuntimeError(f"{role} exited early ({proc.returncode})")
     return _emit_report(
         result,
         log_jsonl=log_jsonl,
+        wire_path=wire_path,
         candidate_sha=candidate[1],
         oracle_sha=oracle[1],
         duration_ms=int((time.monotonic() - t0) * 1000),

@@ -33,13 +33,24 @@ verify_live_pairs() {
 
 verify_p0_gates() {
     local fr="$1" rd="$2" out_dir="$3" gate_bin="${4:-}"
+    local version fr_hash rd_hash
     mkdir -p "$out_dir"
+    version="$(python3 -B -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+    fr_hash="$(python3 -B -c 'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())' "$fr")"
+    rd_hash="$(python3 -B -c 'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())' "$rd")"
     python3 -B scripts/config_defaults_gate.py \
         --bin "$fr" --redis-bin "$rd" \
         --report "$out_dir/config_defaults.json" 2>&1 | tee "$out_dir/config_defaults.log"
     python3 -B scripts/function_fcall_gate.py \
         --bin "$fr" --redis-bin "$rd" \
+        --fr-sha256 "$fr_hash" --redis-sha256 "$rd_hash" \
         --log-jsonl "$out_dir/function_fcall.jsonl" 2>&1 | tee "$out_dir/function_fcall.log"
+    # Live registration does not exercise the three cold loaders. Use the
+    # exact pair from the command comparison for both boots of each dataset.
+    python3 -B scripts/published_binary_persistence_gate.py --redis-migration-only \
+        --binary "$fr" --sha256 "$fr_hash" --version "$version" \
+        --redis-bin "$rd" --redis-sha256 "$rd_hash" \
+        --output "$out_dir/redis_migration" 2>&1 | tee "$out_dir/redis_migration.log"
     python3 -B scripts/geo_boundary_gate.py \
         --bin "$fr" --redis-bin "$rd" \
         --log-jsonl "$out_dir/geo_boundary.jsonl" 2>&1 | tee "$out_dir/geo_boundary.log"

@@ -235,6 +235,19 @@ Strict command semantics, tail-aware scheduling, and recoverable persistence pip
 
 `Runtime::execute_frame` applies runtime policy. The TCP server also parses and validates requests before dispatch, so test failures on both paths.
 
+#### Sizing bulk writes in hardened mode
+
+The [hardened parser limit](crates/fr-config/src/lib.rs) counts **all 1,024 array elements**, including the verb, key and every option. For a command with `f` fixed arguments and `w` arguments per record, a batch can hold at most `floor((1024 - f) / w)` records. Bulk string and byte limits apply independently.
+
+| Request without options | Elements per record | Largest batch by element count | First oversized batch |
+|---|---:|---:|---:|
+| `SADD key member …` | 1 | 1,022 members | 1,023 |
+| `GEOADD key longitude latitude member …` | 3 | 340 points | 341 |
+
+On executable `3b493211` in hardened mode, both oversized batches produced `ERR Protocol error: invalid multibulk length`, closed the connection and left an absent key absent. A writer still sending the payload can see a broken pipe before it reads that error. The threat ledger recorded `protocol_parse_failure`. Strict mode and Redis 7.2.4 `e837dbb2` accepted both batches.
+
+For independent records, send the largest batch followed by a one-record request. Check each reply and confirm the final cardinality with `SCARD` or `ZCARD`. Pipelining saves round trips while retaining a separate array for each request. Other clients can observe a partially completed import. If atomic visibility matters, account for that requirement before splitting the write.
+
 ### 3. Differential conformance against the real oracle
 
 There is one behavioral target: Redis 7.2.4. FrankenRedis checks it through several independent evidence classes instead of trusting one home-grown suite. The bespoke `fr-conformance` corpus runs the same fixtures against FrankenRedis and a pinned Redis 7.2.4 oracle and diffs the observable replies. Targeted Python gates probe interop, persistence, replication, RESP behavior, scripting, fuzzed command sequences, and other surfaces. On top of that, FrankenRedis now runs **Redis 7.2.4's own unmodified Tcl tests** through upstream's native external-server mode.
@@ -961,6 +974,14 @@ All three servers report a stored count of 3. Reading back the members reveals t
 
 In the source, `geo_search_in_cell_order` passes a visitor to `zset_try_for_each_in_score_ranges`. A candidate counts only after the radius or box test accepts it. Once the collector reaches the requested limit, `ControlFlow::Break` ends both the current range and the walk over the remaining cells. The collector can then sort the selected members. A nearest-neighbor query without `ANY` has to consider qualifying points in later cells too.
 
+#### Checking which points survived the cutoff
+
+The [GEO comparison](scripts/geo_boundary_gate.py) runs the seven-place New York example from Redis with both insertion orders. It checks the complete reply bytes, then counts occurrences of each member before and after `ASC` and `DESC`. Comparing counts catches a point visited twice through overlapping cells. Comparing only the set of names would lose that information. For a stored search the test also reads the destination with `ZRANGE … WITHSCORES` so that an incorrect score or a different third member is visible even when the stored count agrees.
+
+On the seven-place input, strict executables `3b493211` and `5472ae1b` selected `wtc one`, `union square` and `central park n/q/r` for `COUNT 3 ANY`. Asking for ascending distance reversed their order. A separate polar search from `n1` at 45° E, 65° N visited `n1` before `n2` at 135° W, 85.05° N. Both results match Redis 7.2.4.
+
+The comparison reports two groups. On those executables all 510 required wire comparisons matched. Of 389 comparisons tracked separately under `pb7zp`, 56 differed. That group includes tied distances, antimeridian and very large searches. To inspect one difference, run with `--log-jsonl geo.jsonl` and look up its one-based index in `geo.jsonl.wire.jsonl`. Each row preserves the argument bytes and both RESP replies in hex, including binary names and line endings.
+
 ### BITFIELD: atomic multi-counter ops on a single string
 
 `BITFIELD key GET|SET|INCRBY|OVERFLOW type offset [value]` lets you treat a single Redis string as a packed array of fixed-width signed (`i#`) or unsigned (`u#`) integers, and do **multiple operations atomically** in one call:
@@ -1170,6 +1191,8 @@ Under calibrated memory accounting, pending allocations still count toward memor
 One useful control is to send the same 100,000 numeric arguments to `EXISTS` against an empty database. It exercises the connection without creating a set. On executable `77178c6c`, both that control and a `SADD` followed by `UNLINK` left exactly 2,097,152 bytes of spare input capacity after five seconds. In the deletion run, `used_memory` went from 791,397 bytes to 6,841,421 at peak, settled at 2,888,632, then fell to 791,044 when the writer closed. That last step explains why a test that reconnects after every command can miss the problem.
 
 The Redis 7.2.4 `unit/lazyfree` external test passed four of four cases against Redis, two against `77178c6c` and one against `f6082e1a`. Those results identify the tested executables. The worker and buffer policies described here still need the same test on a fresh build.
+
+On `3b493211` in strict mode, all four unmodified `unit/lazyfree` tests passed. In hardened mode the first test stopped at the 100,002-element `SADD`, before `UNLINK` ran. The [lifecycle probe](scripts/lazyfree_lifecycle_gate.py) uses 1,000 members per request so it can observe reclamation in both modes. The [batch limit](#sizing-bulk-writes-in-hardened-mode) also explains why the upstream GEO fuzz case can stop during fixture loading before it compares any search results.
 
 #### What an expiration leaves behind
 
@@ -1628,6 +1651,24 @@ Stage 3 records ten attempts per job type. A job that finishes before the second
 - Encoder selects a compact upstream type tag per value shape (listpack/intset/hashtable/skiplist/quicklist).
 - The [object type table](#rdb-v11-byte-layout-walked) distinguishes the three upstream stream layouts, legacy containers and private extensions.
 - Check the RDB version and object types before importing. A field deadline uses a private object type. A function library can parse differently even with a valid checksum.
+
+### Checking a function library through two cold starts
+
+A library can load from a client and still fail when the server reads it from a snapshot. To separate those paths, the [migration comparison](scripts/published_binary_persistence_gate.py) asks Redis 7.2.4 to save two libraries in separate databases on disk. They differ in the spelling of the name on the first line. One uses `#!lua name=foo` and the other uses `#!lua name="foo"`. Both register `foo` and return the integer `7`.
+
+For each spelling, Redis and the strict and hardened FrankenRedis readers receive **private copies of the same bytes**. This matters because a reader may reorganize a legacy AOF when opening it. Saving independently for each reader can also produce different snapshots even when the keys match.
+
+| Files at first boot | What the reader must recover |
+|---|---|
+| `dump.rdb` | Original key and callable function, with no tail marker |
+| Single `appendonly.aof` | The same RDB preamble followed by a RESP `SET` that creates the tail marker |
+| Multipart AOF | A manifest ordering the RDB base before an incremental file containing the same `SET` |
+
+At each boot the probe compares the original source bytes from `FUNCTION LIST LIBRARYNAME foo WITHCODE` and the result of `FCALL foo 0`. Checking both catches a stale callable and a loader that silently rewrites the library header. On the first boot it selects database 3 and increments a counter. The snapshot case explicitly saves. The AOF cases rely on the append path. After a graceful shutdown a fresh process must recover the library, the original key, the expected tail state and the counter value `1`.
+
+Two negative controls isolate different failure causes. One stores invalid function metadata under a valid CRC64. The other flips one checksum bit in a valid library snapshot. A rejection must happen before readiness. The probe checks the files left by the failed loader and preserves its diagnostics. Redis can move a legacy AOF into a manifest directory before rejecting it. The comparison checks that exact move only on Redis.
+
+The [prebuilt upgrade instructions](scripts/README.md#prebuilt-release-restart-and-upgrade-gate) cover a separate question, whether data written by a different FrankenRedis executable survives an upgrade and another restart. Compare executable hashes as well as version strings. Two builds can share a version number.
 
 ### Moving a hash with field deadlines
 

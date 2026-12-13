@@ -106,14 +106,76 @@ def read_object(path):
     return value
 
 
+def check_migration_report(directory, candidate, oracle):
+    """Verify the two boots and identical input files for all three readers."""
+    report = read_object(directory / "report.json")
+    events = directory / "events.jsonl"
+    if (report.get("scenario") != "redis_migration" or report.get("passed") is not True
+            or not isinstance(report.get("current"), dict)
+            or report["current"].get("sha256") != candidate
+            or report.get("redis") != {"version": "7.2.4", "sha256": oracle}
+            or report.get("previous") is not None or candidate == oracle
+            or report.get("events_sha256") != sha256_file(events)):
+        raise ValueError("Redis migration failed or inputs changed")
+    rows = {}
+    with events.open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            if (not isinstance(row, dict) or row.get("passed") is not True
+                    or not isinstance(row.get("check"), str) or row["check"] in rows):
+                raise ValueError("invalid or duplicate Redis migration check")
+            rows[row["check"]] = row
+    if report.get("check_count") != len(rows) or report.get("checks") != list(rows):
+        raise ValueError("incomplete Redis migration events")
+    for prefix in ("", "hardened-", "redis-"):
+        for layout in ("rdb", "legacy-aof", "multipart-aof"):
+            for case in ("broken-quote", "checksum-corrupt"):
+                name = f"{prefix}function-{case}-{layout}"
+                diagnostic = rows.get(f"{name}:load-failure-diagnostic", {})
+                log = directory / f"{name}.log"
+                if (f"{name}:never-ready" not in rows or f"{name}:startup-exit" not in rows
+                        or diagnostic.get("log") != log.name or not log.is_file()
+                        or diagnostic.get("log_sha256") != sha256_file(log)):
+                    raise ValueError(f"{name}: missing or changed startup evidence")
+    for source in ("plain", "quoted"):
+        writer = f"redis-source-{source}"
+        snapshot = directory / writer / "dump.rdb"
+        if (rows.get(f"{writer}:running-executable", {}).get("sha256") != oracle
+                or any(f"{writer}:{action}" not in rows for action in
+                       ("owned-process", "version", "load", "call", "seed", "save", "graceful-shutdown"))
+                or not snapshot.is_file()):
+            raise ValueError(f"{writer}: missing Redis snapshot or writer")
+        original = sha256_file(snapshot)
+        for layout in ("rdb", "legacy-aof", "multipart-aof"):
+            name = f"redis-{source}-{layout}"
+            expected = rows.get(f"oracle-{name}:same-input", {}).get("files")
+            if not isinstance(expected, dict) or not expected:
+                raise ValueError(f"{name}: missing Redis migration inputs")
+            if layout == "rdb" and expected != {"dump.rdb": original}:
+                raise ValueError(f"{name}: Redis source snapshot changed")
+            for prefix, digest in (("oracle-", oracle), ("", candidate), ("hardened-", candidate)):
+                case = prefix + name
+                if (rows.get(f"{case}:same-input", {}).get("files") != expected
+                        or rows.get(f"{case}:original-unchanged", {}).get("sha256") != original):
+                    raise ValueError(f"{case}: different Redis migration inputs")
+                for boot, key in (("first", "write"), ("restart", "counter")):
+                    step = f"{case}-{boot}"
+                    if (rows.get(f"{step}:running-executable", {}).get("sha256") != digest
+                            or any(f"{step}:{action}" not in rows for action in
+                                   ("owned-process", "source", "original", "tail", "call", "select",
+                                    key, "graceful-shutdown"))):
+                        raise ValueError(f"{step}: missing or mismatched Redis migration boot")
+
+
 def check_report_binaries(directory):
-    """Bind the two independently written JSON reports to the live run."""
+    """Bind the independently written reports to the staged live run."""
     candidate = sha256_file(directory / "bin/frankenredis")
     oracle = sha256_file(directory / "bin/redis-server")
     lines = (directory / "live.log").read_text().splitlines()
     verdict = rf"PASS: [1-9]\d* live comparisons, candidate={candidate} oracle={oracle}"
     if not lines or not re.fullmatch(verdict, lines[-1]) or candidate == oracle:
         raise ValueError("live comparison binary mismatch")
+    check_migration_report(directory / "p0_gates/redis_migration", candidate, oracle)
     for name in ("rc2_whole_system_qualification", "memory_calibration_gate"):
         report = read_object(directory / f"{name}_report.json")
         if (report.get("all_passed") is not True

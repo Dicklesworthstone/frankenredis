@@ -6,6 +6,8 @@ runner builds nothing, touches no existing dataset, and retains every log/RDB.
 Its receipt qualifies the supplied artifacts, never an unrelated source tree.
 Checksum-valid function-library snapshots also exercise startup rejection through
 standalone RDB, legacy AOF preambles, and multipart AOF bases.
+The explicit --redis-migration-only lane compares the staged pair in /dsr.
+It never issues a previous-writer upgrade verdict.
 """
 
 import argparse
@@ -35,13 +37,14 @@ class Receipt:
     def __init__(self, output):
         self.output = output
         self.checks = []
+        self.binaries = {}
 
     def check(self, name, condition, **observed):
+        with (self.output / "events.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"check": name, "passed": bool(condition), **observed}) + "\n")
         if not condition:
             raise RuntimeError(f"failed check: {name}")
         self.checks.append(name)
-        with (self.output / "events.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"check": name, "passed": True, **observed}) + "\n")
 
 
 class RespConnection:
@@ -146,7 +149,13 @@ class OwnedServer:
                 f"{self.label}:owned-process",
                 isinstance(info, bytes) and f"process_id:{self.process.pid}".encode()
                 in info.split(b"\r\n"),
+                pid=self.process.pid,
             )
+            # The path may have been replaced while this child was starting.
+            image = Path(f"/proc/{self.process.pid}/exe") if sys.platform == "linux" else self.binary
+            actual = sha256(image)
+            self.receipt.check(f"{self.label}:running-executable",
+                               actual == self.receipt.binaries[self.binary], sha256=actual)
             self.owns_connection = True
             return self
         except BaseException:
@@ -184,6 +193,7 @@ class OwnedServer:
             self.receipt.check(
                 f"{self.label}:graceful-shutdown",
                 not forced and self.process is not None and self.process.returncode == 0,
+                exit_code=self.process.returncode,
             )
 
     def __exit__(self, exc_type, exc_value, exc_traceback):
@@ -194,6 +204,9 @@ def pinned_binary(path, expected, receipt, label):
     binary = path.resolve(strict=True)
     receipt.check(f"{label}:executable", binary.is_file() and os.access(binary, os.X_OK))
     receipt.check(f"{label}:sha256", sha256(binary) == expected)
+    if expected in receipt.binaries.values():
+        raise ValueError(f"{label}: duplicate executable SHA-256 across roles")
+    receipt.binaries[binary] = expected
     return binary
 
 
@@ -281,7 +294,7 @@ def check_persistence_files(data, expected, label, receipt):
 
 
 def rejected_function_startup(binary, data, label, options, receipt, *,
-                              ready_marker, mode, redis_oracle=False):
+                              ready_marker, mode, corrupt_crc, redis_oracle=False):
     # Snapshot the files the server will actually consume, not just the retained
     # reference fixture outside its data directory. Failed candidate startup may
     # neither replace these bytes nor publish a new persistence generation.
@@ -323,17 +336,21 @@ def rejected_function_startup(binary, data, label, options, receipt, *,
         exit_code=returncode, target="redis-oracle" if redis_oracle else "candidate",
     )
     diagnostic = log_path.read_text(errors="replace").lower()
-    receipt.check(
-        f"{label}:load-failure-diagnostic",
-        any(message in diagnostic for message in
-            ("failed to load", "failed loading library", "failed creating function",
-             "checksum", "crc", "corrupt", "invalid")),
-    )
+    # A fixture path containing "checksum-corrupt" must not pass a search
+    # for the word "checksum". Stock distinguishes the two failure paths.
+    # The candidate can report InvalidFrame for either on-disk input.
+    if redis_oracle:
+        expected = "wrong rdb checksum" if corrupt_crc else "failed loading library"
+    else:
+        expected = "error: failed to load rdb from" if mode == "rdb" else "error: failed to load aof from"
+    receipt.check(f"{label}:load-failure-diagnostic", expected in diagnostic,
+                  log=log_path.name, log_sha256=sha256(log_path),
+                  fixture="checksum" if corrupt_crc else "function-load")
     receipt.check(f"{label}:never-ready", ready_marker.lower() not in diagnostic)
     check_persistence_files(data, expected_files, label, receipt)
 
 
-def exercise_function_library_startup(binary, version, receipt, *, redis_oracle=False):
+def exercise_function_library_startup(binary, version, receipt, *, reader_mode="strict"):
     """The same fixture matrix can run against an independently pinned oracle.
 
     A positive control for every entry mode prevents a bad launch configuration
@@ -341,7 +358,10 @@ def exercise_function_library_startup(binary, version, receipt, *, redis_oracle=
     insufficient: each positive control verifies the spawned process ID, restored
     keys, an evaluated registration, and incremental AOF replay.
     """
-    receipt.check("function-startup:crc64-reference", crc64_redis(b"123456789") == 0xE9C6D914C4B8D9CA)
+    redis_oracle = reader_mode == "redis"
+    prefix = "" if reader_mode == "strict" else f"{reader_mode}-"
+    receipt.check(f"{prefix}function-startup:crc64-reference",
+                  crc64_redis(b"123456789") == 0xE9C6D914C4B8D9CA)
     ready_marker = "Ready to accept connections" if redis_oracle else f"FrankenRedis v{version} ready"
     computed = (
         b"#!lua name=checkpoint\nlocal suffix = '_fn'\n"
@@ -374,23 +394,30 @@ def exercise_function_library_startup(binary, version, receipt, *, redis_oracle=
         if corrupt_crc:
             snapshot = snapshot[:-1] + bytes([snapshot[-1] ^ 0x01])
         original = receipt.output / f"function-{case}.rdb"
-        with original.open("xb") as stream:
-            stream.write(snapshot)
+        if reader_mode == "strict":
+            with original.open("xb") as stream:
+                stream.write(snapshot)
+        else:
+            receipt.check(f"{prefix}function-{case}:same-input", original.read_bytes() == snapshot)
         original_hash = sha256(original)
         for mode in ("rdb", "legacy-aof", "multipart-aof"):
-            label = f"function-{case}-{mode}"
+            label = f"{prefix}function-{case}-{mode}"
             data, options = function_startup_data(
                 receipt.output, label, snapshot, mode, redis_oracle=redis_oracle,
             )
+            if not redis_oracle:
+                options += ("--mode", reader_mode)
             if not valid:
                 rejected_function_startup(
                     binary, data, label, options, receipt,
-                    ready_marker=ready_marker, mode=mode, redis_oracle=redis_oracle,
+                    ready_marker=ready_marker, mode=mode, corrupt_crc=corrupt_crc,
+                    redis_oracle=redis_oracle,
                 )
                 continue
             with OwnedServer(binary, version, data, label, receipt,
                              persistence_options=options,
-                             ready_marker=ready_marker) as server:
+                             ready_marker=ready_marker if redis_oracle else
+                             f"{ready_marker} (mode={reader_mode},") as server:
                 receipt.check(f"{label}:restored-key", server.cmd("GET", "function-marker") == b"loaded")
                 receipt.check(f"{label}:computed-function", server.cmd("FCALL", "computed_fn", 0) == b"restored")
                 check_library_code(server, receipt, label, b"checkpoint", libraries[0])
@@ -400,7 +427,8 @@ def exercise_function_library_startup(binary, version, receipt, *, redis_oracle=
                 receipt.check(f"{label}:default-database", server.cmd("SELECT", 0) == b"OK")
                 receipt.check(f"{label}:aof-tail", server.cmd("GET", "tail-marker") ==
                               (None if mode == "rdb" else b"present"))
-        receipt.check(f"function-{case}:original-rdb-unchanged", sha256(original) == original_hash)
+        receipt.check(f"{prefix}function-{case}:original-rdb-unchanged",
+                      sha256(original) == original_hash, sha256=original_hash)
 
 
 def check_library_code(server, receipt, label, name, source):
@@ -413,11 +441,10 @@ def check_library_code(server, receipt, label, name, source):
                   sha256=hashlib.sha256(source).hexdigest())
 
 
-def exercise_redis_function_upgrade(oracle, binary, version, receipt, *,
-                                    redis_reader=False, label_prefix=""):
-    """Load an actual Redis SAVE, then check a new write across a second boot."""
+def exercise_redis_function_upgrade(oracle, binary, version, receipt):
+    """Create one SAVE per source. Give all readers identical private copies."""
     for variant, header in (("plain", b"#!lua name=foo"), ("quoted", b'#!lua name="foo"')):
-        label = f"{label_prefix}redis-source-{variant}"
+        label = f"redis-source-{variant}"
         data = receipt.output / label
         code = header + b"\nredis.register_function('foo',function() return 7 end)"
         with OwnedServer(oracle, "7.2.4", data, label, receipt,
@@ -431,30 +458,41 @@ def exercise_redis_function_upgrade(oracle, binary, version, receipt, *,
         original = data / "dump.rdb"
         snapshot = original.read_bytes()
         original_hash = hashlib.sha256(snapshot).hexdigest()
-        for mode in ("rdb", "legacy-aof", "multipart-aof"):
-            case = f"{label_prefix}redis-{variant}-{mode}"
-            dest, options = function_startup_data(
-                receipt.output, case, snapshot, mode, redis_oracle=redis_reader,
-            )
-            for boot in ("first", "restart"):
-                step = f"{case}-{boot}"
-                with OwnedServer(binary, version, dest, step, receipt,
-                                 persistence_options=options,
-                                 ready_marker="Ready to accept connections" if redis_reader else None) as reader:
-                    check_library_code(reader, receipt, step, b"foo", code)
-                    receipt.check(f"{step}:call", reader.cmd("FCALL", "foo", 0) == 7)
-                    receipt.check(f"{step}:original", reader.cmd("GET", "original") == b"source")
-                    receipt.check(f"{step}:tail", reader.cmd("GET", "tail-marker") ==
-                                  (None if mode == "rdb" else b"present"))
-                    receipt.check(f"{step}:select", reader.cmd("SELECT", 3) == b"OK")
-                    if boot == "first":
-                        receipt.check(f"{step}:write", reader.cmd("INCR", "counter") == 1)
-                        if mode == "rdb":
-                            receipt.check(f"{step}:save", reader.cmd("SAVE") == b"OK")
-                    else:
-                        receipt.check(f"{step}:counter", reader.cmd("GET", "counter") == b"1")
-            receipt.check(f"{case}:original-unchanged", sha256(original) == original_hash,
-                          sha256=original_hash)
+        for layout in ("rdb", "legacy-aof", "multipart-aof"):
+            expected_files = None
+            for mode, engine, prefix in (("redis", oracle, "oracle-"), ("strict", binary, ""),
+                                         ("hardened", binary, "hardened-")):
+                case = f"{prefix}redis-{variant}-{layout}"
+                dest, options = function_startup_data(
+                    receipt.output, case, snapshot, layout, redis_oracle=mode == "redis",
+                )
+                files = persistence_file_bytes(dest)
+                if expected_files is None:
+                    expected_files = files
+                receipt.check(f"{case}:same-input", files == expected_files,
+                              files={k: hashlib.sha256(v).hexdigest() for k, v in files.items()})
+                marker = "Ready to accept connections"
+                if mode != "redis":
+                    options += ("--mode", mode)
+                    marker = f"FrankenRedis v{version} ready (mode={mode},"
+                for boot in ("first", "restart"):
+                    step = f"{case}-{boot}"
+                    with OwnedServer(engine, version, dest, step, receipt,
+                                     persistence_options=options, ready_marker=marker) as reader:
+                        check_library_code(reader, receipt, step, b"foo", code)
+                        receipt.check(f"{step}:call", reader.cmd("FCALL", "foo", 0) == 7)
+                        receipt.check(f"{step}:original", reader.cmd("GET", "original") == b"source")
+                        receipt.check(f"{step}:tail", reader.cmd("GET", "tail-marker") ==
+                                      (None if layout == "rdb" else b"present"))
+                        receipt.check(f"{step}:select", reader.cmd("SELECT", 3) == b"OK")
+                        if boot == "first":
+                            receipt.check(f"{step}:write", reader.cmd("INCR", "counter") == 1)
+                            if layout == "rdb":
+                                receipt.check(f"{step}:save", reader.cmd("SAVE") == b"OK")
+                        else:
+                            receipt.check(f"{step}:counter", reader.cmd("GET", "counter") == b"1")
+                receipt.check(f"{case}:original-unchanged", sha256(original) == original_hash,
+                              sha256=original_hash)
 
 
 def exercise(args, receipt, binary, previous):
@@ -526,23 +564,29 @@ def exercise(args, receipt, binary, previous):
         receipt.check("upgrade-aof-restart:new", server.cmd("GET", "new-aof-key") == b"current-aof")
     check_persistence_files(old_aof_data, old_aof_files, "previous-aof-original", receipt)
 
-    exercise_function_library_startup(binary, args.version, receipt)
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--version", required=True, help="Version without leading v")
-    parser.add_argument("--previous-binary", type=Path, required=True)
-    parser.add_argument("--previous-sha256", required=True)
-    parser.add_argument("--previous-version", required=True)
+    parser.add_argument("--redis-migration-only", action="store_true",
+                        help="standalone Redis migration comparison without a previous-writer claim")
+    parser.add_argument("--previous-binary", type=Path)
+    parser.add_argument("--previous-sha256")
+    parser.add_argument("--previous-version")
     parser.add_argument("--redis-bin", type=Path, help="Also migrate real Redis 7.2.4 snapshots")
     parser.add_argument("--redis-sha256", help="Required with --redis-bin")
     parser.add_argument("--output", type=Path, required=True, help="New retained evidence directory")
     args = parser.parse_args()
     if (args.redis_bin is None) != (args.redis_sha256 is None):
         parser.error("--redis-bin and --redis-sha256 must be supplied together")
+    writer = (args.previous_binary, args.previous_sha256, args.previous_version)
+    if args.redis_migration_only:
+        if args.redis_bin is None or any(v is not None for v in writer):
+            parser.error("--redis-migration-only requires a Redis pair and excludes previous-writer arguments")
+    elif not all(writer):
+        parser.error("upgrade requires --previous-binary, --previous-sha256 and --previous-version")
     for value in (args.sha256, args.previous_sha256, args.redis_sha256):
         if value is None:
             continue
@@ -551,32 +595,40 @@ def main():
     output = args.output.absolute()
     output.mkdir(parents=True, exist_ok=False)
     receipt = Receipt(output)
+    start = time.monotonic_ns()
     report = {"passed": False, "platform": platform.platform(), "checks": receipt.checks,
               "scope": "supplied prebuilt binaries; no source-build or signature qualification",
+              "scenario": "redis_migration" if args.redis_migration_only else "function_and_upgrade_matrix",
               "current": {"version": args.version, "sha256": args.sha256},
-              "previous": {"version": args.previous_version, "sha256": args.previous_sha256}}
+              "previous": None if args.redis_migration_only else
+                          {"version": args.previous_version, "sha256": args.previous_sha256},
+              "redis": None}
     try:
         binary = pinned_binary(args.binary, args.sha256, receipt, "current")
-        previous = pinned_binary(args.previous_binary, args.previous_sha256, receipt, "previous")
-        exercise(args, receipt, binary, previous)
+        if not args.redis_migration_only:
+            previous = pinned_binary(args.previous_binary, args.previous_sha256, receipt, "previous")
         if args.redis_bin is not None:
             oracle = pinned_binary(args.redis_bin, args.redis_sha256, receipt, "redis")
             report["redis"] = {"version": "7.2.4", "sha256": args.redis_sha256}
             receipt.check("redis:distinct", args.redis_sha256 != args.sha256)
+        if not args.redis_migration_only:
+            exercise(args, receipt, binary, previous)
+        for mode in ("strict", "hardened"):
+            exercise_function_library_startup(binary, args.version, receipt, reader_mode=mode)
+        if args.redis_bin is not None:
+            exercise_function_library_startup(oracle, "7.2.4", receipt, reader_mode="redis")
             exercise_redis_function_upgrade(oracle, binary, args.version, receipt)
-            exercise_redis_function_upgrade(
-                oracle, oracle, "7.2.4", receipt, redis_reader=True, label_prefix="oracle-",
-            )
             receipt.check("redis:binary-unchanged", sha256(oracle) == args.redis_sha256)
-        else:
-            report["redis"] = None
         receipt.check("current:binary-unchanged", sha256(binary) == args.sha256)
-        receipt.check("previous:binary-unchanged", sha256(previous) == args.previous_sha256)
+        if not args.redis_migration_only:
+            receipt.check("previous:binary-unchanged", sha256(previous) == args.previous_sha256)
         report["passed"] = True
     except Exception:  # noqa: BLE001 - Preserve the failure receipt and return nonzero.
         report["failure"] = traceback.format_exc()
     finally:
         report["check_count"] = len(receipt.checks)
+        report["duration_ms"] = (time.monotonic_ns() - start) // 1_000_000
+        report["events_sha256"] = sha256(output / "events.jsonl") if (output / "events.jsonl").exists() else None
         with (output / "report.json").open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2)
             stream.write("\n")
@@ -584,9 +636,11 @@ def main():
             "schema_version": "fr_testlog_v1",
             "ts_utc": datetime.now(timezone.utc).isoformat(),
             "suite_id": "published_binary_persistence_gate",
-            "test_or_scenario_id": "function_and_upgrade_matrix",
-            "mode": "strict",
+            "test_or_scenario_id": report["scenario"],
+            "mode": "strict+hardened",
             "seed": 0,
+            "duration_ms": report["duration_ms"],
+            "events_sha256": report["events_sha256"],
             "candidate_sha256": args.sha256,
             "previous_sha256": args.previous_sha256,
             "oracle_sha256": args.redis_sha256,
@@ -597,8 +651,9 @@ def main():
             "replay_cmd": (
                 f"python3 scripts/published_binary_persistence_gate.py "
                 f"--binary <candidate-bin> --sha256 {args.sha256} --version {args.version} "
-                f"--previous-binary <previous-bin> --previous-sha256 {args.previous_sha256} "
-                f"--previous-version {args.previous_version}"
+                + ("--redis-migration-only" if args.redis_migration_only else
+                   f"--previous-binary <previous-bin> --previous-sha256 {args.previous_sha256} "
+                   f"--previous-version {args.previous_version}")
                 + (
                     f" --redis-bin <redis-7.2.4-bin> --redis-sha256 {args.redis_sha256}"
                     if args.redis_sha256

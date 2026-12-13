@@ -105,6 +105,30 @@ the original code, function result and tail after import, writes to DB 3 and
 checks the state again after a second cold start. A null `redis` field in a
 successful report means only the generated fixtures and FrankenRedis upgrade ran.
 
+The candidate and previous writer must have different executable SHA-256 values.
+Supplying the same executable under two filenames fails before either process
+launches. A shared version string is fine when the digests differ. Include
+`--redis-bin` and `--redis-sha256` to run the Redis migration comparison alongside
+the previous-writer trials.
+
+The `/dsr` pre-release command also runs the Redis comparison directly on its
+staged pair. To reproduce just that part with Python 3.11 or later, set
+`FR_BIN` and `REDIS_BIN` to the verified executables. Set `FR_SHA256` and
+`REDIS_SHA256` to their expected digests and `FR_VERSION` to the candidate
+version without a leading `v`. Choose a fresh directory for `OUTPUT`.
+
+```sh
+python3 -B scripts/published_binary_persistence_gate.py --redis-migration-only \
+  --binary "$FR_BIN" --sha256 "$FR_SHA256" --version "$FR_VERSION" \
+  --redis-bin "$REDIS_BIN" --redis-sha256 "$REDIS_SHA256" --output "$OUTPUT"
+```
+
+This command requires Redis and rejects previous-writer arguments. Its report
+has `scenario=redis_migration` and `previous=null`. Check `events.jsonl` for the
+input file hashes, running executable identity and second-boot results. The
+final `/dsr` check binds that stream and the rejection logs to the staged pair.
+See [the three layouts](../README.md#checking-a-function-library-through-two-cold-starts).
+
 Verify the downloaded release signatures and unpack the binaries first. Supply
 their independently verified **executable** hashes, rather than archive hashes:
 

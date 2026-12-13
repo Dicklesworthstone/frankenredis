@@ -7,11 +7,13 @@ import hashlib
 import json
 from pathlib import Path
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 import _live_pair as pair
 import aof_appendonly_cli_restart_gate as aof
@@ -56,27 +58,75 @@ def check_reader():
     must_reject("inconsistent", pair.verify_output, starts + success, 1, second, first)
 
 
-def check_report_pair(work):
-    # Small files exercise the identity check only. No simulated measurements.
+def check_report_pair(work, inputs, run):
     work.mkdir()
     invalid = work / "invalid.json"
     invalid.write_bytes(b"{")
     must_reject("invalid JSON", pair.read_object, invalid)
     invalid.write_bytes(b"[]")
     must_reject("expected a JSON object", pair.read_object, invalid)
-    inputs = []
-    for role in ("fr", "rd"):
-        path = work / role
-        path.write_bytes(role.encode())
-        inputs.append((path, pair.sha256_file(path)))
-    (_, fr), (_, rd) = pair.snapshot_binaries(work / "bin", *inputs)
+    (candidate, fr), (oracle, rd) = pair.snapshot_binaries(work / "bin", *inputs)
     must_reject("changed during staging", pair.snapshot_binaries, work / "stale",
                 (inputs[0][0], rd), inputs[1])
     (work / "live.log").write_text(f"PASS: 1 live comparisons, candidate={fr} oracle={rd}\n")
     ok = {"fr_elf_sha256": fr, "redis_elf_sha256": rd, "all_passed": True}
     for name in ("rc2_whole_system_qualification", "memory_calibration_gate"):
         (work / f"{name}_report.json").write_text(json.dumps(ok))
+    with (pair.ROOT / "Cargo.toml").open("rb") as stream:
+        version = tomllib.load(stream)["workspace"]["package"]["version"]
+    gate = [sys.executable, "-B", "scripts/published_binary_persistence_gate.py",
+            "--binary", candidate, "--sha256", fr, "--version", version]
+    same = work / "duplicate-writer"
+    run("same_writer", gate + ["--previous-binary", candidate, "--previous-sha256", fr,
+                               "--previous-version", version, "--output", same], 1, '"passed": false')
+    if "duplicate executable SHA-256" not in pair.read_object(same / "report.json")["failure"]:
+        raise AssertionError("self-upgrade failed for an unrelated reason")
+    run("no_writer", gate + ["--output", work / "no-writer"], 2, "upgrade requires")
+    run("no_oracle", gate + ["--redis-migration-only", "--output", work / "no-oracle"],
+        2, "requires a Redis pair")
+    migration = work / "p0_gates/redis_migration"
+    run("cold_migration", gate + ["--redis-migration-only", "--redis-bin", oracle,
+                                  "--redis-sha256", rd, "--output", migration], 0, '"passed": true')
     pair.check_report_binaries(work)
+    # Mutate separate copies of the live events. Keep the event digest,
+    # count and list consistent to exercise the actual boot checks.
+    report = pair.read_object(migration / "report.json")
+    for label, target, reason in (
+        ("diagnostic", "redis-function-checksum-corrupt-rdb:load-failure-diagnostic",
+         "changed startup evidence"),
+        ("snapshot", "redis-source-plain:save", "Redis source snapshot changed"),
+        ("drop", "hardened-redis-quoted-legacy-aof-restart:counter", "missing or mismatched"),
+        ("swap", "redis-plain-rdb-first:running-executable", "missing or mismatched"),
+        ("tail", "hardened-redis-quoted-multipart-aof:same-input", "different Redis migration inputs"),
+    ):
+        dest = work / label
+        dest.mkdir()
+        for log in migration.glob("*.log"):
+            shutil.copy2(log, dest / log.name)
+        for variant in ("plain", "quoted"):
+            directory = f"redis-source-{variant}"
+            (dest / directory).mkdir()
+            shutil.copy2(migration / directory / "dump.rdb", dest / directory)
+        rows = [json.loads(line) for line in (migration / "events.jsonl").read_text().splitlines()]
+        row = next(item for item in rows if item["check"] == target)
+        if label == "diagnostic":
+            with (dest / row["log"]).open("ab") as stream:
+                stream.write(b"\nchanged\n")
+        elif label == "snapshot":
+            with (dest / "redis-source-plain/dump.rdb").open("ab") as stream:
+                stream.write(b"\x00")
+        elif label == "drop":
+            rows.remove(row)
+        elif label == "swap":
+            row["sha256"] = rd
+        else:
+            row["files"]["appendonlydir/appendonly.aof.1.incr.aof"] = "0" * 64
+        events = dest / "events.jsonl"
+        events.write_text("".join(json.dumps(item) + "\n" for item in rows))
+        changed = dict(report, check_count=len(rows), checks=[item["check"] for item in rows],
+                       events_sha256=pair.sha256_file(events))
+        (dest / "report.json").write_text(json.dumps(changed))
+        must_reject(reason, pair.check_migration_report, dest, fr, rd)
     for field, value in (("fr_elf_sha256", rd), ("redis_elf_sha256", fr), ("all_passed", 1)):
         (work / "memory_calibration_gate_report.json").write_text(json.dumps({**ok, field: value}))
         must_reject("memory_calibration_gate", pair.check_report_binaries, work)
@@ -222,7 +272,6 @@ def main():
     check_slo_measurements()
     (fr, fhash), (rd, rhash) = pair.binaries()
     work = Path(tempfile.mkdtemp(prefix="test-live-pair-"))
-    check_report_pair(work / "report-pair")
     check_blocking_fixture(work)
     check_replay_fixture(work)
     check_replication_fixture(work)
@@ -262,6 +311,8 @@ def main():
         )), flush=True)
         if not ok:
             raise SystemExit(f"unexpected {label} result, see {log}")
+
+    check_report_pair(work / "report-pair", [(fr, fhash), (rd, rhash)], run)
 
     # Compare the same captured workload through the raw and normalized
     # readers. The v2 fixture exercises the schema, not a new measurement.
