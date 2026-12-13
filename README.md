@@ -1037,9 +1037,13 @@ An application deletes a large set and immediately recreates the same key. Which
 |---|---|
 | `UNLINK` | Estimate the work to destroy each value. Queue values whose estimated effort exceeds 64. |
 | `DEL` | Destroy inline by default. With `lazyfree-lazy-user-del yes` use the same test as `UNLINK`. |
+| Expiration | `lazyfree-lazy-expire yes` applies the effort test when cron, a lookup, or an immediate expiration removes a whole key. |
+| Memory pressure | `lazyfree-lazy-eviction yes` applies the effort test to victims chosen by the eviction policy. An expired key encountered during the same pass follows the expiration setting. |
 | `FLUSHDB` and `FLUSHALL` | An explicit `SYNC` or `ASYNC` wins. An omitted mode follows `lazyfree-lazy-user-flush`. An asynchronous job counts the keys it owns. |
 
-Effort depends on the representation. A large string can release one buffer. A hash table may need to release thousands of separately allocated fields. The [store](crates/fr-store/src/lib.rs) checks the stored encoding for sets, hashes and sorted sets. For lists it only needs to count up to the 65th quicklist node. For streams it estimates the number of nodes from live entries and the configured entries per node, then accounts for consumer groups using the first group's pending count. Byte limits, trimming and deleted entries can make this estimate differ from the physical tree.
+Effort depends on the representation. A large string can release one buffer. A hash table may need to release thousands of separately allocated fields. The [store](crates/fr-store/src/lib.rs) checks the stored encoding for sets, hashes and sorted sets. For lists it only needs to count up to the 65th quicklist node.
+
+For streams, the current entries-per-node limit says little about an older stream. A byte limit can split a node early, trimming can leave partially filled nodes, and an operator can change the limit between writes. The store uses the first ID of each existing macro node, including nodes in a retained RDB image. With 64 or more IDs the root and leaves alone exceed the threshold. For smaller directories it sorts the IDs as 128-bit numbers and compares the first and last in each group to find their common byte prefix. Each shared path compresses to one node. The first differing byte determines the branches to count recursively. This bounds the work to 16 bytes per ID without decoding the fields. Consumer groups add a separate estimate based on group count and the first group's pending list.
 
 The worker starts on demand. A queue of 64 jobs limits the backlog by job count. A single job can own a whole database, so its byte cost still matters. When the queue is full or the thread cannot start, the event loop drops the value inline and gives it no background completion credit. A flush can also spend time walking keys in a shared dictionary or computing an uncached memory estimate before handoff. The persistence paths retire an idle worker before checking whether a fork is safe. With a busy worker, the single-thread check directs the operation to synchronous persistence.
 
@@ -1052,9 +1056,34 @@ Use one persistent connection for the write and a second for observation. Record
 * **Connection memory** includes unread bytes in `qbuf` and spare input capacity in `qbuf-free`. The [TCP loop](crates/fr-server/src/main.rs) compacts buffers over 256 KiB when at most 64 KiB of unread data remains. Its idle scan can shrink buffers over 64 KiB toward 4 KiB when the tail fits and at least a second has elapsed since the last large read. Both paths preserve an incomplete next command.
 * **Resident memory** also depends on the allocator and the operating system. Releasing a value can leave pages available for reuse inside the process.
 
+Under calibrated memory accounting, pending allocations still count toward memory use. If the worker already owns enough bytes to cover the deficit, the eviction loop waits for a later pressure check. This prevents a second eviction from paying for the same allocation. On a partitioned server, `INFO memory` sums pending and completed objects across the partitions.
+
 One useful control is to send the same 100,000 numeric arguments to `EXISTS` against an empty database. It exercises the connection without creating a set. On executable `77178c6c`, both that control and a `SADD` followed by `UNLINK` left exactly 2,097,152 bytes of spare input capacity after five seconds. In the deletion run, `used_memory` went from 791,397 bytes to 6,841,421 at peak, settled at 2,888,632, then fell to 791,044 when the writer closed. That last step explains why a test that reconnects after every command can miss the problem.
 
 The Redis 7.2.4 `unit/lazyfree` external test passed four of four cases against Redis, two against `77178c6c` and one against `f6082e1a`. Those results identify the tested executables. The worker and buffer policies described here still need the same test on a fresh build.
+
+#### What an expiration leaves behind
+
+Suppose database 2 contains `counter = 41`. A client runs `PEXPIRE counter 0` followed by `INCR counter`. The replies are both `1`. The first command removes the old value and the second creates a fresh counter. A replay that loses the deletion would produce `42`. A replay that reverses the order would leave the key missing.
+
+The [command rewriter](crates/fr-command/src/lib.rs) turns a future relative timeout into an absolute `PEXPIREAT` deadline so transport delay cannot extend the key's lifetime. When a primary removes the key immediately, the journal and replication stream carry `DEL counter` by default or `UNLINK counter` with `lazyfree-lazy-expire yes`. Even a small integer freed inline gets the configured verb. The receiver decides how much work to defer locally. The [runtime](crates/fr-runtime/src/lib.rs) keeps the deletion in the selected database and preserves its position inside a script's atomic group.
+
+| What removed the key | Key event | Counter | Latency events that can qualify |
+|---|---|---|---|
+| An active scan found a passed deadline | `expired` | `expired_keys` | `expire-del` for that deletion and `expire-cycle` for the full scan |
+| A lookup found a passed deadline | `expired` | `expired_keys` | `expire-del` |
+| A client requested immediate deletion with `PEXPIRE key 0` | `del` | No increase in `expired_keys` | The command itself can qualify |
+| The eviction policy chose a live key | `evicted` | `evicted_keys` | `eviction-del` |
+
+#### Reading expiration latency
+
+`INFO stats` and `LATENCY` answer different questions. The runtime sums active cycle durations in microseconds and reports whole milliseconds as `expire_cycle_cpu_milliseconds`. Forty cycles of 500 µs contribute 20 ms to that counter. With `latency-monitor-threshold 20`, none of those individual cycles produces a sample. Conversely, one 25 ms scan can produce an `expire-cycle` sample even when every individual deletion took under a millisecond. When a worker takes the value, the event loop measures the handoff. Background destruction can finish later.
+
+`LATENCY HISTORY expire-cycle` keeps the worst qualifying duration in each sampled second, up to 160 entries. Quiet seconds consume no entries. `LATENCY GRAPH expire-cycle` draws that window. The fourth field of each `LATENCY LATEST` row retains the maximum since the event was reset, so it can exceed every value visible in the graph. `LATENCY RESET EXPIRE-CYCLE` clears the history and its peak. `CONFIG RESETSTAT` clears the cumulative time. A successful in-process dataset reload carries the monitor, its threshold and pending background jobs across the swap.
+
+To distinguish active expiration from a lookup, enable key events on an isolated server with `CONFIG SET notify-keyspace-events Exg`. Subscribe to `__keyevent@0__:expired` and `__keyevent@0__:del` on one connection **before** setting the deadline on another. Wait for the message without reading the key. An `EXISTS` loop can collect the key itself. The [active expiration check](scripts/active_expire_reaping_gate.py) uses a separate control of 50 persistent keys alongside 200 expiring keys.
+
+Cardinality alone predicts little about deletion time. [CompactStrSet](crates/fr-store/src/packed_set.rs) stores member bytes in an arena with integer offsets and an open-addressed index. Dropping the set can release a handful of buffers even when `OBJECT ENCODING` reports `hashtable`. In one run on executable `77178c6c`, a million-member integer set emitted `expired` but produced no 20 ms cycle sample. A 1.5-million-member sorted set on the same executable produced 32 ms samples for both the deletion and the cycle. These observations explain how to interpret an empty graph. The pinned Redis 7.2.4 Tcl assertion still requires the million-member set itself to produce an `expire-cycle` sample.
 
 ### Glob matching (KEYS, SCAN MATCH, PSUBSCRIBE, ACL `~pattern`, …)
 
@@ -1721,6 +1750,70 @@ The `fr-sentinel` crate is a clean-room reimplementation of Redis Sentinel, mode
 Start each peer with its own writable `sentinel.conf` and `--sentinel --config sentinel.conf`. Without configured monitors, `SENTINEL MASTERS` returns an empty list. For a three-peer test use `sentinel monitor mymaster 127.0.0.1 6379 2` with distinct local peer ports. Save each config before changes.
 
 Check `SENTINEL GET-MASTER-ADDR-BY-NAME mymaster` on every peer. The local binary loaded the monitor. The signed release reported no such primary, even when the primary was running. A runtime `SENTINEL MONITOR` worked on both builds. Verify `SENTINEL CKQUORUM mymaster` after peer discovery and again after restart. A prior local three-peer quorum-two failover passed. Split votes and cold restarts from disk need separate verification.
+
+### What a Sentinel majority tells you
+
+Consider three monitors watching one primary. The configured quorum controls how many
+monitors must agree that the primary is down. Electing a failover leader also requires
+votes from a majority of the known monitors, including the local one. Two votes make
+a majority of three even when the configured quorum is one. Taking two monitors
+offline leaves a single observer that can detect a failure but cannot authorize a promotion.
+
+| Known monitors | Reachable (including self) | Configured quorum | What `CKQUORUM` should report |
+|---|---|---|---|
+| 3 | 3 | 4 | `NOQUORUM` because the configured quorum exceeds the group size |
+| 3 | 1 | 1 | `NOQUORUM` because the observer lacks a majority |
+| 3 | 1 | 2 | `NOQUORUM` for both reasons |
+| 3 | 2 | 2 | Enough participants to attempt an election |
+
+The local executable with SHA-256 prefix `77178c6c` reports three usable monitors
+ten seconds after two stop in the quorum-one case. Redis 7.2.4 reports one.
+Check this case on the binary you intend to run. A successful promotion alone
+cannot establish that the monitor count is accurate.
+
+Peer health and election votes need separate clocks. A monitor should probe its
+peers even while the primary is healthy. The first unanswered `PING` starts the timeout.
+Retries leave that start time in place. A peer marked subjectively down stays in
+the voter set, so losing contact cannot shrink the majority needed to elect a leader.
+On a shared connection, probes and `IS-MASTER-DOWN-BY-ADDR` requests require
+matching replies in send order. A `PONG` says the peer can answer. A vote names a
+candidate and an epoch. Saving the epoch before replying prevents a restarted
+monitor from voting twice even if it no longer remembers the candidate.
+
+### Following an acknowledged write through failover
+
+Run the [Sentinel differential test](scripts/sentinel_differ.py) as an unprivileged
+user on a host that can execute scripts in its temporary directory. Both binaries
+must already exist. The test starts its own loopback processes on ephemeral ports.
+
+```bash
+python3 scripts/sentinel_differ.py \
+  --bin target/release-perf/frankenredis \
+  --redis-bin legacy_redis_code/redis/src/redis-server \
+  --topology
+```
+
+Without `--topology` the test compares command replies and RESP2/RESP3 types. With
+it, each engine runs a manual failover and a separate three-monitor election.
+The test records the primary's offset after `SET`, calls `WAIT` on the same connection,
+then checks the only replica's offset and reads the value there. With several
+replicas a count of one would leave the identity of the acknowledging replica unknown.
+
+During the outage, the test stops two monitors, confirms the surviving monitor
+sees the primary down and watches for premature promotion. It restores the peers,
+interrupts the elected leader before promotion, and restarts it from its saved
+configuration. The next election must use a later epoch. After all monitors agree
+on the promoted replica, the test checks the value again. It brings up an empty
+server at the old primary's address, checks that it follows the new primary and
+rejects direct writes, then verifies a second acknowledged write in the reverse direction.
+
+The event log pairs process IDs and monitor identities with monotonic timestamps,
+votes, offsets and script arguments. Notification and client reconfiguration hooks
+exercise success, permanent failure, retry and timeout. A read-only configuration
+directory tests whether a failed `FLUSHCONFIG` leaves the prior file intact.
+These scenarios cover parts of Redis 7.2.4's Sentinel base, manual failover and
+`CKQUORUM` tests. The upstream `runtest-sentinel` suite and the external-server
+Tcl suite have separate results.
 
 ---
 

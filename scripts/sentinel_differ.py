@@ -14,173 +14,60 @@ Locks in frankenredis-w6nhk:
 Launches a redis master, a redis-sentinel and an fr --sentinel, points both
 sentinels at the same master, and compares the deterministic surface.
 
-EXCLUDED (frankenredis-pkdgs — active-monitoring loop not wired): per-master
-runtime fields (runid, flags, *ping*, info-refresh, role-reported-time,
-down-after-milliseconds), SENTINEL MYID (non-deterministic run-id),
-SENTINEL FAILOVER (needs a discovered replica).
+Add --topology to exercise local, disposable primary/replica pairs and
+three monitors per engine. Compare election invariants and actual writes
+across process restarts. IDs and times are specific to each run.
 """
 import argparse
-import os
+from contextlib import ExitStack, closing
+import json
+from pathlib import Path
+import select
 import socket
 import subprocess
 import tempfile
 import re
 import sys
 import time
-from _respread import cmd as resp_cmd
-from _respread import conn
+import _live_pair as pair
+from rc2_whole_system_qualification import (
+    RespClient, RespError, parse_info_map, sha256_file, wait_port_ready, wait_until,
+)
+
 
 def free_port():
-    """(frankenredis-olwad) Fixed ports 21840-21842 are shared-box hazards: anyone can
-    hold them, and the dangerous case is not a failed bind but a SUCCESSFUL one --
-    launch() only PINGs, so a squatter speaking RESP silently becomes the engine
-    under test."""
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
-def server_pid(port):
-    """process_id from INFO server, over a raw socket so this is independent of the
-    local Conn reply shape. Returns None when the field is absent (sentinel-mode
-    INFO is not assumed to carry it), in which case the caller skips the check
-    rather than inventing a failure."""
-    s = socket.create_connection(("127.0.0.1", port), 3)
-    s.settimeout(4.0)
-    try:
-        s.sendall(b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n")
-        buf = b""
-        while b"process_id:" not in buf:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-        m = re.search(rb"process_id:(\d+)", buf)
-        return int(m.group(1)) if m else None
-    finally:
-        s.close()
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
 
 
-MASTER_PORT = free_port()
-RSENT_PORT = free_port()
-FSENT_PORT = free_port()
+def connect(stack, port, proc):
+    client = stack.enter_context(closing(RespClient(port, timeout=2)))
+    pair.require_server_pid(client, proc.pid)
+    return client
 
 
-def find_bin(explicit):
-    if explicit:
-        return explicit
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in ("/data/tmp/cargo-target/release/frankenredis",
-              "/data/tmp/cargo-target/debug/frankenredis",
-              os.path.join(root, "target/release/frankenredis"),
-              os.path.join(root, "target/debug/frankenredis")):
-        if os.path.exists(c):
-            return c
-    return None
-
-
-def find_redis(explicit):
-    if explicit:
-        return explicit
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in (os.path.join(root, "legacy_redis_code/redis/src/redis-server"),
-              os.path.join(root, "legacy_redis_code/src/redis-server")):
-        if os.path.exists(c):
-            return c
-    return None
-
-
-class Conn:
-    def __init__(self, port):
-        self.s = socket.create_connection(("127.0.0.1", port), 3)
-        self.s.settimeout(4.0)
-        self.b = b""
-
-    def _line(self):
-        while b"\r\n" not in self.b:
-            self.b += self.s.recv(65536)
-        l, self.b = self.b.split(b"\r\n", 1)
-        return l
-
-    def _rn(self, n):
-        while len(self.b) < n + 2:
-            self.b += self.s.recv(65536)
-        d, self.b = self.b[:n], self.b[n + 2:]
-        return d
-
-    def parse(self):
-        l = self._line()
-        t, r = l[:1], l[1:]
-        if t == b"$":
-            n = int(r)
-            return None if n < 0 else self._rn(n).decode("latin1")
-        if t == b":":
-            return int(r)
-        if t == b"+":
-            return r.decode()
-        if t == b"-":
-            return "ERR:" + r.decode()
-        if t == b"*":
-            n = int(r)
-            return None if n < 0 else [self.parse() for _ in range(n)]
-        if t == b"%":
-            n = int(r)
-            return {"%": [(self.parse(), self.parse()) for _ in range(n)]}
-        raise ValueError(l)
-
-    def cmd(self, *a):
-        out = b"*%d\r\n" % len(a)
-        for x in a:
-            x = x if isinstance(x, bytes) else str(x).encode()
-            out += b"$%d\r\n%s\r\n" % (len(x), x)
-        self.s.sendall(out)
-        return self.parse()
-
-
-def reply_type(port, args, hello3=False):
-    """First byte of the reply to `args` (RESP3 if hello3)."""
-    with conn(port, timeout=2) as s:
-        if hello3:
-            resp_cmd(s, "HELLO", "3", deadline=2)
-        return resp_cmd(s, *args, deadline=2)[:1]
-
-
-def _contains_map(v):
-    if isinstance(v, dict):
-        return True
-    if isinstance(v, list):
-        return any(_contains_map(x) for x in v)
-    return False
-
-
-def launch(cmdline, port, cwd=None):
-    proc = subprocess.Popen(cmdline, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, cwd=cwd,
-                            start_new_session=True)
-    for _ in range(80):
-        try:
-            c = Conn(port)
-            if c.cmd("PING") == "PONG":
-                # (frankenredis-olwad) PONG only proves SOMETHING listens. Pin
-                # the answering process to the one we launched, or a squatter
-                # becomes the engine under test.
-                pid = server_pid(port)
-                if pid is not None and pid != proc.pid:
-                    proc.kill()
-                    raise SystemExit(
-                        f"port {port} is served by pid {pid}, not the server we "
-                        f"launched (pid {proc.pid}): another process holds the "
-                        f"port, so any verdict here would describe its server, "
-                        f"not {cmdline[0]}")
-                return proc, c
-        except OSError:
-            time.sleep(0.1)
-    proc.kill()
-    raise SystemExit(f"server on port {port} did not start: {cmdline[0]}")
+def launch(stack, role, engine, port, conf=None):
+    binary, digest = engine
+    work = Path(tempfile.mkdtemp(prefix="fr-sentinel-"))
+    if role == "oracle":
+        argv = [binary, conf, "--sentinel"]
+    else:
+        argv = [binary, "--sentinel", "--bind", "127.0.0.1", "--port", str(port)]
+        if conf:
+            argv.extend(["--config", conf])
+    proc = stack.enter_context(pair.child(argv, work, None))
+    wait_port_ready(port, proc, timeout=5)
+    client = connect(stack, port, proc)
+    exe = Path(f"/proc/{proc.pid}/exe") if sys.platform.startswith("linux") else binary
+    require(sha256_file(exe) == digest, "running Sentinel SHA-256 mismatch")
+    require(client.cmd("PING") == ("+", "PONG"), "Sentinel failed PING")
+    return proc, client
 
 
 # (subcommand-arg-lists) deterministic SENTINEL invocations whose reply must
@@ -212,93 +99,394 @@ ERROR_CASES = [
 ]
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=None)
-    ap.add_argument("--redis-bin", default=None)
-    args = ap.parse_args()
-    binpath = find_bin(args.bin)
-    redispath = find_redis(args.redis_bin)
-    # (frankenredis-olwad) The engines run with cwd=WORKDIR below, so a RELATIVE
-    # binary path would resolve against that temp dir and vanish -- and
-    # run_parity_differs.sh passes exactly that by default.
-    binpath = os.path.abspath(binpath) if binpath else binpath
-    redispath = os.path.abspath(redispath) if redispath else redispath
-    if not binpath or not os.path.exists(binpath):
-        print("FAIL: frankenredis binary not found (pass --bin PATH)", file=sys.stderr)
-        sys.exit(2)
-    if not redispath or not os.path.exists(redispath):
-        print("FAIL: redis-server not found (pass --redis-bin PATH)", file=sys.stderr)
-        sys.exit(2)
+HOST = "127.0.0.1"
 
-    conf = f"/tmp/sentinel_differ_{os.getpid()}.conf"
-    with open(conf, "w") as f:
-        f.write(f"port {RSENT_PORT}\n"
-                f"sentinel monitor mymaster 127.0.0.1 {MASTER_PORT} 2\n"
-                f"sentinel down-after-milliseconds mymaster 5000\n")
 
-    failures = []
-    procs = []
-    # (frankenredis-olwad) Run every engine in a private cwd. Launched bare they
-    # inherit the caller's directory -- normally the repo root, shared by a dozen
-    # agents -- and load whatever dump.rdb sits there. An fr-written dump.rdb
-    # holding a FUNCTION library redis 7.2.4 refuses made redis abort at startup,
-    # which this differ reported as "server did not start".
-    workdir = tempfile.mkdtemp(prefix="fr_sentinel_differ_")
-    try:
-        p, _ = launch([redispath, "--port", str(MASTER_PORT), "--save", ""],
-                      MASTER_PORT, cwd=workdir)
-        procs.append(p)
-        p, _ = launch([redispath, conf, "--sentinel"], RSENT_PORT, cwd=workdir)
-        procs.append(p)
-        p, fc = launch([binpath, "--port", str(FSENT_PORT), "--sentinel"],
-                       FSENT_PORT, cwd=workdir)
-        procs.append(p)
-        fc.cmd("SENTINEL", "MONITOR", "mymaster", "127.0.0.1", str(MASTER_PORT), "2")
-        fc.cmd("SENTINEL", "SET", "mymaster", "down-after-milliseconds", "5000")
-        time.sleep(0.3)
-        rc = Conn(RSENT_PORT)
+def fields(reply, kind="*"):
+    require(reply[0] == kind and reply[1], f"expected nonempty {kind}, got {reply!r}")
+    items = reply[1]
+    pairs = items if kind == "%" else zip(items[::2], items[1::2], strict=True)
+    out = {}
+    for (kt, key), (vt, value) in pairs:
+        require(kt == vt == "$" and isinstance(key, bytes) and isinstance(value, bytes),
+                "expected bulk field and value")
+        name = key.decode()
+        require(name not in out, f"duplicate field {name}")
+        out[name] = value.decode()
+    return out
 
-        # 1. Error / config wording byte-exact.
+
+def surface(candidate, oracle):
+    with ExitStack() as stack:
+        _, port = pair.start(stack, "oracle", *oracle, False, None, False)
+        sp = free_port()
+        conf = Path(tempfile.mkdtemp(prefix="fr-monitor-")) / "sentinel.conf"
+        conf.write_text(f"port {sp}\nbind {HOST}\nsentinel monitor mymaster {HOST} {port} 2\n"
+                        "sentinel down-after-milliseconds mymaster 5000\n")
+        _, rc = launch(stack, "oracle", oracle, sp, conf)
+        _, fc = launch(stack, "candidate", candidate, free_port())
+        trace("surface", candidate_sha256=candidate[1], oracle_sha256=oracle[1])
+        pair.require_ok(fc, "SENTINEL", "MONITOR", "mymaster", HOST, str(port), "2")
+        pair.require_ok(fc, "SENTINEL", "SET", "mymaster", "down-after-milliseconds", "5000")
+        failures = []
         for case in ERROR_CASES:
             o, f = rc.cmd(*case), fc.cmd(*case)
             if o != f:
                 failures.append(f"{' '.join(case)}: redis={o!r} fr={f!r}")
+        require(not failures, "\n".join(failures))
+        for client in (rc, fc):
+            for kind in ("*", "%"):
+                if kind == "%":
+                    require(client.cmd("HELLO", "3")[0] == "%", "HELLO 3 failed")
+                master = fields(client.cmd("SENTINEL", "MASTER", "mymaster"), kind)
+                outer, rows = client.cmd("SENTINEL", "MASTERS")
+                require(outer == "*" and len(rows) == 1, "expected exactly one monitor")
+                for row in (master, fields(rows[0], kind)):
+                    require(row["name"] == "mymaster" and row["port"] == str(port),
+                            "wrong monitor in MASTER or MASTERS")
+    print(f"OK: SENTINEL vs Redis 7.2.4 ({len(ERROR_CASES)} replies and RESP2/3 shapes)")
 
-        # 2. Per-master info: NO RESP3 map (`%`) may leak to a RESP2 client
-        #    (SENTINEL MASTER is the map directly; MASTERS/SLAVES/SENTINELS
-        #    nest it inside an outer array). Parse() returns a dict only for a
-        #    `%` frame, so "contains a dict" == "a map appeared".
-        for sub in (["SENTINEL", "MASTER", "mymaster"], ["SENTINEL", "MASTERS"]):
-            if _contains_map(Conn(FSENT_PORT).cmd(*sub)):
-                failures.append(f"{' '.join(sub)} RESP2 reply contains a map (%) — must downconvert")
-            if _contains_map(Conn(RSENT_PORT).cmd(*sub)):
-                failures.append(f"oracle {' '.join(sub)} RESP2 has a map — env issue")
-        # Under RESP3 the per-master info IS a map.
-        mt = reply_type(FSENT_PORT, ["SENTINEL", "MASTER", "mymaster"], hello3=True)
-        if mt != b"%":
-            failures.append(f"SENTINEL MASTER RESP3 reply type {mt!r}, want b'%'")
+
+HOOK = r"""#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$1" in
+  +vote-for-leader) kind=vote ;;
+  m1) kind=reconfig ;;
+  *) exit 0 ;;
+esac
+mode=$(cat "$kind.mode")
+log="$kind.$mode"
+(IFS='|'; printf '%s\n' "$*") >> "$log"
+if [ "$(wc -l < "$log")" -eq 1 ]; then
+  case "$mode" in
+    retry) exit 1 ;;
+    fail) exit 2 ;;
+    timeout) exec sleep 4 ;;
+  esac
+fi
+printf '%s\n' "$mode" >> "$kind.done"
+"""
+
+
+def trace(event, **details):
+    print(json.dumps({"event": event, "monotonic_ms": int(time.monotonic() * 1000),
+                      **details}, sort_keys=True), flush=True)
+
+
+def crash(proc):
+    require(proc.poll() is None, f"process {proc.pid} already exited")
+    proc.kill()
+    proc.wait(timeout=3)
+    trace("kill", pid=proc.pid)
+
+
+def lines(path):
+    return path.read_text().splitlines() if path.exists() else []
+
+
+class Monitor:
+    def __init__(self, stack, role, engine, primary, mode):
+        self.stack, self.role, self.engine = stack, role, engine
+        self.port, self.primary, self.mode = free_port(), primary, mode
+        self.root = Path(tempfile.mkdtemp(prefix="fr-monitor-"))
+        hook = self.root / "hook"
+        require(not re.search(r'[\s"\\#]', str(hook)), "use a plain TMPDIR for Sentinel")
+        hook.write_text(HOOK)
+        hook.chmod(0o700)
+        (self.root / "vote.mode").write_text("normal")
+        (self.root / "reconfig.mode").write_text(mode)
+        self.conf = self.root / "sentinel.conf"
+        self.conf.write_text(
+            f"port {self.port}\nbind {HOST}\nsentinel monitor m1 {HOST} {primary} 2\n"
+            "sentinel down-after-milliseconds m1 1200\nsentinel failover-timeout m1 5000\n"
+            f"sentinel notification-script m1 {hook}\nsentinel client-reconfig-script m1 {hook}\n")
+        self.identity = None
+        self.boot()
+
+    def boot(self):
+        self.proc, self.client = launch(self.stack, self.role, self.engine, self.port, self.conf)
+        identity = self.client.cmd_ok("SENTINEL", "MYID").decode()
+        require(re.fullmatch("[a-f0-9]{40}", identity) and self.identity in (None, identity),
+                f"invalid or changed Sentinel MYID {self.identity} -> {identity}")
+        version = parse_info_map(self.client.cmd_ok("INFO", "server"))["redis_version"]
+        trace("restart" if self.identity else "start", pid=self.proc.pid, port=self.port,
+              version=version, identity=identity, engine=self.role, sha256=self.engine[1])
+        self.identity = identity
+        pair.require_ok(self.client, "SENTINEL", "DEBUG", "script-max-runtime", "350",
+                        "script-retry-delay", "250")
+
+    def master(self):
+        return fields(self.client.cmd("SENTINEL", "MASTER", "m1"))
+
+    def address(self):
+        return self.client.cmd("SENTINEL", "GET-MASTER-ADDR-BY-NAME", "m1")
+
+    def vote(self, epoch, candidate, leader, term):
+        reply = self.client.cmd("SENTINEL", "IS-MASTER-DOWN-BY-ADDR", HOST,
+                                str(self.primary), str(epoch), candidate)
+        trace("vote", port=self.port, epoch=epoch, candidate=candidate, reply=repr(reply))
+        require(reply == ("*", [(":", 0), ("$", leader.encode()), (":", term)]),
+                f"unexpected vote from {self.port} for epoch {epoch}")
+        saved = lines(self.conf)
+        require(f"sentinel leader-epoch m1 {term}" in saved and
+                f"sentinel current-epoch {term}" in saved, "vote acknowledged before persistence")
+
+    def check_hook(self, kind, mode, expected):
+        calls = self.root / f"{kind}.{mode}"
+        wait_until(f"{kind} {mode} hook on {self.port}", lambda: lines(calls) and
+                   self.client.cmd("SENTINEL", "PENDING-SCRIPTS") == ("*", []), timeout=7)
+        attempts = lines(calls)
+        done = lines(self.root / f"{kind}.done").count(mode)
+        trace("hook", port=self.port, kind=kind, mode=mode, argv=attempts, successes=done)
+        count = 2 if mode in ("retry", "timeout") else 1
+        require(attempts == [expected] * count and done == int(mode != "fail"),
+                f"wrong {kind} {mode} attempts or completion, expected {expected}")
+
+
+def vote_recovery(peer):
+    for epoch, mode in enumerate(("ok", "fail", "retry", "timeout"), 10):
+        (peer.root / "vote.mode").write_text(mode)
+        peer.vote(epoch, "a" * 40, "a" * 40, epoch)
+        peer.check_hook("vote", mode, f"+vote-for-leader|{'a' * 40} {epoch}")
+    (peer.root / "vote.mode").write_text("normal")
+    peer.vote(13, "b" * 40, "a" * 40, 13)
+    previous = peer.conf.read_bytes()
+    try:
+        peer.root.chmod(0o500)
+        reply = peer.client.cmd("SENTINEL", "FLUSHCONFIG")
     finally:
-        for p in reversed(procs):
-            p.terminate()
-            try:
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                p.kill()
-        try:
-            os.remove(conf)
-        except OSError:
-            pass
+        peer.root.chmod(0o700)
+    trace("read-only-rewrite", port=peer.port, reply=reply)
+    require(reply == ("-", "ERR Failed to save config file. Check server logs.") and
+            peer.conf.read_bytes() == previous, "rewrite fault failed (run as a non-root user)")
+    crash(peer.proc)
+    peer.boot()
+    peer.vote(12, "c" * 40, "*", 13)
+    peer.vote(13, "b" * 40, "*", 13)
+    peer.vote(14, "d" * 40, "d" * 40, 14)
+    pair.require_ok(peer.client, "SENTINEL", "FLUSHCONFIG")
 
-    if failures:
-        print("FAIL: SENTINEL surface divergences:")
-        for f in failures:
-            print(f"  - {f}")
-        sys.exit(1)
-    print(f"OK: SENTINEL error wording + RESP2/RESP3 reply types byte-exact vs "
-          f"redis-sentinel 7.2.4 ({len(ERROR_CASES)} cases + 2x2 reply-type checks)")
-    sys.exit(0)
+
+def data_node(stack, role, engine, port=None, upstream=None):
+    args = ("--replicaof", HOST, str(upstream)) if upstream else ()
+    proc, port = pair.start(stack, role, *engine, False, None, False, port=port, extra_args=args)
+    client = connect(stack, port, proc)
+    version = parse_info_map(client.cmd_ok("INFO", "server"))["redis_version"]
+    trace("data-node", engine=role, pid=proc.pid, port=port, upstream=upstream, version=version)
+    return proc, port, client
+
+
+def replication(client):
+    return parse_info_map(client.cmd_ok("INFO", "replication"))
+
+
+def follows(client, port):
+    info = replication(client)
+    return (info["role"] == "slave" and info["master_port"] == str(port)
+            and info["master_link_status"] == "up")
+
+
+def watermark(primary, replica, key):
+    pair.require_ok(primary, "SET", key, "acknowledged")
+    offset = int(replication(primary)["master_repl_offset"])
+    ack = primary.cmd("WAIT", "1", "1500")
+    received = int(replication(replica)["slave_repl_offset"])
+    trace("watermark", key=key, sent=offset, received=received, wait=ack)
+    require(ack == (":", 1) and 0 < offset <= received and
+            replica.cmd("GET", key) == ("$", b"acknowledged"), "write not present on replica")
+
+
+def address(port):
+    return "*", [("$", HOST.encode()), ("$", str(port).encode())]
+
+
+def manual_failover(stack, role, engine):
+    args = stack, role, engine
+    _, port, primary = data_node(*args)
+    target_proc, target, replica = data_node(*args, upstream=port)
+    peer = Monitor(*args, port, "ok")
+    vote_recovery(peer)
+    wait_until("replica discovery", lambda: follows(replica, port) and
+               peer.master()["num-slaves"] == "1", timeout=20)
+    watermark(primary, replica, "manual")
+    pair.require_ok(peer.client, "SENTINEL", "FAILOVER", "m1")
+    wait_until("manual switch", lambda: peer.address() == address(target), timeout=20)
+    replica = connect(stack, target, target_proc)
+    require(replication(replica)["role"] == "master", "manual promotion did not take effect")
+    require(replica.cmd("GET", "manual") == ("$", b"acknowledged"), "manual write lost")
+    peer.check_hook("reconfig", "ok", f"m1|leader|start|{HOST}|{port}|{HOST}|{target}")
+
+
+def subscribe(peer):
+    sub = connect(peer.stack, peer.port, peer.proc)
+    reply = sub.cmd("SUBSCRIBE", "+elected-leader")
+    require(reply == ("*", [("$", b"subscribe"), ("$", b"+elected-leader"), (":", 1)]),
+            f"could not subscribe on {peer.port}: {reply!r}")
+    return sub
+
+
+def election(streams, timeout):
+    ready, _, _ = select.select([sub.sock for sub in streams.values()], [], [], timeout)
+    if not ready:
+        return None
+    require(len(ready) == 1, "simultaneous elections, inspect logs")
+    peer = next(p for p, sub in streams.items() if sub.sock in ready)
+    reply = streams[peer].read_reply()
+    expected = f"master m1 {HOST} {peer.primary}".encode()
+    require(reply == ("*", [("$", b"message"), ("$", b"+elected-leader"), ("$", expected)]),
+            f"unexpected election event {reply!r}")
+    epochs = [int(line.split()[-1]) for line in lines(peer.conf)
+              if line.startswith("sentinel leader-epoch m1 ")]
+    require(len(epochs) == 1 and epochs[0] > 0, "missing durable election epoch")
+    trace("elected", port=peer.port, identity=peer.identity, epoch=epochs[0])
+    return peer, epochs[0]
+
+
+def isolate(peers):
+    # Redis tests/sentinel/tests/06-ckquorum.tcl separates the configured
+    # detection quorum from authorization by a majority of known monitors.
+    survivor = peers[0]
+    client = survivor.client
+    for peer in peers:
+        reply = peer.client.cmd("SENTINEL", "CKQUORUM", "m1")
+        require(reply[0] == "+" and reply[1].startswith("OK 3 usable"), repr(reply))
+        pair.require_ok(peer.client, "SENTINEL", "FLUSHCONFIG")
+    pair.require_ok(client, "SENTINEL", "SET", "m1", "quorum", "4")
+    reply = client.cmd("SENTINEL", "CKQUORUM", "m1")
+    trace("quorum-unreachable", reply=reply)
+    require(reply[0] == "-" and reply[1].startswith("NOQUORUM 3 usable")
+            and "specified quorum" in reply[1], repr(reply))
+    pair.require_ok(client, "SENTINEL", "SET", "m1", "quorum", "1")
+    for peer in peers[1:]:
+        crash(peer.proc)
+    deadline = time.monotonic() + 10
+    while True:
+        reply = client.cmd("SENTINEL", "CKQUORUM", "m1")
+        if reply[0] == "-" or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    trace("majority-unreachable", reply=reply)
+    # Keep collecting promotion evidence even if this independent probe fails.
+    pair.require_ok(client, "SENTINEL", "SET", "m1", "quorum", "2")
+    return reply
+
+
+def automatic_failover(stack, role, engine):
+    args = stack, role, engine
+    proc, port, primary = data_node(*args)
+    target_proc, target, replica = data_node(*args, upstream=port)
+    peers = [Monitor(*args, port, mode) for mode in ("fail", "retry", "timeout")]
+    require(len({peer.identity for peer in peers}) == 3, "duplicate Sentinel IDs")
+    wait_until("three monitors with one replica", lambda: follows(replica, port) and all(
+        p.master()["num-other-sentinels"] == "2" and p.master()["num-slaves"] == "1"
+        for p in peers), timeout=25)
+    for i, peer in enumerate(peers):
+        resp3 = connect(stack, peer.port, peer.proc)
+        require(resp3.cmd("HELLO", "3")[0] == "%", "HELLO 3 failed")
+        for sub, count in (("SLAVES", 1), ("SENTINELS", 2)):
+            for client, frame in ((peer.client, "*"), (resp3, "%")):
+                kind, rows = client.cmd("SENTINEL", sub, "m1")
+                require(kind == "*" and rows and len(rows) == count, f"{sub} rows missing")
+                ports = {int(fields(row, frame)["port"]) for row in rows}
+                expected = {target} if sub == "SLAVES" else {p.port for p in peers if p != peer}
+                require(ports == expected, f"wrong {sub} ports {ports} vs {expected}")
+        peer.vote(9, peer.identity, peer.identity, 9)
+        peer.vote(9, peers[i - 1].identity, peer.identity, 9)
+    survivor = peers[0]
+    streams = {survivor: subscribe(survivor)}
+    majority = isolate(peers)
+    watermark(primary, replica, "before")
+    crash(proc)
+    wait_until("subjective down", lambda: "s_down" in survivor.master()["flags"], timeout=8)
+    trace("subjective-down", port=survivor.port, flags=survivor.master()["flags"])
+    deadline = time.monotonic() + 2.5
+    samples = 0
+    while time.monotonic() < deadline:
+        require(survivor.address() == address(port) and replication(replica)["role"] == "slave"
+                and "o_down" not in survivor.master()["flags"] and not election(streams, 0.05),
+                "premature election or promotion below quorum")
+        samples += 1
+    trace("below-quorum", samples=samples, port=port, target=target, role="slave")
+    for peer in peers[1:]:
+        peer.boot()
+        streams[peer] = subscribe(peer)
+
+    first = election(streams, 25)
+    require(first, "no election after restoring quorum")
+    leader, epoch = first
+    crash(leader.proc)
+    require(replication(replica)["role"] == "slave", "missed pre-promotion window")
+    leader.boot()
+    streams[leader] = subscribe(leader)
+    second = election(streams, 35)
+    require(second and second[1] > epoch, "missing fresh election after leader crash")
+    winner, term = second
+    wait_until("unanimous switch", lambda: all(
+        p.address() == address(target) and p.master()["port"] == str(target) and
+        p.master()["config-epoch"] == str(term) for p in peers), timeout=25)
+    # Promotion includes CLIENT KILL TYPE normal. Reconnect and verify PID.
+    replica = connect(stack, target, target_proc)
+    require(replication(replica)["role"] == "master", "target did not become primary")
+    require(replica.cmd("GET", "before") == ("$", b"acknowledged"), "pre-failure write lost")
+    trace("promotion", port=target, epoch=term, role="master")
+    returning_proc, _, _ = data_node(*args, port=port)
+
+    def rejoined():
+        with closing(RespClient(port, timeout=2)) as client:
+            pair.require_server_pid(client, returning_proc.pid)
+            return follows(client, target)
+
+    wait_until("old primary following promoted replica", rejoined)
+    returning = connect(stack, port, returning_proc)
+    refused = returning.cmd("SET", "divergent", "old-primary")
+    trace("former-primary-write", port=port, reply=refused)
+    require(refused[0] == "-" and refused[1].startswith("READONLY ") and
+            returning.cmd("GET", "divergent") == ("$", None),
+            "former primary accepted a divergent write after convergence")
+    watermark(replica, returning, "after")
+    require(returning.cmd("GET", "before") == ("$", b"acknowledged"), "old data missing")
+    for peer in peers:
+        actor = "leader" if peer is winner else "observer"
+        peer.check_hook("reconfig", peer.mode, f"m1|{actor}|start|{HOST}|{port}|{HOST}|{target}")
+        votes = lines(peer.root / "vote.normal")
+        trace("votes", port=peer.port, votes=votes)
+        choices = {}
+        for line in votes:
+            candidate, number = line.removeprefix("+vote-for-leader|").split()
+            require(choices.setdefault(number, candidate) == candidate,
+                    f"peer {peer.port} voted twice in epoch {number}")
+        require(f"sentinel config-epoch m1 {term}" in lines(peer.conf) and
+                f"sentinel monitor m1 {HOST} {target} 2" in lines(peer.conf),
+                f"peer {peer.port} did not save new primary and epoch")
+        reply = peer.client.cmd("SENTINEL", "CKQUORUM", "m1")
+        require(reply[0] == "+" and reply[1].startswith("OK 3 usable"), repr(reply))
+    require(not election(streams, 0), "additional leader elected")
+    trace("rejoined", port=port, role="slave", upstream=target)
+    require(majority[0] == "-" and majority[1].startswith("NOQUORUM 1 usable")
+            and "majority" in majority[1] and "specified quorum" not in majority[1],
+            f"CKQUORUM with two monitors offline: {majority}")
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--topology", action="store_true")
+    flags, argv = parser.parse_known_args()
+    candidate, oracle = pair.binaries(argv, description=__doc__)
+    surface(candidate, oracle)
+    if flags.topology:
+        for role, engine in (("oracle", oracle), ("candidate", candidate)):
+            for case in (manual_failover, automatic_failover):
+                trace("scenario", engine=role, scenario=case.__name__, schedule="fixed-v1")
+                with ExitStack() as stack:
+                    case(stack, role, engine)
+                trace("pass", engine=role, scenario=case.__name__)
+        print("OK: Sentinel topology invariants on Redis 7.2.4 and FrankenRedis")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, EOFError, ValueError, RuntimeError, RespError, subprocess.TimeoutExpired) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)
