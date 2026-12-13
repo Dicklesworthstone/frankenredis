@@ -16,6 +16,7 @@ import time
 import _live_pair as pair
 import aof_appendonly_cli_restart_gate as aof
 import blocking_fairness_gate as blocking
+import cluster_admin_parity_gate as admin
 import replication_cross_compat_gate as replication
 import rc2_slo_and_rebaseline as slo
 
@@ -134,6 +135,27 @@ def check_blocking_fixture(work):
         must_reject(reason, blocking.load_cases, path)
 
 
+def check_cluster_admin():
+    ids = admin.case_ids()
+    if (len(admin.TESTS) != 62 or len(admin.memory_cases()) != 42
+            or len(set(ids)) != pair.GATES["cluster_admin_parity"]):
+        raise AssertionError("admin and encoding comparisons must both run")
+    for tag, left, right in (
+        ("error", ("-", "ERR syntax"), ("-", "OOM refused")),
+        ("error", ("-", "ERR syntax"), ("-", "ERR disabled")),
+        ("error", ("+", "OK"), ("+", "OK")),
+        ("exact", ("-", "ERR disabled"), ("-", "ERR disabled")),
+        ("exact", ("exc", "timeout"), ("exc", "timeout")),
+        ("kind", ("+", "ok"), ("$", b"ok")),
+        ("set_members", ("*", []), ("*", [])),
+        ("map_keys", ("*", [("$", b"k"), (":", 1)]), ("*", [("$", b"k"), ("$", b"1")])),
+    ):
+        if admin.equivalent(tag, left, right):
+            raise AssertionError(f"false admin agreement for {tag}")
+    must_reject("malformed MEMORY STATS", admin.equivalent, "map_keys",
+                ("*", [("$", b"k")]), ("*", [("$", b"k")]))
+
+
 def check_slo_measurements():
     # Keep a small, immutable numerical excerpt of the noisy December 12 run.
     def regression(name, before, after):
@@ -196,6 +218,7 @@ def read_report(path):
 
 def main():
     check_reader()
+    check_cluster_admin()
     check_slo_measurements()
     (fr, fhash), (rd, rhash) = pair.binaries()
     work = Path(tempfile.mkdtemp(prefix="test-live-pair-"))

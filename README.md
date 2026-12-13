@@ -1686,7 +1686,7 @@ Start each process with its own existing data directory:
 
 The parser accepts healthy `master` and `slave` records with an optional `myself` flag. It rejects conflicting slot ownership, duplicate IDs, unusable peer endpoints, malformed migration markers, unknown replica parents, replica chains, and unsupported failure flags before replacing the configuration. Replicas cannot own slots or migration markers and must share their primary's shard ID. Node identities, IPv4/IPv6 addresses, hostnames, endpoint metadata, epochs, replica relationships and local importing/migrating markers survive rewrites and RDB reloads. `cluster-preferred-endpoint-type` controls both redirects and topology discovery.
 
-An empty slot can be reassigned with `CLUSTER SETSLOT <slot> NODE <node-id>` on each primary. A source that still holds keys in the slot refuses the handoff. Successful changes are saved automatically, and blocked key requests on the previous owner wake with the appropriate redirect. Moving a primary's final slot requires `CONFIG SET cluster-allow-replica-migration no`; automatic conversion into a cluster replica is not implemented.
+An empty slot can be reassigned with `CLUSTER SETSLOT <slot> NODE <node-id>` on each primary. A source that still holds keys in the slot refuses the handoff. Successful changes are saved automatically, and blocked key requests on the previous owner wake with the appropriate redirect. To retain an empty primary after moving its final slot, set `CONFIG SET cluster-allow-replica-migration no` on the source. Before relying on automatic conversion, [test the final slot](#following-the-last-slot-and-its-replicas) on the intended build.
 
 #### Static replicas and replica reads
 
@@ -1726,9 +1726,39 @@ redis-cli -p 7000 CLUSTER SETSLOT 5061 NODE bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 Successful transitions save the local migration markers automatically. They can resume after a restart alongside data recovered from the configured RDB/AOF persistence. Final ownership clears the relevant markers, redirects blocked clients on the old owner, and unsubscribes its shard-channel subscribers with `SUNSUBSCRIBE` notifications. `CLUSTER SETSLOT <slot> STABLE` clears local transition state without moving keys or changing ownership; reconcile any keys already transferred before using it to abandon a handoff.
 
-The live mio Cluster Bus listens on `port + 10000` or `cluster-port`. Keep that port private. `CLUSTER MEET` starts gossip. Peers exchange epochs and slot bitmaps, evaluate quorum failures and elect replicas. To change a replica's primary, issue `CLUSTER REPLICATE <node-id>` on that replica, then verify the assignment on all peers. Save the original node ID for rollback. Automatic replica migration is still missing.
+The live mio Cluster Bus listens on `port + 10000` or `cluster-port`. Keep that port private. `CLUSTER MEET` starts gossip. Peers exchange epochs and slot bitmaps, evaluate quorum failures and elect replicas. To change a replica's primary, issue `CLUSTER REPLICATE <node-id>` on that replica, then verify the assignment on all peers. Save the original node ID for rollback. A successful manual assignment establishes that the replica can follow the chosen primary. Automatic migration also requires the replicas to agree on which one should move.
 
 The [six-node TCP tests](crates/fr-server/tests/tcp_e2e_test.rs) exercise live processes. Of the 10,000 [simulation seeds](crates/fr-conformance/tests/dst_simulation.rs), 100 use full wire transport and 16,384 slots. The remainder use reduced topologies with 300 slots. A simulated restart retains state. Test an actual restart and final-slot movement before resharding.
+
+#### Following the last slot and its replicas
+
+Two operations can look identical in `CLUSTER SLOTS`. A primary can give up its last slot and remain an empty primary, or become a replica of the receiving node. Check `ROLE`, `CLUSTER NODES` and `INFO replication` on the old owner. A `MOVED` reply establishes where a client should retry. It cannot tell you whether the old owner is receiving writes.
+
+**How Redis 7.2.4 chooses a donor.** A primary with slots that loses its last working replica can attract a replacement. Each replica uses its own view of the cluster to find the primaries with the largest number of working replicas. Among replicas of those primaries, the lowest node ID breaks the tie. The donor needs at least two working replicas. The `cluster-migration-barrier` also limits how many can leave. With two healthy replicas, a barrier of one allows one to move and a barrier of two keeps both. A suspected failure (`PFAIL`) reduces the donor's safety margin before the cluster confirms a failure (`FAIL`).
+
+The [Redis cluster code](https://github.com/redis/redis/blob/d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7/src/cluster.c#L4381-L4466) waits for more than five seconds of observed orphan status before a move. Start the clock when the node recognizes the loss. Detection and replication add time on either side of that interval. Different nodes can learn of a failure at different times. The chosen replica changes its upstream while the primary keeps its slots. An election instead promotes a replica and assigns a configuration epoch to settle competing ownership claims.
+
+**Why check the data twice.** The old and new primary can have unrelated replication histories with identical byte offsets. A reconnect to a different history needs a full synchronization. A snapshot can produce a correct initial read even when the live stream never starts. The probe checks a key present before the handoff, writes a second value after it, and checks that the replica left behind still receives its original primary's writes. It also checks `ROLE`, shard ID, the parent's epoch and the redirect for a key outside the new shard.
+
+The [migration probe](scripts/cluster_admin_parity_gate.py) starts isolated loopback clusters with separate configuration files and data directories. It takes about two minutes on a local Linux host. A failing case exits nonzero. Without `--migration`, the same program runs the 62 standalone command checks and 42 memory comparisons used in the `/dsr` live suite. Each memory case checks both the encoding and byte count. The standalone run checks the exact disabled-cluster errors. Only the multi-node run exercises live slot ownership and migration.
+
+```bash
+python3 -B scripts/cluster_admin_parity_gate.py --migration \
+  --bin ./target/release-perf/frankenredis \
+  --redis-bin ./legacy_redis_code/redis/src/redis-server
+```
+
+| Case | What the probe establishes |
+|---|---|
+| `final` | A owns slot 0. A populated slot refuses reassignment. Once empty, it moves to B. A follows B and receives both the snapshot and a subsequent write. |
+| `final-off` | With automatic migration disabled, A remains an empty primary. The redirect to B survives a restart. |
+| `chain` | D initially follows A. When A follows B, D must also follow B directly. Each node must agree on the slot owner and both parents. |
+| `orphan` | B has two replicas. C loses its only replica. The lower-ID replica of B moves to C and replaces its dataset. The other replica continues receiving writes from B. |
+| `orphan-off`, `orphan-barrier`, `orphan-lone` | After a confirmed failure, the probe observes the donor for eight seconds. Disabling migration, requiring two replicas to remain, or having only one replica even with a zero barrier prevents a move. |
+
+**Before a planned restart**, compare the parent IDs on every node with the records in the former owner's `nodes.conf`. In one Redis 7.2.4 run, D already reported B as its primary while A still recorded D as a replica of A. Restarting A immediately failed because the saved topology contained a replica chain. The probe waits up to 12 seconds for agreement and then restarts the process. That check covers a settled handoff. An interruption mid-transfer remains a separate recovery risk.
+
+The Redis 7.2.4 executable `e837dbb2` completed the seven settled scenarios. FrankenRedis `3b493211` passed the four controls. It refused the two enabled final-slot transfers and left C without a replica. These identifiers are binary SHA-256 prefixes. Verify the executable intended for deployment with the same command. Replication is asynchronous, so seeing a value after a successful handoff gives no guarantee that every acknowledged write survives a partition.
 
 ---
 
@@ -2444,7 +2474,7 @@ Strict mode defaults to `FailClosed` in the policy engine. Hardened mode can all
 
 Honest list of what FrankenRedis does *not* do today. The roadmap below tracks closure.
 
-- **Cluster.** Live bus gossip and quorum elections are implemented. Automatic replica migration still requires operator intervention. Use `CLUSTER REPLICATE` and check every peer.
+- **Cluster.** Live bus gossip and quorum elections are implemented. On the [tested binary](#following-the-last-slot-and-its-replicas), automatic replica migration requires operator intervention. Use `CLUSTER REPLICATE` and check every peer.
 - **TLS.** The server accepts plaintext. Bind to loopback or a private backend and terminate TLS in a proxy. Restrict backend access to the proxy, validate the certificate and hostname from the client, and verify that clients cannot reach the cleartext port directly. Local binary `77178c6c` rejected a nonzero `tls-port` on startup and at runtime. CLI `--tls-port 0` overrode the file setting. Signed v0.3.0 accepted nonzero settings while continuing to serve plaintext. Never infer encryption from a successful configuration command.
 - **Hash-field expiry.** Keep `--enable-hash-field-ttl yes` consistent across restarts and peers using the extension. The local and signed builds kept the deadline across SAVE and reload. With the flag off, HGET still read the value and HTTL returned an unknown-command error. In both builds a DUMP/RESTORE copy changed a 3,600-second TTL to permanent. Avoid object transfers of these hashes, including migration, until the target passes a deadline check. Keep an untouched backup with the original build and flags. Redis 7.4 file interchange is unverified.
 - **Maxmemory and tracking.** The [eviction gate](scripts/README.md) found missed evictions after sparse writes and a late invalidation on the local binary. Test headroom, OOM replies and push order before relying on client-side caches.
@@ -2688,7 +2718,7 @@ An inexpensive recovery drill is to write a monotonically increasing application
 
 ### Is FrankenRedis production-ready?
 
-No. The project is pre-1.0. The complete external Tcl run is still blocked. Cluster has live gossip and quorum failover, while replica migration requires an explicit command. Sentinel, Cluster and native module tests each have separate requirements. See [which build was tested](#which-build-was-tested).
+No. The project is pre-1.0. The complete external Tcl run is still blocked. Cluster has live gossip and quorum failover. The [live migration results](#following-the-last-slot-and-its-replicas) show where an explicit command is necessary on the tested executable. Sentinel, Cluster and native module tests each have separate requirements. See [which build was tested](#which-build-was-tested).
 
 ### Does it speak the regular Redis protocol?
 

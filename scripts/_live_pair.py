@@ -275,6 +275,7 @@ GATES = {
     "object_encoding_boundary": 23, "index_range_boundary": 670,
     "reload_encoding_survival": 18, "aof_appendonly_cli_restart": 26,
     "replication_cross_compat": 5, "blocking_fairness": 185,
+    "cluster_admin_parity": 104,
 }
 
 
@@ -330,6 +331,9 @@ def run_required():
             cases = replication.load_cases()
             expected = replication.case_ids(cases)
             starts = len(cases) + len(replication.DIRECTIONS)
+        elif name == "cluster_admin_parity":
+            import cluster_admin_parity_gate as admin
+            expected = admin.case_ids()
         result = subprocess.run(
             [sys.executable, "-B", str(ROOT / "scripts" / f"{name}_gate.py"),
              "--bin", str(fr), "--redis-bin", str(rd), "--fr-sha256", fhash, "--redis-sha256", rhash],

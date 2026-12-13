@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cluster_admin_parity_gate.py — standalone CLUSTER / admin / introspection
+"""cluster_admin_parity_gate.py — CLUSTER / admin / introspection
 parity vs vendored redis 7.2.4.
 
 The data-plane gates (fuzz_untrodden_differ, algebra_resp3_differ, encoding_differ,
@@ -7,20 +7,19 @@ The data-plane gates (fuzz_untrodden_differ, algebra_resp3_differ, encoding_diff
 redis still answers. This gate pins that surface, which is otherwise only spot-
 checked by hand:
 
-  - CLUSTER on a cluster-disabled instance: INFO (cluster_enabled:0), MYID,
-    SLOTS/SHARDS/NODES/LINKS shapes, KEYSLOT (CRC16 + {hash-tag} extraction),
-    COUNTKEYSINSLOT, and the "ERR This instance has cluster support disabled"
-    wording for the mutating subcommands (MEET/ADDSLOTS/SETSLOT/…)
+  - CLUSTER on a standalone instance: the exact disabled error for both
+    queries and mutations, including its precedence against syntax errors.
+    No slot computations or topology replies are exercised in this lane.
   - cluster-routing preamble verbs READONLY / READWRITE / ASKING
   - FUNCTION LIST / STATS / DUMP with a library actually loaded (FUNCTION DUMP is
     a full RDB-framed payload incl. version footer + CRC64 — byte-exact here)
   - MEMORY USAGE per-key size estimate (fr matches redis 7.2.4's sizeof model
-    byte-for-byte for string/list/hash/set/zset/stream), MEMORY DOCTOR empty-vs-
-    populated text, MEMORY MALLOC-STATS reply kind
+    byte-for-byte for string/list/hash/set/zset/stream), MEMORY DOCTOR and
+    MEMORY MALLOC-STATS reply kinds
   - MODULE LIST, LATENCY RESET/HISTORY/LATEST, ACL WHOAMI/CAT, COMMAND COUNT,
     LOLWUT, plus wrong-arity / unknown-subcommand precedence for the above
 
-Both servers are launched fresh and config-less (compiled defaults, cluster
+The default lane launches both servers fresh and config-less (compiled defaults, cluster
 disabled) and seeded with identical data + an identical FUNCTION library, so any
 difference is a genuine implementation divergence — except the documented
 allocator-internal / data-dependent classes that are normalised below:
@@ -30,75 +29,27 @@ allocator-internal / data-dependent classes that are normalised below:
     value shape, not value
   - MEMORY MALLOC-STATS body (jemalloc-specific) — reply kind only
   - LOLWUT art is version/impl-specific (documented WONTFIX) — reply kind only
-  - both-error replies compare by error CODE word
+  - error cases require identical, nonempty errors from both servers
 
 Usage: cluster_admin_parity_gate.py [--bin PATH] [--redis-bin PATH]
+       cluster_admin_parity_gate.py --migration --bin FR --redis-bin REDIS
+The migration lane owns separate loopback clusters with durable nodes.conf
+files and real replication links. It never uses CLUSTER REPLICATE to cause
+or repair the transition under observation.
 Exit 0 if the surface matches redis 7.2.4 (modulo the normalisations), else 1.
 """
-import argparse
-import os
+from contextlib import ExitStack, closing
+import json
+from pathlib import Path
 import tempfile
 import socket
 import subprocess
 import sys
 import time
 
-
-class Conn:
-    def __init__(self, port):
-        self.s = socket.create_connection(("127.0.0.1", port), 3)
-        self.s.settimeout(4.0)
-        self.b = bytearray()
-
-    def _line(self):
-        while b"\r\n" not in self.b:
-            self.b += self.s.recv(65536)
-        i = self.b.index(b"\r\n")
-        line = bytes(self.b[:i])
-        del self.b[:i + 2]
-        return line
-
-    def _rn(self, n):
-        while len(self.b) < n + 2:
-            self.b += self.s.recv(65536)
-        d = bytes(self.b[:n])
-        del self.b[:n + 2]
-        return d
-
-    def parse(self):
-        line = self._line()
-        t, r = line[:1], line[1:]
-        if t == b'+':
-            return ('status', r.decode('latin1'))
-        if t == b'-':
-            return ('error', r.decode('latin1'))
-        if t == b':':
-            return ('int', int(r))
-        if t == b'$':
-            n = int(r)
-            return ('nil', None) if n == -1 else ('bulk', self._rn(n))
-        if t == b'*':
-            n = int(r)
-            return ('nil', None) if n == -1 else ('array', [self.parse() for _ in range(n)])
-        if t == b'%':
-            n = int(r)
-            return ('map', [(self.parse(), self.parse()) for _ in range(n)])
-        if t == b'~':
-            n = int(r)
-            return ('set', [self.parse() for _ in range(n)])
-        if t in (b',', b'#', b'(', b'='):
-            return (chr(t[0]), r.decode('latin1'))
-        if t == b'_':
-            return ('nil', None)
-        raise ValueError("bad reply %r" % line)
-
-    def cmd(self, *a):
-        out = b"*%d\r\n" % len(a)
-        for x in a:
-            x = x if isinstance(x, bytes) else str(x).encode()
-            out += b"$%d\r\n%s\r\n" % (len(x), x)
-        self.s.sendall(out)
-        return self.parse()
+import _live_pair as pair
+from _respread import cmd, conn
+from rc2_whole_system_qualification import RespClient
 
 
 # A tiny library so FUNCTION LIST/STATS/DUMP have content to compare.
@@ -109,58 +60,59 @@ FUNC_LIB = (
 
 
 def seed(c):
-    c.cmd("FLUSHALL")
-    try:
-        c.cmd("FUNCTION", "FLUSH")
-    except Exception:
-        pass
-    c.cmd("SET", "str1", "hello world")
-    c.cmd("RPUSH", "list1", "a", "b", "c", "d")
-    c.cmd("HSET", "h1", "f1", "v1", "f2", "v2")
-    c.cmd("SADD", "s1", "x", "y", "z")
-    c.cmd("SADD", "iset", "1", "2", "3")
-    c.cmd("ZADD", "z1", "1", "m1", "2", "m2")
-    c.cmd("XADD", "stream1", "1-1", "field", "val")
-    c.cmd("FUNCTION", "LOAD", FUNC_LIB)
+    for args, expected in (
+        (("FLUSHALL",), "OK"),
+        (("FUNCTION", "FLUSH"), "OK"),
+        (("SET", "str1", "hello world"), "OK"),
+        (("RPUSH", "list1", "a", "b", "c", "d"), 4),
+        (("HSET", "h1", "f1", "v1", "f2", "v2"), 2),
+        (("SADD", "s1", "x", "y", "z"), 3),
+        (("SADD", "iset", "1", "2", "3"), 3),
+        (("ZADD", "z1", "1", "m1", "2", "m2"), 2),
+        (("XADD", "stream1", "1-1", "field", "val"), b"1-1"),
+        (("FUNCTION", "LOAD", FUNC_LIB), b"problib"),
+    ):
+        if c.cmd_ok(*args) != expected:
+            raise ValueError(f"failed to seed {args[0]}")
 
 
 # (command, normalisation-tag) — tag drives how the reply is compared.
 TESTS = [
     # ── CLUSTER (cluster-disabled standalone) ──
-    (["CLUSTER", "INFO"], "exact"),
-    (["CLUSTER", "MYID"], "exact"),
-    (["CLUSTER", "SLOTS"], "exact"),
-    (["CLUSTER", "SHARDS"], "exact"),
-    (["CLUSTER", "NODES"], "exact"),
-    (["CLUSTER", "LINKS"], "exact"),
-    (["CLUSTER", "KEYSLOT", "foo"], "exact"),
-    (["CLUSTER", "KEYSLOT", "{user1000}.following"], "exact"),
-    (["CLUSTER", "KEYSLOT", "{}.x"], "exact"),
-    (["CLUSTER", "KEYSLOT", "abc{def}ghi{jkl}"], "exact"),
-    (["CLUSTER", "KEYSLOT", ""], "exact"),
-    (["CLUSTER", "COUNTKEYSINSLOT", "0"], "exact"),
-    (["CLUSTER", "COUNTKEYSINSLOT", "16383"], "exact"),
-    (["CLUSTER", "COUNTKEYSINSLOT", "99999"], "errcode"),
-    (["CLUSTER", "GETKEYSINSLOT", "0", "10"], "exact"),
-    (["CLUSTER", "RESET"], "errcode"),
-    (["CLUSTER", "RESET", "HARD"], "errcode"),
-    (["CLUSTER", "MEET", "127.0.0.1", "7000"], "errcode"),
-    (["CLUSTER", "SAVECONFIG"], "errcode"),
-    (["CLUSTER", "BUMPEPOCH"], "errcode"),
-    (["CLUSTER", "SET-CONFIG-EPOCH", "1"], "errcode"),
-    (["CLUSTER", "FORGET", "abc"], "errcode"),
-    (["CLUSTER", "REPLICAS", "abc"], "errcode"),
-    (["CLUSTER", "SLAVES", "abc"], "errcode"),
-    (["CLUSTER", "FAILOVER"], "errcode"),
-    (["CLUSTER", "ADDSLOTS", "0"], "errcode"),
-    (["CLUSTER", "DELSLOTS", "0"], "errcode"),
-    (["CLUSTER", "SETSLOT", "0", "STABLE"], "errcode"),
-    (["CLUSTER", "KEYSLOT"], "errcode"),
-    (["CLUSTER", "FOO"], "errcode"),
-    # ── cluster-routing preamble verbs (standalone: plain OK / error) ──
-    (["READONLY"], "exact"),
-    (["READWRITE"], "exact"),
-    (["ASKING"], "exact"),
+    (["CLUSTER", "INFO"], "error"),
+    (["CLUSTER", "MYID"], "error"),
+    (["CLUSTER", "SLOTS"], "error"),
+    (["CLUSTER", "SHARDS"], "error"),
+    (["CLUSTER", "NODES"], "error"),
+    (["CLUSTER", "LINKS"], "error"),
+    (["CLUSTER", "KEYSLOT", "foo"], "error"),
+    (["CLUSTER", "KEYSLOT", "{user1000}.following"], "error"),
+    (["CLUSTER", "KEYSLOT", "{}.x"], "error"),
+    (["CLUSTER", "KEYSLOT", "abc{def}ghi{jkl}"], "error"),
+    (["CLUSTER", "KEYSLOT", ""], "error"),
+    (["CLUSTER", "COUNTKEYSINSLOT", "0"], "error"),
+    (["CLUSTER", "COUNTKEYSINSLOT", "16383"], "error"),
+    (["CLUSTER", "COUNTKEYSINSLOT", "99999"], "error"),
+    (["CLUSTER", "GETKEYSINSLOT", "0", "10"], "error"),
+    (["CLUSTER", "RESET"], "error"),
+    (["CLUSTER", "RESET", "HARD"], "error"),
+    (["CLUSTER", "MEET", "127.0.0.1", "7000"], "error"),
+    (["CLUSTER", "SAVECONFIG"], "error"),
+    (["CLUSTER", "BUMPEPOCH"], "error"),
+    (["CLUSTER", "SET-CONFIG-EPOCH", "1"], "error"),
+    (["CLUSTER", "FORGET", "abc"], "error"),
+    (["CLUSTER", "REPLICAS", "abc"], "error"),
+    (["CLUSTER", "SLAVES", "abc"], "error"),
+    (["CLUSTER", "FAILOVER"], "error"),
+    (["CLUSTER", "ADDSLOTS", "0"], "error"),
+    (["CLUSTER", "DELSLOTS", "0"], "error"),
+    (["CLUSTER", "SETSLOT", "0", "STABLE"], "error"),
+    (["CLUSTER", "KEYSLOT"], "error"),
+    (["CLUSTER", "FOO"], "error"),
+    # ── cluster-routing preamble verbs on a standalone instance ──
+    (["READONLY"], "error"),
+    (["READWRITE"], "error"),
+    (["ASKING"], "error"),
     # ── FUNCTION (library loaded) ──
     (["FUNCTION", "LIST"], "exact"),
     (["FUNCTION", "LIST", "WITHCODE"], "exact"),
@@ -182,10 +134,10 @@ TESTS = [
     (["MEMORY", "DOCTOR"], "kind"),
     (["MEMORY", "MALLOC-STATS"], "kind"),
     (["MEMORY", "STATS"], "map_keys"),
-    (["MEMORY", "FOO"], "errcode"),
+    (["MEMORY", "FOO"], "error"),
     # ── misc admin / introspection ──
     (["MODULE", "LIST"], "exact"),
-    (["MODULE", "FOO"], "errcode"),
+    (["MODULE", "FOO"], "error"),
     (["LATENCY", "RESET"], "exact"),
     (["LATENCY", "HISTORY", "event"], "exact"),
     (["LATENCY", "LATEST"], "exact"),
@@ -195,98 +147,38 @@ TESTS = [
     (["COMMAND", "COUNT"], "exact"),
     (["LOLWUT"], "kind"),
     (["LOLWUT", "VERSION", "5"], "kind"),
-    (["DEBUG", "STRINGMATCH-LEN", "a*", "aaa"], "exact"),
+    (["DEBUG", "STRINGMATCH-LEN", "a*", "aaa"], "error"),
 ]
 
 
 def _flatten_keys(reply):
-    """Top-level map key set for a flat MEMORY STATS-style array."""
-    if reply[0] in ("array", "map"):
-        if reply[0] == "map":
-            return sorted(repr(k) for k, _ in reply[1])
-        return sorted(repr(reply[1][i]) for i in range(0, len(reply[1]), 2))
-    return [repr(reply)]
-
-
-def _members(reply):
-    if reply[0] in ("array", "set"):
-        return sorted(repr(x) for x in reply[1])
-    return [repr(reply)]
+    """Top-level MEMORY STATS field names and RESP value types."""
+    kind, values = reply
+    if kind == "%" and values:
+        pairs = values
+    elif kind == "*" and values and len(values) % 2 == 0:
+        pairs = zip(values[::2], values[1::2])
+    else:
+        raise ValueError("missing or malformed MEMORY STATS fields")
+    return sorted((repr(key), value[0]) for key, value in pairs)
 
 
 def equivalent(tag, ro, rf):
-    if ro == rf:
-        return True
-    if ro[0] == 'error' and rf[0] == 'error':
-        if ro[1].split(' ', 1)[0] == rf[1].split(' ', 1)[0]:
-            return True
-    if tag == "errcode":
-        return ro[0] == 'error' and rf[0] == 'error'
+    if tag == "error":
+        return ro == rf and ro[0] == "-" and bool(ro[1])
     if tag == "kind":
         # reply-kind match is enough (allocator/art/data-dependent body)
-        ok = {'status', 'bulk', 'int', 'nil', '='}
-        return ro[0] in ok and rf[0] in ok
+        return ro[0] == rf[0] and ro[0] in ("+", "$", ":") and None not in (ro[1], rf[1])
     if tag == "map_keys":
         # MEMORY STATS: same key set + same value *kinds*, values are allocator-internal
         return _flatten_keys(ro) == _flatten_keys(rf)
     if tag == "set_members":
-        return _members(ro) == _members(rf)
-    return False
+        return (ro[0] == rf[0] == "*" and bool(ro[1]) and bool(rf[1])
+                and sorted(ro[1]) == sorted(rf[1]))
+    return tag == "exact" and ro[0] in ("+", "$", ":", "*", "%") and ro == rf
 
 
-def find_bin():
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in ("/data/tmp/cargo-target/release/frankenredis",
-              "/data/tmp/cargo-target/release-perf/frankenredis",
-              "/data/tmp/cargo-target/debug/frankenredis",
-              os.path.join(root, "target/release/frankenredis"),
-              os.path.join(root, "target/debug/frankenredis")):
-        if os.path.exists(c):
-            return c
-    return None
-
-
-def find_redis():
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in (os.path.join(root, "legacy_redis_code/redis/src/redis-server"),
-              os.path.join(root, "legacy_redis_code/src/redis-server")):
-        if os.path.exists(c):
-            return c
-    return None
-
-
-# (frankenredis-7afsd) Every engine this gate launches runs in a private
-# directory. Launched bare they inherit the caller's cwd -- normally the repo
-# root, shared by a dozen agents -- and load whatever dump.rdb sits there. An
-# fr-written dump.rdb carrying a FUNCTION library redis 7.2.4 refuses ("Error
-# registering functions: ERR user_function:3: attempt to index local 't' (a nil
-# value)") makes redis abort during startup, which this gate reports as "server
-# did not start". Isolation is via cwd rather than --dir because fr rejects --dir
-# as a startup argument (frankenredis-fyi51).
-_WORKDIR = tempfile.mkdtemp(prefix="fr_cluster_admin_")
-
-
-def launch(cmdline, port):
-    # The binary path is absolutised against OUR cwd before the child moves to
-    # _WORKDIR, so a relative --redis-bin (what run_parity_differs.sh passes by
-    # default) still resolves.
-    cmdline = [os.path.abspath(cmdline[0])] + list(cmdline[1:])
-    proc = subprocess.Popen(cmdline, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, cwd=_WORKDIR)
-    for _ in range(80):
-        try:
-            c = Conn(port)
-            if c.cmd("PING") == ('status', 'PONG'):
-                return proc
-        except OSError:
-            time.sleep(0.1)
-    proc.kill()
-    raise SystemExit(f"server on port {port} did not start: {cmdline[0]}")
-
-
-def memusage_sweep(o, f):
+def memory_cases():
     """MEMORY USAGE byte-exactness across DETERMINISTIC encodings at many sizes.
 
     Locks in the intset-width (e3cb69ca4) and zset-listpack-score (6bb1319a9)
@@ -297,14 +189,6 @@ def memusage_sweep(o, f):
     array depends on redis's incremental-rehash dual-table state — see
     frankenredis-ht-memusage-bucket-array-kv015) and is deliberately excluded.
     """
-    failures = []
-
-    def build(key, cmds):
-        for c in (o, f):
-            c.cmd("DEL", key)
-            for parts in cmds:
-                c.cmd(*parts)
-
     cases = []
     # strings: int / embstr (<=44) / raw (>44)
     for sval in ["7", "12345", "hello", "a" * 44, "a" * 45, "x" * 300]:
@@ -331,79 +215,336 @@ def memusage_sweep(o, f):
     cases.append(("lpzset_frac", [["ZADD", "mk", "3.14159", "a", "-2.5", "b", "0.001", "c"]]))
     cases.append(("lpzset_big", [["ZADD", "mk", "1e20", "a", "5000000000", "b"]]))
 
-    for label, cmds in cases:
-        build("mk", cmds)
+    return cases
+
+
+def case_ids():
+    return ([f"admin/{i}/{' '.join(args)}" for i, (args, _) in enumerate(TESTS)]
+            + [f"memory/{i}/{label}" for i, (label, _) in enumerate(memory_cases())])
+
+
+def memusage_sweep(o, f, compared):
+    failures = []
+    for index, (label, cmds) in enumerate(memory_cases()):
+        for c in (o, f):
+            c.cmd_ok("DEL", "mk")
+            for parts in cmds:
+                c.cmd_ok(*parts)
         ro = o.cmd("MEMORY", "USAGE", "mk")
         rf = f.cmd("MEMORY", "USAGE", "mk")
         eo = o.cmd("OBJECT", "ENCODING", "mk")
         ef = f.cmd("OBJECT", "ENCODING", "mk")
-        if eo != ef:
+        if eo != ef or eo[0] != "$" or not eo[1]:
             failures.append((f"memusage:{label}", "encoding",
                              ("enc", eo), ("enc", ef)))
-        elif ro != rf:
+        elif ro != rf or ro[0] != ":" or ro[1] <= 0:
             failures.append((f"memusage:{label}", f"exact ({eo[1]!r})", ro, rf))
+        compared.append(f"memory/{index}/{label}")
     return failures
 
 
+def cluster_ports(names):
+    """Reserve each client port together with its bus port until all are chosen."""
+    ports = {}
+    with ExitStack() as stack:
+        for name in names:
+            for _ in range(100):
+                client = stack.enter_context(socket.socket())
+                client.bind(("127.0.0.1", 0))
+                port = client.getsockname()[1]
+                if port > 55535:
+                    continue
+                bus = stack.enter_context(socket.socket())
+                try:
+                    bus.bind(("127.0.0.1", port + 10000))
+                except OSError:
+                    continue
+                ports[name] = port
+                break
+            else:
+                raise RuntimeError("no loopback cluster port pair available")
+    return ports
+
+
+def await_cluster(description, check, timeout=12):
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() >= deadline:
+            raise ValueError(f"timed out waiting for {description}")
+        time.sleep(0.08)
+
+
+def migration_case(stack, role, engine, case):
+    # A owns just slot 0. For the orphan cases B has either one or two
+    # replicas and C loses its only replica F. A has never had a replica.
+    parents = {"a": "-", "b": "-", "c": "-"}
+    if case.startswith("orphan"):
+        parents.update(d="b", f="c")
+        if case != "orphan-lone":
+            parents["e"] = "b"
+    elif case == "chain":
+        parents["d"] = "a"
+    slots = {"a": "0", "b": "1-8191", "c": "8192-16383"}
+    ports = cluster_ports(parents)
+    work = Path(tempfile.mkdtemp(prefix=f"cluster-{role}-{case}-"))
+    print(f"CASE {role} {case} {work} {ports}", flush=True)
+    children = {}
+    started = time.monotonic()
+
+    def start(name):
+        context = stack.enter_context(ExitStack())
+        children[name] = context
+        folder = work / name
+        extra = ("--repl-diskless-sync-delay", "0") if role == "oracle" else ()
+        pair.start(context, role, *engine, False, None, False, port=ports[name],
+                   data_dir=folder, config=folder / "redis.conf", extra_args=extra)
+
+    def request(name, *args):
+        with conn(ports[name], timeout=3) as sock:
+            return cmd(sock, *args, deadline=3)
+
+    def expect(name, *args, reply=b"+OK\r\n"):
+        actual = request(name, *args)
+        if actual != reply:
+            raise ValueError(f"{name} {args} expected {reply!r}, received {actual[:256]!r}")
+
+    def rows(name):
+        raw = request(name, "CLUSTER", "NODES")
+        if not raw.startswith(b"$"):
+            raise ValueError(f"{name} CLUSTER NODES failed {raw[:128]!r}")
+        return {r[0]: r for line in raw.decode().splitlines() if len(r := line.split()) >= 8}
+
+    def linked(name, parent):
+        fields = request(name, "INFO", "replication").splitlines()
+        topology = rows(name)
+        local = topology[name * 40]
+        role_prefix = (f"*5\r\n$5\r\nslave\r\n$9\r\n127.0.0.1\r\n:{ports[parent]}\r\n"
+                       "$9\r\nconnected\r\n:").encode()
+        return (f"master_port:{ports[parent]}".encode() in fields
+                and b"master_link_status:up" in fields
+                and local[3] == parent * 40
+                and local[6] == topology[parent * 40][6]
+                and request(name, "ROLE").startswith(role_prefix)
+                and request(name, "CLUSTER", "MYSHARDID") == f"$40\r\n{parent * 40}\r\n".encode())
+
+    def empty_primary(name):
+        local = rows(name)[name * 40]
+        return (local[3] == "-" and len(local) == 8
+                and request(name, "ROLE").startswith(b"*3\r\n$6\r\nmaster\r\n:")
+                and request(name, "CLUSTER", "MYSHARDID") == f"$40\r\n{name * 40}\r\n".encode())
+
+    def read(name, key):
+        with conn(ports[name], timeout=3) as sock:
+            if cmd(sock, "READONLY") != b"+OK\r\n":
+                raise ValueError("READONLY failed")
+            return cmd(sock, "GET", key)
+
+    def snapshot(label):
+        for name in sorted(children):
+            me = rows(name)[name * 40]
+            print(f"{time.monotonic() - started:.3f}s {label} {name} {' '.join(me)}", flush=True)
+
+    def restart(name, parent):
+        local = [line.split() for line in (work / name / "nodes.conf").read_text().splitlines()
+                 if line.startswith(name * 40 + " ")]
+        if len(local) != 1 or local[0][3] != (parent * 40 if parent else "-") or len(local[0]) != 8:
+            raise ValueError(f"unexpected persisted role {local!r}")
+        children.pop(name).close()
+        start(name)
+        await_cluster("restarted cluster", lambda: healthy(name))
+        if parent:
+            await_cluster("restarted replica", lambda: linked(name, parent))
+        elif not empty_primary(name):
+            raise ValueError("disabled migration changed role on restart")
+        snapshot("restarted")
+
+    def slot_owners(name, slot):
+        owners = []
+        for node, row in rows(name).items():
+            for entry in row[8:]:
+                if entry.startswith("["):
+                    continue
+                first, _, last = entry.partition("-")
+                if int(first) <= slot <= int(last or first):
+                    owners.append(node)
+        return owners
+
+    def chain_converged():
+        # A local role change on D can precede A learning that D no longer
+        # follows it. A restart during that interval can leave a chain in
+        # nodes.conf that even the stock loader rejects.
+        for n in parents:
+            topology = rows(n)
+            if any(topology[child * 40][3] != "b" * 40 for child in ("a", "d")):
+                return False
+        saved = {r[0]: r for line in (work / "a" / "nodes.conf").read_text().splitlines()
+                 if len(r := line.split()) >= 8}
+        return all(saved[child * 40][3] == "b" * 40 for child in ("a", "d"))
+
+    def healthy(name):
+        return b"cluster_state:ok" in request(name, "CLUSTER", "INFO").splitlines()
+
+    for local in parents:
+        folder = work / local
+        folder.mkdir()
+        with (folder / "redis.conf").open("x") as out:
+            print("cluster-enabled yes\ncluster-config-file nodes.conf\ncluster-node-timeout 1200",
+                  f'dir "{folder}"', sep="\n", file=out)
+        with (folder / "nodes.conf").open("x") as out:
+            for name, parent in parents.items():
+                port = ports[name]
+                flags = "myself," if name == local else ""
+                flags += "master" if parent == "-" else "slave"
+                owner = name if parent == "-" else parent
+                epoch = "abc".index(name) + 1 if parent == "-" else 0
+                upstream = "-" if parent == "-" else parent * 40
+                print((f"{name * 40} 127.0.0.1:{port}@{port + 10000},,shard-id={owner * 40} "
+                       f"{flags} {upstream} 0 0 {epoch} connected {slots.get(name, '')}").rstrip(),
+                      file=out)
+            print("vars currentEpoch 3 lastVoteEpoch 0", file=out)
+    for name in parents:
+        start(name)
+    await_cluster("healthy cluster", lambda: all(healthy(n) for n in parents))
+    for name, parent in parents.items():
+        if parent != "-":
+            await_cluster("initial replication", lambda: linked(name, parent))
+        if case.endswith("-off"):
+            expect(name, "CONFIG", "SET", "cluster-allow-replica-migration", "no")
+        if case in ("orphan-barrier", "orphan-lone"):
+            expect(name, "CONFIG", "SET", "cluster-migration-barrier",
+                   2 if case == "orphan-barrier" else 0)
+    snapshot("ready")
+    for name, key, slot in (("a", "3560", 0), ("b", "22179", 1), ("c", "8209", 8192)):
+        expect(name, "CLUSTER", "KEYSLOT", key, reply=f":{slot}\r\n".encode())
+
+    if case.startswith("orphan"):
+        expect("b", "SET", "22179", "old")
+        expect("c", "SET", "8209", "new")
+        await_cluster("original datasets", lambda: read("d", "22179") == b"$3\r\nold\r\n"
+                      and read("f", "8209") == b"$3\r\nnew\r\n")
+        lost = time.monotonic()
+        children.pop("f").close()
+        await_cluster("confirmed failure", lambda: "fail" in rows("d")["f" * 40][2].split(","))
+        snapshot("failure")
+        if case != "orphan":
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if any(not linked(n, "b") for n in ("d", "e") if n in children):
+                    raise ValueError("ineligible donor lost a replica")
+                time.sleep(0.1)
+            snapshot("retained")
+            return
+        await_cluster("automatic migration", lambda: linked("d", "c"))
+        if time.monotonic() - lost < 5 or not linked("e", "b"):
+            raise ValueError("premature migration or wrong donor")
+        snapshot("migrated")
+        await_cluster("replacement snapshot", lambda: read("d", "8209") == b"$3\r\nnew\r\n")
+        # A visible value alone does not prove that the old keyspace was replaced.
+        expect("d", "DBSIZE", reply=b":1\r\n")
+        expect("b", "SET", "22179", "other")
+        await_cluster("old stream", lambda: read("e", "22179") == b"$5\r\nother\r\n")
+        expect("c", "SET", "8209", "after")
+        await_cluster("new stream", lambda: read("d", "8209") == b"$5\r\nafter\r\n")
+        expect("d", "GET", "22179", reply=f"-MOVED 1 127.0.0.1:{ports['b']}\r\n".encode())
+        restart("d", "c")
+        await_cluster("rejoined stream", lambda: read("d", "8209") == b"$5\r\nafter\r\n")
+        expect("d", "DBSIZE", reply=b":1\r\n")
+        return
+
+    expect("b", "SET", "22179", "seed")
+    expect("a", "SET", "3560", "held")
+    transfer = ("CLUSTER", "SETSLOT", 0, "NODE", "b" * 40)
+    expect("a", *transfer, reply=b"-ERR Can't assign hashslot 0 to a different node "
+           b"while I still hold keys for this hash slot.\r\n")
+    expect("a", "GET", "3560", reply=b"$4\r\nheld\r\n")
+    expect("a", "DEL", "3560", reply=b":1\r\n")
+    expect("a", "CLUSTER", "SETSLOT", 0, "MIGRATING", "b" * 40)
+    expect("b", "CLUSTER", "SETSLOT", 0, "IMPORTING", "a" * 40)
+    for name in "abc":
+        expect(name, *transfer)
+    enabled = case != "final-off"
+    if enabled:
+        await_cluster("former primary", lambda: linked("a", "b"))
+        await_cluster("initial snapshot", lambda: read("a", "22179") == b"$4\r\nseed\r\n")
+    elif not empty_primary("a"):
+        raise ValueError("disabled migration failed to retain an empty primary")
+    if case == "chain":
+        await_cluster("former downstream", lambda: linked("d", "b"))
+    await_cluster("new ownership", lambda: healthy("b") and healthy("a"))
+    await_cluster("one owner on every node",
+                  lambda: all(slot_owners(n, 0) == ["b" * 40] for n in parents))
+    snapshot("transferred")
+    expect("b", "SET", "3560", "fresh")
+    redirect = f"-MOVED 0 127.0.0.1:{ports['b']}\r\n".encode()
+    expect("a", "GET", "3560", reply=redirect)
+    if enabled:
+        await_cluster("replicated value", lambda: read("a", "3560") == b"$5\r\nfresh\r\n")
+    if case == "chain":
+        await_cluster("downstream value", lambda: read("d", "3560") == b"$5\r\nfresh\r\n")
+        if not chain_converged():
+            snapshot("waiting-for-parent-convergence")
+        await_cluster("all views and persisted parents", chain_converged)
+        snapshot("parent-convergence")
+    restart("a", "b" if enabled else None)
+    await_cluster("persisted slot owner", lambda: slot_owners("a", 0) == ["b" * 40])
+    expect("a", "GET", "3560", reply=redirect)
+    if enabled:
+        await_cluster("restarted value", lambda: read("a", "3560") == b"$5\r\nfresh\r\n")
+
+
+def migration():
+    candidate, oracle = pair.binaries()
+    failed = []
+    for case in ("final", "final-off", "chain", "orphan", "orphan-off", "orphan-barrier", "orphan-lone"):
+        for role, engine in (("oracle", oracle), ("candidate", candidate)):
+            try:
+                with ExitStack() as stack:
+                    migration_case(stack, role, engine, case)
+            except (ValueError, KeyError, OSError, EOFError, RuntimeError,
+                    subprocess.SubprocessError) as exc:
+                print(f"FAIL {role} {case}: {exc}", file=sys.stderr, flush=True)
+                failed.append((role, case))
+            else:
+                print(f"PASS {role} {case}", flush=True)
+    return int(bool(failed))
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=None)
-    ap.add_argument("--redis-bin", default=None)
-    args = ap.parse_args()
-
-    binpath = args.bin or find_bin()
-    redispath = args.redis_bin or find_redis()
-    if not binpath or not os.path.exists(binpath):
-        print("FAIL: frankenredis binary not found (pass --bin PATH)", file=sys.stderr)
-        sys.exit(2)
-    if not redispath or not os.path.exists(redispath):
-        print("FAIL: redis-server not found (pass --redis-bin PATH)", file=sys.stderr)
-        sys.exit(2)
-
-    oport, fport = 21834, 21835
-    rproc = fproc = None
+    if sys.argv[1:2] == ["--migration"]:
+        sys.argv.pop(1)
+        sys.exit(migration())
     failures = []
-    try:
-        rproc = launch([redispath, "--port", str(oport), "--save", "",
-                        "--appendonly", "no"], oport)
-        fproc = launch([binpath, "--port", str(fport)], fport)
-        o = Conn(oport)
-        f = Conn(fport)
+    compared = []
+    with pair.live_pair(defaults=True) as (fport, oport), ExitStack() as stack:
+        o = stack.enter_context(closing(RespClient(oport, timeout=4)))
+        f = stack.enter_context(closing(RespClient(fport, timeout=4)))
         seed(o)
         seed(f)
-        for cmd, tag in TESTS:
-            try:
-                ro = o.cmd(*cmd)
-            except Exception as e:
-                ro = ('exc', str(e))
-            try:
-                rf = f.cmd(*cmd)
-            except Exception as e:
-                rf = ('exc', str(e))
+        for index, (args, tag) in enumerate(TESTS):
+            ro = o.cmd(*args)
+            rf = f.cmd(*args)
             if not equivalent(tag, ro, rf):
-                failures.append((cmd, tag, ro, rf))
-        failures.extend(memusage_sweep(o, f))
-    finally:
-        for p in (fproc, rproc):
-            if p is None:
-                continue
-            p.terminate()
-            try:
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                p.kill()
+                failures.append((args, tag, ro, rf))
+            compared.append(f"admin/{index}/{' '.join(args)}")
+        failures.extend(memusage_sweep(o, f, compared))
+        if not TESTS or not memory_cases() or compared != case_ids():
+            raise ValueError("incomplete admin or memory comparisons")
 
     if failures:
-        print(f"FAIL: {len(failures)} of {len(TESTS)} admin-surface divergences vs redis 7.2.4:")
-        for cmd, tag, ro, rf in failures:
-            print(f"  - {' '.join(cmd)}  [{tag}]")
+        print(f"FAIL: {len(failures)} of {len(compared)} admin-surface divergences vs redis 7.2.4:")
+        for args, tag, ro, rf in failures:
+            print(f"  - {' '.join(args) if isinstance(args, list) else args}  [{tag}]")
             print(f"      oracle: {ro!r:.300}")
             print(f"      fr    : {rf!r:.300}")
         sys.exit(1)
-    print(f"PASS: {len(TESTS)} CLUSTER/admin/FUNCTION/MEMORY surface checks + "
-          "deterministic-encoding MEMORY USAGE size sweep byte-exact vs redis 7.2.4 "
+    print("COMPARED", json.dumps(compared))
+    print(f"PASS — {len(TESTS)} CLUSTER/admin/FUNCTION/MEMORY surface checks + "
+          f"{len(compared) - len(TESTS)} deterministic-encoding MEMORY USAGE cases vs redis 7.2.4 "
           "(allocator-internal + art classes normalised; hashtable/skiplist excluded)")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, RuntimeError, OSError, EOFError, subprocess.SubprocessError) as exc:
+        sys.exit(f"FAIL: {exc}")
