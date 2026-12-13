@@ -32,52 +32,28 @@ allocation so its RSS lands near its limit, while fr's is a logical model that o
 index overhead -- so the RSS overshoot ratio is reported for both engines and is the
 honest number for "did maxmemory bound anything".
 
-Exit 0 = fr matched Redis. Exit 1 = a real divergence.
+With --check-budget, compare individual admission decisions at the cycle
+limit, check denial evidence, and observe background work on a passive
+subscriber. All modes require verified executables. A failed comparison
+exits nonzero.
 """
 
 import argparse
-import hashlib
+from contextlib import ExitStack, closing
+import json
+from pathlib import Path
 import platform
-import socket
 import subprocess
 import sys
 import tempfile
 import time
-from _respread import read_frame
 
-OOM_PREFIX = b"-OOM"
+import _live_pair as pair
+from rc2_whole_system_qualification import RespClient, RespError, encode_resp
 
-
-def enc(*parts):
-    out = b"*%d\r\n" % len(parts)
-    for p in parts:
-        b = p.encode() if isinstance(p, str) else p
-        out += b"$%d\r\n%s\r\n" % (len(b), b)
-    return out
-
-
-def free_port(start, taken):
-    for port in range(start, start + 500):
-        if port in taken:
-            continue
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-        except OSError:
-            taken.add(port)
-            return port
-    raise SystemExit("no free port")
-
-
-def wait_ready(port, proc, timeout=180):
-    for _ in range(timeout * 10):
-        if proc.poll() is not None:
-            raise SystemExit(f"server exited early rc={proc.returncode}")
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
-            return
-        except OSError:
-            time.sleep(0.1)
-    raise SystemExit(f"server on {port} never accepted")
+OOM = ("-", "OOM command not allowed when used memory > 'maxmemory'.")
+OK = ("+", "OK")
+EVICTION_CYCLES = 16_384
 
 
 def vmrss_bytes(pid):
@@ -88,75 +64,204 @@ def vmrss_bytes(pid):
     raise SystemExit(f"no VmRSS for pid {pid}")
 
 
-def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
+def info_field(client, section, field):
+    kind, body = client.cmd("INFO", section)
+    if kind != "$" or not body:
+        raise ValueError(f"invalid INFO {section}")
+    values = [line.partition(b":")[2] for line in body.splitlines()
+              if line.startswith(field.encode() + b":")]
+    if len(values) != 1 or not values[0].isdigit():
+        raise ValueError(f"missing or invalid {field} in INFO {section}")
+    return int(values[0])
 
 
-def run_arm(label, binary, port, maxmemory, keys, value_len):
-    workdir = tempfile.mkdtemp(prefix=f"evictdiff_{label}_")
-    proc = subprocess.Popen(
-        [
-            binary, "--port", str(port),
-            "--dir", workdir,
-            "--dbfilename", "evictdiff-nonexistent.rdb",
-            "--save", "", "--appendonly", "no",
-            "--maxmemory", str(maxmemory),
-            "--maxmemory-policy", "allkeys-lru",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    wait_ready(port, proc)
-    sock = socket.create_connection(("127.0.0.1", port), timeout=300)
-    sock.settimeout(300)
+def run_arm(label, engine, maxmemory, keys, value_len):
+    role = "oracle" if label == "redis" else "candidate"
+    with ExitStack() as stack:
+        proc, port = pair.start(stack, role, *engine, False, None, False, extra_args=(
+            "--maxmemory", str(maxmemory), "--maxmemory-policy", "allkeys-lru"))
+        client = stack.enter_context(closing(RespClient(port, timeout=300)))
+        value = b"v" * value_len
+        refused = 0
+        for base in range(0, keys, 2000):
+            batch = range(base, min(keys, base + 2000))
+            client.sock.sendall(b"".join(encode_resp("SET", f"memkey:{i}", value) for i in batch))
+            for i in batch:
+                reply = client.read_reply()
+                if reply == OOM:
+                    refused += 1
+                elif reply != OK:
+                    raise ValueError(f"{label}: unexpected SET reply at {i}: {reply!r}")
 
-    value = b"v" * value_len
-    refused = 0
-    chunk = 2000
-    for base in range(0, keys, chunk):
-        need = min(chunk, keys - base)
-        sock.sendall(
-            b"".join(enc("SET", f"memkey:{i}", value) for i in range(base, base + need))
-        )
-        acc = b""
-        while acc.count(b"\r\n") < need:
-            got = sock.recv(1 << 20)
-            if not got:
-                raise SystemExit(f"{label}: connection closed at {base}")
-            acc += got
-        refused += sum(1 for line in acc.split(b"\r\n") if line.startswith(OOM_PREFIX))
+        rss = vmrss_bytes(proc.pid)
+        used = info_field(client, "memory", "used_memory")
+        # Freeze the eviction counters before comparing two distinct replies.
+        # The RSS and used_memory above were sampled under the original limit.
+        if client.cmd("CONFIG", "SET", "maxmemory", "0") != OK:
+            raise ValueError(f"{label}: cannot stop eviction for the final count")
+        evicted = info_field(client, "stats", "evicted_keys")
+        size = client.cmd("DBSIZE")
+        if used <= 0 or evicted <= 0 or evicted + refused > keys or size != (":", keys - refused - evicted):
+            raise ValueError(f"{label}: {keys} SETs, {refused} refusals, {evicted} evictions, "
+                             f"DBSIZE={size!r}, used_memory={used}")
+        return {
+            "refused": refused, "dbsize": size[1], "evicted_keys": evicted,
+            "used_memory": used, "rss": rss, "rss_over_limit": rss / maxmemory,
+        }
 
-    rss = vmrss_bytes(proc.pid)
 
-    def query(*parts):
-        sock.sendall(enc(*parts))
-        return read_frame(sock, deadline=300)
+def ledger_events(path):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if path.exists():
+            lines = path.read_bytes()
+            if lines.endswith(b"\n"):
+                if b"denied-value" in lines:
+                    raise ValueError("rejected value in ledger")
+                try:
+                    events = [json.loads(line) for line in lines.splitlines()]
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"invalid eviction ledger in {path}") from exc
+                if any(not isinstance(event, dict) for event in events):
+                    raise ValueError(f"expected JSON objects in {path}")
+                denials = [e for e in events if e["subsystem"] == "eviction"]
+                if denials:
+                    return denials
+        time.sleep(0.02)
+    raise ValueError(f"missing eviction event in {path}")
 
-    dbsize = int(query("DBSIZE").decode().strip().lstrip(":"))
 
-    def info_field(section, field):
-        sock.sendall(enc("INFO", section))
-        blob = read_frame(sock, deadline=300).decode("utf-8", "replace")
-        for line in blob.splitlines():
-            if line.startswith(field + ":"):
-                return int(line.split(":", 1)[1].strip())
-        return -1
+def pressure_write(client, stack, port, policy, keys):
+    lower = encode_resp("CONFIG", "SET", "maxmemory", "1")
+    write = encode_resp("SET", "denied-key", "denied-value")
+    restore = encode_resp("CONFIG", "SET", "maxmemory", "0")
+    if policy != "volatile-lru":
+        # Stop eviction in the same pipeline to isolate the admission pass.
+        client.sock.sendall(lower + write + restore)
+        replies = [client.read_reply() for _ in range(3)]
+    else:
+        # The new persistent key is ineligible. Consume notifications on a
+        # second socket without issuing reads that could drive more eviction.
+        pending = {f"key-{i}".encode() for i in range(keys)}
+        for key in sorted(pending):
+            if client.cmd("PEXPIRE", key, "600000") != (":", 1):
+                raise ValueError("missing volatile key")
+        if client.cmd("CONFIG", "SET", "notify-keyspace-events", "Ee") != OK:
+            raise ValueError("cannot enable eviction events")
+        listener = stack.enter_context(closing(RespClient(port, timeout=5)))
+        channel = b"__keyevent@0__:evicted"
+        if listener.cmd("SUBSCRIBE", channel) != (
+                "*", [("$", b"subscribe"), ("$", channel), (":", 1)]):
+            raise ValueError("missing subscription acknowledgement")
+        client.sock.sendall(lower + write)
+        replies = [client.read_reply(), client.read_reply()]
+        while pending:
+            kind, fields = listener.read_reply()
+            if (kind != "*" or not fields or len(fields) != 3
+                    or fields[:2] != [("$", b"message"), ("$", channel)]
+                    or fields[2][0] != "$" or fields[2][1] not in pending):
+                raise ValueError(f"unexpected eviction notification: {fields!r}")
+            pending.remove(fields[2][1])
+        client.sock.sendall(restore)
+        replies.append(client.read_reply())
+    if replies[0] != OK or replies[2] != OK or replies[1] not in (OK, OOM):
+        raise ValueError(f"unexpected pressure replies: {replies!r}")
+    return replies[1] == OK
 
-    row = {
-        "refused": refused,
-        "dbsize": dbsize,
-        "evicted_keys": info_field("stats", "evicted_keys"),
-        "used_memory": info_field("memory", "used_memory"),
-        "rss": rss,
-        "rss_over_limit": rss / maxmemory,
-    }
-    proc.kill()
-    proc.wait(timeout=15)
-    return row
+
+def pressure_case(engine, mode, policy, keys, tenacity):
+    work = Path(tempfile.mkdtemp(prefix=f"eviction-{mode}-{keys}-"))
+    ledger = work / "ledger.jsonl"
+    oracle = mode == "redis"
+    role = "oracle" if oracle else "candidate"
+    extra = () if oracle else ("--mode", mode, "--threat-ledger-file", str(ledger))
+    with ExitStack() as stack:
+        _, port = pair.start(stack, role, *engine, False, None, False,
+                             data_dir=work, extra_args=extra)
+        client = stack.enter_context(closing(RespClient(port, timeout=30)))
+        if client.cmd("CONFIG", "SET", "maxmemory-policy", policy) != OK:
+            raise ValueError("failed to set eviction policy")
+        if tenacity is not None and client.cmd(
+                "CONFIG", "SET", "maxmemory-eviction-tenacity", str(tenacity)) != OK:
+            raise ValueError("failed to set eviction tenacity")
+        for start in range(0, keys, 400):
+            batch = range(start, min(start + 400, keys))
+            pairs = [part for i in batch for part in (f"key-{i}", "v" * 32)]
+            if client.cmd("MSET", *pairs) != OK:
+                raise ValueError("failed to seed eviction workload")
+        if client.cmd("DBSIZE") != (":", keys):
+            raise ValueError("wrong initial size")
+        accepted = pressure_write(client, stack, port, policy, keys)
+        # Redis can evict an accepted key while processing the following CONFIG.
+        value = client.cmd("GET", "denied-key")
+        expected = ("$", b"denied-value" if accepted else None)
+        if value != expected and not (accepted and policy == "allkeys-lru" and value == ("$", None)):
+            raise ValueError(f"inconsistent write result: accepted={accepted}, GET={value!r}")
+        evicted = info_field(client, "stats", "evicted_keys")
+        size = client.cmd("DBSIZE")
+        if policy == "volatile-lru" and evicted != keys:
+            raise ValueError(f"expected all {keys} volatile keys evicted, got {evicted}")
+        if evicted > keys + accepted or size != (":", keys + accepted - evicted):
+            raise ValueError(f"evicted={evicted}, DBSIZE={size!r}, seeded={keys}")
+        if oracle:
+            return accepted, evicted, size[1], None
+        if accepted:
+            # A subsequent known refusal gives an ordered ledger flush point.
+            # A silent ledger must never count as proof of successful admission.
+            if client.cmd("CONFIG", "SET", "maxmemory-policy", "noeviction") != OK:
+                raise ValueError("cannot set up ledger control")
+            if (client.cmd("CONFIG", "SET", "maxmemory", "1") != OK
+                    or client.cmd("SET", "control", "denied-value") != OOM
+                    or client.cmd("CONFIG", "SET", "maxmemory", "0") != OK):
+                raise ValueError("missing noeviction control refusal")
+        rows = ledger_events(ledger)
+        if len(rows) != 1:
+            raise ValueError(f"expected one eviction event, got {len(rows)}")
+        event = rows[0]
+        if (event["schema_version"] != "fr_threat_ledger_v1" or event["mode"] != mode
+                or event["action"] != "maxmemory_enforcement"
+                or event["threat_class"] != "ResourceExhaustion"):
+            raise ValueError("mislabeled eviction event")
+        return accepted, evicted, size[1], event
+
+
+def check_budget(candidate, oracle):
+    boundary = (EVICTION_CYCLES - 1, EVICTION_CYCLES, EVICTION_CYCLES + 1)
+    cases = [("noeviction", 1, None), ("allkeys-lru", 8, None),
+             ("allkeys-lru", 64, 0), ("volatile-lru", 64, 0)] + [
+        ("allkeys-lru", n, t) for t in (None, 100) for n in boundary
+    ]
+    failures = []
+    for policy, keys, tenacity in cases:
+        oracle_accepted = None
+        for mode, engine in (("redis", oracle), ("strict", candidate), ("hardened", candidate)):
+            label = f"{mode} {policy} keys={keys} tenacity={tenacity if tenacity is not None else 'default'}"
+            accepted, evicted, retained, event = pressure_case(engine, mode, policy, keys, tenacity)
+            row = f"{label} evicted={evicted} retained={retained} {'OK' if accepted else 'OOM'}"
+            if policy == "noeviction" or keys < 16 or tenacity == 100:
+                expected_count = (0 if policy == "noeviction" else
+                                  keys if mode == "redis" else min(keys, EVICTION_CYCLES))
+                if accepted or evicted != expected_count:
+                    failures.append(f"{label} expected OOM and {expected_count} evictions")
+            elif evicted < 16 or (tenacity == 0 and not accepted):
+                failures.append(f"{label} missing productive eviction slice")
+            if mode == "redis":
+                oracle_accepted = accepted
+                print(row)
+                continue
+            if accepted != oracle_accepted:
+                failures.append(f"{label} admission differs from Redis")
+            expected = ("expireevict.hardened_budget_exhausted_failclosed"
+                        if not accepted and mode == "hardened" and evicted == EVICTION_CYCLES
+                        else "evict.eviction_loop_contract_violation")
+            print(row, "control" if accepted else "denial", event["reason_code"], event["decision_action"])
+            if (event["reason_code"] != expected or event["decision_action"] != "FailClosed"
+                    or event["severity"] != "S0" or event["confidence"] is not None):
+                failures.append(f"{label} expected {expected} FailClosed S0 with null confidence")
+    if failures:
+        raise ValueError("\n".join(failures))
+    print(f"PASS: {len(cases)} eviction cases on Redis and both FrankenRedis modes")
+    return 0
 
 
 def main():
@@ -166,19 +271,25 @@ def main():
     ap.add_argument("--maxmemory", type=int, default=100 * 1024 * 1024)
     ap.add_argument("--keys", type=int, default=1_000_000)
     ap.add_argument("--value-len", type=int, default=48)
+    ap.add_argument("--check-budget", action="store_true",
+                    help="run the fixed cycle-boundary workload and verify denial events")
     args = ap.parse_args()
 
-    taken = set()
+    if args.maxmemory <= 0 or args.keys <= 0 or args.value_len < 0:
+        ap.error("require positive maxmemory and keys, and a nonnegative value length")
+    candidate, oracle = pair.binaries(["--bin", args.fr, "--redis-bin", args.redis])
+    if args.check_budget:
+        return check_budget(candidate, oracle)
     # fr_b is the A/A null partner: same binary, same schedule, own process.
     arms = [
-        ("fr_a", args.fr),
-        ("fr_b", args.fr),
-        ("redis", args.redis),
+        ("fr_a", candidate),
+        ("fr_b", candidate),
+        ("redis", oracle),
     ]
     rows = {}
     for label, binary in arms:
         rows[label] = run_arm(
-            label, binary, free_port(7960, taken), args.maxmemory, args.keys, args.value_len
+            label, binary, args.maxmemory, args.keys, args.value_len
         )
 
     print(f"maxmemory = {args.maxmemory / 1e6:.1f} MB, policy allkeys-lru, {args.keys} SETs\n")
@@ -193,31 +304,20 @@ def main():
 
     print("\n=== provenance ===")
     print(f"  host          {platform.node()}")
-    print(f"  fr    sha256  {sha256_file(args.fr)}")
-    print(f"  redis sha256  {sha256_file(args.redis)}")
+    print(f"  fr    sha256  {candidate[1]}")
+    print(f"  redis sha256  {oracle[1]}")
     print(
         "  redis version "
-        + subprocess.run([args.redis, "--version"], capture_output=True, text=True).stdout.strip()
+        + subprocess.check_output([oracle[0], "--version"], text=True, timeout=5).strip()
     )
 
     failures = []
-    # Anti-vacuity: if nothing was ever evicted, the limit was never reached and the
-    # run proves nothing about eviction either way.
-    if rows["redis"]["evicted_keys"] <= 0:
-        print("\n  NOT PROVEN: redis evicted nothing; the load never reached maxmemory")
-        return 1
-    if rows["fr_a"]["evicted_keys"] <= 0:
-        failures.append("fr evicted nothing while redis evicted "
-                        f"{rows['redis']['evicted_keys']}")
-
-    # The defect under test: refusing writes upstream would have served.
-    if rows["fr_a"]["refused"] > rows["redis"]["refused"]:
-        failures.append(
-            f"fr refused {rows['fr_a']['refused']} writes vs redis {rows['redis']['refused']} "
-            "under allkeys-lru"
-        )
-
-    # A/A null on the refusal count and the keyspace size.
+    # Each candidate must independently serve at least as many writes as Redis.
+    for label in ("fr_a", "fr_b"):
+        if rows[label]["refused"] > rows["redis"]["refused"]:
+            failures.append(f"{label} refused {rows[label]['refused']} writes vs redis "
+                            f"{rows['redis']['refused']} under allkeys-lru")
+    # A/A null on the refusal count. Eviction sampling can vary the keyspace size.
     if rows["fr_a"]["refused"] != rows["fr_b"]["refused"]:
         failures.append(
             f"A/A null broken: fr_a refused {rows['fr_a']['refused']}, "
@@ -238,4 +338,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, RuntimeError, RespError, EOFError, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"FAIL: {exc}")

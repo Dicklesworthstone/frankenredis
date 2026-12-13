@@ -991,6 +991,44 @@ The LFU counter follows the probabilistic rule in Redis's `evict.c`. After decay
 
 With the default factor of 10 the counter advances on every eligible touch at 5, on roughly one in eleven at 6, and on roughly one in 101 at 15. It saturates at 255. With a one-minute decay period, three whole idle minutes take a stored count of 15 down to an effective 12. This makes space for a changing working set. `OBJECT FREQ` is useful for ranking keys, but can't tell you the number of reads since startup.
 
+#### Can a write succeed while memory is still over the limit?
+
+Yes. Consider a server full of disposable cache entries. Lowering `maxmemory` can suddenly require thousands of deletions. Finishing all of them before answering the next client would stall the event loop. Redis 7.2.4 checks elapsed time every 16 policy evictions. When a pass runs out of time, Redis schedules more work and can admit the waiting write. When the pass runs out of eligible keys and memory is still over the limit, an allocating command can receive `OOM`.
+
+The distinction matters even with identical data and identical limits. The Redis setting `maxmemory-eviction-tenacity` controls time spent in a pass. For values 0 through 10, the allowance is 50 microseconds per point. The default of 10 gives 500 microseconds. From 11 through 99, the allowance grows by a factor of 1.15 per point, rounded down to whole microseconds after exponentiation. At 100 the timer is disabled. A value of zero still lets the eviction loop reach its first time check.
+
+The [maxmemory comparison](scripts/maxmemory_eviction_differ.py) exercises two workloads. Both start private servers, check the responding process IDs and print the SHA-256 digests of the executables. The sustained workload reads resident memory from Linux `/proc`.
+
+```bash
+fr=./target/release-perf/frankenredis
+redis=./legacy_redis_code/redis/src/redis-server
+python3 -B scripts/maxmemory_eviction_differ.py --fr "$fr" --redis "$redis" \
+  --keys 80000 --maxmemory 6291456
+python3 -B scripts/maxmemory_eviction_differ.py --fr "$fr" --redis "$redis" \
+  --check-budget
+```
+
+**Sustained writes.** Every `SET` uses a different key. With no TTLs or other writers, the number of attempted writes must equal `DBSIZE + evicted_keys + refused writes`. The probe samples RSS and `used_memory` under pressure, then lifts the limit so eviction cannot move the counters between reads. It checks the identity for each process and requires actual evictions. A tiny load that fits in memory cannot pass.
+
+In the 6 MiB example, two processes running FrankenRedis `3b493211` each retained 39,936 keys and evicted 40,064. Redis 7.2.4 `e837dbb2` retained 42,890 and evicted 37,110. All three accepted every write. These are binary SHA-256 prefixes. The different key counts reflect different memory accounting. The RSS column includes resident pages beyond the allocations charged against `maxmemory`, which matters when sizing a container.
+
+**A sudden reduction.** The second command sets the limit to one byte just before a write, below even the empty server's footprint. This deliberately makes it impossible to get under the limit. The question is whether the server can keep working on the next batch of victims. Each case starts with a fresh process. The table shows the replies from those same binaries in two runs.
+
+| Policy and initial population | Tenacity | Redis 7.2.4 | FrankenRedis strict and hardened |
+|---|---|---|---|
+| `noeviction`, 1 key | Default | `OOM` | `OOM` |
+| `allkeys-lru`, 8 keys | Default | `OOM` | `OOM` |
+| `allkeys-lru`, 64 keys | 0 | `OK` | `OOM` |
+| `volatile-lru`, 64 keys with deadlines | 0 | `OK` | `OOM` |
+| `allkeys-lru`, 16,383, 16,384 or 16,385 keys | Default | `OK` | `OOM` |
+| Same three populations | 100 | `OOM` | `OOM` |
+
+The final three sizes bracket FrankenRedis's 16,384-cycle limit. With the timer disabled and 16,385 eligible keys, Redis removed every key while FrankenRedis left one. The replies alone hide that difference. With the default timer the number of victims Redis can process varies with the host, so the probe compares admission decisions and accounts for each engine's deletions separately.
+
+The volatile case makes the fate of the write unambiguous. The new key has no deadline and cannot be picked as a victim. A second connection subscribes to `__keyevent@0__:evicted` before the limit drops. While the writer stays idle, the listener checks each victim against the 64 seeded names. Polling `DBSIZE` during this interval could itself trigger another eviction pass. After all 64 notifications Redis still held the new value. The tested FrankenRedis processes were empty.
+
+The probe also checks [denial evidence](#threat-event-ledger-format). A refusal must have one matching eviction record. After a successful write, a separate `noeviction` refusal serves as a control so a missing ledger cannot pass silently. On `3b493211` the hardened records classified refusals as `BoundedDefense`. The probe expects `FailClosed` and distinguishes spending the full cycle allowance from finding no candidate. These evidence checks and the admission differences make `--check-budget` exit nonzero on that binary.
+
 #### When an eviction reaches the client
 
 A client-side cache tracks a small key. The same connection extends a different string by one bit. This is a useful stress test because the command is tiny and the allocation can be large.
