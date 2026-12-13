@@ -21,32 +21,29 @@ from another probe can never pollute the comparison.
 Usage: config_defaults_gate.py [--bin PATH] [--redis-bin PATH]
 Exit 0 if defaults match (modulo host-specific fields), else 1.
 """
-import argparse
-import os
-import tempfile
-import socket
-import subprocess
 import sys
-import time
+
+from _live_pair import Connection, live_pair
 
 
-class Conn:
-    def __init__(self, port):
-        self.s = socket.create_connection(("127.0.0.1", port), 3)
-        self.s.settimeout(4.0)
-        self.b = b""
-
+class Conn(Connection):
     def _line(self):
         while b"\r\n" not in self.b:
-            self.b += self.s.recv(65536)
+            self._receive()
         l, self.b = self.b.split(b"\r\n", 1)
         return l
 
     def _rn(self, n):
         while len(self.b) < n + 2:
-            self.b += self.s.recv(65536)
+            self._receive()
         d, self.b = self.b[:n], self.b[n + 2:]
         return d
+
+    def _receive(self):
+        data = self.s.recv(65536)
+        if not data:
+            raise ConnectionError("closed during CONFIG reply")
+        self.b += data
 
     def parse(self):
         l = self._line()
@@ -63,6 +60,9 @@ class Conn:
         if t == b"*":
             n = int(r)
             return None if n < 0 else [self.parse() for _ in range(n)]
+        if t == b"%":
+            # Keep ordered pairs to catch duplicates before converting to dict.
+            return [(self.parse(), self.parse()) for _ in range(int(r))]
         raise ValueError(l)
 
     def cmd(self, *a):
@@ -74,8 +74,48 @@ class Conn:
         return self.parse()
 
     def config_all(self):
-        flat = self.cmd("CONFIG", "GET", "*")
-        return {flat[i]: flat[i + 1] for i in range(0, len(flat), 2)}
+        pairs = self.config_pairs(2, "*")
+        if not pairs:
+            raise ValueError("empty CONFIG GET *")
+        return dict(pairs)
+
+    def config_pairs(self, protocol, *patterns):
+        result = self.cmd("CONFIG", "GET", *patterns)
+        if not isinstance(result, list):
+            raise ValueError(f"unexpected CONFIG GET reply: {result!r}")
+        if protocol == 2:
+            result = list(zip(result[::2], result[1::2], strict=True))
+        if any(not isinstance(pair, tuple) for pair in result):
+            raise ValueError("expected RESP3 map")
+        if len({key.lower() for key, _ in result}) != len(result):
+            raise ValueError(f"duplicate CONFIG GET key for {patterns!r}")
+        return result
+
+
+def check_private_settings(candidate, oracle, failures):
+    for protocol in (2, 3):
+        if protocol == 3:
+            for connection in (candidate, oracle):
+                if dict(connection.cmd("HELLO", 3)).get("proto") != 3:
+                    raise ValueError("HELLO did not negotiate RESP3")
+        for enabled, size, expected in (("yes", "64kb", "65536"), ("no", "4194304", "4194304")):
+            if candidate.cmd("CONFIG", "SET", "rdb-fec", enabled,
+                             "aof-fec-segment-bytes", size) != "OK":
+                failures.append(f"RESP{protocol} rejected FEC settings")
+            for pattern in ("*fec*", "rdb-fe?", "[r]db-fec", r"rdb\-fec", "aof-fec-*"):
+                if candidate.config_pairs(protocol, pattern) != oracle.config_pairs(protocol, pattern):
+                    failures.append(f"RESP{protocol} wildcard divergence for {pattern!r} after SET {enabled}")
+            mixed = candidate.config_pairs(protocol, "*fec*", "RDB-FEC", "rdb-fec",
+                                           "aof-fec-segment-bytes")
+            if dict(mixed) != {"RDB-FEC": enabled, "aof-fec-segment-bytes": expected}:
+                failures.append(f"RESP{protocol} overlapping selectors returned {mixed!r}")
+            invalid = candidate.cmd("CONFIG", "SET", "rdb-fec", "no" if enabled == "yes" else "yes",
+                                    "aof-fec-segment-bytes", "-1")
+            if not isinstance(invalid, str) or not invalid.startswith("ERR:"):
+                failures.append(f"RESP{protocol} invalid FEC size accepted")
+            after = candidate.config_pairs(protocol, "rdb-fec", "aof-fec-segment-bytes")
+            if dict(after) != {"rdb-fec": enabled, "aof-fec-segment-bytes": expected}:
+                failures.append(f"RESP{protocol} invalid SET changed FEC state: {after!r}")
 
 
 # Values that legitimately differ by host/runtime/build environment.
@@ -106,77 +146,14 @@ HOST_SPECIFIC = {
 FR_ONLY = {"active-expire-enabled"}
 
 
-def find_bin():
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in ("/data/tmp/cargo-target/release/frankenredis",
-              "/data/tmp/cargo-target/debug/frankenredis",
-              os.path.join(root, "target/release/frankenredis"),
-              os.path.join(root, "target/debug/frankenredis")):
-        if os.path.exists(c):
-            return c
-    return None
-
-
-def find_redis():
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in (os.path.join(root, "legacy_redis_code/redis/src/redis-server"),
-              os.path.join(root, "legacy_redis_code/src/redis-server")):
-        if os.path.exists(c):
-            return c
-    return None
-
-
-# (frankenredis-7afsd) Every engine this gate launches runs in a private
-# directory. Launched bare they inherit the caller's cwd -- normally the repo
-# root, shared by a dozen agents -- and load whatever dump.rdb sits there. An
-# fr-written dump.rdb carrying a FUNCTION library redis 7.2.4 refuses ("Error
-# registering functions: ERR user_function:3: attempt to index local 't' (a nil
-# value)") makes redis abort during startup, which this gate reports as "server
-# did not start". Isolation is via cwd rather than --dir because fr rejects --dir
-# as a startup argument (frankenredis-fyi51).
-_WORKDIR = tempfile.mkdtemp(prefix="fr_config_defaults_")
-
-
-def launch(cmdline, port):
-    # The binary path is absolutised against OUR cwd before the child moves to
-    # _WORKDIR, so a relative --redis-bin (what run_parity_differs.sh passes by
-    # default) still resolves.
-    cmdline = [os.path.abspath(cmdline[0])] + list(cmdline[1:])
-    proc = subprocess.Popen(cmdline, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, cwd=_WORKDIR)
-    for _ in range(60):
-        try:
-            c = Conn(port)
-            if c.cmd("PING") == "PONG":
-                return proc, c
-        except OSError:
-            time.sleep(0.1)
-    proc.kill()
-    raise SystemExit(f"server on port {port} did not start: {cmdline[0]}")
-
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=None)
-    ap.add_argument("--redis-bin", default=None)
-    args = ap.parse_args()
-    binpath = args.bin or find_bin()
-    redispath = args.redis_bin or find_redis()
-    if not binpath or not os.path.exists(binpath):
-        print("FAIL: frankenredis binary not found (pass --bin PATH)", file=sys.stderr)
-        sys.exit(2)
-    if not redispath or not os.path.exists(redispath):
-        print("FAIL: redis-server not found (pass --redis-bin PATH)", file=sys.stderr)
-        sys.exit(2)
-
     failures = []
-    rproc, fproc = None, None
-    try:
-        rproc, rc = launch([redispath, "--port", "21814", "--save", ""], 21814)
+    with (
+        live_pair(defaults=True) as (fp, rp),
+        Conn.connect(rp, 3, read_timeout=4) as rc,
+        Conn.connect(fp, 3, read_timeout=4) as c,
+    ):
         oracle = rc.config_all()
-        fproc, c = launch([binpath, "--port", "21813"], 21813)
         fr = c.config_all()
 
         only_oracle = sorted(set(oracle) - set(fr))
@@ -190,15 +167,7 @@ def main():
             if k in HOST_SPECIFIC or oracle[k] == fr[k]:
                 continue
             failures.append(f"{k}: redis={oracle[k]!r} fr={fr[k]!r}")
-    finally:
-        for p in (fproc, rproc):
-            if p is None:
-                continue
-            p.terminate()
-            try:
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                p.kill()
+        check_private_settings(c, rc, failures)
 
     if failures:
         print("FAIL: CONFIG default divergences:")

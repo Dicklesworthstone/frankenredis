@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Exercise the same comparison programs and dispatcher used by /dsr."""
+
+import contextlib
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+import _live_pair as pair
+
+
+def must_reject(message, fn, *args):
+    try:
+        fn(*args)
+    except (ValueError, RuntimeError, TimeoutError) as exc:
+        if message in str(exc):
+            return
+        raise
+    raise AssertionError(f"accepted invalid input, expected {message}")
+
+
+def check_reader():
+    must_reject("empty", pair.check_cases, [], [], [])
+    must_reject("duplicate", pair.check_cases, [1, 1], [1, 1], [1, 1])
+    must_reject("candidate unmatched", pair.check_cases, [1], [], [1])
+    must_reject("oracle unmatched", pair.check_cases, [1], [1], [])
+    must_reject("discovery failed", pair.select_binary, "oracle", None, [])
+    first, second = "a" * 64, "b" * 64
+    starts = f"STARTED candidate pid=1 sha256={first}\nSTARTED oracle pid=2 sha256={second}\n"
+    success = "COMPARED [1]\nOK: verified\n"
+    for reason, output in (
+        ("process identity", success),
+        ("missing or duplicate", starts + "OK: empty\n"),
+        ("missing or duplicate", starts + success + success),
+        ("incomplete", starts + "COMPARED []\nOK: empty\n"),
+        ("malformed comparison", starts + "COMPARED invalid\nOK: malformed\n"),
+        ("missing final", starts + "COMPARED [1]\n"),
+        ("unsuccessful", starts + "SKIP: wrong port\n" + success),
+    ):
+        must_reject(reason, pair.verify_output, output, 1, first, second)
+
+
+def main():
+    check_reader()
+    (fr, fhash), (rd, rhash) = pair.binaries()
+    work = Path(tempfile.mkdtemp(prefix="test-live-pair-"))
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=pair.ROOT,
+                                       text=True, timeout=10).strip()
+    # Real exited and non-listening processes, without a substitute server.
+    with subprocess.Popen([rd, "--version"], stdout=subprocess.DEVNULL) as ended:
+        ended.wait(timeout=5)
+        must_reject("exited early", pair.wait_port_ready, 0, ended)
+    with contextlib.ExitStack() as stack, socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        with contextlib.redirect_stdout(sys.stderr):
+            server, _ = pair.start(stack, "oracle", rd, rhash, False, None, False)
+        must_reject("did not become ready", pair.wait_port_ready, reserved.getsockname()[1],
+                    server, 0.1)
+
+    def run(label, argv, expected, reason):
+        begin = time.monotonic()
+        command = list(map(str, argv))
+        result = subprocess.run(command, cwd=pair.ROOT, capture_output=True, timeout=120)
+        output = result.stdout + result.stderr
+        ok = (result.returncode == expected and reason.encode() in output
+              and (expected == 0 or b"COMPARED " not in output))
+        log = work / (label + ".log")
+        log.write_bytes(output)
+        print(json.dumps(dict(
+            schema_version="fr_testlog_v1", ts_utc=datetime.now(timezone.utc).isoformat(),
+            suite_id="live_pair", test_or_scenario_id=label, packet_id="FR-P2C-002",
+            mode="strict", verification_path="e2e", seed=0, revision=revision,
+            candidate_sha256=fhash, oracle_sha256=rhash,
+            input_digest=hashlib.sha256(json.dumps(command).encode()).hexdigest(),
+            output_digest=hashlib.sha256(output).hexdigest(),
+            duration_ms=round((time.monotonic() - begin) * 1000),
+            outcome="pass" if ok else "fail", reason_code=label, expected_exit=expected,
+            actual_exit=result.returncode, expected_marker=reason,
+            replay_cmd=shlex.join(command), artifact_refs=[str(log)],
+        )), flush=True)
+        if not ok:
+            raise SystemExit(f"unexpected {label} result, see {log}")
+
+    absent = work / "absent"
+    for name in pair.GATES:
+        gate = [sys.executable, "-B", f"scripts/{name}_gate.py"]
+        run(name + "_no_fr", gate + ["--bin", absent, "--redis-bin", rd], 2, "candidate missing")
+        run(name + "_no_rd", gate + ["--bin", fr, "--redis-bin", absent], 2, "oracle missing")
+    shell = ["bash", "scripts/dsr_quality_gates.sh", "--verify-live-only"]
+    run("caller_missing_fr", shell + [absent, rd], 2, "candidate missing")
+    run("caller_missing_rd", shell + [fr, absent], 2, "oracle missing")
+    run("non_executable", shell + [pair.ROOT / "README.md", rd], 2, "not executable")
+    run("duplicate", shell + [rd, rd], 2, "duplicate roles")
+    run("swapped", shell + [rd, fr], 2, "wrong binary or version")
+    run("stale_hash", [sys.executable, "-B", "scripts/acl_semantics_gate.py", "--bin", fr,
+                       "--redis-bin", rd, "--fr-sha256", "0" * 64], 2, "SHA-256 mismatch")
+    run("live", shell + [fr, rd], 0, f"candidate={fhash} oracle={rhash}")
+
+
+if __name__ == "__main__":
+    main()

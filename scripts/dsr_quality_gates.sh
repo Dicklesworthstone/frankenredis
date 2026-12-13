@@ -13,6 +13,7 @@
 # Usage:
 #   bash scripts/dsr_quality_gates.sh [--mode quick|pre-release] [--skip-build]
 #   bash scripts/dsr_quality_gates.sh --verify-tcl-only BINARY REPORT LOG
+#   bash scripts/dsr_quality_gates.sh --verify-live-only BINARY REDIS
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,6 +23,16 @@ verify_tcl_receipt() {
     python3 -B scripts/upstream_redis_tcl_full.py --verify-receipt \
         --fr "$1" --report "$2" --log "$3"
 }
+
+verify_live_pairs() {
+    python3 -B scripts/_live_pair.py --bin "$1" --redis-bin "$2"
+}
+
+if [[ "${1:-}" == "--verify-live-only" ]]; then
+    [[ $# -eq 3 ]] || { echo "expected BINARY REDIS" >&2; exit 2; }
+    verify_live_pairs "$2" "$3"
+    exit 0
+fi
 
 # Diagnostic entry to the same reader. Never prints a pre-release verdict.
 if [[ "${1:-}" == "--verify-tcl-only" ]]; then
@@ -96,6 +107,8 @@ if [[ ! -x "$REDIS_BIN" ]]; then
     echo "FAIL: vendored Redis 7.2.4 oracle missing at $REDIS_BIN" >&2
     exit 1
 fi
+
+verify_live_pairs "$FR_BIN" "$REDIS_BIN"
 
 python3 scripts/rc2_whole_system_qualification.py \
     --fr "$FR_BIN" \

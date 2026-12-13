@@ -17,18 +17,16 @@ Every probed case uses DISTINCT sort keys so the total order is unambiguous
 (redis SORT is not stable for equal weights). Self-launches a clean fr + redis
 pair. Usage: [--bin FR] [--redis-bin REDIS]
 """
-import argparse, os, socket, subprocess, sys, tempfile, time
+import os
+import sys
+
+from _live_pair import Connection, check_cases, live_pair, receive
 
 
-class Conn:
-    def __init__(self, port, timeout=8):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        self.s.settimeout(timeout); self.b = b""
+class Conn(Connection):
     def _l(self):
         while b"\r\n" not in self.b:
-            d = self.s.recv(65536)
-            if not d: raise OSError("closed")
-            self.b += d
+            self.b += receive(self.s, 65536)
         line, self.b = self.b.split(b"\r\n", 1); return line
     def rd(self):
         line = self._l(); t, r = line[:1], line[1:]
@@ -38,7 +36,10 @@ class Conn:
         if t == b"$":
             n = int(r)
             if n < 0: return None
-            while len(self.b) < n + 2: self.b += self.s.recv(65536)
+            while len(self.b) < n + 2:
+                self.b += receive(self.s, 65536)
+            if self.b[n:n+2] != b"\r\n":
+                raise OSError("invalid bulk reply terminator")
             d, self.b = self.b[:n], self.b[n+2:]; return d.decode("latin1")
         if t == b"*":
             n = int(r)
@@ -89,34 +90,7 @@ CASES = [
 ]
 
 
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
-
-
-def wait_up(port, tries=60):
-    for _ in range(tries):
-        try:
-            if Conn(port, 2).cmd("PING") == "PONG": return True
-        except Exception: time.sleep(0.2)
-    return False
-
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.environ.get("FR_BIN",
-                    "/data/tmp/cargo-target/release/frankenredis"))
-    ap.add_argument("--redis-bin", default=os.environ.get("REDIS_BIN",
-                    os.path.join(os.path.dirname(__file__), "..",
-                                 "legacy_redis_code/redis/src/redis-server")))
-    args = ap.parse_args()
-    fr = os.path.abspath(args.bin); redis = os.path.abspath(args.redis_bin)
-    if not os.path.exists(fr):
-        print(f"SKIP: fr binary not found at {fr}"); return 0
-    if not os.path.exists(redis):
-        print(f"SKIP: redis-server not found at {redis}"); return 0
-
-    rdir = tempfile.mkdtemp(prefix="fr_sortgate_")
-    fp, rp = free_port(), free_port()
     # redis oracle in the C locale so SORT ALPHA collation == byte order (jaezc).
     # (frankenredis-eq80s) fr must get the SAME locale. jaezc shipped real locale
     # collation for non-STORE SORT ALPHA, so an fr left on the ambient locale
@@ -127,29 +101,22 @@ def main():
     # tests fr's ambient locale against redis's C locale, which is not a claim
     # anyone wants to make.
     cenv = dict(os.environ, LC_ALL="C", LC_COLLATE="C")
-    procs = [
-        subprocess.Popen([fr, "--port", str(fp), "--enable-debug-command", "yes"],
-                         env=cenv,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen([redis, "--port", str(rp), "--dir", rdir, "--save", "",
-                          "--appendonly", "no"], env=cenv,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-    ]
-    try:
-        if not (wait_up(fp) and wait_up(rp)):
-            print("FAIL: servers did not start"); return 1
-        f, r = Conn(fp), Conn(rp)
+    with (
+        live_pair(env=cenv, debug=True) as (fp, rp),
+        Conn.connect(fp) as f,
+        Conn.connect(rp) as r,
+    ):
         seed(f); seed(r)
+        candidate, oracle = [], []
         diffs = []
-        for case in CASES:
-            a = f.cmd(*case); b = r.cmd(*case)
+        for i, case in enumerate(CASES):
+            a = f.cmd(*case)
+            candidate.append(i)
+            b = r.cmd(*case)
+            oracle.append(i)
             if a != b:
                 diffs.append((case, a, b))
-    finally:
-        for p in procs: p.terminate()
-        for p in procs:
-            try: p.wait(timeout=5)
-            except Exception: p.kill()
+        check_cases(range(len(CASES)), candidate, oracle)
 
     for case, a, b in diffs:
         print(f"  [DIFF] {' '.join(case)}\n    fr={a}\n    rd={b}")

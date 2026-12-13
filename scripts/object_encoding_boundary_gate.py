@@ -14,45 +14,11 @@ servers agree regardless of shipped redis.conf).
 
 Usage: object_encoding_boundary_gate.py [--bin FR] [--redis-bin REDIS]
 """
-import argparse, os, socket, subprocess, sys, time, tempfile, shutil
+from contextlib import closing
+import sys
 
+from _live_pair import RespClient, check_cases, live_pair, read_encoding, require_ok
 
-class Conn:
-    def __init__(self, port, timeout=5):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        self.s.settimeout(timeout); self.b = b""
-    def _l(self):
-        while b"\r\n" not in self.b:
-            d = self.s.recv(65536)
-            if not d: raise OSError("closed")
-            self.b += d
-        l, self.b = self.b.split(b"\r\n", 1); return l
-    def _n(self, n):
-        while len(self.b) < n + 2: self.b += self.s.recv(65536)
-        d, self.b = self.b[:n], self.b[n+2:]; return d
-    def p(self):
-        l = self._l(); t, r = l[:1], l[1:]
-        if t == b"$":
-            n = int(r); return None if n < 0 else self._n(n)
-        if t == b":": return int(r)
-        if t in (b"+", b"-"): return r
-        if t == b"*":
-            n = int(r); return None if n < 0 else [self.p() for _ in range(n)]
-        return l
-    def cmd(self, *a):
-        o = b"*%d\r\n" % len(a)
-        for x in a:
-            x = x if isinstance(x, bytes) else str(x).encode()
-            o += b"$%d\r\n%s\r\n" % (len(x), x)
-        self.s.sendall(o); return self.p()
-
-
-def enc(c, k):
-    r = c.cmd("OBJECT", "ENCODING", k)
-    return r.decode() if isinstance(r, bytes) else r
-
-
-# Each case: (label, [config (cfg,val) ...], [seed-commands ...], key-to-check)
 ENC_CONFIGS = [
     ("hash-max-listpack-entries", "128"), ("hash-max-listpack-value", "64"),
     ("set-max-listpack-entries", "128"), ("set-max-intset-entries", "512"),
@@ -105,74 +71,35 @@ def cases():
     return out
 
 
-def run(c):
-    for cfg, val in ENC_CONFIGS:
-        c.cmd("CONFIG", "SET", cfg, val)
-    res = {}
-    for label, seed, key in cases():
-        c.cmd("FLUSHALL")
-        for s in seed:
-            c.cmd(*s)
-        res[label] = enc(c, key)
-    return res
-
-
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
-
-
-def wait_up(port, tries=60):
-    for _ in range(tries):
-        try:
-            if Conn(port, 2).cmd("PING") in (b"PONG", b"OK"): return True
-        except Exception: time.sleep(0.2)
-    return False
+def run(port, shapes):
+    with closing(RespClient(port, timeout=5)) as c:
+        for cfg, val in ENC_CONFIGS:
+            require_ok(c, "CONFIG", "SET", cfg, val)
+        res = {}
+        for label, seed, key in shapes:
+            require_ok(c, "FLUSHALL")
+            for command in seed:
+                c.cmd_ok(*command)
+            res[label] = read_encoding(c, key)
+        return res
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.environ.get("FR_BIN",
-                    "/data/tmp/cargo-target/release/frankenredis"))
-    ap.add_argument("--redis-bin", default=os.environ.get("REDIS_BIN",
-                    os.path.join(os.path.dirname(__file__), "..",
-                                 "legacy_redis_code/redis/src/redis-server")))
-    args = ap.parse_args()
-    fr = os.path.abspath(args.bin); redis = os.path.abspath(args.redis_bin)
-    if not os.path.exists(fr):
-        print(f"SKIP: fr binary not found at {fr}"); return 0
-    if not os.path.exists(redis):
-        print(f"SKIP: redis-server not found at {redis}"); return 0
-
-    rdir = tempfile.mkdtemp(prefix="fr_enc_gate_")
-    fp, rp = free_port(), free_port()
-    procs = []
-    try:
-        procs.append(subprocess.Popen([fr, "--port", str(fp)],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        procs.append(subprocess.Popen(
-            [redis, "--port", str(rp), "--dir", rdir, "--save", "", "--appendonly", "no"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        if not (wait_up(fp) and wait_up(rp)):
-            print("FAIL: servers did not start"); return 1
-        ro, fo = run(Conn(rp)), run(Conn(fp))
-    finally:
-        for p in procs:
-            p.terminate()
-        for p in procs:
-            try: p.wait(timeout=5)
-            except Exception: p.kill()
-        shutil.rmtree(rdir, ignore_errors=True)
+    with live_pair() as (fp, rp):
+        shapes = cases()
+        ro, fo = run(rp, shapes), run(fp, shapes)
+        check_cases((label for label, _, _ in shapes), fo, ro)
 
     div = 0
-    for label, _, _ in cases():
-        a, b = ro.get(label), fo.get(label)
+    for label, _, _ in shapes:
+        a, b = ro[label], fo[label]
         if a != b:
             div += 1
             print(f"  [DIVERGE] {label:32s} redis={a} fr={b}")
     if div:
         print(f"FAIL — {div} OBJECT ENCODING boundary divergence(s) vs redis 7.2.4")
         return 1
-    print(f"PASS — OBJECT ENCODING byte-exact vs redis 7.2.4 across {len(cases())} "
+    print(f"PASS — OBJECT ENCODING byte-exact vs redis 7.2.4 across {len(shapes)} "
           f"boundary shapes (incl. gdep4 positive-fill SIZE_SAFETY_LIMIT)")
     return 0
 

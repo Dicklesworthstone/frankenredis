@@ -16,15 +16,10 @@ Random-selection commands are deliberately excluded (non-deterministic replies).
 Self-launches both servers (compiled defaults). Exit 0 parity / 1 divergence /
 2 harness failure.
 """
-import argparse
 import itertools
-import os
-import shutil
-import socket
-import subprocess
 import sys
-import tempfile
-import time
+
+from _live_pair import Connection, check_cases, live_pair, receive
 
 
 def reply(s):
@@ -33,26 +28,23 @@ def reply(s):
     def line():
         l = bytearray()
         while not l.endswith(b"\r\n"):
-            ch = s.recv(1)
-            if not ch:
-                break
-            l += ch
+            l += receive(s, 1)
         return bytes(l)
 
     def one():
         l = line()
         data.extend(l)
-        if not l:
-            return
         t = l[:1]
         if t in (b"$", b"="):
             n = int(l[1:])
             if n >= 0:
                 need = n + 2
                 while need > 0:
-                    c = s.recv(need)
+                    c = receive(s, need)
                     data.extend(c)
                     need -= len(c)
+                if not data.endswith(b"\r\n"):
+                    raise OSError("invalid bulk reply terminator")
         elif t in (b"*", b"~", b">", b"%"):
             n = int(l[1:])
             mult = 2 if t == b"%" else 1
@@ -63,11 +55,7 @@ def reply(s):
     return bytes(data)
 
 
-class Conn:
-    def __init__(self, port, timeout=8):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        self.s.settimeout(timeout)
-
+class Conn(Connection):
     def cmd(self, *args):
         out = b"*%d\r\n" % len(args)
         for a in args:
@@ -130,93 +118,21 @@ def build_cases():
     return cases
 
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
-
-
-def wait_up(port, tries=60):
-    for _ in range(tries):
-        try:
-            if Conn(port, 2).cmd("PING") in (b"+PONG\r\n",):
-                return True
-        except Exception:
-            time.sleep(0.2)
-    return False
-
-
-def find_fr():
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in (os.environ.get("FR_BIN", ""),
-              "/data/tmp/cargo-target/release/frankenredis",
-              "/data/tmp/cargo-target/debug/frankenredis",
-              os.path.join(root, "target/release/frankenredis"),
-              os.path.join(root, "target/debug/frankenredis")):
-        if c and os.path.exists(c):
-            return c
-    return None
-
-
-def find_redis():
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in (os.environ.get("REDIS_BIN", ""),
-              os.path.join(root, "legacy_redis_code/redis/src/redis-server")):
-        if c and os.path.exists(c):
-            return c
-    return None
-
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=None)
-    ap.add_argument("--redis-bin", default=None)
-    args = ap.parse_args()
-    fr = args.bin or find_fr()
-    redis = args.redis_bin or find_redis()
-    if not fr:
-        print("SKIP: frankenredis binary not found (set FR_BIN or pass --bin)")
-        return 0
-    if not redis:
-        print("SKIP: redis-server not found (set REDIS_BIN or pass --redis-bin)")
-        return 0
-
-    rdir = tempfile.mkdtemp(prefix="fr_idxrange_")
-    fp, rp = free_port(), free_port()
-    procs = []
-    try:
-        procs.append(subprocess.Popen(
-            [fr, "--port", str(fp), "--rdb", os.path.join(rdir, "fr.rdb")],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        procs.append(subprocess.Popen(
-            [redis, "--port", str(rp), "--dir", rdir, "--save", "", "--appendonly", "no"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        if not (wait_up(fp) and wait_up(rp)):
-            print("FAIL: servers did not start")
-            return 2
-
-        fc, rc = Conn(fp), Conn(rp)
+    with live_pair() as (fp, rp), Conn.connect(fp) as fc, Conn.connect(rp) as rc:
         setup(rc)
         setup(fc)
         cases = build_cases()
         diffs = []
+        candidate, oracle = [], []
         for c in cases:
-            ro, rf = rc.cmd(*c), fc.cmd(*c)
+            ro = rc.cmd(*c)
+            oracle.append(" ".join(c))
+            rf = fc.cmd(*c)
+            candidate.append(" ".join(c))
             if ro != rf:
                 diffs.append((c, ro, rf))
-    finally:
-        for p in procs:
-            p.terminate()
-        for p in procs:
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                p.kill()
-        shutil.rmtree(rdir, ignore_errors=True)
+        check_cases([" ".join(c) for c in cases], candidate, oracle)
 
     if diffs:
         print(f"FAIL: {len(diffs)} index/range boundary divergence(s) vs redis 7.2.4:")

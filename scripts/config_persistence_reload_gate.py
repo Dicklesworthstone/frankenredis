@@ -14,42 +14,10 @@ tracked parameter resets on fr or if the Redis oracle stops preserving it.
 
 Self-launches a clean fr + redis pair. Usage: [--bin FR] [--redis-bin REDIS]
 """
-import argparse, os, socket, subprocess, sys, time, tempfile, shutil
+from contextlib import closing
+import sys
 
-
-class Conn:
-    def __init__(self, port, timeout=8):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        self.s.settimeout(timeout); self.b = b""
-    def _rd(self):
-        while b"\r\n" not in self.b:
-            d = self.s.recv(65536)
-            if not d: raise OSError("closed")
-            self.b += d
-        line, self.b = self.b.split(b"\r\n", 1); t = line[:1]
-        if t in (b"+", b"-"):
-            return line[1:]
-        if t == b":":
-            return int(line[1:])
-        if t == b"$":
-            n = int(line[1:])
-            if n < 0: return None
-            while len(self.b) < n + 2: self.b += self.s.recv(65536)
-            d, self.b = self.b[:n], self.b[n+2:]; return d
-        if t == b"*":
-            n = int(line[1:])
-            return None if n < 0 else [self._rd() for _ in range(n)]
-        return line
-    def cmd(self, *a):
-        o = b"*%d\r\n" % len(a)
-        for x in a:
-            x = x if isinstance(x, bytes) else str(x).encode()
-            o += b"$%d\r\n%s\r\n" % (len(x), x)
-        self.s.sendall(o); return self._rd()
-    def cfg_get(self, k):
-        r = self.cmd("CONFIG", "GET", k)
-        return r[1].decode() if isinstance(r, list) and len(r) >= 2 else None
-
+from _live_pair import RespClient, check_cases, live_pair, require_ok
 
 # Non-default values to probe. (param, value)
 PARAMS = [
@@ -68,63 +36,27 @@ PARAMS = [
     ("proto-max-bulk-len", "1234567"),
 ]
 
+
 def probe(port):
-    c = Conn(port)
-    for k, v in PARAMS:
-        c.cmd("CONFIG", "SET", k, v)
-    c.cmd("DEBUG", "RELOAD")
-    # which params changed from the value we set?
-    return {k: c.cfg_get(k) for k, v in PARAMS}
-
-
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
-
-
-def wait_up(port, tries=60):
-    for _ in range(tries):
-        try:
-            if Conn(port, 2).cmd("PING") in (b"PONG", b"OK"): return True
-        except Exception: time.sleep(0.2)
-    return False
+    with closing(RespClient(port, timeout=8)) as c:
+        for k, v in PARAMS:
+            require_ok(c, "CONFIG", "SET", k, v)
+        require_ok(c, "DEBUG", "RELOAD")
+        after = {}
+        for k, _ in PARAMS:
+            kind, fields = c.cmd("CONFIG", "GET", k)
+            if (kind != "*" or not fields or len(fields) != 2 or fields[0] != ("$", k.encode())
+                    or fields[1][0] != "$" or fields[1][1] is None):
+                raise RuntimeError(f"invalid CONFIG GET {k} on port {port}: {(kind, fields)!r}")
+            after[k] = fields[1][1].decode()
+        return after
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.environ.get("FR_BIN",
-                    "/data/tmp/cargo-target/release/frankenredis"))
-    ap.add_argument("--redis-bin", default=os.environ.get("REDIS_BIN",
-                    os.path.join(os.path.dirname(__file__), "..",
-                                 "legacy_redis_code/redis/src/redis-server")))
-    args = ap.parse_args()
-    fr = os.path.abspath(args.bin); redis = os.path.abspath(args.redis_bin)
-    if not os.path.exists(fr):
-        print(f"SKIP: fr binary not found at {fr}"); return 0
-    if not os.path.exists(redis):
-        print(f"SKIP: redis-server not found at {redis}"); return 0
-
-    rdir = tempfile.mkdtemp(prefix="fr_cfgreload_")
-    fp, rp = free_port(), free_port()
-    procs = []
-    try:
-        procs.append(subprocess.Popen([fr, "--port", str(fp), "--enable-debug-command", "yes"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        procs.append(subprocess.Popen(
-            [redis, "--port", str(rp), "--dir", rdir, "--save", "", "--appendonly", "no",
-             "--enable-debug-command", "yes"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        if not (wait_up(fp) and wait_up(rp)):
-            print("FAIL: servers did not start"); return 1
+    with live_pair(debug=True) as (fp, rp):
         rafter, fafter = probe(rp), probe(fp)
-    finally:
-        for p in procs:
-            p.terminate()
-        for p in procs:
-            try: p.wait(timeout=5)
-            except Exception: p.kill()
-        shutil.rmtree(rdir, ignore_errors=True)
+        check_cases((k for k, _ in PARAMS), fafter, rafter)
 
-    setv = dict(PARAMS)
     fr_reset, redis_reset = [], []
     for k, v in PARAMS:
         if rafter.get(k) != v:

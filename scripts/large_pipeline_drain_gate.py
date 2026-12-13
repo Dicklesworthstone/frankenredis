@@ -18,7 +18,11 @@ drain regression makes a reply count fall short within the timeout.
 
 Self-launches a clean fr + redis pair. Usage: [--bin FR] [--redis-bin REDIS]
 """
-import argparse, os, socket, subprocess, sys, tempfile, time
+import socket
+import sys
+import time
+
+from _live_pair import check_cases, live_pair, receive
 
 
 def send_all(s, data):
@@ -26,27 +30,29 @@ def send_all(s, data):
 
 
 def read_until(s, needle_count, marker=b"\r\n", deadline_s=8.0):
-    """Read until `marker` has occurred >= needle_count times, or timeout."""
-    buf = b""
-    end = time.time() + deadline_s
-    s.settimeout(0.5)
-    while time.time() < end:
-        try:
-            d = s.recv(1 << 16)
-            if not d:
-                break
-            buf += d
-            if buf.count(marker) >= needle_count:
-                break
-        except socket.timeout:
-            continue
-    return buf
+    """Keep the deadline for the whole batch even when replies are fragmented."""
+    buf = bytearray()
+    end = time.monotonic() + deadline_s
+    while buf.count(marker) < needle_count:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"pipeline stranded after {buf.count(marker)}/{needle_count} markers")
+        s.settimeout(remaining)
+        buf.extend(receive(s, 1 << 16))
+    s.settimeout(deadline_s)
+    return bytes(buf)
 
 
-def scenario(port):
-    """Returns a dict of observable results, or 'HANG:<which>' on a stranded read."""
-    s = socket.create_connection(("127.0.0.1", port), timeout=8)
-    s.settimeout(8)
+def read_get(s):
+    # Each GET outside the pipelines must return a non-null ASCII bulk value.
+    frame = read_until(s, 2)
+    header, value, tail = frame.split(b"\r\n", 2)
+    if header != b"$%d" % len(value) or tail:
+        raise OSError("invalid GET reply in pipeline drain test")
+    return value.decode("latin1")
+
+
+def scenario(s):
     out = {}
 
     # (1) ~70 KB pipeline: 2000 SET commands in ONE write (spans many recv bufs).
@@ -56,20 +62,18 @@ def scenario(port):
         pipe += b"*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n" % (len(k), k, len(v), v)
     send_all(s, bytes(pipe))
     buf = read_until(s, 2000, b"+OK\r\n")
-    ok = buf.count(b"+OK\r\n")
-    out["pipeline_set_oks"] = ok
-    if ok < 2000:
-        out["hang"] = "pipeline_set"
-        return out
+    out["pipeline_set_oks"] = buf.count(b"+OK\r\n")
+    if buf != b"+OK\r\n" * 2000:
+        raise OSError("expected exactly 2000 SET acknowledgements")
 
     # (2) a key from the middle landed correctly.
     send_all(s, b"*2\r\n$3\r\nGET\r\n$5\r\nk1000\r\n")
-    out["mid_key"] = read_until(s, 1, b"\r\n").split(b"\r\n")[1].decode("latin1") if True else None
+    out["mid_key"] = read_get(s)
 
     # (3) 200 KB bulk value in one write (spans many recv bufs).
     val = b"Z" * 200000
     send_all(s, b"*3\r\n$3\r\nSET\r\n$3\r\nbig\r\n$%d\r\n%s\r\n" % (len(val), val))
-    out["big_set"] = read_until(s, 1, b"\r\n").startswith(b"+OK")
+    out["big_set"] = read_until(s, 1) == b"+OK\r\n"
     send_all(s, b"*2\r\n$6\r\nSTRLEN\r\n$3\r\nbig\r\n")
     r = read_until(s, 1, b"\r\n")
     out["big_strlen"] = r.split(b"\r\n")[0].decode("latin1")
@@ -84,70 +88,23 @@ def scenario(port):
     send_all(s, bytes(pipe2))
     buf2 = read_until(s, 2000, b"\r\n")
     out["mixed_replies"] = buf2.count(b"\r\n")
-    if out["mixed_replies"] < 2000:
-        out["hang"] = "mixed_pipeline"
-        return out
+    # Odd GETs address zero-padded keys absent from the first pipeline.
+    # Both the INCR integer and the nil bulk reply occupy exactly one line.
+    if buf2 != b"".join(b":%d\r\n$-1\r\n" % i for i in range(1, 1001)):
+        raise OSError("invalid reply sequence in 2000-command mixed pipeline")
     # final INCR value reflects 1000 increments.
     send_all(s, b"*2\r\n$3\r\nGET\r\n$3\r\nctr\r\n")
-    out["ctr"] = read_until(s, 1, b"\r\n").split(b"\r\n")[1].decode("latin1")
+    out["ctr"] = read_get(s)
     return out
 
 
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
-
-
-def wait_up(port, tries=60):
-    for _ in range(tries):
-        try:
-            c = socket.create_connection(("127.0.0.1", port), 2)
-            c.sendall(b"*1\r\n$4\r\nPING\r\n")
-            if b"PONG" in c.recv(64):
-                c.close(); return True
-        except Exception:
-            time.sleep(0.2)
-    return False
-
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.environ.get("FR_BIN",
-                    "/data/tmp/cargo-target/release/frankenredis"))
-    ap.add_argument("--redis-bin", default=os.environ.get("REDIS_BIN",
-                    os.path.join(os.path.dirname(__file__), "..",
-                                 "legacy_redis_code/redis/src/redis-server")))
-    args = ap.parse_args()
-    fr = os.path.abspath(args.bin); redis = os.path.abspath(args.redis_bin)
-    if not os.path.exists(fr):
-        print(f"SKIP: fr binary not found at {fr}"); return 0
-    if not os.path.exists(redis):
-        print(f"SKIP: redis-server not found at {redis}"); return 0
-
-    rdir = tempfile.mkdtemp(prefix="fr_pipedrain_")
-    fp, rp = free_port(), free_port()
-    procs = [
-        subprocess.Popen([fr, "--port", str(fp)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen([redis, "--port", str(rp), "--dir", rdir, "--save", "",
-                          "--appendonly", "no"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-    ]
-    try:
-        if not (wait_up(fp) and wait_up(rp)):
-            print("FAIL: servers did not start"); return 1
-        f, r = scenario(fp), scenario(rp)
-    finally:
-        for p in procs: p.terminate()
-        for p in procs:
-            try: p.wait(timeout=5)
-            except Exception: p.kill()
-
-    if "hang" in f:
-        print(f"  [FAIL] fr STRANDED a multi-recv read ({f['hang']}) — drain regression "
-              f"(apg7r / recvdrain). Got {f.get('pipeline_set_oks')} / mixed "
-              f"{f.get('mixed_replies')}")
-        print("FAIL — large-pipeline drain regression")
-        return 1
+    with live_pair() as (fp, rp):
+        with socket.create_connection(("127.0.0.1", fp), timeout=8) as candidate:
+            f = scenario(candidate)
+        with socket.create_connection(("127.0.0.1", rp), timeout=8) as oracle:
+            r = scenario(oracle)
+        check_cases(("pipeline_set_oks", "mid_key", "big_set", "big_strlen", "mixed_replies", "ctr"), f, r)
     diffs = [(k, f.get(k), r.get(k)) for k in r if f.get(k) != r.get(k)]
     for k, a, b in diffs:
         print(f"  [DIFF] {k}: fr={a} rd={b}")

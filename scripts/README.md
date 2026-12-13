@@ -97,6 +97,14 @@ restart; previous-writer upgrade; and a second restart. The default `rdb-fec=no`
 contract and absence of default sidecars are explicit checks. The previous dataset
 is copied into a fresh directory and its original RDB hash must remain unchanged.
 
+The startup checks include quoted, escaped and malformed library headers in
+checksum-valid RDB, single-file AOF and multipart AOF inputs. For a live
+migration trial, also pass `--redis-bin /path/to/redis-server --redis-sha256 <hash>`.
+The gate then has Redis 7.2.4 save both plain and quoted libraries. It checks
+the original code, function result and tail after import, writes to DB 3 and
+checks the state again after a second cold start. A null `redis` field in a
+successful report means only the generated fixtures and FrankenRedis upgrade ran.
+
 Verify the downloaded release signatures and unpack the binaries first. Supply
 their independently verified **executable** hashes, rather than archive hashes:
 

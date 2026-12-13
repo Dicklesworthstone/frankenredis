@@ -14,13 +14,13 @@ per library (deterministic) instead.
 
 Self-launches a clean fr + redis pair. Usage: [--bin FR] [--redis-bin REDIS]
 """
-import argparse, os, re, socket, subprocess, sys, tempfile, time
+import re
+import sys
+
+from _live_pair import Connection, check_cases, live_pair
 
 
-class Conn:
-    def __init__(self, port, timeout=8):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        self.s.settimeout(timeout); self.b = b""
+class Conn(Connection):
     def _l(self):
         while b"\r\n" not in self.b:
             d = self.s.recv(65536)
@@ -35,7 +35,11 @@ class Conn:
         if t == b"$":
             n = int(r)
             if n < 0: return ("N", None)
-            while len(self.b) < n + 2: self.b += self.s.recv(65536)
+            while len(self.b) < n + 2:
+                data = self.s.recv(65536)
+                if not data:
+                    raise OSError("closed during bulk reply")
+                self.b += data
             d, self.b = self.b[:n], self.b[n+2:]; return ("B", d.decode("latin1"))
         if t == b"*":
             n = int(r)
@@ -114,28 +118,45 @@ def steps(c):
     do("fcall deleted", "FCALL", "wset", "1", "foo", "x")
     do("flush", "FUNCTION", "FLUSH")
     do("list after flush", "FUNCTION", "LIST")
+    # Distinct results prevent a stale callable from hiding a rejected REPLACE.
+    def library(header, value):
+        return header + f"\nredis.register_function('answer', function() return {value} end)"
+
+    do("seed replacement", "FUNCTION", "LOAD", library("#!lua name=foo", 41))
+    do("old answer", "FCALL", "answer", 0)
+    for label, header, value in [
+        ("quoted", '#!lua name="foo"', 7),
+        ("single quotes", "#!lua name='foo'", 8),
+        ("escaped", r'#!Lua NaMe="f\x6fo"', 9),
+        ("unterminated", '#!lua name="foo', 10),
+        ("quoted suffix", '#!lua name="foo"bar', 11),
+        ("duplicate", "#!lua name=foo NAME=foo", 12),
+        ("empty engine", "#! name=foo", 13),
+        ("absent name", "#!", 14),
+        ("invalid name before engine", "#!python name=lib-bad", 15),
+    ]:
+        do(label, "FUNCTION", "LOAD", "REPLACE", library(header, value))
+        do(label + " answer", "FCALL", "answer", 0)
+        do(label + " code", "FUNCTION", "LIST", "LIBRARYNAME", "foo", "WITHCODE")
+    dumped = c.cmd("FUNCTION", "DUMP")
+    if dumped[0] != "B":
+        raise RuntimeError(f"FUNCTION DUMP failed: {dumped!r}")
+    do("flush before restore", "FUNCTION", "FLUSH")
+    do("restore escaped", "FUNCTION", "RESTORE", dumped[1].encode("latin1"))
+    do("restored answer", "FCALL", "answer", 0)
+    do("restored code", "FUNCTION", "LIST", "WITHCODE")
     return out
-
-
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
-
-
-def wait_up(port, tries=60):
-    for _ in range(tries):
-        try:
-            if Conn(port, 2).cmd("PING") == ("S", "PONG"): return True
-        except Exception: time.sleep(0.2)
-    return False
 
 
 def _diff_steps(fr_steps, redis_steps):
     """Return every missing, extra, or byte-different FUNCTION probe."""
+    if not fr_steps and not redis_steps:
+        return [("no comparisons", None, None)]
     diffs = []
     for index, (fr_step, redis_step) in enumerate(zip(fr_steps, redis_steps)):
         lf, vf = fr_step
         lr, vr = redis_step
-        if lf != lr or vf != vr:
+        if lf != lr or vf != vr or vf[0] in ("X", "?"):
             diffs.append((f"{index}:{lf}/{lr}", vf, vr))
     if len(fr_steps) != len(redis_steps):
         longer_name, longer = (
@@ -156,42 +177,19 @@ def _self_test():
     if not _diff_steps(base, base[:1]):
         print("SELF-TEST FAIL: missing trailing FUNCTION step was accepted")
         return 1
+    broken = [("call", ("X", "closed"))]
+    if not _diff_steps(broken, broken) or not _diff_steps([], []):
+        print("SELF-TEST FAIL: absent or failed comparisons were accepted")
+        return 1
     print("SELF-TEST PASS: FUNCTION/FCALL gate catches wrong and missing replies")
     return 0
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.environ.get("FR_BIN",
-                    "/data/tmp/cargo-target/release/frankenredis"))
-    ap.add_argument("--redis-bin", default=os.environ.get("REDIS_BIN",
-                    os.path.join(os.path.dirname(__file__), "..",
-                                 "legacy_redis_code/redis/src/redis-server")))
-    args = ap.parse_args()
-    fr = os.path.abspath(args.bin); redis = os.path.abspath(args.redis_bin)
-    if not os.path.exists(fr):
-        print(f"FAIL: fr binary not found at {fr}"); return 2
-    if not os.path.exists(redis):
-        print(f"FAIL: redis-server not found at {redis}"); return 2
-
-    rdir = tempfile.mkdtemp(prefix="fr_funcgate_")
-    fp, rp = free_port(), free_port()
-    procs = [
-        subprocess.Popen([fr, "--port", str(fp)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen([redis, "--port", str(rp), "--dir", rdir, "--save", "",
-                          "--appendonly", "no"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-    ]
-    try:
-        if not (wait_up(fp) and wait_up(rp)):
-            print("FAIL: servers did not start"); return 1
-        fsteps = steps(Conn(fp)); rsteps = steps(Conn(rp))
-    finally:
-        for p in procs: p.terminate()
-        for p in procs:
-            try: p.wait(timeout=5)
-            except Exception: p.kill()
+    with live_pair() as (fp, rp), Conn.connect(fp) as candidate, Conn.connect(rp) as oracle:
+        fsteps = steps(candidate)
+        rsteps = steps(oracle)
+        check_cases(range(59), range(len(fsteps)), range(len(rsteps)))
 
     diffs = _diff_steps(fsteps, rsteps)
     for label, a, b in diffs:
@@ -204,4 +202,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(_self_test() if "--self-test" in sys.argv else main())
+    sys.exit(_self_test() if sys.argv[1:] == ["--self-test"] else main())

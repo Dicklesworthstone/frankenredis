@@ -1,0 +1,236 @@
+"""Launch one isolated FrankenRedis and one Redis 7.2.4 for a live comparison."""
+
+import argparse
+from contextlib import ExitStack, closing, contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+
+from rc2_whole_system_qualification import (
+    DEFAULT_FR, DEFAULT_REDIS, ROOT, RespClient, RespError,
+    sha256_file, stop_proc, wait_port_ready,
+)
+
+
+class Connection:
+    """Keep the per-gate reply formats, share socket ownership and timeouts."""
+
+    def __init__(self, stream):
+        self.s = stream
+        self.b = b""
+
+    @classmethod
+    @contextmanager
+    def connect(cls, port, timeout=8, *, read_timeout=None):
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as stream:
+            if read_timeout is not None:
+                stream.settimeout(read_timeout)
+            yield cls(stream)
+
+
+def receive(sock, size):
+    chunk = sock.recv(size)
+    if not chunk:
+        raise EOFError("connection closed before a complete reply")
+    return chunk
+
+
+def require_ok(client, *args):
+    reply = client.cmd(*args)
+    if reply != ("+", "OK"):
+        raise RespError(f"{args[:2]} failed: {reply!r}")
+
+
+def read_encoding(client, key):
+    kind, value = client.cmd("OBJECT", "ENCODING", key)
+    if kind != "$" or not isinstance(value, bytes) or not value:
+        raise RespError(f"missing encoding for {key!r}: {(kind, value)!r}")
+    return value
+
+
+def check_cases(expected, candidate, oracle):
+    ids = list(expected)
+    if not ids:
+        raise ValueError("empty selection")
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate comparison IDs")
+    for role, results in (("candidate", candidate), ("oracle", oracle)):
+        if list(results) != ids:
+            raise ValueError(f"{role} unmatched comparison IDs")
+    print("COMPARED " + json.dumps(ids, separators=(",", ":")))
+
+
+def select_binary(role, selected, defaults):
+    if selected is None:
+        path = next((p for p in defaults if p.is_file()), None)
+        if path is None:
+            raise ValueError(f"{role} discovery failed, supply --bin and --redis-bin")
+    else:
+        path = Path(selected)
+    if not path.exists():
+        raise ValueError(f"{role} missing: {path}")
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"{role} not executable: {path}")
+    return path.resolve(strict=True)
+
+
+def binaries():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bin", default=os.environ.get("FR_BIN"),
+                        help="trusted FrankenRedis executable (defaults to FR_BIN)")
+    parser.add_argument("--redis-bin", default=os.environ.get("REDIS_BIN"),
+                        help="trusted Redis 7.2.4 executable (defaults to REDIS_BIN)")
+    parser.add_argument("--fr-sha256")
+    parser.add_argument("--redis-sha256")
+    args = parser.parse_args()
+    fr = select_binary("candidate", args.bin, (
+        DEFAULT_FR, ROOT / "target/release/frankenredis", ROOT / "target/debug/frankenredis",
+        Path("/data/tmp/cargo-target/release/frankenredis"),
+        Path("/data/tmp/cargo-target/debug/frankenredis"),
+    ))
+    rd = select_binary("oracle", args.redis_bin, (
+        DEFAULT_REDIS, ROOT / "legacy_redis_code/src/redis-server",
+    ))
+    fhash, rhash = sha256_file(fr), sha256_file(rd)
+    if fhash == rhash:
+        raise ValueError("duplicate roles: identical executables")
+    for role, digest, supplied in (("candidate", fhash, args.fr_sha256),
+                                   ("oracle", rhash, args.redis_sha256)):
+        if supplied is not None and supplied != digest:
+            raise ValueError(f"{role} SHA-256 mismatch")
+    return (fr, fhash), (rd, rhash)
+
+
+@contextmanager
+def child(argv, work, env):
+    with (work / "server.log").open("xb") as log, subprocess.Popen(
+        argv, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            stop_proc(proc)
+
+
+def start(stack, role, binary, digest, debug, env, defaults):
+    work = Path(tempfile.mkdtemp(prefix=f"fr-{role}-"))
+    flag = "--help" if role == "candidate" else "--version"
+    info = subprocess.run([binary, flag], cwd=work, env=env, timeout=5,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    pattern = rb"(?i)^frankenredis\b" if role == "candidate" else rb"^Redis server v=7\.2\.4\b"
+    if info.returncode or not re.search(pattern, info.stdout):
+        raise ValueError(f"{role} wrong binary or version: {binary}")
+
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    argv = [binary, "--bind", "127.0.0.1", "--port", str(port)]
+    if not defaults:
+        argv.extend(["--save", "", "--appendonly", "no"])
+    elif role == "oracle":
+        argv.extend(["--save", ""])
+    if debug:
+        argv.extend(["--enable-debug-command", "yes"])
+    proc = stack.enter_context(child(argv, work, env))
+    try:
+        wait_port_ready(port, proc, timeout=12)
+    except (TimeoutError, RuntimeError) as exc:
+        raise type(exc)(f"{role} startup failed, see {work / 'server.log'}: {exc}") from exc
+    with closing(RespClient(port, timeout=2)) as client:
+        server = client.cmd_ok("INFO", "server")
+        if not isinstance(server, bytes) or f"process_id:{proc.pid}".encode() not in server.splitlines():
+            raise RuntimeError(f"{role} PID mismatch on port {port}")
+        if role == "oracle" and b"redis_version:7.2.4" not in server.splitlines():
+            raise RuntimeError("oracle version mismatch")
+    executable = Path(f"/proc/{proc.pid}/exe") if sys.platform.startswith("linux") else binary
+    if sha256_file(executable) != digest:
+        raise RuntimeError(f"{role} running executable SHA-256 mismatch")
+    print(f"STARTED {role} pid={proc.pid} sha256={digest}", flush=True)
+    return proc, port
+
+
+@contextmanager
+def live_pair(*, debug=False, env=None, defaults=False):
+    try:
+        candidate, oracle = binaries()
+        with ExitStack() as stack:
+            fp, first = start(stack, "candidate", *candidate, debug, env, defaults)
+            rp, second = start(stack, "oracle", *oracle, debug, env, defaults)
+            yield first, second
+            for role, proc in (("candidate", fp), ("oracle", rp)):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"{role} exited early: {proc.returncode}")
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        print(f"TIMEOUT: {exc}", file=sys.stderr)
+        raise SystemExit(3) from exc
+    except (ValueError, RuntimeError, OSError, EOFError, RespError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
+
+# Minimum sizes of the independent comparisons already exercised in each gate.
+GATES = {
+    "acl_semantics": 33, "sort_semantics": 29, "large_pipeline_drain": 6,
+    "active_expire_reaping": 3, "config_persistence_reload": 13,
+    "object_encoding_boundary": 23, "index_range_boundary": 670,
+    "reload_encoding_survival": 18,
+}
+
+
+def verify_output(output, minimum, candidate, oracle):
+    lines = output.splitlines()
+    if any(line.startswith(("FAIL", "SKIP", "TIMEOUT")) for line in lines):
+        raise ValueError("unsuccessful gate output")
+    for role, digest in (("candidate", candidate), ("oracle", oracle)):
+        starts = [line for line in lines if line.startswith(f"STARTED {role} ")]
+        if len(starts) != 1 or not re.fullmatch(rf"STARTED {role} pid=[1-9]\d* sha256={digest}", starts[0]):
+            raise ValueError(f"{role} process identity missing or inconsistent")
+    rows = [line.removeprefix("COMPARED ") for line in lines if line.startswith("COMPARED ")]
+    if len(rows) != 1:
+        raise ValueError("missing or duplicate comparison record")
+    try:
+        ids = json.loads(rows[0])
+    except json.JSONDecodeError as exc:
+        raise ValueError("malformed comparison record") from exc
+    if (not isinstance(ids, list) or not ids or len(ids) < minimum
+            or any(type(i) not in (int, str) or i == "" for i in ids) or len(set(ids)) != len(ids)):
+        raise ValueError("invalid or incomplete comparison IDs")
+    if not lines[-1].startswith(("OK: ", "PASS — ")):
+        raise ValueError("missing final verdict")
+    return len(ids)
+
+
+def run_required():
+    (fr, fhash), (rd, rhash) = binaries()
+    total = 0
+    for name, minimum in GATES.items():
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts" / f"{name}_gate.py"),
+             "--bin", str(fr), "--redis-bin", str(rd), "--fr-sha256", fhash, "--redis-sha256", rhash],
+            cwd=ROOT, capture_output=True, text=True, timeout=90,
+        )
+        if result.returncode:
+            print(f"{name} failed: {result.stderr or result.stdout}", file=sys.stderr)
+            return result.returncode
+        total += verify_output(result.stdout, minimum, fhash, rhash)
+        print(f"{name}: {result.stdout.splitlines()[-1]}")
+    if not total:
+        raise ValueError("empty gate inventory")
+    print(f"PASS: {total} live comparisons, candidate={fhash} oracle={rhash}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run_required())
+    except subprocess.TimeoutExpired as exc:
+        print(f"TIMEOUT: {exc}", file=sys.stderr)
+        sys.exit(3)
+    except (OSError, ValueError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(2)

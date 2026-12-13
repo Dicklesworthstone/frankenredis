@@ -15,18 +15,16 @@ compared as SORTED SETS; everything else is compared byte-for-byte (GENPASS hex 
 
 Self-launches a clean fr + redis pair. Usage: [--bin FR] [--redis-bin REDIS]
 """
-import argparse, os, re, socket, subprocess, sys, tempfile, time
+import re
+import sys
+
+from _live_pair import Connection, check_cases, live_pair, receive
 
 
-class Conn:
-    def __init__(self, port, timeout=8):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        self.s.settimeout(timeout); self.b = b""
+class Conn(Connection):
     def _l(self):
         while b"\r\n" not in self.b:
-            d = self.s.recv(65536)
-            if not d: raise OSError("closed")
-            self.b += d
+            self.b += receive(self.s, 65536)
         line, self.b = self.b.split(b"\r\n", 1); return line
     def rd(self):
         line = self._l(); t, r = line[:1], line[1:]
@@ -36,7 +34,10 @@ class Conn:
         if t == b"$":
             n = int(r)
             if n < 0: return ("N", None)
-            while len(self.b) < n + 2: self.b += self.s.recv(65536)
+            while len(self.b) < n + 2:
+                self.b += receive(self.s, 65536)
+            if self.b[n:n+2] != b"\r\n":
+                raise OSError("invalid bulk reply terminator")
             d, self.b = self.b[:n], self.b[n+2:]; return ("B", d.decode("latin1"))
         if t == b"*":
             n = int(r)
@@ -106,56 +107,19 @@ STEPS = [
 ]
 
 
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
-
-
-def wait_up(port, tries=60):
-    for _ in range(tries):
-        try:
-            if Conn(port, 2).cmd("PING") == ("S", "PONG"): return True
-        except Exception: time.sleep(0.2)
-    return False
-
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.environ.get("FR_BIN",
-                    "/data/tmp/cargo-target/release/frankenredis"))
-    ap.add_argument("--redis-bin", default=os.environ.get("REDIS_BIN",
-                    os.path.join(os.path.dirname(__file__), "..",
-                                 "legacy_redis_code/redis/src/redis-server")))
-    args = ap.parse_args()
-    fr = os.path.abspath(args.bin); redis = os.path.abspath(args.redis_bin)
-    if not os.path.exists(fr):
-        print(f"SKIP: fr binary not found at {fr}"); return 0
-    if not os.path.exists(redis):
-        print(f"SKIP: redis-server not found at {redis}"); return 0
-
-    rdir = tempfile.mkdtemp(prefix="fr_aclgate_")
-    fp, rp = free_port(), free_port()
-    procs = [
-        subprocess.Popen([fr, "--port", str(fp)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen([redis, "--port", str(rp), "--dir", rdir, "--save", "",
-                          "--appendonly", "no"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-    ]
-    try:
-        if not (wait_up(fp) and wait_up(rp)):
-            print("FAIL: servers did not start"); return 1
-        f, r = Conn(fp), Conn(rp)
+    with live_pair() as (fp, rp), Conn.connect(fp) as f, Conn.connect(rp) as r:
+        candidate, oracle = [], []
         diffs = []
-        for cmd, mode in STEPS:
-            fv, rv = f.cmd(*cmd), r.cmd(*cmd)
+        for i, (cmd, mode) in enumerate(STEPS):
+            fv = f.cmd(*cmd)
+            candidate.append(i)
+            rv = r.cmd(*cmd)
+            oracle.append(i)
             a, b = (sorted_arr(fv), sorted_arr(rv)) if mode == "sorted" else (norm(fv), norm(rv))
             if a != b:
                 diffs.append((cmd, a, b))
-    finally:
-        for p in procs: p.terminate()
-        for p in procs:
-            try: p.wait(timeout=5)
-            except Exception: p.kill()
+        check_cases(range(len(STEPS)), candidate, oracle)
 
     for cmd, a, b in diffs:
         print(f"  [DIFF] {' '.join(cmd)}\n    fr={a}\n    rd={b}")

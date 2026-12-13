@@ -23,59 +23,10 @@ while the oracle keeps it stable.
 Self-launches both servers (compiled defaults, --enable-debug-command yes).
 Exit 0 on parity, 1 on divergence, 2 on harness/setup failure.
 """
-import argparse
-import os
-import shutil
-import socket
-import subprocess
+from contextlib import closing
 import sys
-import tempfile
-import time
 
-
-class Conn:
-    def __init__(self, port, timeout=8):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        self.s.settimeout(timeout)
-        self.b = b""
-
-    def _rd(self):
-        while b"\r\n" not in self.b:
-            d = self.s.recv(65536)
-            if not d:
-                raise OSError("closed")
-            self.b += d
-        line, self.b = self.b.split(b"\r\n", 1)
-        t = line[:1]
-        if t in (b"+", b"-"):
-            return line[1:]
-        if t == b":":
-            return int(line[1:])
-        if t == b"$":
-            n = int(line[1:])
-            if n < 0:
-                return None
-            while len(self.b) < n + 2:
-                self.b += self.s.recv(65536)
-            d, self.b = self.b[:n], self.b[n + 2:]
-            return d
-        if t == b"*":
-            n = int(line[1:])
-            return None if n < 0 else [self._rd() for _ in range(n)]
-        return line
-
-    def cmd(self, *a):
-        o = b"*%d\r\n" % len(a)
-        for x in a:
-            x = x if isinstance(x, bytes) else str(x).encode()
-            o += b"$%d\r\n%s\r\n" % (len(x), x)
-        self.s.sendall(o)
-        return self._rd()
-
-    def enc(self, key):
-        r = self.cmd("OBJECT", "ENCODING", key)
-        return r.decode() if isinstance(r, (bytes, bytearray)) else str(r)
-
+from _live_pair import RespClient, check_cases, live_pair, read_encoding, require_ok
 
 # Thresholds lowered so every collection straddles its encoding boundary.
 THRESHOLDS = [
@@ -92,13 +43,13 @@ THRESHOLDS = [
 
 def populate(c):
     """Create keys spanning both sides of every encoding boundary. Returns key list."""
-    c.cmd("FLUSHALL")
+    require_ok(c, "FLUSHALL")
     for k, v in THRESHOLDS:
-        c.cmd("CONFIG", "SET", k, v)
+        require_ok(c, "CONFIG", "SET", k, v)
     keys = []
 
     def add(name, *cmd):
-        c.cmd(*cmd)
+        c.cmd_ok(*cmd)
         keys.append(name)
 
     # strings: int / embstr / raw
@@ -135,106 +86,29 @@ def populate(c):
     add("z_sl_val", "ZADD", "z_sl_val", "1", "q" * 64)
 
     # stream (single encoding, but must survive the round-trip)
-    c.cmd("XADD", "st", "1-1", "f", "v")
+    c.cmd_ok("XADD", "st", "1-1", "f", "v")
     add("st", "XADD", "st", "2-2", "f", "v")
     return keys
 
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
-
-
-def wait_up(port, tries=60):
-    for _ in range(tries):
-        try:
-            if Conn(port, 2).cmd("PING") in (b"PONG", b"OK"):
-                return True
-        except Exception:
-            time.sleep(0.2)
-    return False
-
-
-def find_fr():
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in (os.environ.get("FR_BIN", ""),
-              "/data/tmp/cargo-target/release/frankenredis",
-              "/data/tmp/cargo-target/debug/frankenredis",
-              os.path.join(root, "target/release/frankenredis"),
-              os.path.join(root, "target/debug/frankenredis")):
-        if c and os.path.exists(c):
-            return c
-    return None
-
-
-def find_redis():
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    for c in (os.environ.get("REDIS_BIN", ""),
-              os.path.join(root, "legacy_redis_code/redis/src/redis-server")):
-        if c and os.path.exists(c):
-            return c
-    return None
-
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=None)
-    ap.add_argument("--redis-bin", default=None)
-    args = ap.parse_args()
-    fr = args.bin or find_fr()
-    redis = args.redis_bin or find_redis()
-    if not fr:
-        print("SKIP: frankenredis binary not found (set FR_BIN or pass --bin)")
-        return 0
-    if not redis:
-        print("SKIP: redis-server not found (set REDIS_BIN or pass --redis-bin)")
-        return 0
-
-    rdir = tempfile.mkdtemp(prefix="fr_reloadenc_")
-    fp, rp = free_port(), free_port()
-    procs = []
-    try:
-        procs.append(subprocess.Popen(
-            [fr, "--port", str(fp), "--rdb", os.path.join(rdir, "fr.rdb"),
-             "--enable-debug-command", "yes"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        procs.append(subprocess.Popen(
-            [redis, "--port", str(rp), "--dir", rdir, "--save", "", "--appendonly", "no",
-             "--enable-debug-command", "yes"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        if not (wait_up(fp) and wait_up(rp)):
-            print("FAIL: servers did not start")
-            return 2
-
-        fc, rc = Conn(fp), Conn(rp)
-        kf, kr = populate(fc), populate(rc)
-        if kf != kr:
-            print("FAIL: key sets diverged during populate")
-            return 2
-
-        pre = {k: (rc.enc(k), fc.enc(k)) for k in kr}
-        rc.cmd("DEBUG", "RELOAD")
-        fc.cmd("DEBUG", "RELOAD")
-        post = {k: (rc.enc(k), fc.enc(k)) for k in kr}
-    finally:
-        for p in procs:
-            p.terminate()
-        for p in procs:
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                p.kill()
-        shutil.rmtree(rdir, ignore_errors=True)
+    with live_pair(debug=True) as (fp, rp):
+        with closing(RespClient(fp, timeout=8)) as fc, closing(RespClient(rp, timeout=8)) as rc:
+            kf, kr = populate(fc), populate(rc)
+            if kf != kr:
+                print("FAIL: key sets diverged during populate")
+                return 2
+            pre = {k: (read_encoding(rc, k), read_encoding(fc, k)) for k in kr}
+            require_ok(rc, "DEBUG", "RELOAD")
+            require_ok(fc, "DEBUG", "RELOAD")
+            fr_after = {k: read_encoding(fc, k) for k in kf}
+            redis_after = {k: read_encoding(rc, k) for k in kr}
+            check_cases(kr, fr_after, redis_after)
 
     diffs = []
     for k in kr:
         o_pre, f_pre = pre[k]
-        o_post, f_post = post[k]
+        o_post, f_post = redis_after[k], fr_after[k]
         if o_post != f_post:
             diffs.append(f"  [post-mismatch] {k}: redis={o_post!r} fr={f_post!r} "
                          f"(pre: redis={o_pre!r} fr={f_pre!r})")

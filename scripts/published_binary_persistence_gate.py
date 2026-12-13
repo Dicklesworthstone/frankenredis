@@ -46,11 +46,17 @@ class Receipt:
 class RespConnection:
     def __init__(self, port):
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=2)
-        self.stream = self.socket.makefile("rb")
+        try:
+            self.stream = self.socket.makefile("rb")
+        except OSError:
+            self.socket.close()
+            raise
 
     def close(self):
-        self.stream.close()
-        self.socket.close()
+        try:
+            self.stream.close()
+        finally:
+            self.socket.close()
 
     def read(self, depth=0):
         if depth > 32:
@@ -121,7 +127,8 @@ class OwnedServer:
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 if self.process.poll() is not None:
-                    raise RuntimeError(f"{self.label} exited during startup")
+                    rc = self.process.wait(timeout=1)
+                    raise RuntimeError(f"{self.label} exited during startup (rc={rc}), see {self.log_path}")
                 if self.ready_marker in self.log_path.read_text(errors="replace"):
                     try:
                         self.connection = RespConnection(port)
@@ -340,6 +347,10 @@ def exercise_function_library_startup(binary, version, receipt, *, redis_oracle=
     )
     cases = [
         ("computed-registration", [computed], True),
+        ("quoted-name", [computed.replace(b"name=checkpoint", b'name="checkpoint"')], True),
+        ("escaped-name", [computed.replace(b"name=checkpoint", br'NAME="check\x70oint"')], True),
+        ("broken-quote", [computed.replace(b"name=checkpoint", b'name="checkpoint')], False),
+        ("duplicate-name", [computed.replace(b"name=checkpoint", b"name=checkpoint NAME=other")], False),
         ("runtime-error", [computed,
             b"#!lua name=runtime_bad\n"
             b"redis.register_function('staged', function() return 1 end)\n"
@@ -375,6 +386,7 @@ def exercise_function_library_startup(binary, version, receipt, *, redis_oracle=
                              ready_marker=ready_marker) as server:
                 receipt.check(f"{label}:restored-key", server.cmd("GET", "function-marker") == b"loaded")
                 receipt.check(f"{label}:computed-function", server.cmd("FCALL", "computed_fn", 0) == b"restored")
+                check_library_code(server, receipt, label, b"checkpoint", libraries[0])
                 receipt.check(f"{label}:database-select", server.cmd("SELECT", 2) == b"OK")
                 receipt.check(f"{label}:second-database", server.cmd("GET", "database-marker") == b"second")
                 receipt.check(f"{label}:function-global", server.cmd("FCALL", "computed_fn", 0) == b"restored")
@@ -382,6 +394,59 @@ def exercise_function_library_startup(binary, version, receipt, *, redis_oracle=
                 receipt.check(f"{label}:aof-tail", server.cmd("GET", "tail-marker") ==
                               (None if mode == "rdb" else b"present"))
         receipt.check(f"function-{case}:original-rdb-unchanged", sha256(original) == original_hash)
+
+
+def check_library_code(server, receipt, label, name, source):
+    libraries = server.cmd("FUNCTION", "LIST", "LIBRARYNAME", name, "WITHCODE")
+    receipt.check(f"{label}:one-library", len(libraries) == 1)
+    row = libraries[0]
+    fields = dict(zip(row[::2], row[1::2], strict=True))
+    receipt.check(f"{label}:library-name", fields[b"library_name"] == name)
+    receipt.check(f"{label}:source", fields[b"library_code"] == source,
+                  sha256=hashlib.sha256(source).hexdigest())
+
+
+def exercise_redis_function_upgrade(oracle, binary, version, receipt, *, redis_reader=False):
+    """Load an actual Redis SAVE, then check a new write across a second boot."""
+    for variant, header in (("plain", b"#!lua name=foo"), ("quoted", b'#!lua name="foo"')):
+        label = f"redis-source-{variant}"
+        data = receipt.output / label
+        code = header + b"\nredis.register_function('foo',function() return 7 end)"
+        with OwnedServer(oracle, "7.2.4", data, label, receipt,
+                         ready_marker="Ready to accept connections") as server:
+            receipt.check(f"{label}:version", b"redis_version:7.2.4" in
+                          server.cmd("INFO", "server").split(b"\r\n"))
+            receipt.check(f"{label}:load", server.cmd("FUNCTION", "LOAD", code) == b"foo")
+            receipt.check(f"{label}:call", server.cmd("FCALL", "foo", 0) == 7)
+            receipt.check(f"{label}:seed", server.cmd("SET", "original", "source") == b"OK")
+            receipt.check(f"{label}:save", server.cmd("SAVE") == b"OK")
+        original = data / "dump.rdb"
+        snapshot = original.read_bytes()
+        original_hash = hashlib.sha256(snapshot).hexdigest()
+        for mode in ("rdb", "legacy-aof", "multipart-aof"):
+            case = f"redis-{variant}-{mode}"
+            dest, options = function_startup_data(
+                receipt.output, case, snapshot, mode, redis_oracle=redis_reader,
+            )
+            for boot in ("first", "restart"):
+                step = f"{case}-{boot}"
+                with OwnedServer(binary, version, dest, step, receipt,
+                                 persistence_options=options,
+                                 ready_marker="Ready to accept connections" if redis_reader else None) as reader:
+                    check_library_code(reader, receipt, step, b"foo", code)
+                    receipt.check(f"{step}:call", reader.cmd("FCALL", "foo", 0) == 7)
+                    receipt.check(f"{step}:original", reader.cmd("GET", "original") == b"source")
+                    receipt.check(f"{step}:tail", reader.cmd("GET", "tail-marker") ==
+                                  (None if mode == "rdb" else b"present"))
+                    receipt.check(f"{step}:select", reader.cmd("SELECT", 3) == b"OK")
+                    if boot == "first":
+                        receipt.check(f"{step}:write", reader.cmd("INCR", "counter") == 1)
+                        if mode == "rdb":
+                            receipt.check(f"{step}:save", reader.cmd("SAVE") == b"OK")
+                    else:
+                        receipt.check(f"{step}:counter", reader.cmd("GET", "counter") == b"1")
+            receipt.check(f"{case}:original-unchanged", sha256(original) == original_hash,
+                          sha256=original_hash)
 
 
 def exercise(args, receipt, binary, previous):
@@ -441,9 +506,15 @@ def main():
     parser.add_argument("--previous-binary", type=Path, required=True)
     parser.add_argument("--previous-sha256", required=True)
     parser.add_argument("--previous-version", required=True)
+    parser.add_argument("--redis-bin", type=Path, help="Also migrate real Redis 7.2.4 snapshots")
+    parser.add_argument("--redis-sha256", help="Required with --redis-bin")
     parser.add_argument("--output", type=Path, required=True, help="New retained evidence directory")
     args = parser.parse_args()
-    for value in (args.sha256, args.previous_sha256):
+    if (args.redis_bin is None) != (args.redis_sha256 is None):
+        parser.error("--redis-bin and --redis-sha256 must be supplied together")
+    for value in (args.sha256, args.previous_sha256, args.redis_sha256):
+        if value is None:
+            continue
         if len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
             parser.error("hashes must be lowercase SHA-256 hex")
     output = args.output.absolute()
@@ -457,6 +528,14 @@ def main():
         binary = pinned_binary(args.binary, args.sha256, receipt, "current")
         previous = pinned_binary(args.previous_binary, args.previous_sha256, receipt, "previous")
         exercise(args, receipt, binary, previous)
+        if args.redis_bin is not None:
+            oracle = pinned_binary(args.redis_bin, args.redis_sha256, receipt, "redis")
+            report["redis"] = {"version": "7.2.4", "sha256": args.redis_sha256}
+            receipt.check("redis:distinct", args.redis_sha256 != args.sha256)
+            exercise_redis_function_upgrade(oracle, binary, args.version, receipt)
+            receipt.check("redis:binary-unchanged", sha256(oracle) == args.redis_sha256)
+        else:
+            report["redis"] = None
         receipt.check("current:binary-unchanged", sha256(binary) == args.sha256)
         receipt.check("previous:binary-unchanged", sha256(previous) == args.previous_sha256)
         report["passed"] = True
