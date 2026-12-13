@@ -4648,6 +4648,8 @@ fn render_reactor_info(
         .unwrap_or_default();
     let mut used_memory = 0usize;
     let mut used_memory_peak = 0usize;
+    let mut pending = 0usize;
+    let mut completed = 0usize;
     let mut rdb_changes = 0u64;
     let mut errorstats: BTreeMap<String, u64> = BTreeMap::new();
     let database_count = guards.first().map_or(0, |p| p.database_count());
@@ -4665,6 +4667,9 @@ fn render_reactor_info(
         if wants("memory") {
             used_memory += partition.partition_used_memory();
             used_memory_peak += partition.partition_used_memory_peak();
+            let (queued, freed) = partition.partition_lazyfree_counts();
+            pending = pending.saturating_add(queued);
+            completed = completed.saturating_add(freed);
         }
         if wants("persistence") {
             rdb_changes += partition.partition_rdb_changes_since_last_save();
@@ -4744,6 +4749,8 @@ fn render_reactor_info(
         };
         replacements.extend([
             ("used_memory", used_memory.to_string()),
+            ("lazyfree_pending_objects", pending.to_string()),
+            ("lazyfreed_objects", completed.to_string()),
             (
                 "used_memory_human",
                 fr_command::format_bytes_human(used_memory),

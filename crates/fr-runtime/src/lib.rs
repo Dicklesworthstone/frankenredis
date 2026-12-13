@@ -8689,6 +8689,8 @@ fn copy_encoding_thresholds(replacement: &mut Store, original: &Store) {
     replacement.lazyfree_lazy_server_del = original.lazyfree_lazy_server_del;
     replacement.lazyfree_lazy_user_del = original.lazyfree_lazy_user_del;
     replacement.lazyfree_lazy_user_flush = original.lazyfree_lazy_user_flush;
+    replacement.lazyfree_lazy_expire = original.lazyfree_lazy_expire;
+    replacement.lazyfree_lazy_eviction = original.lazyfree_lazy_eviction;
     replacement.busy_reply_threshold_ms = original.busy_reply_threshold_ms;
 }
 
@@ -12542,6 +12544,11 @@ impl Runtime {
     #[must_use]
     pub fn partition_used_memory_peak(&self) -> usize {
         self.server.store.stat_used_memory_peak
+    }
+
+    #[must_use]
+    pub fn partition_lazyfree_counts(&self) -> (usize, usize) {
+        self.server.store.lazyfree_counts()
     }
 
     /// Connections ever accepted by THIS runtime.
@@ -61834,6 +61841,12 @@ impl Runtime {
         }
         self.sync_effective_server_hz();
         self.server.store.lazyfree_lazy_server_del = self.server.lazyfree_lazy_server_del_enabled();
+        self.server.store.lazyfree_lazy_expire = self.server.lazyfree_lazy_expire_enabled();
+        self.server.store.lazyfree_lazy_eviction = self
+            .server
+            .config_overrides
+            .get("lazyfree-lazy-eviction")
+            .is_some_and(|value| value.eq_ignore_ascii_case("yes"));
         self.server.store.lazyfree_lazy_user_del = self
             .server
             .config_overrides

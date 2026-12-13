@@ -9706,6 +9706,8 @@ pub struct Store {
     lazy_free: Option<Box<lazyfree::LazyFree>>,
     pub lazyfree_lazy_user_del: bool,
     pub lazyfree_lazy_user_flush: bool,
+    pub lazyfree_lazy_expire: bool,
+    pub lazyfree_lazy_eviction: bool,
     /// Allocated only when WATCH is used. Logical names remain stable across
     /// SWAPDB's physical-slot indirection; dropped watches leave no tombstones.
     key_lifecycle_watches: Option<Arc<KeyLifecycleRegistry>>,
@@ -10697,6 +10699,8 @@ impl Default for Store {
             lazy_free: None,
             lazyfree_lazy_user_del: false,
             lazyfree_lazy_user_flush: false,
+            lazyfree_lazy_expire: false,
+            lazyfree_lazy_eviction: false,
             key_lifecycle_watches: None,
             keyspace_generation: 0,
             zscan_cache: Vec::new(),
@@ -15243,7 +15247,17 @@ impl Store {
         }
     }
 
+    fn pending_lazyfree_bytes(&self) -> usize {
+        self.lazy_free
+            .as_ref()
+            .map_or(0, |queue| queue.snapshot().bytes)
+    }
+
     fn defer_drop<T: Send + 'static>(&mut self, value: T, count: usize, bytes: usize) {
+        // The detached allocation is now charged by the worker. Invalidate
+        // the aggregate so a stale snapshot cannot charge the same value twice.
+        self.cached_actual_memory_valid.set(false);
+        self.cached_memory_usage_bytes.set(0);
         self.lazy_free
             .get_or_insert_with(Box::default)
             .defer(value, count, bytes);
@@ -15300,6 +15314,31 @@ impl Store {
         self.del_inner(keys, now_ms, false)
     }
 
+    /// Detach once for DEL, UNLINK, active and passive expiry, or eviction.
+    /// The caller still owns notification, dirty and propagation semantics.
+    fn delete_entry(&mut self, key: &[u8], lazy: bool) -> bool {
+        let defer = lazy && self.expensive_to_free(key);
+        // Take the PEL before ordinary removal discards it. Defer an
+        // expensive digest rebuild until the next explicit digest read.
+        let groups = if defer {
+            self.digest_stale = true;
+            self.stream_groups.remove(key)
+        } else {
+            None
+        };
+        let Some(entry) = self.internal_entries_remove(key) else {
+            return false;
+        };
+        if defer {
+            let bytes = entry
+                .value
+                .actual_heap_bytes()
+                .saturating_add(groups.as_ref().map_or(0, |g| g.len().saturating_mul(256)));
+            self.defer_drop((entry, groups), 1, bytes);
+        }
+        true
+    }
+
     fn del_inner<K: AsRef<[u8]>>(&mut self, keys: &[K], now_ms: u64, lazy: bool) -> u64 {
         let mut removed = 0_u64;
         self.last_del_removed.clear();
@@ -15330,24 +15369,7 @@ impl Store {
             {
                 self.drop_if_expired(key, now_ms);
             }
-            let defer = lazy && self.expensive_to_free(key);
-            // Take the PEL before the ordinary removal path discards it. A
-            // digest rebuild can wait for its next reader, just as on edits
-            // to a collection. Never hash the entire outgoing value here.
-            let groups = if defer {
-                self.digest_stale = true;
-                self.stream_groups.remove(key)
-            } else {
-                None
-            };
-            if let Some(entry) = self.internal_entries_remove(key) {
-                if defer {
-                    let bytes = entry
-                        .value
-                        .actual_heap_bytes()
-                        .saturating_add(groups.as_ref().map_or(0, |g| g.len().saturating_mul(256)));
-                    self.defer_drop((entry, groups), 1, bytes);
-                }
+            if self.delete_entry(key, lazy) {
                 // (perf) Only stream keys ever populate `stream_groups` / `stream_last_ids`, so
                 // when both side-maps are empty (a DB with no streams — the common case) the two
                 // `remove` calls are pure wasted foldhash+probes on every deleted key. Guard on
@@ -21038,8 +21060,18 @@ impl Store {
         let mut sampled_keys = 0usize;
         let mut evicted_keys = 0usize;
         let mut bytes_freed = 0usize;
+        let mut waiting_for_release = false;
 
         for _ in 0..max_cycles {
+            // The calibrated total includes detached allocations. Do not
+            // evict unrelated keys to pay a charge already being released.
+            // Snapshot before classifying so racing completion can only
+            // defer a decision until the final pressure check below.
+            let releasing = if self.use_calibrated_maxmemory {
+                self.pending_lazyfree_bytes()
+            } else {
+                0
+            };
             let before_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
             if before_state.bytes_to_free == 0 {
                 return (
@@ -21055,6 +21087,10 @@ impl Store {
                 );
             }
 
+            if before_state.bytes_to_free <= releasing {
+                waiting_for_release = true;
+                break;
+            }
             let cycle = self.run_active_expire_cycle(now_ms, cursor.clone(), sample_limit);
             sampled_keys = sampled_keys.saturating_add(cycle.sampled_keys);
             evicted_keys = evicted_keys.saturating_add(cycle.evicted_keys);
@@ -21071,7 +21107,7 @@ impl Store {
                     break;
                 };
                 let memory_removal = self.prepare_cached_memory_removal(candidate.as_slice());
-                if let Some(evicted_entry) = self.internal_entries_remove(candidate.as_slice()) {
+                if self.delete_entry(candidate.as_slice(), self.lazyfree_lazy_eviction) {
                     // (frankenredis-53w9n-sib) Only a stream key ever populates these two maps, so
                     // on a no-stream DB (the common maxmemory-cache case) the pair are wasted
                     // foldhash+probes per evicted key. Route through the is_empty-guarded helper —
@@ -21092,7 +21128,6 @@ impl Store {
                     // the cache was not fresh it no-ops and the normal periodic
                     // O(N) recompute still corrects it.
                     self.adjust_cached_memory_usage_after_remove(memory_removal);
-                    drop(evicted_entry);
                     // Emit evicted keyspace notification (use logical key)
                     // (cc_fr) borrow the logical key from the local `candidate` (used only in
                     // this by-ref notify, its last use) — the owned copy was redundant.
@@ -21125,7 +21160,7 @@ impl Store {
                 bytes_freed,
                 bytes_to_free_after: 0,
             }
-        } else if evicted_keys > 0 {
+        } else if evicted_keys > 0 || waiting_for_release {
             EvictionLoopResult {
                 status: EvictionLoopStatus::Running,
                 failure: None,
@@ -21251,14 +21286,13 @@ impl Store {
                 let latency_threshold_ms = self.latency_tracker.threshold_ms;
                 let del_started = (latency_threshold_ms > 0).then(std::time::Instant::now);
                 let memory_removal = self.prepare_cached_memory_removal(key_slice);
-                let Some(expired_entry) = self.internal_entries_remove(key_slice) else {
+                if !self.delete_entry(key_slice, self.lazyfree_lazy_expire) {
                     continue;
-                };
+                }
                 self.drop_stream_side_metadata(key_slice);
                 self.dirty = self.dirty.saturating_add(1);
                 self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
                 self.adjust_cached_memory_usage_after_remove(memory_removal);
-                drop(expired_entry);
                 if let Some(started) = del_started {
                     let del_elapsed_ms = started.elapsed().as_millis() as u64;
                     if del_elapsed_ms >= latency_threshold_ms {
@@ -41099,7 +41133,7 @@ impl Store {
         {
             return false;
         }
-        if should_evict && self.internal_entries_remove(key).is_some() {
+        if should_evict && self.delete_entry(key, self.lazyfree_lazy_expire) {
             self.drop_stream_side_metadata(key);
             self.dirty = self.dirty.saturating_add(1);
             self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
@@ -44622,9 +44656,7 @@ impl Store {
             .saturating_add(self.scripts_memory_bytes())
             .saturating_add(self.functions_memory_bytes())
             .saturating_add(self.stat_clients_normal_mem_bytes);
-        if let Some(queue) = &self.lazy_free {
-            total = total.saturating_add(queue.snapshot().bytes);
-        }
+        total = total.saturating_add(self.pending_lazyfree_bytes());
         if include_replica_buffers {
             total = total.saturating_add(self.stat_clients_replica_mem_bytes);
         }
@@ -59501,6 +59533,92 @@ mod tests {
         assert!(!store.entries.contains_key(b"a".as_slice()));
         assert!(store.entries.contains_key(b"b".as_slice()));
         assert!(store.entries.contains_key(b"c".as_slice()));
+    }
+
+    #[test]
+    fn pending_unlink_never_evicts_an_unrelated_key_to_pay_the_same_charge() {
+        // Hold the worker ahead of a real UNLINK so the pressure check is
+        // deterministic even when releasing the set takes microseconds.
+        struct Hold(std::sync::mpsc::Receiver<()>);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                let _ = self.0.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        }
+
+        let mut store = Store::new();
+        store.use_calibrated_maxmemory = true;
+        store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+        store.set(b"stay".to_vec(), b"value".to_vec(), None, 0);
+        let members: Vec<_> = (0..1000).map(|i| format!("member{i}")).collect();
+        assert_eq!(store.sadd(b"gone", &members, 0).unwrap(), 1000);
+        let (release, gate) = std::sync::mpsc::channel();
+        store.defer_drop(Hold(gate), 1, 0);
+        assert_eq!(store.delete_user_keys(&[b"gone"], 1, true), 1);
+        let pending = store.pending_lazyfree_bytes();
+        assert!(pending > 0);
+        let limit = store.actual_memory_usage_bytes_exact() - pending;
+        let (result, deletions) = store.run_bounded_eviction_loop_with_deletions(
+            2,
+            limit,
+            0,
+            2,
+            4,
+            EvictionSafetyGateState::default(),
+        );
+        assert_eq!(result.status, EvictionLoopStatus::Running);
+        assert!(deletions.is_empty());
+        release.send(()).unwrap();
+        store.lazy_free.as_mut().unwrap().join();
+        assert_eq!(store.actual_memory_usage_bytes_exact(), limit);
+        assert_eq!(store.get(b"stay", 3).unwrap(), Some(b"value".to_vec()));
+    }
+
+    #[test]
+    fn lazyfree_expiry_and_eviction_keep_independent_policies_and_propagation() {
+        for lazy_expire in [false, true] {
+            let mut store = Store::new();
+            store.lazyfree_lazy_expire = lazy_expire;
+            store.lazyfree_lazy_eviction = !lazy_expire;
+            store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+            let members: Vec<_> = (0..1000).map(|i| format!("m{i}")).collect();
+            for key in [b"active".as_slice(), b"on-read", b"pressure"] {
+                assert_eq!(store.sadd(key, &members, 0).unwrap(), 1000);
+            }
+            assert!(store.expire_milliseconds(b"active", 100, 0));
+            assert!(store.expire_milliseconds(b"on-read", 200, 0));
+            let dirty = store.dirty;
+            let cycle = store.run_active_expire_cycle(101, None, 10);
+            assert_eq!(cycle.evicted_keys, 1);
+            assert_eq!(store.get(b"on-read", 201).unwrap(), None);
+            assert_eq!(
+                store.take_lazy_expired_propagation(),
+                vec![b"on-read".to_vec()]
+            );
+            if let Some(queue) = &mut store.lazy_free {
+                queue.join();
+            }
+            let expired = if lazy_expire { 2 } else { 0 };
+            assert_eq!(store.lazyfree_counts(), (0, expired));
+            let (result, deletions) = store.run_bounded_eviction_loop_with_deletions(
+                201,
+                64,
+                0,
+                2,
+                4,
+                EvictionSafetyGateState::default(),
+            );
+            assert_eq!(result.evicted_keys, 1);
+            assert_eq!(deletions.len(), 1);
+            assert_eq!(store.dirty, dirty + 3);
+            assert_eq!(store.stat_expired_keys, 2);
+            assert_eq!(store.stat_evicted_keys, 1);
+            store.lazy_free.as_mut().unwrap().join();
+            assert_eq!(
+                store.lazyfree_counts(),
+                (0, if lazy_expire { 2 } else { 1 })
+            );
+        }
     }
 
     #[test]
