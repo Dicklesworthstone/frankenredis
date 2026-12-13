@@ -6114,6 +6114,76 @@ fn parse_info_u64(frame: &RespFrame, field: &str) -> u64 {
         .unwrap_or_else(|_| panic!("INFO {field} is not an integer: {body}"))
 }
 
+#[test]
+fn tcp_large_multibulk_releases_query_memory_with_the_writer_connected() {
+    let port = reserve_port();
+    let _server = spawn_frankenredis(port, None);
+    let mut writer = BufferedTcpClient::connect(port);
+    let mut observer = BufferedTcpClient::connect(port);
+    let RespFrame::Integer(id) = writer.send_command(&[b"CLIENT", b"ID"]) else {
+        panic!("missing writer id");
+    };
+    let id = id.to_string();
+    let check_query = |observer: &mut BufferedTcpClient| {
+        let RespFrame::BulkString(Some(list)) =
+            observer.send_command(&[b"CLIENT", b"LIST", b"ID", id.as_bytes()])
+        else {
+            panic!("expected the writer in CLIENT LIST");
+        };
+        let fields = parse_client_list_fields(std::str::from_utf8(&list).unwrap());
+        assert_eq!(fields["id"], id);
+        assert_eq!(fields["qbuf"], "0");
+        assert!(fields["qbuf-free"].parse::<u64>().unwrap() <= 65_536);
+    };
+    let memory = |observer: &mut BufferedTcpClient| observer.send_command(&[b"INFO", b"memory"]);
+    check_query(&mut observer);
+    let before = memory(&mut observer);
+    let original = parse_info_u64(&before, "used_memory");
+    let clients = parse_info_u64(&before, "mem_clients_normal");
+
+    // Control for the client buffer alone. The same integers travel over
+    // the wire as in unit/lazyfree, without creating any stored collection.
+    let integers: Vec<_> = (0..100_000).map(|i| i.to_string()).collect();
+    let mut argv: Vec<&[u8]> = vec![b"EXISTS", b"myset"];
+    argv.extend(integers.iter().map(String::as_bytes));
+    assert_eq!(writer.send_command(&argv), RespFrame::Integer(0));
+    check_query(&mut observer);
+    assert!(parse_info_u64(&memory(&mut observer), "mem_clients_normal") <= clients + 65_536);
+
+    argv[0] = b"SADD";
+    assert_eq!(writer.send_command(&argv), RespFrame::Integer(100_000));
+    check_query(&mut observer);
+    assert_eq!(
+        observer.send_command(&[b"SCARD", b"myset"]),
+        RespFrame::Integer(100_000)
+    );
+    let peak = parse_info_u64(&memory(&mut observer), "used_memory");
+    assert!(peak > original + 1_000_000);
+    assert_eq!(
+        writer.send_command(&[b"UNLINK", b"myset"]),
+        RespFrame::Integer(1)
+    );
+    assert_eq!(
+        observer.send_command(&[b"EXISTS", b"myset"]),
+        RespFrame::Integer(0)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let after = memory(&mut observer);
+        let used = parse_info_u64(&after, "used_memory");
+        if used < peak && used < original * 2 {
+            assert!(parse_info_u64(&after, "mem_clients_normal") <= clients + 65_536);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "before={original} peak={peak} after={used}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    check_query(&mut observer);
+}
+
 /// INFO Clients must describe the WHOLE server, not the reactor that happens to
 /// own the asking connection. (frankenredis-zydmi)
 ///
