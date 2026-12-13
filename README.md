@@ -1807,6 +1807,12 @@ on the promoted replica, the test checks the value again. It brings up an empty
 server at the old primary's address, checks that it follows the new primary and
 rejects direct writes, then verifies a second acknowledged write in the reverse direction.
 
+The pre-release command runs both scenarios on the staged binaries and saves
+`sentinel.log` alongside `live.log`. Check the `below-quorum` observation, compare
+the election epochs on either side of the interruption, then follow the former
+primary's `READONLY` reply and the `rejoined` event. A successful role change alone
+cannot tell you whether the last acknowledged value survived.
+
 The event log pairs process IDs and monitor identities with monotonic timestamps,
 votes, offsets and script arguments. Notification and client reconfiguration hooks
 exercise success, permanent failure, retry and timeout. A read-only configuration

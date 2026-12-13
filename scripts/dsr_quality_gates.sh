@@ -124,6 +124,11 @@ verify_live_pairs "$FR_BIN" "$REDIS_BIN" --snapshot-dir "$RUN_DIR/bin" 2>&1 | te
 FR_BIN="$RUN_DIR/bin/frankenredis"
 REDIS_BIN="$RUN_DIR/bin/redis-server"
 
+# The command comparison alone does not interrupt an election or prove
+# that the acknowledged write reaches the new primary after promotion.
+python3 -B scripts/sentinel_differ.py --topology \
+    --bin "$FR_BIN" --redis-bin "$REDIS_BIN" 2>&1 | tee "$RUN_DIR/sentinel.log"
+
 python3 scripts/rc2_whole_system_qualification.py \
     --fr "$FR_BIN" \
     --redis "$REDIS_BIN" \
