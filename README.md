@@ -1474,6 +1474,14 @@ For example, the connection group includes `CLIENT` once. `COMMAND INFO CLIENT` 
 - `INFO persistence` reports the active rewrite and its elapsed time. Concurrent rewrites are rejected, scheduled rewrites wait for other persistence children, and shutdown/reload settle an active child before replacing the dataset.
 - AOF replay is fail-closed in strict mode: an unknown command inside a `MULTI` aborts the whole transaction rather than partially applying.
 
+### How to tell whether clients made progress during a save
+
+`BGSAVE` returning successfully tells the client that the server accepted the request. The job might already be over when the next command arrives. The [whole-system test](scripts/rc2_whole_system_qualification.py) records the relevant `INFO persistence` flag on both sides of actual work. For a save it reads `rdb_bgsave_in_progress`. For a rewrite it reads `aof_rewrite_in_progress`.
+
+Each job gets a fresh counter starting at zero. One connection pipelines 128 increments while another issues a `GET`. The read can legitimately return any value from 0 to 128. Once the first batch drains, the reader increments the counter and must receive 129. That write gives this connection its own replication offset for `WAIT 1 1000` while the writer sends another 128 increments. The test checks **every integer reply in sequence**. It then waits separately on the writer and reads **257** from the replica. The promoted replica must still have that value after the primary exits.
+
+Stage 3 records ten attempts per job type. A job that finishes before the second observation stays in `persistence_samples` and contributes zero to `persistence_overlap_counts`. Both job types need a complete observed window. Every attempt must advance the job counter once, finish with status `ok`, and meet the 50 ms `GET` and 250 ms interactive `WAIT` limits. The timestamps use a monotonic clock in nanoseconds. They describe the client calls inside the server's reported busy interval. They cannot establish how much CPU time the child received or whether a replica has synced those bytes to disk.
+
 ### RDB v11
 
 - Optional LZF compression for strings longer than 20 bytes when the encoded result is smaller.

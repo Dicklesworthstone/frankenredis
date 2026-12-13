@@ -9,7 +9,8 @@ single live multi-process qualification run against `--profile release-perf`:
   Stage 2: Hardened AUTH brute-force backoff + redacted fr_threat_ledger_v1 rows
            (zero plaintext password leaks) + fail-closed --tls-port / CONFIG SET tls-port.
   Stage 3: Concurrent pipelined flood + interactive DLRC p99 fairness + fragmented
-           256 KiB SET/HSET/DUMP/RESTORE + 10x BGSAVE/BGREWRITEAOF cycles (Threads == 1).
+           256 KiB SET/HSET/DUMP/RESTORE + 10x BGSAVE/BGREWRITEAOF cycles (Threads == 1)
+           with ordered P128 writes, interactive GET/WAIT and replica readback.
   Stage 4: pcall-wrapped runaway Lua script killed via SCRIPT KILL (uncatchable) +
            pcall-wrapped Lua OOM bomb clean abort without server death.
   Stage 5: SIGKILL primary -> 3-Sentinel quorum-2 automatic failover + complete
@@ -28,6 +29,7 @@ import argparse
 import hashlib
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -35,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -42,8 +45,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FR = ROOT / "target" / "release-perf" / "frankenredis"
 DEFAULT_REDIS = ROOT / "legacy_redis_code" / "redis" / "src" / "redis-server"
-SECRET_PASS = "rc2_supersecret_canary_99"
-WRONG_PASS = "rc2_wrong_canary_guess_42"
+SECRET_PASS = secrets.token_hex(24)
+WRONG_PASS = secrets.token_hex(24)
 
 
 def sha256_file(path: Path) -> str:
@@ -104,8 +107,11 @@ class RespError(Exception):
 class RespClient:
     def __init__(self, port: int, host: str = "127.0.0.1", timeout: float = 15.0) -> None:
         self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.settimeout(timeout)
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            self.sock.close()
+            raise
         self.buf = bytearray()
 
     def close(self) -> None:
@@ -256,8 +262,8 @@ def sentinel_get_master_addr(sport: int, name: str = "m1") -> tuple[str, int] | 
 
 
 def spawn_proc(cmd: list[str], cwd: Path, log_path: Path) -> subprocess.Popen[bytes]:
-    log_f = log_path.open("wb")
-    return subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.DEVNULL, stderr=log_f)
+    with log_path.open("wb") as log_f:
+        return subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.DEVNULL, stderr=log_f)
 
 
 def stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
@@ -306,6 +312,120 @@ def compute_dataset_sha256(port: int, keys: list[str], password: str) -> str:
         c.close()
 
 
+PERSISTENCE_JOBS = {
+    "BGSAVE": ("rdb_bgsave_in_progress", "rdb_last_bgsave_status", "rdb_saves"),
+    "BGREWRITEAOF": ("aof_rewrite_in_progress", "aof_last_bgrewrite_status", "aof_rewrites"),
+}
+PIPELINE_DEPTH = 128
+FINAL_COUNTER = 2 * PIPELINE_DEPTH + 1
+
+
+def persistence_probe(
+    c: RespClient, flood: RespClient, replica: RespClient, command: str, cycle: int
+) -> dict[str, Any]:
+    """Bracket actual replies with server observations. A short job can miss the window."""
+    busy, status, count = PERSISTENCE_JOBS[command]
+    key = f"dlrc:overlap:{command}:{cycle}"
+    wire = encode_resp("INCR", key) * PIPELINE_DEPTH
+
+    def info() -> dict[str, str]:
+        fields = parse_info_map(c.cmd_ok("INFO", "persistence"))
+        if fields.get(busy) not in ("0", "1") or fields.get("aof_rewrite_scheduled") != "0":
+            raise AssertionError(f"{key}: missing busy flag or queued rewrite")
+        return fields
+
+    def drain(first: int) -> None:
+        for expected in range(first, first + PIPELINE_DEPTH):
+            reply = flood.read_reply()
+            if reply != (":", expected):
+                raise AssertionError(f"{key}: expected INCR {expected}, got {reply!r}")
+
+    def wait_ack(client: RespClient) -> int:
+        reply = client.cmd("WAIT", "1", "1000")
+        if reply != (":", 1):
+            raise AssertionError(f"{key}: missing replica acknowledgement {reply!r}")
+        return reply[1]
+
+    if c.cmd("SET", key, "0", "NX") != ("+", "OK"):
+        raise AssertionError(f"{key}: counter initialization failed")
+    prior = info()
+    if prior[busy] != "0":
+        raise AssertionError(f"{key}: job already running")
+    clock = time.monotonic_ns
+    requested = clock()
+    c.cmd_ok(command)
+    before = info()
+    start = clock()
+    flood.sock.sendall(wire)
+    get_start = clock()
+    value = c.cmd("GET", key)
+    get_end = clock()
+    if value[0] != "$" or not isinstance(value[1], bytes) or not value[1].isdigit() or int(value[1]) > PIPELINE_DEPTH:
+        raise AssertionError(f"{key}: GET outside first burst {value!r}")
+    drain(1)
+    # Force actual cross-client progress between the two bursts. The interactive
+    # INCR gives WAIT a fresh write offset even when no other keys change.
+    midpoint = c.cmd("INCR", key)
+    if midpoint != (":", PIPELINE_DEPTH + 1):
+        raise AssertionError(f"{key}: incorrect intermediate counter {midpoint!r}")
+    second = clock()
+    flood.sock.sendall(wire)
+    wait_start = clock()
+    interactive_ack = wait_ack(c)
+    wait_end = clock()
+    drain(PIPELINE_DEPTH + 2)
+    end = clock()
+    after = info()
+    # WAIT is per connection. Confirm the flood's tail separately, then read
+    # the exact value from the replica before starting another job.
+    flood_ack = wait_ack(flood)
+    readback = replica.cmd("GET", key)
+    if readback != ("$", str(FINAL_COUNTER).encode()):
+        raise AssertionError(f"{key}: replica lost an acknowledged write, got {readback!r}")
+    final = after
+    deadline = time.monotonic() + 15.0
+    while final[busy] == "1":
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{key}: persistence job did not finish")
+        time.sleep(0.05)
+        final = info()
+    if final.get(status) != "ok" or int(final[count]) != int(prior[count]) + 1:
+        raise AssertionError(f"{key}: {status}={final.get(status)}, {count}={prior[count]}->{final[count]}")
+    return {
+        "command": command, "cycle": cycle, "key": key, "pipeline": PIPELINE_DEPTH,
+        "busy_before": int(before[busy]), "busy_after": int(after[busy]),
+        "jobs_before": int(prior[count]), "jobs_after": int(final[count]), "status": final[status],
+        "requested_ns": requested, "first_burst_ns": start, "second_burst_ns": second,
+        "get_start_ns": get_start, "get_end_ns": get_end, "get_value": int(value[1]),
+        "midpoint": midpoint[1],
+        "wait_start_ns": wait_start, "wait_end_ns": wait_end, "drained_ns": end,
+        "interactive_ack": interactive_ack, "flood_ack": flood_ack, "replica_value": int(readback[1]),
+    }
+
+
+def check_persistence_overlap(samples: list[dict[str, Any]]) -> dict[str, int]:
+    """Count complete windows only. Apply latency limits even to missed windows."""
+    if len(samples) != 10 * len(PERSISTENCE_JOBS):
+        raise AssertionError("incomplete or duplicated persistence cycles")
+    counts = {}
+    for command in PERSISTENCE_JOBS:
+        rows = [s for s in samples if s["command"] == command]
+        if [s["cycle"] for s in rows] != list(range(1, 11)):
+            raise AssertionError(f"{command}: expected all ten cycles")
+        counts[command] = sum(s["busy_before"] == s["busy_after"] == 1 for s in rows)
+        if not counts[command]:
+            raise AssertionError(f"{command}: no complete GET/WAIT and P128 window while busy")
+        for s in rows:
+            if not (s["requested_ns"] <= s["first_burst_ns"] <= s["get_start_ns"] <= s["get_end_ns"]
+                    <= s["second_burst_ns"] <= s["wait_start_ns"] <= s["wait_end_ns"] <= s["drained_ns"]):
+                raise AssertionError(f"{s['key']}: disordered persistence window")
+            if s["get_end_ns"] - s["get_start_ns"] > 50_000_000:
+                raise AssertionError(f"{s['key']}: GET exceeded 50 ms")
+            if s["wait_end_ns"] - s["wait_start_ns"] > 250_000_000:
+                raise AssertionError(f"{s['key']}: WAIT exceeded 250 ms")
+    return counts
+
+
 def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> dict[str, Any]:
     if not fr_bin.is_file():
         raise FileNotFoundError(f"frankenredis binary not found: {fr_bin}")
@@ -314,8 +434,27 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
 
     started_all = time.monotonic()
     stages: list[dict[str, Any]] = []
+    persistence_samples: list[dict[str, Any]] = []
     procs: list[subprocess.Popen[bytes]] = []
     tmpdir = Path(tempfile.mkdtemp(prefix="fr-rc2-whole-system-"))
+    fr_sha, redis_sha = sha256_file(fr_bin), sha256_file(redis_bin)
+
+    def report() -> dict[str, Any]:
+        result = {
+            "schema_version": "fr_rc2_whole_system_qualification/v1",
+            "fr_binary": str(fr_bin),
+            "fr_elf_sha256": fr_sha,
+            "redis_binary": str(redis_bin),
+            "redis_elf_sha256": redis_sha,
+            "workdir": str(tmpdir),
+            "total_elapsed_s": round(time.monotonic() - started_all, 3),
+            "stages": stages,
+            "all_passed": len(stages) == 7 and all(s["passed"] for s in stages),
+        }
+        if json_out is not None:
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            json_out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        return result
 
     def record_stage(stage_num: int, name: str, fn) -> Any:
         t0 = time.monotonic()
@@ -342,7 +481,10 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
                 "elapsed_s": elapsed,
                 "error": str(exc),
             }
+            if stage_num == 3:
+                entry["details"] = {"persistence_samples": persistence_samples}
             stages.append(entry)
+            report()
             print(f"[stage {stage_num}] FAIL ({elapsed:.3f}s): {exc}", flush=True)
             raise
 
@@ -699,29 +841,22 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
                     ["frag:plain", "frag:hash", "frag:restored", "frag:zset", "frag:zset_restored"]
                 )
 
-                # 10x BGSAVE + BGREWRITEAOF cycles, asserting Threads==1 and zero deadlocks
-                for cycle in range(10):
-                    c.cmd_ok("SET", f"cycle:k:{cycle}", f"val-{cycle}")
-                    c.cmd_ok("BGSAVE")
-                    wait_until(
-                        f"BGSAVE cycle {cycle + 1}",
-                        lambda: parse_info_map(c.cmd_ok("INFO", "persistence")).get("rdb_bgsave_in_progress") == "0",
-                        timeout=15.0,
-                        interval=0.05,
-                    )
-                    c.cmd_ok("BGREWRITEAOF")
-                    wait_until(
-                        f"BGREWRITEAOF cycle {cycle + 1}",
-                        lambda: parse_info_map(c.cmd_ok("INFO", "persistence")).get("aof_rewrite_in_progress") == "0",
-                        timeout=15.0,
-                        interval=0.05,
-                    )
-                    pt = proc_status_int(primary_proc.pid, "Threads")
-                    rt = proc_status_int(replica_proc.pid, "Threads")
-                    if pt != 1 or rt != 1:
-                        raise AssertionError(
-                            f"Threads != 1 during cycle {cycle + 1}: primary={pt}, replica={rt}"
-                        )
+                with closing(RespClient(primary_port)) as flood, closing(RespClient(replica_port)) as replica:
+                    flood.cmd_ok("AUTH", SECRET_PASS)
+                    replica.cmd_ok("AUTH", SECRET_PASS)
+                    for cycle in range(10):
+                        c.cmd_ok("SET", f"cycle:k:{cycle}", f"val-{cycle}")
+                        for command in PERSISTENCE_JOBS:
+                            sample = persistence_probe(c, flood, replica, command, cycle + 1)
+                            persistence_samples.append(sample)
+                            tracked_keys.append(sample["key"])
+                        pt = proc_status_int(primary_proc.pid, "Threads")
+                        rt = proc_status_int(replica_proc.pid, "Threads")
+                        if pt != 1 or rt != 1:
+                            raise AssertionError(
+                                f"Threads != 1 during cycle {cycle + 1}: primary={pt}, replica={rt}"
+                            )
+                overlap = check_persistence_overlap(persistence_samples)
             finally:
                 c.close()
 
@@ -730,6 +865,8 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
                 "interactive_p99_ms": round(p99_ms, 3),
                 "fragmented_256k_and_restore_ok": True,
                 "bgsave_bgrewriteaof_cycles": 10,
+                "persistence_overlap_counts": overlap,
+                "persistence_samples": persistence_samples,
                 "threads_preserved_at_1": True,
             }
 
@@ -855,6 +992,9 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
                     got = pc.cmd_ok("GET", k)
                     if got != exp.encode("utf-8"):
                         raise AssertionError(f"WAIT-acked key {k} lost/corrupted on failover: {got!r}")
+                for sample in persistence_samples:
+                    if pc.cmd("GET", sample["key"]) != ("$", str(FINAL_COUNTER).encode()):
+                        raise AssertionError(f"{sample['key']}: acknowledged counter lost on failover")
                 got_frag = pc.cmd_ok("GET", "frag:restored")
                 if not isinstance(got_frag, bytes) or len(got_frag) != 256 * 1024:
                     raise AssertionError("256 KiB key missing after failover")
@@ -883,6 +1023,7 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
 
             return {
                 "wait_acked_keys": 40,
+                "wait_acked_persistence_counters": len(persistence_samples),
                 "promoted_port": replica_port,
                 "notify_events": len([l for l in all_notify.splitlines() if l.strip()]),
                 "reconfig_invocations": len([l for l in all_reconfig.splitlines() if l.strip()]),
@@ -1135,21 +1276,7 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
         for p in procs:
             stop_proc(p)
 
-    report = {
-        "schema_version": "fr_rc2_whole_system_qualification/v1",
-        "fr_binary": str(fr_bin),
-        "fr_elf_sha256": sha256_file(fr_bin),
-        "redis_binary": str(redis_bin),
-        "redis_elf_sha256": sha256_file(redis_bin),
-        "workdir": str(tmpdir),
-        "total_elapsed_s": round(time.monotonic() - started_all, 3),
-        "stages": stages,
-        "all_passed": len(stages) == 7 and all(s["passed"] for s in stages),
-    }
-    if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    return report
+    return report()
 
 
 def main() -> int:
