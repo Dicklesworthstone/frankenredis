@@ -11,7 +11,11 @@ upstream external test harness. There are also independent product failures.
 The reference point is `main` at `b11e691bff25c0f53d2ad0545ce34b60d22b17ad`.
 The newest tag found on the remote, `v0.3.0`, peels to `9ab8fc6c7`, 174 commits
 behind that point. A checkout, a local executable and a published archive are
-three different things. No signed release archive was qualified here.
+three different things. The expanded review at `62e4430cd` also tested the
+signed Linux x86-64 v0.3.0 archive. No candidate has qualified for release.
+**Keep the Redis source files intact when trialling a migration.** Both
+FrankenRedis readers exited on a valid library named with double quotes,
+including on an otherwise readable Redis snapshot.
 
 Before this review, 3,453 of 3,469 issues were closed. Seven were open, two in
 progress, one blocked and six deferred. **Finishing all 16 would still leave
@@ -44,7 +48,7 @@ is missing or does nothing. File positions refer to the inspected working tree.
 | 6 | ACLs and transport · partial | In both live servers the ordered rules `-@all -get +@read` permitted GET via ACL DRYRUN. A blanket denial-precedence description misleads. TLS termination is external by decision `xzdbc`. The server rejects nonzero tls-port. The threat model still asks for permission warnings. |
 | 7 | Strict/hardened evidence · **failed** | The TCP parser emits a protocol error and closes before runtime event recording in `fr-server/src/main.rs:42811`. Controls and redaction requirements are below. |
 | 8 | Decision quality · partial | `fr-config/src/lib.rs:131` has concrete rules. Near `fr-runtime/src/lib.rs:67591`, the event builder reuses one state digest, assigns confidence 1.0 and prints a generic packet test filter. A policy decision needs genuine state boundaries and reproducible evidence. §6 calibration, fallback and observed losses remain unproven. |
-| 9 | RDB and multipart AOF · pass on probes | Four directional transfers matched on two DBs and six value families. Compatibility with published binaries, rewrite crash boundaries, every DUMP form and upgrades still need their own tests. `vbacn` tracks physical stream tombstones separately from observable values. |
+| 9 | RDB and multipart AOF · partial | Four directional transfers matched on two DBs and six value families. The release trial below covers a subset of upgrades. Goal 21 breaks migration. Rewrite crash boundaries and every DUMP form still need tests. `vbacn` tracks physical stream tombstones separately from observable values. |
 | 10 | Hash field TTL · partial | Boot opt-in commands are distinct from file interchange. The RDB reader in `fr-persist/src/lib.rs` near 2174, 2230 and 8097 caps the version at 11 and knows a private type 100. That code cannot justify promising arbitrary Redis 7.4 files will load. |
 | 11 | Repair and provenance · partial | Read-only `fr-fec verify-gate` succeeded for 51 top-level fixture primaries and 13 baseline primaries. Dual-codec startup and sealed AOF repair have separate local drill evidence. The active tail stays outside the sealed guarantee. The artifact gate's enumeration omits classes such as release evidence, migration manifests and reproducibility ledgers. |
 | 12 | Replication · pass on probes | Bidirectional full and partial PSYNC, WAIT acknowledgements, DB selection, exactly-once INCR and digest comparison passed the cross-compatibility gate. Reconnect under sustained load and published upgrades need candidate evidence. |
@@ -56,6 +60,14 @@ is missing or does nothing. File positions refer to the inspected working tree.
 | 18 | Latency, throughput and memory · **unproven** | A prior noisy measurement missed both TTL and AOF relative p95 budgets. Its executable differs from the one probed here. Anonymous RSS calibration and peak process RSS answer different questions. |
 | 19 | Embedding and operating guidance · partial | Parser, store, replay and runtime APIs exist. Examples need compile and execution checks. The cluster FAQ, Lua limits, field TTL files, ACL ordering, recovery, benchmark client and repository counts disagree across sections despite all nine doc checks passing. The README roadmap's dashboard adapter remains outstanding. |
 | 20 | Reproducible release · **blocked** | The tracked full report completes 10/89. The historical v0.1.2 default report completes 13/89. No qualifying pair for the inspected candidate was established. The checked-in pre-release wrapper cannot establish all six §18 gates on one commit. |
+| 21 | Persisted functions · **failed** | README scripting and persistence, packets 003/005. Quoted library metadata breaks live load and three Redis migration paths. A valid unquoted library survives all three. |
+| 22 | GEO selection and order · **failed** | README lines 696–716. COUNT ANY membership changes with ASC or DESC. A separate pole-crossing query reverses the reply. |
+| 23 | Eviction and RESP3 tracking · **failed** | README lines 345, 757 and packet 008. Both readers retained the sole volatile key in the upstream pressure scenario. No invalidation arrived. |
+| 24 | Paused clients · **failed** | README blocking model, packets 001/003. A malformed write waits in the pause queue before reporting its arity error. |
+| 25 | Deferred free and memory reporting · **partial** | README memory management and INFO, packets 001/004. UNLINK removes visibility. The observable memory and lazy-free counters diverge. |
+| 26 | Nonempty differential execution · **failed** | V1 §18. Six scripts return zero with a missing candidate and also with a missing oracle. A success exit alone cannot qualify a comparison. |
+| 27 | Traceability of contracts · **unproven** | Nine Phase 2C plans and TEST_LOG_SCHEMA_V1. A packet pass label does not identify which requirements ran in which process or mode. |
+| 28 | Exhaustion of hardened allowances · **unproven** | EXISTING_REDIS_STRUCTURE §21.3 UZ-007 and contract tables 003, 004, 006–009 require six reason codes and strict outcomes. Neither the per-family accounting nor those events are demonstrated. |
 
 ### Diagnostic evidence and reproducibility
 
@@ -67,6 +79,8 @@ Their source commits are unverified. Distinguish the following SHA-256 identitie
 
 | Executable or source | SHA-256 |
 |---|---|
+| [Published v0.3.0](https://github.com/Dicklesworthstone/frankenredis/releases/tag/v0.3.0) Linux x86-64 GNU archive | `a2a4adeb3fd2f72e3ddffc1b7d691c68efc5b737c0bb91289c798d0e698a4a5e` |
+| Published executable | `f6082e1ae4ac6395478eba52d2e0db0f752dea1425b2936b9f6fe3283e5e6495` |
 | `target/release-perf/frankenredis` | `77178c6cc0d365adaefde4d5437faa9efb93d141b0adf940d0e12bd5dd670dc3` |
 | `legacy_redis_code/redis/src/redis-server` | `e837dbb2556cff6b777245f944c5f5601c144859ad9ea926d89c6596b6e32ec7` |
 | Pinned 205-file Tcl tree for `d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7` | `5a8e1a7bad4534e11fc5dfbb408a302ce410330ef417a7fc02bcf94924672c48` |
@@ -129,6 +143,184 @@ flags preserve files. This is diagnostic evidence only.
   `gng9g` suggest genuinely faster destruction. Time unlink, drop and deferred
   work separately before attributing the difference. Never manufacture a
   latency sample, slow the server, or silently excuse the assertion.
+
+### Released behavior and the rest of the upstream suite
+
+The archive and SHA256SUMS both verified with Minisign against the repository
+key. The archive matched the signed checksum. The published executable and the
+local one both identify as 0.3.0. Use the hashes above. All comparisons here
+used loopback and separate data directories. The two binaries bracket a change
+in behavior. Pinning a source revision for that change still requires a build.
+
+**File compatibility.** `published_binary_persistence_gate.py` passed 174
+checks. Only a simple previous-version SET and SAVE crosses the upgrade
+boundary in that test. In a separate run the published server wrote RDB,
+RDB with old sidecars, explicit `--aof legacy.aof` and `--appendonly yes`.
+Both AOF layouts actually contained a manifest. Both binaries read copies,
+wrote again and restarted. All 16 observations matched across binary bytes
+including NUL and FF, a hash, list, sorted set, stream and pending entry,
+an absolute expiry, a function returning 17, overlapping keys across DB 0
+and 3 and a counter advancing from 1 to 2. Source hashes stayed fixed.
+The old intact sidecar set passed offline verification. A separate one-byte
+mutation to the primary failed startup with InvalidFrame. These old files
+lacked authenticated generation metadata. Do not promise automatic repair
+for them or infer a failure of generation-bound repair from that test.
+
+**Reproduce the migration blocker.** On Redis 7.2.4 load the exact bytes
+below with FUNCTION LOAD, set a marker and SAVE. Use separate copies for
+an RDB, one manifest-free `appendonly.aof` consisting of that RDB followed
+by a RESP SET, and a multipart base with a SET in its increment. Start each
+reader with just the selected input. Check the original marker, the AOF tail
+where applicable, and `FCALL foo 0`.
+
+```lua
+#!lua name="foo"
+redis.register_function('foo',function() return 7 end)
+```
+
+Redis returned 7 on all three. Both FrankenRedis binaries exited 1 with
+InvalidFrame on all three. Changing only the header to `#!lua name=foo`
+gave nine successful reads. Live load also diverged on single quotes, uppercase
+NAME and malformed headers. Compare `fr-store/src/lib.rs:45004–45111`
+(split on whitespace, literal prefix) with `src/functions.c:896–950` in the
+oracle (argument parsing and case-insensitive key comparison). Unify load
+and metadata validation before checking replay. Preserve source bytes.
+An independent replacement control initialized the old function to return
+41. Redis accepted the quoted replacement, returned 7 and preserved the
+exact code in LIST WITHCODE. Both FrankenRedis binaries retained 41. With
+an empty registry they returned Function not found after the failed load.
+All three retained 41 after an unterminated quote. This separates failure
+to accept a valid program from loss of the previous definition.
+
+**Beyond the first exception.** Starting each of 22 upstream units separately
+with the flags above and `--single` produced 1,385 passing assertions, 34
+ignored, zero skipped and seven failed assertions. Nineteen units finished.
+Of 16 with exit zero, pubsubshard ran zero assertions and ignored two.
+The six problematic units all passed individually on the stock control.
+Never add isolated counts to 13/89 or use them to change default ordering.
+
+| Unit | Local observation | Redis control and next inspection |
+|---|---|---|
+| functions | 91 passed, one error and an exception | 95 passed. Check empty engine and quoted library metadata at functions.tcl lines 1173 and 1200. |
+| geo | 62 passed, two errors | 64 passed. With geo.tcl's NYC data the ANY subset contains wtc one, union square and central park n/q/r. Sorting the result introduces other members. At the pole Redis returns n1 then n2. Inspect candidate traversal in `fr-command/src/lib.rs:8799`. |
+| tracking | 32 passed, failed eviction ordering, then OOM | 58 passed. Retest after isolating the budget. The exception after a failed cleanup is insufficient evidence of a separate defect. |
+| pause | 13 passed, stopped at 75 seconds | 16 passed. The next test pauses writes for 100 seconds before an arity error. Check `fr-server/src/main.rs:9034,42438` on both fresh and deferred dispatch. |
+| lazyfree | Two passed, set memory and stream counter failed | Four passed. INFO in `fr-command/src/lib.rs:19594` emits two literal zeros. Trace both `execute_plain_unlink_borrowed` and the general path. |
+| latency-monitor | 14 passed, missing expire-cycle | 16 passed. Keep the existing `gng9g` measurement obligation. Check the measured interval at `fr-runtime/src/lib.rs:6297`. |
+
+**Targeted controls.** Three fresh trials per executable produced the same
+outcomes on each of the following probes.
+
+* With HELLO 3 and tracking enabled, use volatile-random and maxmemory
+  equal to used_memory minus mem_not_counted_for_evict plus 102400, as in
+  tracking.tcl:466. SETEX and GET the sole volatile key. Issue
+  `SETBIT big-key 1600000 0`, then `GETBIT big-key 0`, EXISTS and PING.
+  Raw replies through PONG show Redis evicted one, pushed invalidate before
+  the GETBIT integer and returned EXISTS 0. Both FrankenRedis binaries evicted
+  zero, sent no push and returned EXISTS 1. Check budget units and read-side
+  enforcement at `fr-runtime/src/lib.rs:55101` before changing push order.
+  The ordinary tracking lifecycle test passes on both binaries.
+* During `CLIENT PAUSE 8000 WRITE`, issue `SET FOO` on a second connection.
+  Redis replied within the 450 ms observation and reported zero blocked.
+  Both FrankenRedis servers counted one blocked and returned the identical
+  arity error only after UNPAUSE. The bound is diagnostic. The decisive
+  observation is the relative order and the blocked count.
+* Replay list regression 593 with two pipelined BRPOPLPUSH requests from a
+  to b, a second client moving b to c, barriers at one and two blocked,
+  LPUSH a, then disconnect both. All three returned PONG, reached zero
+  blocked within a second and left lengths 0, 0, 1. This covers one schedule.
+
+For one fresh 100,000-member SADD and UNLINK on each server, all returned
+EXISTS 0. Local used_memory was 803,248 before, 6,853,273 at peak and
+2,906,375 after one second. Published readings were 0, 3,200,112 and
+3,200,112. Redis reported 930,864, 3,311,432 and 994,720. Only Redis
+showed pending then completed work. Separate live values, retained connection
+capacity and allocator behavior before diagnosing a leak.
+
+### Which differences affect a user of the release
+
+The following comparisons reused the same 7.2.4 executable and script for
+each binary. Eleven of the twelve paired checks passed on both. Each row
+describes the scope of the comparison. Counts have different units.
+
+| Comparison | Published and local outcomes | Boundary |
+|---|---|---|
+| ACL, SORT, FUNCTION, stream group reload | Both passed 33, 29, 26 and 9 respectively | The FUNCTION cases never exposed the quoted-name defect. |
+| Command introspection, GETKEYS and GETKEYSANDFLAGS | Both passed normalized 241-command metadata and key extraction | The key extraction script exceeded an initial 45-second diagnostic limit on both. Both completed under a 310-second ceiling. |
+| RESP3 types and command/keyspace statistics | Both passed 36 probes and 46 command rows with 37 hits and 20 misses | Reply shapes and sampled counters only |
+| SCAN, multi-waiter fairness and tracking lifecycle | Both passed | SCAN includes post-reload and filters. Tracking did not cover the pressure case above. |
+| CONFIG defaults | Both failed | Published exposed rdb-fec. Local also exposed aof-fec-segment-bytes. This is a regression in the observed wildcard surface. |
+
+On four isolated scripting assertions, stock and local passed all four.
+Published passed only SORT BY constant with GET. It failed plain SORT BY
+constant, random numbers and EVAL error reporting. In tracking it stopped
+earlier on a broken redirect. It also failed FLUSHDB ASYNC in lazyfree.
+The local reruns of lazyfree and latency agreed with their initial runs.
+The pause harness also timed out at 95 seconds on published
+and 100 seconds on local. All three pause probes still answered PING.
+These differences matter for the release notes even if the next build
+passes the focused tests.
+
+**A missing comparison can look green.** Run each script with `--bin`
+pointing to an absent path and `--redis-bin` pointing to Redis, then
+reverse which executable is missing. All 12 explicit launches printed
+SKIP and exited zero across `acl_semantics`, `sort_semantics`,
+`large_pipeline_drain`, `active_expire_reaping`, `config_persistence_reload`
+and `object_encoding_boundary` (all under `scripts/` with suffix `_gate.py`).
+In contrast, stream reload, FCALL, introspection and CONFIG defaults
+returned nonzero with the missing candidate. The index-range and reload
+encoding scripts have separate zero-exit branches when auto-discovery finds
+nothing. Those branches were inspected only. This experiment targets the
+individual programs. It does not show that /dsr currently calls every one.
+Declare the required set before execution, bind actual child identities to
+each run and reject missing, empty, skipped or orphaned mandatory results.
+
+### How much the packet tests establish
+
+The nine implementation plans specify **126 distinct U identifiers and 125
+E identifiers**. These are intended scenarios, not observed executions. All
+nine parity reports say READY_FOR_IMPL and mark both modes pass. Of 84
+evidence strings, 74 match a Rust function name under crates. Nine name
+optimization levers or reports. The other, `fr_p2c_003_u005_unknown_command_parity`,
+appears as a log fixture's case label in `fr-conformance/src/lib.rs:5321`.
+The presence or absence of that exact name cannot establish behavior.
+
+The smoke tests at `fr-conformance/tests/smoke.rs:2697–2775` check fixture
+totals and failures. The generic runner in `src/lib.rs:379` constructs a
+runtime and invokes execute_frame. The parity report reader in
+`src/phase2c_schema.rs:990` validates fields and readiness. Neither provides
+the link from every contract row to a nonempty live observation. Case counts
+below were read from fixture JSON and need not equal scenario counts.
+
+| Packet and scope | Planned U / E | Fixture cases | Additional observation needed for the claim |
+|---|---|---|---|
+| 001 Event loop | 11 / 10 | 5 | Time progress on real sockets through write barriers, pause, saturation and expiration. E008 is absent from the plan's list. Preserve actual IDs. |
+| 002 Protocol | 13 / 13 | 22 | Split input at each frame boundary and prove exact consumption, disconnect and ledger behavior. |
+| 003 Dispatch | 18 / 18 | 8 | Compare error precedence, deferred effects, ACL order, GEO membership and function registration. |
+| 004 Auth | 14 / 14 | 16 | Start with real users and recheck selectors, subscriber revocation and rollback on invalid reload. |
+| 005 Persistence | 14 / 14 | 23 | Restart on real manifest chains. Cover incomplete MULTI, nonfinal corruption, quoted code and sync transition. |
+| 006 Replication | 14 / 14 | 19 plus 8 handshake | Break a real stream across backlog limits, compare WAIT and WAITAOF offsets, roles and post-restart state. |
+| 007 Cluster | 14 / 14 | 20 | Trace MOVED, ASK, blocked owner loss, epoch collisions and final-slot transfer on persistent nodes. |
+| 008 Expire and evict | 14 / 14 | 16 | Measure deadline, pressure, victim and invalidation order under the same applied budget. |
+| 009 TLS and config | 14 / 14 | 13 | Config model tests set listener flags at `fr-runtime/src/lib.rs:99374`. The real server rejects nonzero tls-port. Record external termination under xzdbc and test config rollback. Never convert model coverage into a native handshake claim. |
+
+Use the contract and threat rows, actual test identity, mode, seed, input
+hash, observation type and raw result as a join. Allow many-to-many links.
+Fail an affected claim on a missing or empty required execution. Mark a
+retired obligation with its explicit scope decision. Keep unrelated future
+work outside the candidate's required set. The historical analysis and
+structure documents supply risk questions, including UZ-001 through UZ-007.
+The SQLite reference supplies an example format. It creates no Redis gate.
+
+**Budget exhaustion.** The dispatch, auth, repl, cluster, expireevict and
+tlscfg contract tables require the corresponding prefix followed by
+`.hardened_budget_exhausted_failclosed`. A Rust source search found no
+literal suffix. Frame scheduling budgets have a different purpose. First
+trace any dynamically composed reasons, identify the allowed defense,
+accounting unit, scope and reset rule, and force a real boundary. For
+reachable paths compare strict mode with exhausted hardened mode on the same
+bytes and pre-state. Preserve replies, order, fail-closed behavior and
+redaction. An unreachable TLS listener requires a documented disposition.
 
 ### What would make the release evidence credible
 
@@ -196,6 +388,53 @@ performance changes in a single interleaved invocation with profile evidence,
 one lever at a time. Keep G5 regression, live comparison, and the aspirational
 1.10× target on separate lines. No additional speedup requirement for a release.
 
+### Decisions under failure and uncertainty
+
+**Recovery across an upgrade.** The local reader saved a new protected
+RDB after loading the v0.3.0 data. On copies of this new generation, a
+relocated complete set started successfully. Omitting the authentication
+key while retaining generation metadata blocked even a clean primary.
+An intact primary alone loaded as an ordinary RDB. That last trial gives
+no generation assurance. Never strip metadata as a recovery procedure.
+
+On fresh copies, flip one bit of byte 20 of the new RDB and leave the
+sidecars alone. With the full set, the restored SHA-256 matched the clean
+file, the single forensic backup matched the damaged file, and the v2
+receipt reported committed, verified generation and one recovered block
+using raptorq-2.x-rfc6330. The next start preserved the single backup and
+receipt. Both starts returned the binary value, FCALL 17 and DB 3 counter 2.
+Omitting either the key or symbols instead produced two failed starts each
+with unchanged fixture files. Lock and diagnostic files were excluded.
+The source set remained intact. This is a useful recovery result for one
+RDB generation. It leaves interruption during publication, mixed-generation
+sets, AOF rotation, and multi-block losses open.
+
+**How to qualify the remaining cases.** Extend the existing harnesses with
+these decision rules. None of the following proposals counts as a pass.
+
+1. For each file type record the last acknowledged transaction, persisted
+   offset, generation, manifest and checksums outside the server. Stop the
+   process on either side of data sync, rename, directory sync, manifest
+   switch and proof publication. Restart twice on copies. Compare with
+   legal histories under the selected fsync policy. Reject mixed generations,
+   partial transactions, duplicate increments and rollback of a guaranteed
+   write. Rehearse restoring preserved source copies before traffic cutover.
+2. Record client send, acceptance, state change, notification, reply, offset
+   and disconnect as a partial order. Enumerate short interleavings of two
+   clients and an observer, suppressing permutations only for independent
+   events. Vary close before and after wake, timeout versus UNPAUSE and
+   promotion versus WAIT. Require one legal Redis history per completed trial.
+   Reduce a failure to the shortest retained input and schedule. A timing
+   bound alone cannot prove ordering, exclusivity or eventual progress.
+3. Keep the paired trial as the resampling unit. Estimate throughput ratios
+   from paired log differences and preserve whole time blocks for correlated
+   samples. Report simultaneous uncertainty for an all-workload claim and
+   individual intervals for per-workload claims. Predeclare sample count,
+   warmup, exclusions and stopping rule. As an illustration, even zero
+   failures in three independent trials gives a one-sided 95% upper failure
+   bound of `1 − 0.05^(1/3) ≈ 63.2%`. Repeated identical schedules may be
+   correlated. Three matching observations cannot certify reliability.
+
 ### Bridge plan and ownership
 
 The new epic is **`frankenredis-rc3-7xfds`**. Suffixes below are its child
@@ -209,11 +448,20 @@ or an upstream decision.
 |---|---|---|---|
 | P0 · L | 16 | Partial | `.1 → .2` Tcl harness. Resolve process ownership and compare controls on both engines before certifying the full run. |
 | P0 · M | 16, 20 | None | `.3 → .4` Tcl producer and /dsr verifier. Reject a swapped log, an isolated pass, stale executable and contradictory counters through the real entry point. |
+| P0 · L | 4, 9, 16, 21 | General suite only | `.26 → .27` Store and persistence. Parse headers once, preserve payload bytes, replay real files and reject malformed replacement atomically. |
+| P0 · M | 2, 16, 22 | General suite only | `.28 → .29` GEO. Match Redis cell traversal, stop ANY at COUNT before sorting, exercise both poles and STORE variants. |
+| P0 · L | 1, 13, 16, 23 | General suite only | `.30 → .31` Runtime and server. Align measured and enforced memory, isolate eviction from push order and test both at the wire. |
+| P0 · M | 1, 13, 16, 24 | General suite only | `.32 → .33` Pause. Align validation and queue admission, preserve valid write barriers and drain or disconnect exactly once. |
+| P0 · L | 13, 16, 18, 25 | General suite only | `.34 → .35` Store and INFO. Account for retained buffers, observe real deferred destruction and verify completion and reset statistics. |
 | P1 · S | 2, 3 | None | `.5 → .6` Runtime CONFIG. Compare wildcard results to Redis, then verify exact names, SET, REWRITE and restart across RESP versions. |
 | P1 · M | 6–8 | None | `.7 → .8` TCP and runtime. Exercise fragmented and rejected requests, event counts, confidentiality, replay and failed writes. |
 | P1 · L | 12, 13, 18 | Partial | `.9 → .10` Benchmark driver. Reject invalid controls, require concurrent flood and background work, recompute decisions from raw trials before remeasurement. |
 | P1 · L | 1–4, 6, 9–13, 16–18, 20 | Partial | `.11 → .12` Qualification. Bind G1–G6 on one candidate. Test empty, mixed, stale, corrupt and missing evidence for each stage. |
+| P1 · M | 2, 17, 20, 26 | No specific negative launch tests | `.36 → .37` Differential scripts. Refuse missing executables, distinguish optional diagnostics, require real comparisons and propagate failure through the release entry point. |
+| P1 · L | 6–17, 20, 27 | No row-level proof task | `.38 → .39` Conformance. Join plans to actual test cases and receipts, reject wrong-mode or empty claims, and distinguish in-process checks from real topologies. |
+| P1 · L | 4, 9–12, 20, 21 | Partial | `.42` Upgrade qualification after `.27`. Prove both-generation recovery and interrupted publishing on copies before the signed release task. |
 | P1 · M | 2–6, 9–15, 17–20 | None | `.13 → .14` Documentation. Run the examples and migration paths, verify opt-ins and ensure contradictory claims fail in tracked-input tests. |
+| P2 · L | 7, 8, 28 | None | `.40 → .41` Policy and runtime. Exercise each allowed budget through exhaustion, compare strict outcomes, and record scoped exclusions. |
 | P2 · XL | 14 | Partial | `.15 → .16` Cluster. Implement final-slot and automatic migration transitions and compare live persistent restarts with a stock topology. |
 | P2 · XL | 4, 5 | None | `.17 → .18` Lua, runtime and server. Stop, step, resume and abort on a real client. Check session isolation and effects in YES, SYNC and NO. |
 | P2 · L | 7, 8, 13 | None | `.19 → .20` Policy. Separate fixed rules from estimates. Measure held-out loss, trigger drift fallback and preserve ordering and permissions. |
@@ -221,17 +469,22 @@ or an upstream decision.
 | P2 · L | 12, 15 | None | `.25` Sentinel qualification. Recreate real processes, interrupt election and script delivery, verify persisted votes and acknowledged offsets. |
 | P3 · M | 19 | None | `.23 → .24` Operator adapter. Independently validate a read-only view that marks missing, stale or denied metrics as unknown. |
 
-**Start now.** The two P0 investigations can run independently alongside
-`frankenredis-gng9g`. The latter blocks the unmodified assertion even if
+**Start now.** The harness, receipt and five product investigations can
+start independently alongside `frankenredis-gng9g`. The latter blocks the unmodified assertion even if
 correct timing explains the behavior. Preserve evidence of any mismatch.
 Use `br show frankenredis-rc3-7xfds.3` for the verifier contract and
 `br ready --json` for the current queue. Coordinate edits to the shared
-Tcl runner between the test and verifier owners.
+Tcl runner between the test and verifier owners. Prioritize `.26` for the
+user-facing startup failure. Investigate `.30` and `.34` on separate
+processes before sharing any memory-accounting fix.
 
 **Qualification order.** The existing
 `frankenredis-rc2-upstream-tcl-ci-v040-epic-6je5y.2` owns the debug and
-release-perf 89-unit runs after `.2`, `.4` and `gng9g`. Its sibling
-`6je5y.3` owns the signed v0.3.0 upgrade trial and release. Require canonical
+release-perf 89-unit runs after `.2`, `.4`, `.27`, `.29`, `.31`, `.33`, `.35`
+and `gng9g`. Its sibling
+`6je5y.3` owns signing and release after that run, `.12`, `.14` and `.42`.
+Set the version before final verification and compare each unpacked
+executable with the digest actually tested for its platform. Require canonical
 `report.json` and `runtest.log` under `artifacts/upstream_redis_tcl_full/`,
 verify the raw pair against the release executable and keep the other profile
 distinct. Include v0.3.0 RDB, legacy and multipart AOF, functions and both
@@ -247,8 +500,8 @@ modifications, covered by `.3` and `.4`. The warning about `cd` at
 `dsr_quality_gates.sh:18` overlooks the script's prior `set -euo pipefail`.
 Neither script was changed during this audit.
 
-**Evidence handoff.** The review added 26 records including the epic,
-updated six existing records and closed none. The graph now contains
+**Initial handoff at `62e4430cd`.** The review added 26 records including
+the epic, updated six existing records and closed none. That graph contained
 3,495 issues with 42 non-closed. All new records passed `br lint`.
 `br dep cycles` and an independent topological traversal found no cycles.
 The full `bv` graph exceeds its cycle-analysis cutoff. The scoped
@@ -271,6 +524,46 @@ block a scoped release unless a required test or a claimed feature depends
 on it. Native module loading, built-in TLS and the retired runtime adapter
 stay outside this plan. Keep topology and native ABI results separate from
 external Tcl accounting.
+
+### Review sequence and final handoff
+
+The expanded review adds 17 children and updates 16 existing records.
+Across both passes there are now 43 records under the review label, including
+the epic. No issue was closed. There are 3,512 issues overall, 3,453 closed,
+50 open, two in progress, one blocked and six deferred. The old queue
+did not specify the five product regressions, negative launches, row-level
+proof or UZ-007 acceptance. The suite umbrella would have surfaced only
+some of these, and only if execution advanced beyond the first exception.
+
+| Phase | Result of the review |
+|---|---|
+| 1 · Compare the promises with behavior | Extended the checklist from 20 to 28 goals. Compared the signed release, a local executable and Redis. Retained the failed unfiltered run and 43 distinct isolated Tcl invocations including controls and reruns. |
+| 2 · Plan the bridge | Assigned each goal to a priority, size, implementation boundary and observable exit test. Kept operator decisions, release blockers and future capabilities separate. |
+| 3a · Create the first tasks | Added `.26–.35` for five demonstrated differences. Each has a separate regression owner and blocks the complete-suite proof through its regression. |
+| 4 · First revision | Expanded a missing-candidate check to both executable roles across six gates. Separated upgrade, focused scripting, ordinary cases and new regressions by binary hash. |
+| 4 · Second revision | Compared all nine packet plans, fixtures and parity reports. Separated proof classes and identified six unresolved exhaustion events. |
+| 4 · Third revision | Tested relocation and damaged generations. Added interrupted publication, partial-order checks, and uncertainty estimates for repeat measurements. |
+| 3a · Update the tasks | Added `.36–.42`, expanded earlier tasks and linked the verification and upgrade work. Beads is available, so the alternative 3b path for a short list without a tracker does not apply. |
+| 5 · First pass | Separated verifier acceptance from candidate success, checked versioning order and joined the two existing release tasks to their prerequisites. |
+| 5 · Second pass | Added all-ignored, timeout, malformed-frame reader, stale definition and retained-buffer controls. |
+| 5 · Third pass | Repeated replacement with distinct return values. Added key handling, recovery re-entry, vote persistence and acknowledgement versus durability checks. |
+| 5 · Fourth pass | Checked task overlap and priorities. Assigned shared accounting, artifact identity and policy coordination without serializing independent investigations. |
+| 5 · Fifth pass | No further task changes. Verified all goal links, task priorities, 20 implementation and regression pairs, standalone Sentinel and upgrade proofs, and release dependencies. |
+
+`br ready` lists 21 children ready to start. `bv --robot-triage` ranks
+`.26`, `.3` and `.7` first. The plan highlights `.1`. The two independent
+joins are the full Tcl run above and `.12` after `.4`, `.6`, `.8`, `.11`,
+`.37` and `.39`. The cold upgrade can proceed after `.27`. All 43 records
+passed lint. The scoped graph computed zero cycles and the full dependency
+check was clean. The automated forecast's average confidence was 0.49.
+It cannot support a ship date, particularly while the upstream harness
+decision and build capacity remain unresolved.
+
+**Exit condition.** Keep the release on hold until the candidate evidence
+is complete. Closing all planned work would cover the known gaps only if
+each closure includes the specified evidence. More failures can emerge in
+the unfinished units. Every new difference needs a reproducer and an explicit
+disposition before any claim of full parity.
 
 ---
 
