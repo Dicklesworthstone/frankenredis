@@ -2832,6 +2832,34 @@ The bespoke differential corpus and the upstream Tcl lane answer different quest
 
 A few patterns we've found useful for running FrankenRedis in real scenarios.
 
+### Checking access to files that hold credentials or data
+
+The service account needs to read its configuration and recover its data. It also needs to create a sibling file and rename it when publishing an ACL, configuration or snapshot. A writable file in a read-only directory can therefore load successfully and fail on rewrite. Test the read path and the replacement path separately, using a disposable copy under the same service identity, group and umask as production.
+
+On Unix, start with a dedicated service identity, a private directory and owner-only files (`0600`). For a configuration shared with a dedicated service group, `0640` grants that group read access. Check who belongs to the group, including processes outside the service. In particular, inspect the **result** of `ACL SAVE`. A successful response says the server saved the rules. It says nothing about who can read the resulting file.
+
+The `file_access` warning identifies a file class and a reason. The classes are `config`, `sentinel`, `acl` and `persistence`. The server checks the descriptor used for I/O, so a read through a symbolic link checks its target. It reports no filename, user name, numeric ID or file contents in these warnings. Repeating the same reason for the same class produces at most one warning per minute per process. Check all files in that class when one warning appears.
+
+| Reason | What to check |
+|---|---|
+| `unexpected_owner` | The owner is neither root nor the effective service user. Check the deployment account, volume mapping and restore procedure. |
+| `unexpected_group_read` | The file grants group reads to a group other than the process's effective group. Supplementary membership alone does not establish that sharing was intended. |
+| `group_write` or `other_write` | Identify who can modify the file. Check the parent directory separately for permission to replace it. |
+| `other_read` | Check whether unrelated users can read ACL rules, configuration secrets or application data. |
+| `metadata_unavailable` or `unsupported` | Inspect access using the host's native tools. Non-Unix hosts report the platform limitation once per process. |
+
+These are advisory checks. They do not reject a startup or reload, repair file permissions in place, or change ownership. When `ACL SAVE` publishes a replacement, it creates a private sibling exclusively. For a regular destination with matching owner and group it preserves the ordinary access bits, including any broad grants. A new file or a different owner or group gets the private creation mode, subject to the umask. `ACL SAVE` replaces the named entry, including a symlink. Sentinel's configuration rewrite follows an existing symlink and replaces the target alongside it.
+
+Mode bits cover only part of the deployment. Inspect directory access, extended ACLs, mount policy, backups, RaptorQ sidecars and ledger directories independently. In particular, a private snapshot does not imply that every copy of its data is private.
+
+### Verifying a TLS frontend and idle connections
+
+Keep the plaintext listener bound to loopback or an isolated backend. From a client network, check that the TLS endpoint accepts the expected certificate chain and hostname, that the wrong hostname fails, and that a direct connection to the backend port is unavailable. Test each network path separately. A successful encrypted `PING` through a proxy does not establish that other paths are closed.
+
+For a disposable instance, read `CONFIG GET timeout` and set `CONFIG SET timeout 1`. Open two ordinary connections, leave one idle and periodically send `PING` on the other. Expect the idle connection to close while the active one continues receiving `PONG`. Restore the original setting afterward. A value of `0` disables the ordinary idle timeout. Pick a production value that allows for the longest legitimate quiet interval in a client pool. A proxy may have a separate idle timer on each side.
+
+In a loopback test, both FrankenRedis `3b493211` and Redis 7.2.4 `e837dbb2` (binary SHA-256 prefixes) returned `PONG` through a TLS 1.3 frontend. The client rejected a mismatched hostname in both runs. The backend ports still accepted local plaintext. With the one-second setting, idle disconnects occurred at about 1.2 and 2.0 seconds respectively. The other connections stayed active throughout the 3.6-second observation. Actual timing depends on scheduling. Redis documents the timer's precision and the distinction between ordinary and subscribed connections in [Client timeouts](https://redis.io/docs/latest/develop/reference/clients/#client-timeouts).
+
 ### Migrating from vendored Redis
 
 Rehearse on a copy of a Redis 7.2.4 snapshot. Wait for a **new successful** background save on the source. Check the completion timestamp, `rdb_last_bgsave_status` and `rdb_bgsave_in_progress`. Copy the snapshot to a fresh directory, verify its digest and keep the original untouched. Writes after that snapshot are outside this migration.
