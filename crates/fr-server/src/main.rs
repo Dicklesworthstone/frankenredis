@@ -10811,8 +10811,6 @@ fn handle_readable(
 
         let updated_session = runtime.swap_session(prev);
         conn.session = updated_session;
-        conn.session.qbuf_bytes = conn.read_buf.len();
-        conn.session.qbuf_free_bytes = conn.read_buf.capacity().saturating_sub(conn.read_buf.len());
         conn.session.output_buffer_bytes = conn.pending_output_bytes();
         conn.session.reply_buffer_size = conn.write_buf.capacity().max(16_384);
         conn.session.reply_buffer_peak = conn
@@ -19839,6 +19837,12 @@ fn process_buffered_frames(
             let _ = try_start_direct_bulk_accumulator(conn, cfg);
         }
     }
+
+    // Deferred and resumed pipelines may never get another socket read.
+    // Publish the actual remaining allocation while the session is swapped in.
+    let session = runtime.client_session_mut();
+    session.qbuf_bytes = conn.read_buf.len();
+    session.qbuf_free_bytes = conn.read_buf.capacity() - conn.read_buf.len();
 
     if !conn.write_buf.is_empty() {
         // Defer flushing to the writable handler to coalesce per poll cycle.
@@ -45547,6 +45551,7 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
                     record_deferred_buffered_token(token, conn, deferred_tokens, budget_exhausted);
                     let updated_session = runtime.swap_session(prev);
                     conn.session = updated_session;
+                    runtime.record_client_session(&conn.session);
                 }
 
                 drive_client_output(
@@ -45601,6 +45606,7 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
                 deferred_tokens.remove(&token);
             }
 
+            let mut resumed_pipeline = false;
             if let BlockedFulfillment::Complete(response) = result {
                 runtime.client_session_mut().set_cluster_asking(false);
                 if let Some((original_argv, blocked_since_ms)) = conn.blocked_command.take() {
@@ -45634,6 +45640,7 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
                     // drained ready set, or a move may have signaled its
                     // destination. Serve them before this client's pipeline.
                     // The session is already swapped in here.
+                    resumed_pipeline = blocked_tokens.is_empty();
                     let budget_exhausted = !blocked_tokens.is_empty()
                         || process_buffered_frames(
                             token,
@@ -45653,6 +45660,9 @@ fn check_blocked_clients(ctx: CheckBlockedClientsContext<'_>) {
 
             let updated_session = runtime.swap_session(prev);
             conn.session = updated_session;
+            if resumed_pipeline {
+                runtime.record_client_session(&conn.session);
+            }
 
             // Always arm write interest if there's pending output, even if the
             // client re-blocked during pipelined command processing — the response
@@ -45779,6 +45789,7 @@ fn apply_pending_client_unblocks(ctx: PendingClientUnblocksContext<'_>) {
             record_deferred_buffered_token(token, conn, deferred_tokens, budget_exhausted);
             let updated_session = runtime.swap_session(prev);
             conn.session = updated_session;
+            runtime.record_client_session(&conn.session);
         }
 
         drive_client_output(
@@ -68539,6 +68550,41 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
             conn.read_buf.capacity()
         );
         assert!(!conn.trim_query_buffer(3000));
+    }
+
+    #[test]
+    fn oversized_query_releases_transport_memory_and_preserves_partial_pipeline() {
+        let mut runtime = Runtime::default_strict();
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut conn = crate::ClientConnection::new(
+            mio::net::TcpStream::from_std(stream),
+            runtime.new_session(),
+            0,
+        );
+        let baseline = conn.client_transport_memory_bytes();
+        // No stored collection or large reply to confound query-buffer usage.
+        let mut wire = replica_handshake_frame(&[b"EXISTS", &vec![b'x'; 1024 * 1024]]).to_bytes();
+        let tail = b"*1\r\n$4\r\nPI";
+        wire.extend_from_slice(tail);
+        process_downstream_replica_input(&mut runtime, &mut conn, &wire, 1);
+        assert_eq!(conn.write_buf, b":0\r\n");
+        assert_eq!(conn.read_buf, tail);
+        assert_eq!(conn.session.qbuf_bytes, tail.len());
+        assert_eq!(
+            conn.session.qbuf_free_bytes + tail.len(),
+            conn.read_buf.capacity()
+        );
+        assert!(conn.client_transport_memory_bytes() <= baseline + 16 * 1024);
+
+        let capacity = conn.read_buf.capacity();
+        process_downstream_replica_input(&mut runtime, &mut conn, b"NG\r\n", 2);
+        assert_eq!(conn.write_buf, b":0\r\n+PONG\r\n");
+        assert!(conn.read_buf.is_empty());
+        assert_eq!(conn.session.qbuf_bytes, 0);
+        assert_eq!(conn.session.qbuf_free_bytes, capacity);
     }
 
     #[test]
