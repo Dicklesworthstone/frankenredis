@@ -7064,28 +7064,33 @@ fn geo_cells_for_steps(clon: f64, clat: f64, steps: u8) -> GeoCellRanges {
     let mut seen: [u64; 9] = [0; 9];
     let mut nseen = 0usize;
     let mut slots = [(0.0_f64, 0.0_f64); 9];
-    for dlat in -1i64..=1 {
+    // Redis geo.c::membersOfAllNeighbors visits the center first. Even
+    // when the final output is sorted, COUNT ANY observes this traversal.
+    for (dlat, dlon) in [
+        (0, 0),
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ] {
         let la = lat_off + dlat;
         if la < 0 || la > max_idx {
             continue; // latitude does not wrap
         }
-        for dlon in -1i64..=1 {
-            let mut lo = lon_off + dlon;
-            if lo < 0 {
-                lo += cells;
-            } else if lo > max_idx {
-                lo -= cells;
-            }
-            let cell = geo_interleave64(la as u32, lo as u32);
-            if seen[..nseen].contains(&cell) {
-                continue;
-            }
-            seen[nseen] = cell;
-            let score_min = cell << shift;
-            let score_max = score_min | (span - 1);
-            slots[nseen] = (score_min as f64, score_max as f64);
-            nseen += 1;
+        let lo = (lon_off + dlon).rem_euclid(cells);
+        let cell = geo_interleave64(la as u32, lo as u32);
+        if seen[..nseen].contains(&cell) {
+            continue;
         }
+        seen[nseen] = cell;
+        let score_min = cell << shift;
+        let score_max = score_min | (span - 1);
+        slots[nseen] = (score_min as f64, score_max as f64);
+        nseen += 1;
     }
     GeoCellRanges { slots, len: nseen }
 }
@@ -8782,8 +8787,8 @@ fn geodist(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame
 ///
 /// Mirrors upstream geo.c's SORT_NONE / SORT_ASC / SORT_DESC enum.
 /// `Unspecified` (= SORT_NONE) means the user did not pass ASC or
-/// DESC — results are returned in the underlying zset iteration
-/// order (geohash-score order). Upstream geo.c:714-718 promotes
+/// DESC — results follow cell order, then score order within each
+/// cell. Upstream geo.c:714-718 promotes
 /// `Unspecified` to `Asc` when `COUNT` is specified without `ANY`,
 /// because returning the closest-N requires sorting by distance.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -8791,6 +8796,106 @@ pub(crate) enum GeoSort {
     Unspecified,
     Asc,
     Desc,
+}
+
+#[derive(Clone, Copy)]
+enum GeoShape {
+    Radius(f64),
+    Box { half_w: f64, half_h: f64 },
+}
+
+impl GeoShape {
+    /// Redis 7.2.4 geohash_helper.c estimates precision from the radius
+    /// (half-diagonal for a box), then coarsens once if an adjacent cell
+    /// ends inside the requested bounds. A different covering precision
+    /// can yield the same set but a different first COUNT ANY member.
+    fn scan_ranges(self, lon: f64, lat: f64) -> GeoCellRanges {
+        let (w, h, mut radius) = match self {
+            Self::Radius(r) => (r, r, r),
+            Self::Box { half_w, half_h } => {
+                (half_w, half_h, (half_w * half_w + half_h * half_h).sqrt())
+            }
+        };
+        let mut steps = 1_i32;
+        if radius == 0.0 {
+            steps = i32::from(GEO_STEP_MAX);
+        } else {
+            while radius > 0.0 && radius < 20_037_726.37 {
+                radius *= 2.0;
+                steps += 1;
+            }
+            steps -= 2 + i32::from(lat.abs() > 66.0) + i32::from(lat.abs() > 80.0);
+            steps = steps.clamp(1, i32::from(GEO_STEP_MAX));
+        }
+        if steps > 1 {
+            let dlat = (h / GEO_EARTH_RADIUS_IN_METERS).to_degrees();
+            let cos = (lat.abs() + dlat).to_radians().cos();
+            let dlon = (w / GEO_EARTH_RADIUS_IN_METERS / cos).to_degrees();
+            let cells = 1_i64 << steps;
+            let falls_short = |c: f64, delta: f64, min: f64, max: f64| {
+                let span = max - min;
+                let idx = ((c - min) / span * cells as f64) as i64;
+                let edge = |i: i64| min + (i as f64 / cells as f64) * span;
+                edge((idx + 1).rem_euclid(cells) + 1) < c + delta
+                    || edge((idx - 1).rem_euclid(cells)) > c - delta
+            };
+            if falls_short(lat, dlat, GEO_LAT_MIN, GEO_LAT_MAX)
+                || falls_short(lon, dlon, GEO_LONG_MIN, GEO_LONG_MAX)
+            {
+                steps -= 1;
+            }
+        }
+        geo_cells_for_steps(lon, lat, steps as u8)
+    }
+}
+
+/// Only used when scan order is observable. Count actual geometric hits,
+/// not scores in a bounding rectangle. Stop before a better but later
+/// point can displace an accepted member, then sort the selected prefix.
+#[allow(clippy::type_complexity)]
+fn geo_search_in_cell_order(
+    store: &mut Store,
+    key: &[u8],
+    center: (f64, f64),
+    shape: GeoShape,
+    sort: GeoSort,
+    limit: Option<usize>,
+    now_ms: u64,
+) -> Result<Vec<(Vec<u8>, f64, f64, f64, f64)>, CommandError> {
+    let (cx, cy) = center;
+    let ranges = shape.scan_ranges(cx, cy);
+    let bb = match shape {
+        GeoShape::Radius(r) => geo_radius_bbox(cx, cy, r),
+        GeoShape::Box { half_w, half_h } => geo_box_bbox(cx, cy, half_w, half_h),
+    };
+    let mut collector = GeoResultCollector::new(sort, limit);
+    store.zset_try_for_each_in_score_ranges(key, &ranges, now_ms, |member, score| {
+        match shape {
+            GeoShape::Radius(r) => {
+                geo_collect_candidate_into(member, score, cx, cy, r, bb, &mut collector);
+            }
+            GeoShape::Box { half_w, half_h } => {
+                geo_collect_box_candidate_into(
+                    member,
+                    score,
+                    cx,
+                    cy,
+                    half_w,
+                    half_h,
+                    bb,
+                    true,
+                    &mut collector,
+                );
+            }
+        }
+        if Some(collector.results.len()) == limit {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })?;
+    // The scan is already in reply order for SORT_NONE.
+    Ok(collector.finish(false, sort, limit))
 }
 
 /// Shared core for GEORADIUS, GEORADIUSBYMEMBER, GEOSEARCH, GEOSEARCHSTORE.
@@ -8807,11 +8912,19 @@ fn geo_search_core(
     any: bool,
     now_ms: u64,
 ) -> Result<Vec<(Vec<u8>, f64, f64, f64, f64)>, CommandError> {
-    // (frankenredis-1axne) Match upstream geo.c:714-718: if the
-    // user supplied COUNT without explicit ordering and without ANY,
-    // promote SORT_NONE -> SORT_ASC. Otherwise SORT_NONE leaves the
-    // zset iteration order intact (geohash-score order).
-    let effective = if matches!(sort, GeoSort::Unspecified) && count.is_some() && !any {
+    if any || (sort == GeoSort::Unspecified && count.is_none()) {
+        return geo_search_in_cell_order(
+            store,
+            key,
+            (center_lon, center_lat),
+            GeoShape::Radius(radius_m),
+            sort,
+            count,
+            now_ms,
+        );
+    }
+    // COUNT without ANY defaults to the closest N over the entire search.
+    let effective = if sort == GeoSort::Unspecified {
         GeoSort::Asc
     } else {
         sort
@@ -9556,6 +9669,25 @@ fn geosearch(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
     } else if let (Some(w), Some(h)) = (box_width_m, box_height_m) {
         let half_w = w / 2.0;
         let half_h = h / 2.0;
+        if any || (sort == GeoSort::Unspecified && count.is_none()) {
+            let results = geo_search_in_cell_order(
+                store,
+                &argv[1],
+                (cx, cy),
+                GeoShape::Box { half_w, half_h },
+                sort,
+                count,
+                now_ms,
+            )?;
+            return Ok(geo_search_reply(
+                results,
+                withcoord,
+                withdist,
+                withhash,
+                unit_mult,
+                store.dispatch_client_ctx.resp_protocol_version == 3,
+            ));
+        }
         let effective = if matches!(sort, GeoSort::Unspecified) && count.is_some() && !any {
             GeoSort::Asc
         } else {
@@ -9863,6 +9995,18 @@ fn geosearchstore(
     } else if let (Some(w), Some(h)) = (box_width_m, box_height_m) {
         let half_w = w / 2.0;
         let half_h = h / 2.0;
+        if any {
+            let selected = geo_search_in_cell_order(
+                store,
+                &synth[1],
+                (cx, cy),
+                GeoShape::Box { half_w, half_h },
+                sort,
+                count,
+                now_ms,
+            )?;
+            return geo_store_results(store, &dest, &selected, unit_mult, storedist, now_ms);
+        }
         #[cfg(feature = "bench-reference")]
         let mut res =
             if BENCH_GEOSEARCHSTORE_BYBOX_REFERENCE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -35789,7 +35933,8 @@ mod tests {
         }
         store.zadd(key, &adds, 0).unwrap();
 
-        // Oracle: the full bbox+borrow scan (ascending score,member order).
+        // Full scan for membership, then stable cell order for presentation.
+        // No matches are discarded. A missing cell still fails the test.
         fn oracle(
             store: &mut Store,
             key: &[u8],
@@ -35804,6 +35949,13 @@ mod tests {
                     geo_collect_candidate(m, s, clon, clat, radius, bb, &mut r)
                 })
                 .unwrap();
+            let cells = super::GeoShape::Radius(radius).scan_ranges(clon, clat);
+            r.sort_by_cached_key(|&(_, score, ..)| {
+                cells
+                    .iter()
+                    .position(|&(lo, hi)| (lo..=hi).contains(&score))
+                    .expect("full-scan hit outside all GEO search cells")
+            });
             r.into_iter().map(|(m, _s, d, _lo, _la)| (m, d)).collect()
         }
 
@@ -67817,6 +67969,108 @@ mod tests {
             0,
         )
         .expect("geoadd");
+    }
+
+    #[test]
+    fn geo_count_any_sorts_only_the_first_hits_and_stores_the_same_members() {
+        let mut store = Store::new();
+        let mut run = |words: &[&str]| {
+            let args: Vec<_> = words.iter().map(|word| word.as_bytes().to_vec()).collect();
+            dispatch_argv(&args, &mut store, 0).unwrap()
+        };
+        let members = |names: &[&str]| {
+            RespFrame::Array(Some(
+                names
+                    .iter()
+                    .map(|name| RespFrame::BulkString(Some(name.as_bytes().to_vec())))
+                    .collect(),
+            ))
+        };
+        // Redis 7.2.4 tests/unit/geo.tcl. The nearest three overall include
+        // 4545, whereas the first three qualifying scores include wtc one.
+        assert_eq!(
+            run(&[
+                "GEOADD",
+                "nyc",
+                "-73.9454966",
+                "40.747533",
+                "lic market",
+                "-73.9733487",
+                "40.7648057",
+                "central park n/q/r",
+                "-73.9903085",
+                "40.7362513",
+                "union square",
+                "-74.0131604",
+                "40.7126674",
+                "wtc one",
+                "-73.7858139",
+                "40.6428986",
+                "jfk",
+                "-73.9375699",
+                "40.7498929",
+                "q4",
+                "-73.9564142",
+                "40.7480973",
+                "4545",
+            ]),
+            RespFrame::Integer(7)
+        );
+        let first = members(&["wtc one", "union square", "central park n/q/r"]);
+        let ascending = members(&["central park n/q/r", "union square", "wtc one"]);
+        let nearest = members(&["central park n/q/r", "4545", "union square"]);
+        for mut args in [
+            vec!["GEORADIUS", "nyc", "-73.9798091", "40.7598464", "10", "km"],
+            vec![
+                "GEOSEARCH",
+                "nyc",
+                "FROMLONLAT",
+                "-73.9798091",
+                "40.7598464",
+                "BYBOX",
+                "20",
+                "20",
+                "km",
+            ],
+        ] {
+            args.extend(["COUNT", "3"]);
+            assert_eq!(run(&args), nearest);
+            args.push("ANY");
+            assert_eq!(run(&args), first);
+            args.push("ASC");
+            assert_eq!(run(&args), ascending);
+            *args.last_mut().unwrap() = "DESC";
+            assert_eq!(run(&args), first);
+        }
+        assert_eq!(
+            run(&[
+                "GEOSEARCHSTORE",
+                "sel",
+                "nyc",
+                "FROMLONLAT",
+                "-73.9798091",
+                "40.7598464",
+                "BYBOX",
+                "20",
+                "20",
+                "km",
+                "COUNT",
+                "3",
+                "ANY",
+                "ASC",
+                "STOREDIST",
+            ]),
+            RespFrame::Integer(3)
+        );
+        assert_eq!(run(&["ZRANGE", "sel", "0", "-1"]), ascending);
+        assert_eq!(
+            run(&["GEOADD", "k1", "45", "65", "n1", "-135", "85.05", "n2"]),
+            RespFrame::Integer(2)
+        );
+        assert_eq!(
+            run(&["GEORADIUSBYMEMBER", "k1", "n1", "5009431", "m"]),
+            members(&["n1", "n2"])
+        );
     }
 
     #[test]

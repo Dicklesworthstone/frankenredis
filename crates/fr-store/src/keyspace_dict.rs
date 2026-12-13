@@ -735,20 +735,6 @@ impl<V> KeyDict<V> {
             .saturating_add(self.heap_key_bytes)
     }
 
-    /// Exact resident `KeyDict` bytes freed when one live key of length `key_len`
-    /// is removed (used for O(1) incremental eviction accounting).
-    #[must_use]
-    #[inline]
-    pub fn per_live_entry_bytes(&self, key_len: usize) -> usize {
-        let node_size = std::mem::size_of::<Option<Node<V>>>();
-        let key_heap = if key_len <= NODE_KEY_INLINE_CAP {
-            0
-        } else {
-            crate::packed_set::mimalloc_size_class(key_len)
-        };
-        node_size.saturating_add(key_heap)
-    }
-
     /// Number of buckets (power of two). Exposed for tests / sizing.
     #[inline]
     #[allow(dead_code)]

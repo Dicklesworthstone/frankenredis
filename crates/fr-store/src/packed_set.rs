@@ -12231,12 +12231,12 @@ impl<'a> PackedZSetRef<'a> {
         out
     }
 
-    pub(crate) fn for_each_in_score_range(
+    pub(crate) fn try_for_each_in_score_range(
         &self,
         lo: f64,
         hi: f64,
-        mut f: impl FnMut(&'a [u8], f64),
-    ) {
+        mut f: impl FnMut(&'a [u8], f64) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
         let (lo, hi) = (canon_zero(lo), canon_zero(hi));
         for (member, score) in self.iter() {
             let c = canon_zero(score);
@@ -12244,9 +12244,10 @@ impl<'a> PackedZSetRef<'a> {
                 break;
             }
             if c.total_cmp(&lo) != std::cmp::Ordering::Less {
-                f(member, score);
+                f(member, score)?;
             }
         }
+        std::ops::ControlFlow::Continue(())
     }
 }
 

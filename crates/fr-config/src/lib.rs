@@ -382,6 +382,13 @@ pub fn split_config_line_args_bytes(
     split_config_line_args_bytes_impl::<true, true>(bytes)
 }
 
+/// Redis sdssplitargs for client-supplied metadata. A line may contain many
+/// short quoted tokens, so reserving the entire remaining input per token
+/// (as for configuration directives) would use quadratic space.
+pub fn split_redis_args(bytes: &[u8]) -> Result<Vec<Vec<u8>>, ConfigFileParseErrorReason> {
+    split_config_line_args_bytes_impl::<false, true>(bytes)
+}
+
 #[inline(always)]
 fn split_config_line_args_bytes_impl<
     const PRESIZE_QUOTED: bool,
@@ -1819,6 +1826,22 @@ mod tests {
                 b"comment".to_vec()
             ]
         );
+    }
+
+    #[test]
+    fn redis_args_handle_mid_token_quotes_without_reserving_the_whole_line_per_token() {
+        let line = br#"#!lua NaMe="a\x42" 'c\'d' """#;
+        let args = super::split_redis_args(line).expect("quoted metadata");
+        assert_eq!(args, split_config_line_args_bytes(line).unwrap());
+        assert_eq!(args[1], b"NaMe=aB");
+        assert_eq!(args[2], b"c'd");
+        assert!(args[3].is_empty());
+        assert!(super::split_redis_args(br#"name="a"b"#).is_err());
+        assert!(super::split_redis_args(b"").unwrap().is_empty());
+        let many = b"\"a\" ".repeat(512);
+        let tokens = super::split_redis_args(&many).unwrap();
+        assert_eq!(tokens.len(), 512);
+        assert!(tokens.iter().map(Vec::capacity).sum::<usize>() <= 4 * many.len());
     }
 
     #[test]

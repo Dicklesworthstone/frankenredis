@@ -3446,17 +3446,23 @@ impl SortedSet {
 
     /// Invoke `f` for each (member, score) whose score lies in the inclusive
     /// range `[lo, hi]`, in ascending (score, member) order, borrowing members.
-    fn for_each_in_score_range(&self, lo: f64, hi: f64, mut f: impl FnMut(&[u8], f64)) {
+    fn try_for_each_in_score_range(
+        &self,
+        lo: f64,
+        hi: f64,
+        mut f: impl FnMut(&[u8], f64) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
         match self.resolved() {
-            SortedSetResolved::Packed(p) => p.for_each_in_score_range(lo, hi, f),
+            SortedSetResolved::Packed(p) => p.try_for_each_in_score_range(lo, hi, f),
             SortedSetResolved::Full(full) => {
                 let lo_bound = ScoreMember::min_for_score(canonicalize_zero_score(lo));
                 let hi_bound = ScoreMember::max_for_score(canonicalize_zero_score(hi));
                 for sm in full.ordered.range(lo_bound..=hi_bound) {
                     if let Some(member) = sm.member.as_actual() {
-                        f(member, sm.score);
+                        f(member, sm.score)?;
                     }
                 }
+                std::ops::ControlFlow::Continue(())
             }
         }
     }
@@ -10072,10 +10078,16 @@ pub struct Store {
     /// Cached memory usage to avoid O(N) calculation on every command.
     pub cached_memory_usage_bytes: std::cell::Cell<usize>,
     pub cached_memory_usage_dirty: std::cell::Cell<u64>,
-    /// Cached calibrated total live heap bytes (`KeyDict` + values + side maps +
-    /// startup + clients + scripts + functions) for O(1) steady-state `maxmemory`
-    /// pressure checks and O(1) incremental eviction decrements.
-    cached_actual_total_bytes: std::cell::Cell<usize>,
+    /// Cached exact sum of `entry.value.actual_heap_bytes()` and side-structure
+    /// heap bytes (`expiry_deadlines`, `volatile_keys`, stream maps) for O(1)
+    /// calibrated `INFO memory` and `maxmemory` pressure checks. Maintained in
+    /// O(1) across hot SET/HSET/eviction paths while `cached_actual_memory_valid`
+    /// is true and `cached_actual_memory_dirty == self.dirty`; any uninstrumented
+    /// mutation leaves `cached_actual_memory_dirty < self.dirty`, triggering a
+    /// bounded exact rescan with zero drift.
+    cached_value_heap_bytes: std::cell::Cell<usize>,
+    cached_side_heap_bytes: std::cell::Cell<usize>,
+    cached_actual_memory_valid: std::cell::Cell<bool>,
     cached_actual_memory_dirty: std::cell::Cell<u64>,
     /// (CrimsonHawk) Per-db cache of the raw deadline-sum for INFO's `avg_ttl`,
     /// so a large expiry keyspace is not fully scanned on EVERY INFO. Entry is
@@ -10290,6 +10302,10 @@ pub struct Store {
     pub server_maxclients: u64,
     /// Live maxmemory setting, synced from runtime.
     pub maxmemory_bytes_live: usize,
+    /// String allocations since the last exact heap walk. A single sparse
+    /// write can exceed the remaining budget regardless of mutation count.
+    /// Used only to trigger a fresh measurement, never to charge a victim.
+    pending_string_growth: std::cell::Cell<usize>,
     /// Whether the last pre-command eviction attempt left the server OVER maxmemory.
     ///
     /// (frankenredis-oo3aw) Synced from the runtime under the same contract as
@@ -10767,7 +10783,9 @@ impl Default for Store {
             expires_count: 0,
             cached_memory_usage_bytes: std::cell::Cell::new(0),
             cached_memory_usage_dirty: std::cell::Cell::new(0),
-            cached_actual_total_bytes: std::cell::Cell::new(0),
+            cached_value_heap_bytes: std::cell::Cell::new(0),
+            cached_side_heap_bytes: std::cell::Cell::new(0),
+            cached_actual_memory_valid: std::cell::Cell::new(false),
             cached_actual_memory_dirty: std::cell::Cell::new(0),
             avg_ttl_deadline_sum_cache: std::cell::RefCell::new(Vec::new()),
             notify_keyspace_events: 0,
@@ -10839,6 +10857,7 @@ impl Default for Store {
             server_repl_backlog_size: 1_048_576,
             server_maxclients: 10000,
             maxmemory_bytes_live: 0,
+            pending_string_growth: std::cell::Cell::new(0),
             over_maxmemory_live: false,
             dispatch_client_ctx: DispatchClientContext::default(),
             lua_random_state: [0x330E, 0xABCD, 0x1234],
@@ -13745,10 +13764,18 @@ impl Store {
         let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let lfu_decay_time = self.lfu_decay_time;
-        let (old_expiry, old_was_stream, old_was_hash, old_cache_mask) =
+        let before_dirty = self.dirty;
+        let track_heap = self.cached_actual_memory_valid.get()
+            && self.cached_actual_memory_dirty.get() == before_dirty;
+        let (old_expiry, old_was_stream, old_was_hash, old_cache_mask, old_heap, new_heap) =
             match self.entries.lookup(key) {
                 KeyLookup::Found(node_idx) => {
                     let entry = self.entries.node_value_mut(node_idx);
+                    let old_heap = if track_heap {
+                        entry.value.actual_heap_bytes()
+                    } else {
+                        0
+                    };
                     let old_was_stream = matches!(&entry.value, Value::Stream(_));
                     let old_was_hash = matches!(&entry.value, Value::Hash(_));
                     let old_cache_mask = value_side_cache_mask(&entry.value);
@@ -13760,6 +13787,11 @@ impl Store {
                         0
                     };
                     assign_canonical_string_from_slice(&mut entry.value, value);
+                    let new_heap = if track_heap {
+                        entry.value.actual_heap_bytes()
+                    } else {
+                        0
+                    };
                     entry.last_access_ms = lru_access_millis(now_ms);
                     entry.lfu_freq = next_lfu_freq;
                     entry.lfu_last_touch_min = lfu_access_minutes(now_ms);
@@ -13768,10 +13800,22 @@ impl Store {
                     if lfu_tracking_enabled {
                         entry.mark_redis_lfu_clock_field();
                     }
-                    (old_expiry, old_was_stream, old_was_hash, old_cache_mask)
+                    (
+                        old_expiry,
+                        old_was_stream,
+                        old_was_hash,
+                        old_cache_mask,
+                        old_heap,
+                        new_heap,
+                    )
                 }
                 KeyLookup::NotFound { hash, bucket } => {
                     let mut entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
+                    let new_heap = if track_heap {
+                        entry.value.actual_heap_bytes()
+                    } else {
+                        0
+                    };
                     entry.lfu_freq = if lfu_tracking_enabled {
                         LFU_INIT_VAL
                     } else {
@@ -13783,6 +13827,9 @@ impl Store {
                     }
                     self.insert_new_scalar_entry_not_found(key, entry, hash, bucket);
                     self.dirty = self.dirty.saturating_add(1);
+                    if track_heap {
+                        self.apply_value_heap_delta(0, new_heap);
+                    }
                     return;
                 }
             };
@@ -13816,6 +13863,9 @@ impl Store {
             }
         }
         self.dirty = self.dirty.saturating_add(1);
+        if track_heap && old_expiry.is_none() && !old_was_stream {
+            self.apply_value_heap_delta(old_heap, new_heap);
+        }
     }
 
     /// SET KEEPTTL specialization for an already-borrowed command packet. It preserves a live
@@ -16980,8 +17030,18 @@ impl Store {
         self.getrange_with_lfu_impl::<false, R>(key, start, end, now_ms, f)
     }
 
+    #[inline]
+    fn note_string_allocation(&self, capacity: usize) {
+        if capacity != 0 && self.use_calibrated_maxmemory {
+            let bytes = packed_set::mimalloc_size_class(capacity);
+            self.pending_string_growth
+                .set(self.pending_string_growth.get().saturating_add(bytes));
+        }
+    }
+
     /// Shared SETRANGE in-place mutation on an existing entry: materialize to a raw string, extend
-    /// (zero-filling only the gap) or overwrite in bounds, and report the new length. Factored out
+    /// (zero-filling only the gap) or overwrite in bounds. Return the length and new allocation
+    /// capacity (zero for a write within capacity). Factored out
     /// of the closure so the LFU keyspace-probe collapse (`setrange_impl::<true>`) and its prior-path
     /// baseline (`::<false>`) run byte-identical bodies. `needed == offset + value.len()`.
     fn setrange_apply(
@@ -16991,10 +17051,11 @@ impl Store {
         needed: usize,
         now_ms: u64,
         lfu_tracking_enabled: bool,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<(usize, usize), StoreError> {
         let Some(v) = entry.value.materialize_string() else {
             return Err(StoreError::WrongType);
         };
+        let prior_capacity = v.capacity();
         // (CobaltHarbor) Zero-fill only the GAP `[old_len, offset)`, then write `value` ONCE
         // (overwrite the part overlapping existing bytes, extend the new tail). Avoids the wasted
         // `memset` of `value.len()` on every EXTENDING SETRANGE. For huge sparse growth from a
@@ -17019,10 +17080,15 @@ impl Store {
             v[offset..offset + value.len()].copy_from_slice(value);
         }
         let len = v.len();
+        let allocation = if v.capacity() > prior_capacity {
+            v.capacity()
+        } else {
+            0
+        };
         entry.touch_write(now_ms, lfu_tracking_enabled);
         // (br-frankenredis-84bv)
         entry.set_flag(ENTRY_FORCE_RAW_ENCODING, true);
-        Ok(len)
+        Ok((len, allocation))
     }
 
     pub fn setrange(
@@ -17091,7 +17157,7 @@ impl Store {
         let needed = offset + value.len();
         let check_hll = !self.hll_register_cache.is_empty();
         let mut old_was_hll = false;
-        let result_opt: Option<Result<usize, StoreError>> = if COLLAPSE {
+        let result_opt: Option<Result<(usize, usize), StoreError>> = if COLLAPSE {
             // Fold the LFU `contains_key` rand-gate into the `get_mut`, drawing on the disjoint
             // `rng_seed` field split. Inlines the exact `with_mutated_entry` digest bookkeeping (the
             // LFU bump is digest-neutral, so `old_hash` is identical before or after it).
@@ -17157,13 +17223,13 @@ impl Store {
 
         match result_opt {
             Some(result) => {
-                if result.is_ok() {
-                    if old_was_hll {
-                        self.hll_register_cache.remove(key);
-                    }
-                    self.dirty = self.dirty.saturating_add(1);
+                let (len, allocation) = result?;
+                self.note_string_allocation(allocation);
+                if old_was_hll {
+                    self.hll_register_cache.remove(key);
                 }
-                result
+                self.dirty = self.dirty.saturating_add(1);
+                Ok(len)
             }
             None => {
                 // Allocate via `vec![0u8; needed]` (`alloc_zeroed` / `calloc`) rather than
@@ -17178,6 +17244,7 @@ impl Store {
                     buf
                 };
                 let new_len = current.len();
+                self.note_string_allocation(current.capacity());
                 let mut entry = Entry::new(Value::String(current.into()), now_ms);
                 // (br-frankenredis-84bv)
                 entry.set_flag(ENTRY_FORCE_RAW_ENCODING, true);
@@ -17204,7 +17271,8 @@ impl Store {
     // ── Bitmap (string extension) operations ─────────────────────
 
     /// Shared SETBIT in-place mutation on an existing entry: materialize to a raw string, grow to
-    /// cover `byte_idx` if needed, flip the bit, and report `(old_bit, changed)`. Factored out of
+    /// cover `byte_idx` if needed, flip the bit, and report the old bit, change and new allocation.
+    /// Factored out of
     /// the closure so the LFU keyspace-probe collapse (`setbit_impl::<true>`) and its prior-path
     /// baseline (`::<false>`) run byte-identical bodies.
     fn setbit_apply(
@@ -17214,10 +17282,11 @@ impl Store {
         value: bool,
         now_ms: u64,
         lfu_tracking_enabled: bool,
-    ) -> Result<(bool, bool), StoreError> {
+    ) -> Result<(bool, bool, usize), StoreError> {
         let Some(v) = entry.value.materialize_string() else {
             return Err(StoreError::WrongType);
         };
+        let prior_capacity = v.capacity();
         let old_len = v.len();
         if v.len() <= byte_idx {
             let needed = byte_idx + 1;
@@ -17237,11 +17306,16 @@ impl Store {
             v[byte_idx] &= !(1 << bit_idx);
         }
         let changed = old_len != v.len() || old_bit != value;
+        let allocation = if v.capacity() > prior_capacity {
+            v.capacity()
+        } else {
+            0
+        };
         entry.touch_write(now_ms, lfu_tracking_enabled);
         // Upstream bitops.c::setbitCommand calls dbUnshareStringValue which always
         // converts the value to raw, regardless of length. (br-frankenredis-setbitenc)
         entry.set_flag(ENTRY_FORCE_RAW_ENCODING, true);
-        Ok((old_bit, changed))
+        Ok((old_bit, changed, allocation))
     }
 
     pub fn setbit(
@@ -17305,7 +17379,7 @@ impl Store {
 
         let check_hll = !self.hll_register_cache.is_empty();
         let mut old_was_hll = false;
-        let result_opt: Option<Result<(bool, bool), StoreError>> = if COLLAPSE {
+        let result_opt: Option<Result<(bool, bool, usize), StoreError>> = if COLLAPSE {
             // Fold the LFU `contains_key` rand-gate into the `get_mut`, drawing `rand_sample` on the
             // disjoint `rng_seed` field split while the entry is held. Inlines the exact
             // `with_mutated_entry` digest bookkeeping (the LFU bump is digest-neutral, so `old_hash`
@@ -17379,7 +17453,8 @@ impl Store {
 
         match result_opt {
             Some(result) => {
-                let (old_bit, changed) = result?;
+                let (old_bit, changed, allocation) = result?;
+                self.note_string_allocation(allocation);
                 if old_was_hll {
                     self.hll_register_cache.remove(key);
                 }
@@ -17394,6 +17469,7 @@ impl Store {
                 if value {
                     v[byte_idx] |= 1 << bit_idx;
                 }
+                self.note_string_allocation(v.capacity());
                 let mut entry = Entry::new(Value::String(v.into()), now_ms);
                 // (br-frankenredis-setbitenc) — newly-created keys
                 // also use raw encoding via dbAdd in upstream.
@@ -18146,7 +18222,7 @@ impl Store {
             let old_was_hll = has_write
                 && !self.hll_register_cache.is_empty()
                 && (value_side_cache_mask(&entry.value) & SIDE_CACHE_HLL) != 0;
-            let res = Self::bitfield_apply_ops_on_entry(
+            let allocation = Self::bitfield_apply_ops_on_entry(
                 entry,
                 &mut self.dirty,
                 &mut self.digest_stale,
@@ -18156,11 +18232,12 @@ impl Store {
                 false,
                 out,
                 resolve,
-            );
-            if res.is_ok() && old_was_hll {
+            )?;
+            self.note_string_allocation(allocation);
+            if old_was_hll {
                 self.hll_register_cache.remove(key);
             }
-            return res;
+            return Ok(());
         }
         if !has_write {
             for (dst, op) in out.iter_mut().zip(ops.iter()) {
@@ -18185,7 +18262,7 @@ impl Store {
             .entries
             .get_mut(key)
             .expect("newly inserted bitfield key must exist");
-        Self::bitfield_apply_ops_on_entry(
+        let allocation = Self::bitfield_apply_ops_on_entry(
             entry,
             &mut self.dirty,
             &mut self.digest_stale,
@@ -18195,7 +18272,9 @@ impl Store {
             true,
             out,
             resolve,
-        )
+        )?;
+        self.note_string_allocation(allocation);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -18209,10 +18288,11 @@ impl Store {
         created_empty: bool,
         out: &mut [Option<i64>],
         mut resolve: R,
-    ) -> Result<(), StoreError> {
+    ) -> Result<usize, StoreError> {
         let Some(bytes) = entry.value.materialize_string() else {
             return Err(StoreError::WrongType);
         };
+        let prior_capacity = bytes.capacity();
         let mut first_write = true;
         for (idx, op) in ops.iter().enumerate() {
             let (offset, bits, signed) = match *op {
@@ -18305,7 +18385,11 @@ impl Store {
             }
             out[idx] = result;
         }
-        Ok(())
+        Ok(if bytes.capacity() > prior_capacity {
+            bytes.capacity()
+        } else {
+            0
+        })
     }
 
     /// Population count (number of set bits) over a byte slice. Bit-identical to
@@ -19934,6 +20018,7 @@ impl Store {
         self.volatile_keys_dirty = true;
         if self.volatile_keys_full_rebuild || self.volatile_keys.is_empty() {
             self.volatile_keys_full_rebuild = true;
+            self.volatile_keys_pending_inserts.clear();
             return;
         }
         let max_pending = (self.volatile_keys.len() / 4).max(64);
@@ -19950,6 +20035,7 @@ impl Store {
         self.volatile_keys_dirty = true;
         if self.volatile_keys_full_rebuild || self.volatile_keys.is_empty() {
             self.volatile_keys_full_rebuild = true;
+            self.volatile_keys_pending_inserts.clear();
             return;
         }
         let max_pending = (self.volatile_keys.len() / 4).max(64);
@@ -20752,7 +20838,9 @@ impl Store {
         // `adjust_cached_memory_usage_after_remove` apply exact O(1) decrements
         // on EVERY evicted key without rescanning or stalling on stale snapshots.
         if self.use_calibrated_maxmemory {
-            if self.cached_actual_memory_dirty.get() != self.dirty {
+            if !self.cached_actual_memory_valid.get()
+                || self.cached_actual_memory_dirty.get() != self.dirty
+            {
                 self.refresh_actual_memory_cache();
                 initial_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
                 if initial_state.bytes_to_free == 0 {
@@ -21115,7 +21203,9 @@ impl Store {
         // over the now-empty keyspace on the next query.
         self.cached_memory_usage_bytes.set(0);
         self.cached_memory_usage_dirty.set(0);
-        self.cached_actual_total_bytes.set(0);
+        self.cached_value_heap_bytes.set(0);
+        self.cached_side_heap_bytes.set(0);
+        self.cached_actual_memory_valid.set(false);
         self.cached_actual_memory_dirty.set(0);
         self.hash_field_expires.clear();
         self.hash_field_expired_counts.clear();
@@ -22510,7 +22600,15 @@ impl Store {
         let max_entries = self.hash_max_listpack_entries;
         let max_value = self.hash_max_listpack_value;
         let count = fields.len() as u64;
+        let before_dirty = self.dirty;
+        let track_heap = self.cached_actual_memory_valid.get()
+            && self.cached_actual_memory_dirty.get() == before_dirty;
         let entry = self.internal_entry(key, || Value::Hash(HashFieldMap::default()), now_ms);
+        let old_heap = if track_heap {
+            entry.value.actual_heap_bytes()
+        } else {
+            0
+        };
         let Value::Hash(m) = &mut entry.value else {
             return Err(StoreError::WrongType);
         };
@@ -22545,8 +22643,16 @@ impl Store {
         entry.touch_lru(now_ms);
         entry.modification_count = entry.modification_count.wrapping_add(count);
         Self::refresh_hash_encoding_flag(entry, max_entries, max_value);
+        let new_heap = if track_heap {
+            entry.value.actual_heap_bytes()
+        } else {
+            0
+        };
         Self::mark_digest_stale_fields(&mut self.digest_stale, &mut self.digest_mutations);
         self.dirty = self.dirty.saturating_add(count);
+        if track_heap {
+            self.apply_value_heap_delta(old_heap, new_heap);
+        }
         Ok(())
     }
 
@@ -23104,14 +23210,22 @@ impl Store {
         // `entries` state to insert-empty-then-mutate (same insert, touch, encoding-flag, digest).
         // `GETMUT_FIRST == false` keeps the old `internal_entry` path (the differential-gate ref).
         if GETMUT_FIRST {
+            let before_dirty = self.dirty;
+            let track_heap = self.cached_actual_memory_valid.get()
+                && self.cached_actual_memory_dirty.get() == before_dirty;
             let lfu_decay = self.lfu_decay_time;
             let lfu_log_factor = self.lfu_log_factor;
-            let result = match self.entries.get_mut(key) {
+            let (result, old_heap, new_heap) = match self.entries.get_mut(key) {
                 Some(entry) => {
                     if lfu_tracking_enabled {
                         let rand_sample = Self::lcg_next_seed(&mut self.rng_seed);
                         entry.bump_lfu_freq(now_ms, lfu_decay, lfu_log_factor, rand_sample);
                     }
+                    let old_heap = if track_heap {
+                        entry.value.actual_heap_bytes()
+                    } else {
+                        0
+                    };
                     match &mut entry.value {
                         Value::Hash(m) => {
                             let is_new = m.insert_borrowed_slice(field, value);
@@ -23123,9 +23237,14 @@ impl Store {
                                 max_entries,
                                 max_value,
                             );
-                            Ok(is_new)
+                            let new_heap = if track_heap {
+                                entry.value.actual_heap_bytes()
+                            } else {
+                                0
+                            };
+                            (Ok(is_new), old_heap, new_heap)
                         }
-                        _ => Err(StoreError::WrongType),
+                        _ => (Err(StoreError::WrongType), old_heap, old_heap),
                     }
                 }
                 None => {
@@ -23142,14 +23261,22 @@ impl Store {
                         max_entries,
                         max_value,
                     );
+                    let new_heap = if track_heap {
+                        entry.value.actual_heap_bytes()
+                    } else {
+                        0
+                    };
                     self.internal_entries_insert(key, entry);
-                    Ok(is_new)
+                    (Ok(is_new), 0, new_heap)
                 }
             };
             if result.is_ok() {
                 Self::mark_digest_stale_fields(&mut self.digest_stale, &mut self.digest_mutations);
             }
             self.dirty = self.dirty.saturating_add(1);
+            if track_heap {
+                self.apply_value_heap_delta(old_heap, new_heap);
+            }
             return result;
         }
         if !lfu_tracking_enabled {
@@ -35593,6 +35720,21 @@ impl Store {
         now_ms: u64,
         mut f: impl FnMut(&[u8], f64),
     ) -> Result<bool, StoreError> {
+        self.zset_try_for_each_in_score_ranges(key, ranges, now_ms, |member, score| {
+            f(member, score);
+            std::ops::ControlFlow::Continue(())
+        })
+    }
+
+    /// Visit disjoint ranges in caller order. Breaking stops the current range
+    /// and all later ranges, but still records one touch for the entire lookup.
+    pub fn zset_try_for_each_in_score_ranges(
+        &mut self,
+        key: &[u8],
+        ranges: &[(f64, f64)],
+        now_ms: u64,
+        mut f: impl FnMut(&[u8], f64) -> std::ops::ControlFlow<()>,
+    ) -> Result<bool, StoreError> {
         // (perf) Guard the bare no-TTL reap probe on expires_count (DEL-class, see getex): the
         // get_mut below resolves presence via its miss arm, so the drop degrades to a discarded
         // contains_key when nothing is volatile. Byte-identical (nothing evicts with no TTL).
@@ -35611,7 +35753,9 @@ impl Store {
                 match &entry.value {
                     Value::SortedSet(zs) => {
                         for &(lo, hi) in ranges {
-                            zs.for_each_in_score_range(lo, hi, &mut f);
+                            if zs.try_for_each_in_score_range(lo, hi, &mut f).is_break() {
+                                break;
+                            }
                         }
                         entry.touch(now_ms);
                         Ok(true)
@@ -40850,6 +40994,11 @@ impl Store {
             return HashFieldTtlSet::ConditionNotMet;
         }
 
+        // Applying a field deadline changes the DUMP encoding without
+        // changing the hash's modification count. Only plain hashes cache.
+        if !self.dump_payload_cache.is_empty() {
+            self.remove_dump_payload_cache_entry(key);
+        }
         if expires_at_ms <= now_ms {
             self.hash_field_expires.insert(composite, expires_at_ms);
             HashFieldTtlSet::AppliedAlreadyExpired
@@ -44163,19 +44312,29 @@ impl Store {
         usage
     }
 
+    #[inline]
+    fn apply_value_heap_delta(&self, old_bytes: usize, new_bytes: usize) {
+        let cur = self.cached_value_heap_bytes.get();
+        self.cached_value_heap_bytes
+            .set(cur.saturating_sub(old_bytes).saturating_add(new_bytes));
+        self.cached_actual_memory_dirty.set(self.dirty);
+    }
+
     fn refresh_actual_memory_cache(&self) -> usize {
+        self.pending_string_growth.set(0);
         let mut value_bytes = 0usize;
         for (_, entry) in self.entries.iter() {
             value_bytes = value_bytes.saturating_add(entry.value.actual_heap_bytes());
         }
-        let store_bytes = self
-            .entries
-            .live_allocated_bytes()
-            .saturating_add(self.side_structures_heap_bytes())
-            .saturating_add(value_bytes);
-        self.cached_actual_total_bytes.set(store_bytes);
+        let side_bytes = self.side_structures_heap_bytes();
+        self.cached_value_heap_bytes.set(value_bytes);
+        self.cached_side_heap_bytes.set(side_bytes);
+        self.cached_actual_memory_valid.set(true);
         self.cached_actual_memory_dirty.set(self.dirty);
-        store_bytes
+        self.entries
+            .live_allocated_bytes()
+            .saturating_add(side_bytes)
+            .saturating_add(value_bytes)
     }
 
     fn side_structures_heap_bytes(&self) -> usize {
@@ -44263,10 +44422,13 @@ impl Store {
             self.entries
                 .live_allocated_bytes()
                 .saturating_add(self.side_structures_heap_bytes())
-        } else if self.cached_actual_total_bytes.get() > 0
+        } else if self.cached_actual_memory_valid.get()
             && self.cached_actual_memory_dirty.get() == self.dirty
         {
-            self.cached_actual_total_bytes.get()
+            self.entries
+                .live_allocated_bytes()
+                .saturating_add(self.cached_side_heap_bytes.get())
+                .saturating_add(self.cached_value_heap_bytes.get())
         } else {
             self.refresh_actual_memory_cache()
         };
@@ -44274,13 +44436,13 @@ impl Store {
     }
 
     /// Fast calibrated heap memory usage for per-write `maxmemory` pressure
-    /// checks. Caches the store's calibrated heap (`KeyDict` + values + side
-    /// structures) and rescans every `64..=512` mutations (amortizing O(N) scans
-    /// to ~1% overhead while bounding per-window drift to ~64 KiB, with O(1) exact
-    /// per-eviction decrements inside `run_bounded_eviction_loop_with_deletions`).
-    /// Dynamic runtime overheads (startup baseline, scripts, functions, normal
-    /// client buffers) are always summed live in O(1) so disconnects or `SCRIPT FLUSH`
-    /// take effect immediately without waiting for store mutations.
+    /// checks. Maintains `KeyDict::live_allocated_bytes()` live in O(1) and
+    /// tracks `cached_value_heap_bytes` incrementally in O(1) across hot
+    /// SET/HSET/eviction paths; any uninstrumented mutation falls back to an
+    /// exact rescan every `64..=512` mutations (bounding drift while avoiding
+    /// O(N) scans on steady-state writes). Dynamic runtime overheads (startup
+    /// baseline, scripts, functions, normal client buffers) are always summed
+    /// live in O(1) so disconnects or `SCRIPT FLUSH` take effect immediately.
     #[must_use]
     pub fn actual_memory_usage_bytes_for_maxmemory(&self, maxmemory_bytes: usize) -> usize {
         let dyn_overhead = self.actual_dynamic_overhead_bytes(false);
@@ -44291,20 +44453,38 @@ impl Store {
                 .saturating_add(self.side_structures_heap_bytes())
                 .saturating_add(dyn_overhead);
         }
+        let valid = self.cached_actual_memory_valid.get();
         let mutations = self.dirty;
         let cached_dirty = self.cached_actual_memory_dirty.get();
-        let cached_store = self.cached_actual_total_bytes.get();
+        let cached_store = self
+            .entries
+            .live_allocated_bytes()
+            .saturating_add(self.cached_side_heap_bytes.get())
+            .saturating_add(self.cached_value_heap_bytes.get());
         let cached_total = cached_store.saturating_add(dyn_overhead);
-        let threshold = if maxmemory_bytes != 0
-            && cached_store > 0
-            && cached_total < maxmemory_bytes
+        // The usual dirty-count window assumes small writes. SETBIT can
+        // allocate a large zero-filled string from a few bytes on the wire.
+        // Measure the live heap once if recent allocations could cross the
+        // limit, including after several smaller writes or a lowered limit.
+        let growth = self.pending_string_growth.get();
+        if growth != 0
+            && maxmemory_bytes != 0
+            && cached_total.saturating_add(growth) >= maxmemory_bytes
         {
+            return self
+                .refresh_actual_memory_cache()
+                .saturating_add(dyn_overhead);
+        }
+        if valid && cached_dirty == mutations {
+            return cached_total;
+        }
+        let threshold = if maxmemory_bytes != 0 && valid && cached_total < maxmemory_bytes {
             let headroom = maxmemory_bytes - cached_total;
             (headroom / 8192).clamp(64, 512) as u64
         } else {
             64
         };
-        if cached_store > 0 && mutations.saturating_sub(cached_dirty) < threshold {
+        if valid && mutations.saturating_sub(cached_dirty) < threshold {
             return cached_total;
         }
         self.refresh_actual_memory_cache()
@@ -44314,12 +44494,9 @@ impl Store {
     /// Capture an exact cache update while the key's expiry and memoized value
     /// size still exist. Removing the entry invalidates both, and estimating a
     /// large collection afterwards would repeat its full sizing walk.
-    fn prepare_cached_memory_removal(
-        &self,
-        key: &[u8],
-    ) -> Option<(u64, Option<usize>, Option<usize>)> {
+    fn prepare_cached_memory_removal(&self, key: &[u8]) -> Option<CachedMemoryRemoval> {
         let entry = self.entries.get(key)?;
-        let est_next = {
+        let est_remaining = {
             let cached_bytes = self.cached_memory_usage_bytes.get();
             if cached_bytes > 0 && self.cached_memory_usage_dirty.get() == self.dirty {
                 let removed_bytes = self.cached_entry_memory_usage_bytes(key, entry);
@@ -44328,38 +44505,47 @@ impl Store {
                 None
             }
         };
-        let actual_next = {
-            let cached_actual = self.cached_actual_total_bytes.get();
-            if cached_actual > 0 && self.cached_actual_memory_dirty.get() == self.dirty {
-                let removed_actual = self
-                    .entries
-                    .per_live_entry_bytes(key.len())
-                    .saturating_add(entry.value.actual_heap_bytes());
-                Some(cached_actual.saturating_sub(removed_actual))
-            } else {
-                None
-            }
+        let actual_value_remaining = if self.cached_actual_memory_valid.get() {
+            let removed_val = entry.value.actual_heap_bytes();
+            let side_unchanged = self.cached_actual_memory_dirty.get() == self.dirty
+                && !matches!(&entry.value, Value::Stream(_))
+                && !self.key_has_expiry(key);
+            Some((
+                self.cached_value_heap_bytes
+                    .get()
+                    .saturating_sub(removed_val),
+                side_unchanged,
+            ))
+        } else {
+            None
         };
-        if est_next.is_none() && actual_next.is_none() {
+        if est_remaining.is_none() && actual_value_remaining.is_none() {
             return None;
         }
-        Some((self.dirty, est_next, actual_next))
+        Some(CachedMemoryRemoval {
+            before_dirty: self.dirty,
+            est_remaining,
+            actual_value_remaining,
+        })
     }
 
-    fn adjust_cached_memory_usage_after_remove(
-        &self,
-        removal: Option<(u64, Option<usize>, Option<usize>)>,
-    ) {
-        if let Some((before, est_remaining, actual_remaining)) = removal
-            && before.saturating_add(1) == self.dirty
+    fn adjust_cached_memory_usage_after_remove(&self, removal: Option<CachedMemoryRemoval>) {
+        if let Some(CachedMemoryRemoval {
+            before_dirty,
+            est_remaining,
+            actual_value_remaining,
+        }) = removal
+            && before_dirty.saturating_add(1) == self.dirty
         {
             if let Some(remaining_bytes) = est_remaining {
                 self.cached_memory_usage_bytes.set(remaining_bytes);
                 self.cached_memory_usage_dirty.set(self.dirty);
             }
-            if let Some(remaining_actual) = actual_remaining {
-                self.cached_actual_total_bytes.set(remaining_actual);
-                self.cached_actual_memory_dirty.set(self.dirty);
+            if let Some((remaining_val, side_unchanged)) = actual_value_remaining {
+                self.cached_value_heap_bytes.set(remaining_val);
+                if side_unchanged {
+                    self.cached_actual_memory_dirty.set(self.dirty);
+                }
             }
         }
     }
@@ -44706,31 +44892,26 @@ impl Store {
             }
 
             MaxmemoryPolicy::AllkeysRandom => {
-                let n = self.entries.len();
-                if n == 0 {
-                    return None;
-                }
-                let rand_val = self.next_rand();
-                let idx = rand_val as usize % n;
-                self.entries.keys().nth(idx).map(|k| k.to_vec())
+                // O(1) random bucket+chain draw (mirrors Redis `dictGetRandomKey`),
+                // replacing the prior O(N) `entries.keys().nth(idx)` full walk.
+                let (entries, rng_seed) = (&self.entries, &mut self.rng_seed);
+                let mut next_rand = || {
+                    *rng_seed = rng_seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                    *rng_seed
+                };
+                entries.random_sample(&mut next_rand).map(|(k, _)| k.to_vec())
             }
 
             MaxmemoryPolicy::VolatileRandom => {
-                let n = self
-                    .entries
-                    .keys()
-                    .filter(|key| self.key_has_expiry(key.as_ref()))
-                    .count();
+                // Sample directly from `expiry_deadlines` (O(1) len, volatile keys only)
+                // instead of scanning all persistent keys twice.
+                let n = self.expiry_deadlines.len();
                 if n == 0 {
                     return None;
                 }
                 let rand_val = self.next_rand();
                 let idx = rand_val as usize % n;
-                self.entries
-                    .iter()
-                    .filter(|(key, _)| self.key_has_expiry(key.as_ref()))
-                    .nth(idx)
-                    .map(|(k, _)| k.to_vec())
+                self.expiry_deadlines.keys().nth(idx).map(|k| k.to_vec())
             }
         }
     }
@@ -44892,107 +45073,56 @@ impl Store {
 
     // ── Function library management ─────────────────────────────────
 
-    /// Load a function library. Parses the library code to extract metadata.
-    /// Returns the library name on success.
-    /// Validate a function library's metadata header (`#!<engine> name=<name>`)
-    /// WITHOUT registering anything, returning the library name. Split out so
-    /// fr-command can honour upstream's "metadata errors precede compile errors"
-    /// precedence when it pre-compiles the body before mutating the store.
-    /// (frankenredis-sg7b4)
-    fn extract_lib_metadata(code_str: &str) -> Result<(String, String), StoreError> {
-        if !code_str.starts_with("#!") {
+    /// Validate the shebang before compiling or installing a library. Live
+    /// loads, restores and persistence replay must agree on its identity.
+    fn extract_lib_metadata(code: &[u8]) -> Result<(String, String), StoreError> {
+        if !code.starts_with(b"#!") {
             return Err(StoreError::GenericError(
                 "ERR Missing library metadata".to_string(),
             ));
         }
 
-        // Upstream functions.c::functionExtractLibMetaData splits the
-        // shebang on the FIRST `\n`. If the payload contains no
-        // newline at all, the shebang is considered unterminated and
-        // upstream returns 'Invalid library metadata' — distinct from
-        // the empty-body 'No functions registered' wording. fr
-        // previously fell through to the function-extraction loop on
-        // a single-line payload, surfacing the wrong wording.
-        // (frankenredis-fnhdr)
-        let first_line = match code_str.find('\n') {
-            Some(i) => &code_str[..i],
-            None => {
-                return Err(StoreError::GenericError(
-                    "ERR Invalid library metadata".to_string(),
-                ));
-            }
+        // functions.c finds the newline with strchr, then splits the *whole*
+        // line before dropping "#!". A NUL in the Lua body is unrelated.
+        let invalid = || StoreError::GenericError("ERR Invalid library metadata".to_string());
+        let end = code
+            .iter()
+            .position(|&b| b == b'\n' || b == 0)
+            .filter(|&i| code[i] == b'\n')
+            .ok_or_else(invalid)?;
+        let parts = fr_config::split_redis_args(&code[..end]).map_err(|_| invalid())?;
+        let Some((first, fields)) = parts.split_first() else {
+            return Err(invalid());
         };
-
-        let header = &first_line[2..].trim();
-        // Preserve the original engine-name casing for the error
-        // wording while keeping the comparison case-insensitive
-        // (upstream strcasecmp). (frankenredis-fneng)
-        let mut engine_display = String::new();
-        let mut lib_name = String::new();
-        // Upstream functions.c rejects a duplicate `name=` token with
-        // a dedicated wording rather than silently overwriting.
-        // (frankenredis-fnhdr)
-        let mut name_seen = false;
-
-        for (i, part) in header.split_whitespace().enumerate() {
-            if i == 0 {
-                engine_display = part.to_string();
-            } else if let Some(name) = part.strip_prefix("name=") {
-                if name_seen {
-                    return Err(StoreError::GenericError(
-                        "ERR Invalid metadata value, name argument was given multiple times"
-                            .to_string(),
-                    ));
-                }
-                lib_name = name.to_string();
-                name_seen = true;
-            } else {
-                // Upstream functions.c rejects any meta token beyond
-                // the engine and `name=...` with a dedicated wording.
-                // fr previously silently ignored unknown tokens.
-                // (frankenredis-fnmeta)
+        let engine = first.strip_prefix(b"#!").ok_or_else(invalid)?;
+        let mut name = None;
+        for field in fields {
+            if !field
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"name="))
+            {
                 return Err(StoreError::GenericError(format!(
-                    "ERR Invalid metadata value given: {part}"
+                    "ERR Invalid metadata value given: {}",
+                    String::from_utf8_lossy(field)
                 )));
             }
+            if name.replace(&field[5..]).is_some() {
+                return Err(StoreError::GenericError(
+                    "ERR Invalid metadata value, name argument was given multiple times"
+                        .to_string(),
+                ));
+            }
         }
 
-        // Upstream functions.c validates the meta header in this
-        // order:
-        //   1. engine token present (else "Missing library metadata")
-        //   2. engine name registered (else "Engine 'X' not found")
-        //   3. lib name present (else "Library name was not given")
-        //   4. lib name charset (else "Library names can only ...")
-        // Match that ordering so peers and conformance fixtures see
-        // the same error precedence. (br-frankenredis-r85v)
-        if engine_display.is_empty() {
-            return Err(StoreError::GenericError(
-                "ERR Missing library metadata".to_string(),
-            ));
-        }
-        let engine = engine_display.to_ascii_uppercase();
-        if engine != "LUA" {
-            return Err(StoreError::GenericError(format!(
-                "ERR Engine '{engine_display}' not found"
-            )));
-        }
-        // Upstream functions.c distinguishes a MISSING `name=` token from a
-        // present-but-empty one: `libraryGetMetaData` reports "Library name was
-        // not given" only when the field is absent, whereas `name=` with an
-        // empty/whitespace value falls through to functionsVerifyName, which
-        // fails the same charset+length check as any other invalid name ("...
-        // must be at least one character long"). fr previously collapsed both
-        // into "name was not given" because it only inspected the parsed value.
-        // (frankenredis-fnemptyname)
-        if !name_seen {
-            return Err(StoreError::GenericError(
-                "ERR Library name was not given".to_string(),
-            ));
-        }
+        // functionsCreateWithLibraryCtx verifies the decoded name before
+        // looking up the engine. A present but empty name fails verification.
+        let lib_name = name.ok_or_else(|| {
+            StoreError::GenericError("ERR Library name was not given".to_string())
+        })?;
         if lib_name.is_empty()
             || !lib_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
         {
             return Err(StoreError::GenericError(
                 "ERR Library names can only contain letters, numbers, \
@@ -45001,7 +45131,13 @@ impl Store {
                     .to_string(),
             ));
         }
-        Ok((lib_name, engine))
+        if !engine.eq_ignore_ascii_case(b"lua") {
+            return Err(StoreError::GenericError(format!(
+                "ERR Engine '{}' not found",
+                String::from_utf8_lossy(engine)
+            )));
+        }
+        Ok((String::from_utf8_lossy(lib_name).into_owned(), "LUA".into()))
     }
 
     /// Validate a FUNCTION LOAD metadata header independently of live library names.
@@ -45015,12 +45151,7 @@ impl Store {
         code: &[u8],
         replace: bool,
     ) -> Result<(String, String), StoreError> {
-        // Only the shebang is text. Lua source after the newline can contain arbitrary bytes.
-        let header = code
-            .split_inclusive(|&b| b == b'\n')
-            .next()
-            .unwrap_or_default();
-        let (lib_name, engine) = Self::extract_lib_metadata(&String::from_utf8_lossy(header))?;
+        let (lib_name, engine) = Self::extract_lib_metadata(code)?;
         if !replace && self.function_libraries.contains_key(&lib_name) {
             return Err(StoreError::GenericError(format!(
                 "ERR Library '{lib_name}' already exists"
@@ -45432,7 +45563,7 @@ impl Store {
     /// Whether the library `code` declares in its `#!<engine> name=` header is already loaded.
     #[must_use]
     pub fn function_library_loaded_for_code(&self, code: &[u8]) -> bool {
-        Self::extract_lib_metadata(&String::from_utf8_lossy(code))
+        Self::extract_lib_metadata(code)
             .is_ok_and(|(name, _)| self.function_libraries.contains_key(&name))
     }
 
@@ -46133,6 +46264,7 @@ impl Store {
             self.record_keyspace_miss(key);
             return None;
         }
+        self.drop_expired_hash_fields(key, now_ms);
         if let Some(bytes) = self.dump_key_raw(key) {
             self.stat_keyspace_hits = self.stat_keyspace_hits.saturating_add(1);
             Some(bytes)
@@ -46154,6 +46286,7 @@ impl Store {
             self.record_keyspace_miss(key);
             return f(None);
         }
+        self.drop_expired_hash_fields(key, now_ms);
         let mut hit = false;
         let out = self.dump_key_raw_with_slice(key, |opt| {
             hit = opt.is_some();
@@ -46379,7 +46512,24 @@ impl Store {
                 }
             }
             Value::Hash(h) => {
-                if let Some((raw, pair_count, max_entry_len)) = h.retained_rdb_string()
+                let deadlines = self.hash_field_ttls(key);
+                if !deadlines.is_empty() {
+                    // This is the same private body as SAVE, without the key.
+                    // Never cache it. HPERSIST and lazy expiry change deadlines
+                    // independently of the entry's modification count.
+                    buf.push(fr_persist::RDB_TYPE_HASH_WITH_TTLS);
+                    fr_persist::encode_hash_with_ttls_body(
+                        &mut buf,
+                        h.iter().map(|(field, value)| {
+                            let at = deadlines
+                                .binary_search_by(|(name, _)| name.cmp(&field))
+                                .ok()
+                                .map(|i| deadlines[i].1);
+                            (field, value, at)
+                        }),
+                        fr_persist::rdb_compression_enabled(),
+                    );
+                } else if let Some((raw, pair_count, max_entry_len)) = h.retained_rdb_string()
                     && pair_count <= self.hash_max_listpack_entries
                     && max_entry_len <= self.hash_max_listpack_value
                     && (fr_persist::rdb_compression_enabled()
@@ -46686,6 +46836,8 @@ impl Store {
         // payload whose object legitimately overlaps the footer region still
         // decodes. (frankenredis-b19ln)
         let data_end = payload.len();
+        let mut restored_hash_expiry = HashFieldExpiryMetadata::default();
+        let mut all_fields_expired = false;
         let mut restored_stream_last_id = None;
         let mut restored_stream_entries_added = None;
         let mut restored_stream_max_deleted_id = None;
@@ -46753,6 +46905,37 @@ impl Store {
                     set,
                     self.set_max_intset_entries,
                 ))
+            }
+            fr_persist::RDB_TYPE_HASH_WITH_TTLS => {
+                // This private format has no upstream footer-overlap or
+                // trailing-byte exception. Validate even the elapsed fields
+                // before changing a REPLACE destination or its side metadata.
+                let body = payload
+                    .get(cursor..version_offset)
+                    .ok_or(StoreError::InvalidDumpPayload)?;
+                let (fields, consumed) = fr_persist::decode_hash_with_ttls_body(body)
+                    .ok_or(StoreError::InvalidDumpPayload)?;
+                if consumed != body.len()
+                    || !fields.iter().any(|(_, _, at)| at.is_some())
+                    || restore_items_have_duplicate_key(&fields, |(f, _, _)| f.as_slice())
+                {
+                    return Err(StoreError::InvalidDumpPayload);
+                }
+                // During historical replay a later HPERSIST can still rescue
+                // a deadline that is in the past by the recovery clock.
+                let reap = !expiration_disabled() && !self.expiry_deletion_paused;
+                let mut pairs = Vec::with_capacity(fields.len());
+                for (field, value, deadline) in fields {
+                    if let Some(at) = deadline {
+                        if reap && at <= now_ms {
+                            continue;
+                        }
+                        restored_hash_expiry.deadlines.push((field.clone(), at));
+                    }
+                    pairs.push((field, value));
+                }
+                all_fields_expired = pairs.is_empty();
+                Value::Hash(HashFieldMap::from_unique_pairs(pairs))
             }
             RDB_TYPE_HASH => {
                 // Hash
@@ -47246,7 +47429,9 @@ impl Store {
         // propagation replaces the RESTORE itself, while `last_del_removed`
         // is populated only when keyspace notifications are enabled.
         // Without REPLACE nothing is deleted. +OK either way.
-        if expires_at_ms.is_some_and(|expiry| expiry <= now_ms) && !expiration_disabled() {
+        if all_fields_expired
+            || (expires_at_ms.is_some_and(|expiry| expiry <= now_ms) && !expiration_disabled())
+        {
             if replace && self.del_inner(std::slice::from_ref(&key), now_ms) > 0 {
                 self.restore_discard_deletions.push(key.to_vec());
             }
@@ -47367,6 +47552,9 @@ impl Store {
                     self.stream_max_deleted_ids.remove(key);
                 }
             }
+        }
+        if !restored_hash_expiry.deadlines.is_empty() {
+            self.replace_hash_field_expiry_metadata(key, restored_hash_expiry);
         }
         if let Some(last_id) = restored_stream_last_id {
             self.stream_last_ids.insert(key.to_vec(), last_id);
@@ -89316,6 +89504,37 @@ mod tests {
     }
 
     #[test]
+    fn zset_range_visitor_break_stops_in_cell_and_skips_later_cells() {
+        use std::ops::ControlFlow;
+
+        for size in [8, 512] {
+            let mut store = Store::new();
+            let items: Vec<_> = (0..size)
+                .map(|i| (f64::from(i), i.to_string().into_bytes()))
+                .collect();
+            store.zadd(b"z", &items, 0).unwrap();
+            let mut scores = Vec::new();
+            let found = store
+                .zset_try_for_each_in_score_ranges(
+                    b"z",
+                    &[(4.0, 7.0), (0.0, 3.0)],
+                    1,
+                    |_, score| {
+                        scores.push(score);
+                        if score == 5.0 {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    },
+                )
+                .unwrap();
+            assert!(found);
+            assert_eq!(scores, [4.0, 5.0]);
+        }
+    }
+
+    #[test]
     fn sorted_set_lex_ranges_reject_unprefixed_bounds() {
         fn assert_invalid_lex_error<T: std::fmt::Debug>(result: Result<T, StoreError>) {
             assert!(
@@ -91925,6 +92144,68 @@ mod tests {
     }
 
     #[test]
+    fn dump_hash_selects_private_format_only_while_deadlines_exist() {
+        let mut store = Store::new();
+        store.hset(b"h", b"f".to_vec(), b"v".to_vec(), 0).unwrap();
+        let plain = store.dump_key(b"h", 1).unwrap();
+        assert_eq!(plain[0], RDB_TYPE_HASH_LISTPACK);
+        for at in [500, 300] {
+            store.hash_field_set_abs_expiry(b"h", b"f", at, HashFieldTtlCondition::None, 2);
+            // Independent wire expectation, including length and endianness.
+            let mut body = vec![100, 1, 1, b'f', 1, b'v'];
+            body.extend_from_slice(&at.to_le_bytes());
+            let expected = append_dump_footer(body);
+            store.dump_key_with_slice(b"h", 3, |bytes| {
+                assert_eq!(bytes, Some(expected.as_slice()));
+            });
+            assert_eq!(store.dump_key_raw(b"h"), Some(expected));
+        }
+        store.hash_field_persist(b"h", b"f");
+        assert_eq!(store.dump_key(b"h", 4), Some(plain));
+        store.hash_field_set_abs_expiry(b"h", b"f", 10, HashFieldTtlCondition::None, 4);
+        assert!(store.dump_key(b"h", 10).is_none());
+    }
+
+    #[test]
+    fn private_hash_restore_validates_before_replacing_and_honors_the_replay_clock() {
+        let mut store = Store::new();
+        store.hset(b"h", b"f".to_vec(), b"old".to_vec(), 0).unwrap();
+        store.hash_field_set_abs_expiry(b"h", b"f", 500, HashFieldTtlCondition::None, 0);
+        let original = store.dump_key(b"h", 1).unwrap();
+        let mut body = vec![100, 1, 1, b'f', 1, b'v'];
+        body.extend_from_slice(&20_u64.to_le_bytes());
+        let mut duplicate = body.clone();
+        duplicate[1] = 2;
+        duplicate.extend_from_slice(&body[2..]);
+        let mut extra = body.clone();
+        extra.push(0);
+        for invalid in [
+            vec![100, 0],
+            vec![100, 0x80, 255, 255, 255, 255],
+            body[..body.len() - 1].to_vec(),
+            duplicate,
+            extra,
+        ] {
+            assert_eq!(
+                store.restore_key(b"h", 0, &append_dump_footer(invalid), true, 30),
+                Err(StoreError::InvalidDumpPayload)
+            );
+            assert_eq!(store.dump_key(b"h", 30).as_ref(), Some(&original));
+        }
+
+        let payload = append_dump_footer(body);
+        store.restore_key(b"h", 0, &payload, true, 30).unwrap();
+        assert_eq!(store.take_restore_discard_deletions(), vec![b"h".to_vec()]);
+        assert!(store.dump_key_raw(b"h").is_none());
+        super::with_expiration_disabled(|| {
+            store.restore_key(b"h", 0, &payload, false, 30).unwrap();
+            assert_eq!(store.dump_key(b"h", 30), Some(payload));
+            store.hash_field_persist(b"h", b"f");
+        });
+        assert_eq!(store.hget(b"h", b"f", 31).unwrap(), Some(b"v".to_vec()));
+    }
+
+    #[test]
     fn dump_restore_sorted_set_round_trip() {
         let mut store = Store::new();
         store
@@ -94114,31 +94395,74 @@ mod tests {
     }
 
     #[test]
+    fn function_load_quoted_metadata_survives_dump_and_failed_replace() {
+        let mut store = Store::new();
+        let code =
+            b"#!Lua NaMe=\"a\\x42\"\r\nredis.register_function('f', function() return 7 end)";
+        assert_eq!(store.function_load(code, false).unwrap(), "aB");
+        for alias in [
+            b"#!lua name='aB'\n".as_slice(),
+            b"#!lua \"name=aB\"\n",
+            b"#!lua NAME=aB\n\0\xff",
+        ] {
+            assert!(store.function_library_loaded_for_code(alias));
+            assert_eq!(
+                store.function_load_header(alias, false),
+                Err(StoreError::GenericError(
+                    "ERR Library 'aB' already exists".into()
+                ))
+            );
+        }
+        let saved = store.function_dump();
+        for malformed in [
+            b"#!lua name=\"aB\n".as_slice(),
+            b"#!lua name='aB'junk\n",
+            b"#!lua name=aB\0\n",
+        ] {
+            let err = StoreError::GenericError("ERR Invalid library metadata".into());
+            assert_eq!(
+                store.function_validate_metadata(malformed),
+                Err(err.clone())
+            );
+            assert_eq!(store.function_load(malformed, true), Err(err));
+            assert_eq!(store.function_dump(), saved);
+        }
+        let mut restored = Store::new();
+        restored.function_restore(&saved, "APPEND").unwrap();
+        assert_eq!(restored.function_list(Some("aB"))[0].code, code);
+    }
+
+    #[test]
     fn function_load_meta_header_validation_order_matches_upstream() {
-        // Upstream functions.c validates the meta header as
-        // engine-present → engine-registered → name-present →
-        // name-charset. Confirm our gates fire in the same order
-        // so a script with multiple defects surfaces the upstream-
-        // expected error first. (br-frankenredis-r85v)
+        // Redis 7.2.4 extracts all fields and verifies the name before
+        // engine lookup, even for an empty or unknown engine.
         let mut store = Store::new();
 
-        // No engine, no name → "Missing library metadata".
-        let err = store
-            .function_load(b"#!\nx", false)
-            .expect_err("missing engine must error");
-        assert_eq!(
-            err,
-            StoreError::GenericError("ERR Missing library metadata".to_string())
-        );
-
-        // Bad engine + bad name → engine error fires first.
-        // (frankenredis-fneng) Engine name preserves user casing.
+        for (code, expected) in [
+            (b"no header\n".as_slice(), "ERR Missing library metadata"),
+            (b"#!\nx", "ERR Library name was not given"),
+            (b"#!python\nx", "ERR Library name was not given"),
+            (b"#! name=test\nx", "ERR Engine '' not found"),
+            (b"#!python name=lib\nx", "ERR Engine 'python' not found"),
+            (
+                b"#!lua name='lib' NAME=other\n",
+                "ERR Invalid metadata value, name argument was given multiple times",
+            ),
+        ] {
+            assert_eq!(
+                store.function_load(code, false),
+                Err(StoreError::GenericError(expected.into()))
+            );
+        }
         let err = store
             .function_load(b"#!python name=lib-bad\nx", false)
-            .expect_err("bad engine must error first");
+            .expect_err("bad library name must error first");
         assert_eq!(
             err,
-            StoreError::GenericError("ERR Engine 'python' not found".to_string())
+            StoreError::GenericError(
+                "ERR Library names can only contain letters, numbers, or underscores(_) and must be at least one character long"
+                    .to_string()
+            )
         );
 
         // Good engine + missing name → name-not-given fires.
@@ -94186,8 +94510,7 @@ mod tests {
                 .expect_err("empty name= must error"),
             charset_err
         );
-        // `name=` followed by only whitespace (split_whitespace yields the bare
-        // `name=` token → empty value).
+        // Whitespace after the equals sign leaves the name empty.
         assert_eq!(
             store
                 .function_load(
@@ -98089,6 +98412,73 @@ mod tests {
     }
 
     #[test]
+    fn sparse_growth_refreshes_pressure_before_the_next_command() {
+        for existing in [false, true] {
+            for kind in ["setbit", "setrange", "bitfield"] {
+                let mut store = Store::new();
+                store.use_calibrated_maxmemory = true;
+                store.set(b"tracked".to_vec(), b"x".to_vec(), Some(10_000), 1);
+                if existing {
+                    store.set(b"large".to_vec(), b"x".to_vec(), None, 1);
+                }
+                let base = store.actual_memory_usage_bytes_exact();
+                let limit = base + 102_400;
+                store.maxmemory_bytes_live = limit;
+                match kind {
+                    "setbit" => assert!(!store.setbit(b"large", 1_600_000, false, 2).unwrap()),
+                    "setrange" => {
+                        assert_eq!(store.setrange(b"large", 200_000, b"x", 2).unwrap(), 200_001);
+                    }
+                    _ => {
+                        let op = super::BitfieldOp::Set {
+                            offset: 1_600_000,
+                            bits: 8,
+                            signed: false,
+                        };
+                        let replies = store
+                            .bitfield_apply_ops(b"large", &[op], 2, |_, _| Some(0))
+                            .unwrap();
+                        assert_eq!(replies, [Some(0)]);
+                    }
+                }
+                // INFO would refresh the cache and conceal a stale first decision.
+                let pressure = store.classify_maxmemory_pressure(limit, 0);
+                assert!(pressure.bytes_to_free > 0, "{kind}, existing={existing}");
+                let exact = store.actual_memory_usage_bytes_exact();
+                assert_eq!(pressure.logical_usage_bytes, exact);
+                assert_eq!(
+                    store
+                        .classify_maxmemory_pressure(limit, exact)
+                        .bytes_to_free,
+                    0
+                );
+                // Writing within capacity must not keep scheduling heap walks.
+                store.setbit(b"large", 128, true, 3).unwrap();
+                assert_eq!(store.pending_string_growth.get(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_allocations_accumulate_but_only_live_bytes_can_trigger_eviction() {
+        let mut store = Store::new();
+        store.use_calibrated_maxmemory = true;
+        store.set(b"a".to_vec(), b"x".to_vec(), None, 0);
+        store.set(b"b".to_vec(), b"x".to_vec(), None, 0);
+        let limit = store.actual_memory_usage_bytes_exact() + 100_000;
+        store.maxmemory_bytes_live = limit;
+        store.setrange(b"a", 60_000, b"x", 1).unwrap();
+        assert_eq!(store.classify_maxmemory_pressure(limit, 0).bytes_to_free, 0);
+        store.setbit(b"b", 480_000, false, 2).unwrap();
+        assert!(store.classify_maxmemory_pressure(limit, 0).bytes_to_free > 0);
+        store.set(b"a".to_vec(), b"x".to_vec(), None, 3);
+        store.set(b"b".to_vec(), b"x".to_vec(), None, 3);
+        store.setbit(b"a", 1_600_000, false, 4).unwrap();
+        store.set(b"a".to_vec(), b"x".to_vec(), None, 5);
+        assert_eq!(store.classify_maxmemory_pressure(limit, 0).bytes_to_free, 0);
+    }
+
+    #[test]
     fn setrange_and_setbit_large_sparse_growth_preserves_prefix_and_zeros() {
         let mut store = Store::new();
         let big_off = 5 * 1024 * 1024; // > SPARSE_ZERO_ALLOC_THRESHOLD (4 MiB)
@@ -98571,6 +98961,56 @@ mod tests {
         assert_eq!(
             store.actual_memory_usage_bytes_for_maxmemory(64 * 1024 * 1024),
             base_mm
+        );
+    }
+
+    #[test]
+    fn incremental_value_heap_cache_matches_full_rescan_and_random_policies_evict() {
+        let mut store = Store::new();
+        store.use_calibrated_maxmemory = true;
+        store.stat_used_memory_startup = 800_000;
+        // Prime the calibrated value-heap cache.
+        store.set_plain_borrowed(b"seed", b"init", 1_000);
+        let _ = store.actual_memory_usage_bytes_exact();
+        assert!(store.cached_actual_memory_valid.get());
+
+        // Mix new SET, overwrite SET (inline -> heap -> inline), HSET (listpack -> hashtable),
+        // and HSET_MANY while asserting the O(1) incremental cache stays bit-exact.
+        store.set_plain_borrowed(b"s1", &vec![b'a'; 1024], 1_001);
+        store.set_plain_borrowed(b"s1", b"42", 1_002);
+        store.set_plain_borrowed(b"s2", &vec![b'b'; 512], 1_003);
+        store.hset_borrowed_slice(b"h1", b"f0", b"v0", 1_004).unwrap();
+        store
+            .hset_borrowed_slice(b"h1", b"f1", &vec![b'c'; 512], 1_005)
+            .unwrap();
+        store
+            .hset_many(
+                b"h2",
+                vec![
+                    (b"a".to_vec(), vec![b'd'; 256]),
+                    (b"b".to_vec(), vec![b'e'; 256]),
+                ],
+                1_006,
+            )
+            .unwrap();
+        assert_eq!(store.cached_actual_memory_dirty.get(), store.dirty);
+        let incremental_exact = store.actual_memory_usage_bytes_exact();
+        // Force a cold full rescan and assert bit-for-bit equality.
+        store.cached_actual_memory_valid.set(false);
+        let rescanned_exact = store.actual_memory_usage_bytes_exact();
+        assert_eq!(incremental_exact, rescanned_exact);
+
+        // Verify O(1) AllkeysRandom and expiry_deadlines-backed VolatileRandom eviction.
+        store.maxmemory_policy = MaxmemoryPolicy::AllkeysRandom;
+        let victim = store.select_eviction_candidate(1_010, 5);
+        assert!(victim.is_some());
+
+        store.maxmemory_policy = MaxmemoryPolicy::VolatileRandom;
+        assert_eq!(store.select_eviction_candidate(1_010, 5), None);
+        store.set(b"vkey".to_vec(), b"v".to_vec(), Some(10_000), 1_010);
+        assert_eq!(
+            store.select_eviction_candidate(1_010, 5),
+            Some(b"vkey".to_vec())
         );
     }
 }

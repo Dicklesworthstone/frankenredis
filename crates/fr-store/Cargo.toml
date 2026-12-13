@@ -4,6 +4,7 @@ version = "0.3.0"
 edition = "2024"
 
 [dependencies]
+fr-config = { version = "0.3.0", path = "../fr-config" }
 fr-expire = { version = "0.3.0", path = "../fr-expire" }
 fr-protocol = { version = "0.3.0", path = "../fr-protocol" }
 fr-persist = { version = "0.3.0", path = "../fr-persist" }
