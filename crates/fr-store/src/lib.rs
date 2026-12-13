@@ -385,7 +385,57 @@ fn materialize_pending(skeleton: &fr_persist::UpstreamStreamSkeleton) -> PackedS
     log
 }
 
+const LAZYFREE_THRESHOLD: usize = 64;
+
+/// Count a Redis compressed radix subtree over sorted, big-endian stream IDs.
+/// A common path needs one compressed node, a split one branch, and each
+/// terminal one leaf. Recursion consumes at least one of the 16 bytes.
+fn stream_radix_nodes(ids: &[u128], depth: u32) -> usize {
+    let Some((&first, &last)) = ids.first().zip(ids.last()) else {
+        return 1; // Empty root.
+    };
+    if first == last {
+        return 1 + usize::from(depth < 16);
+    }
+    let split = (first ^ last).leading_zeros() / 8;
+    let shift = 8 * (15 - split);
+    let children = ids.chunk_by(|a, b| (a >> shift) == (b >> shift));
+    1 + usize::from(depth < split)
+        + children
+            .map(|group| stream_radix_nodes(group, split + 1))
+            .sum::<usize>()
+}
+
+fn stream_free_effort(ids: impl Iterator<Item = StreamId>) -> usize {
+    // The root and one leaf per key already exceed the threshold for
+    // large streams. Only inspect small directories, never stream fields.
+    if ids.size_hint().0 >= LAZYFREE_THRESHOLD {
+        return LAZYFREE_THRESHOLD + 1;
+    }
+    let mut keys = [0_u128; LAZYFREE_THRESHOLD];
+    let mut len = 0;
+    for (ms, seq) in ids {
+        keys[len] = (u128::from(ms) << 64) | u128::from(seq);
+        len += 1;
+        if len == LAZYFREE_THRESHOLD {
+            return LAZYFREE_THRESHOLD + 1;
+        }
+    }
+    // A restored record may supply macro nodes out of order.
+    keys[..len].sort_unstable();
+    stream_radix_nodes(&keys[..len], 0)
+}
+
 impl StreamEntries {
+    fn lazyfree_effort(&self) -> usize {
+        match &self.repr {
+            StreamRepr::Ready(log) => stream_free_effort(log.macro_node_ids()),
+            // A read can populate the decoded cache with different packing.
+            // Until a mutation, the retained RDB still defines the radix keys.
+            StreamRepr::Pending { skeleton, .. } => stream_free_effort(skeleton.macro_node_ids()),
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -15203,7 +15253,7 @@ impl Store {
     /// set with hundreds of elements still has one allocation. Use the same
     /// sticky encoding flags as OBJECT ENCODING, even after CONFIG changes.
     fn expensive_to_free(&self, key: &[u8]) -> bool {
-        const LIMIT: usize = 64;
+        const LIMIT: usize = LAZYFREE_THRESHOLD;
         let Some(entry) = self.entries.get(key) else {
             return false;
         };
@@ -15220,9 +15270,9 @@ impl Store {
                     && quicklist_nodes_up_to(l, self.list_max_listpack_size, LIMIT + 1) > LIMIT
             }
             Value::Stream(s) => {
-                // Estimate the radix root and macro nodes without decoding a
-                // restored stream. Match Redis's first-group PEL estimate.
-                let nodes = 1 + s.len().div_ceil(self.effective_stream_node_max_entries());
+                // The current XADD limit cannot describe nodes built before
+                // CONFIG SET, partially deleted nodes, or a retained RDB.
+                let nodes = s.lazyfree_effort();
                 let groups = self.stream_groups.get(key).map_or(0, |groups| {
                     let pending = groups.values().next().map_or(0, |g| g.pending.len());
                     groups.len().saturating_mul(1 + pending)
@@ -57846,6 +57896,50 @@ mod tests {
             assert_eq!(store.get(b"key", 2).unwrap(), Some(b"new".to_vec()));
             assert_eq!(store.del_borrowed(&[b"key"], 3), 1);
             store.reset_info_stats();
+        }
+    }
+
+    #[test]
+    fn lazyfree_stream_radix_prefixes_straddle_the_strict_threshold() {
+        // Redis 7.2.4 XINFO STREAM with one entry per macro node.
+        // Changing milliseconds leaves a compressed sequence suffix per
+        // child. Contiguous sequence IDs diverge at the very last byte.
+        for (count, by_ms, nodes) in [
+            (31, true, 64),
+            (32, true, 66),
+            (62, false, 64),
+            (63, false, 65),
+        ] {
+            let mut store = Store::new();
+            store.stream_node_max_entries = 1;
+            for i in 1..=count {
+                let id = if by_ms { (i, 0) } else { (0, i) };
+                store.xadd(b"s", id, &[(b"f", b"v")], i).unwrap();
+            }
+            let Value::Stream(stream) = &store.entries.get(b"s".as_slice()).unwrap().value else {
+                panic!("XADD did not create a stream");
+            };
+            assert_eq!(stream.lazyfree_effort(), nodes);
+            assert_eq!(store.delete_user_keys(&[b"s"], count, true), 1);
+            let (pending, completed) = store.lazyfree_counts();
+            assert_eq!(pending + completed, usize::from(nodes > 64));
+        }
+    }
+
+    #[test]
+    fn lazyfree_stream_uses_existing_nodes_after_config_changes() {
+        // Both streams have the same length at deletion. Reapplying the
+        // latest cap to XLEN predicts the opposite outcome for each.
+        for (initial_cap, later_cap, freed) in [(2, 100, 1), (100, 2, 0)] {
+            let mut store = Store::new();
+            store.stream_node_max_entries = initial_cap;
+            for id in 1..=200 {
+                store.xadd(b"s", (id, 0), &[(b"foo", b"bar")], id).unwrap();
+            }
+            store.stream_node_max_entries = later_cap;
+            assert_eq!(store.delete_user_keys(&[b"s"], 201, true), 1);
+            let (pending, completed) = store.lazyfree_counts();
+            assert_eq!(pending + completed, freed);
         }
     }
 

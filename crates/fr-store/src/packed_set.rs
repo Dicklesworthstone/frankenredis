@@ -4519,6 +4519,13 @@ impl<'a> Iterator for FieldsRefIter<'a> {
 }
 
 impl PackedStreamLog {
+    pub(crate) fn macro_node_ids(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.nodes
+            .keys()
+            .copied()
+            .chain(self.tail.as_ref().and_then(StreamNode::first_id))
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()

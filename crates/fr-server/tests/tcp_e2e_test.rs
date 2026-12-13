@@ -6553,6 +6553,159 @@ fn tcp_dbsize_and_flushdb() {
     server.join().expect("server thread");
 }
 
+// Redis tests/unit/lazyfree.tcl allows 50 * 100 ms for reclamation.
+// Completion can precede the first sample, so do not require an intermediate
+// pending count. The observer must still make progress while the writer lives.
+fn wait_for_lazyfree(observer: &mut BufferedTcpClient, expected: u64, memory_limit: u64) {
+    for attempt in 0..=50 {
+        assert_eq!(
+            observer.send_command(&[b"PING"]),
+            RespFrame::SimpleString("PONG".to_owned())
+        );
+        let info = observer.send_command(&[b"INFO", b"memory"]);
+        let used = parse_info_u64(&info, "used_memory");
+        let pending = parse_info_u64(&info, "lazyfree_pending_objects");
+        let freed = parse_info_u64(&info, "lazyfreed_objects");
+        assert!(pending <= expected && freed <= expected);
+        if pending == 0 && freed == expected && used < memory_limit {
+            return;
+        }
+        assert!(
+            attempt < 50,
+            "pending={pending} freed={freed} expected={expected} used={used} limit={memory_limit} rss={}",
+            parse_info_u64(&info, "used_memory_rss")
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn exercise_lazyfree_sets(spawn: impl FnOnce(u16) -> ManagedChild) {
+    let port = reserve_port();
+    let _server = spawn(port);
+    let mut writer = BufferedTcpClient::connect(port);
+    let mut observer = BufferedTcpClient::connect(port);
+    let ok = RespFrame::SimpleString("OK".to_owned());
+    let members: Vec<_> = (0..100_000).map(|i| i.to_string()).collect();
+    let mut args = vec![b"SADD".as_slice(), b"myset"];
+    args.extend(members.iter().map(String::as_bytes));
+    let memory = |client: &mut BufferedTcpClient| {
+        parse_info_u64(&client.send_command(&[b"INFO", b"memory"]), "used_memory")
+    };
+    for (flush, expected) in [(false, 1), (true, 2)] {
+        let before = memory(&mut observer);
+        assert_eq!(writer.send_command(&args), RespFrame::Integer(100_000));
+        assert_eq!(
+            observer.send_command(&[b"SCARD", b"myset"]),
+            RespFrame::Integer(100_000)
+        );
+        let peak = memory(&mut observer);
+        assert!(peak > before + 1_000_000, "before={before} peak={peak}");
+        assert_eq!(observer.send_command(&[b"WATCH", b"myset"]), ok);
+        if flush {
+            assert_eq!(writer.send_command(&[b"FLUSHDB", b"ASYNC"]), ok);
+        } else {
+            assert_eq!(
+                writer.send_command(&[b"UNLINK", b"myset"]),
+                RespFrame::Integer(1)
+            );
+        }
+        assert_eq!(
+            observer.send_command(&[b"EXISTS", b"myset"]),
+            RespFrame::Integer(0)
+        );
+        assert_eq!(observer.send_command(&[b"MULTI"]), ok);
+        assert_eq!(observer.send_command(&[b"EXEC"]), RespFrame::Array(None));
+        wait_for_lazyfree(&mut observer, expected, peak.min(2 * before));
+    }
+    // Database frees count keys, including values too cheap for UNLINK to defer.
+    assert_eq!(writer.send_command(&[b"MSET", b"a", b"1", b"b", b"2"]), ok);
+    assert_eq!(writer.send_command(&[b"FLUSHDB", b"ASYNC"]), ok);
+    wait_for_lazyfree(&mut observer, 4, u64::MAX);
+    assert_eq!(writer.send_command(&[b"CONFIG", b"RESETSTAT"]), ok);
+    wait_for_lazyfree(&mut observer, 0, u64::MAX);
+    send_shutdown_nosave(port);
+}
+
+fn exercise_lazyfree_streams(spawn: impl FnOnce(u16) -> ManagedChild) {
+    let port = reserve_port();
+    let _server = spawn(port);
+    let mut writer = BufferedTcpClient::connect(port);
+    let mut observer = BufferedTcpClient::connect(port);
+    let ok = RespFrame::SimpleString("OK".to_owned());
+    assert_eq!(
+        writer.send_command(&[b"CONFIG", b"SET", b"stream-node-max-entries", b"5"]),
+        ok
+    );
+    for i in 1..=1000 {
+        let id = format!("{i}-0");
+        let field = if i % 10 == 0 { b"bar" } else { b"foo" };
+        let value = i.to_string();
+        assert_eq!(
+            writer.send_command(&[b"XADD", b"s", id.as_bytes(), field, value.as_bytes()]),
+            RespFrame::BulkString(Some(id.into_bytes()))
+        );
+    }
+    assert_eq!(
+        writer.send_command(&[b"XGROUP", b"CREATE", b"s", b"g", b"0"]),
+        ok
+    );
+    assert!(matches!(
+        writer.send_command(&[
+            b"XREADGROUP", b"GROUP", b"g", b"Alice", b"COUNT", b"2", b"STREAMS", b"s", b">"
+        ]),
+        RespFrame::Array(Some(_))
+    ));
+    assert_eq!(
+        writer.send_command(&[b"XDEL", b"s", b"2-0"]),
+        RespFrame::Integer(1)
+    );
+    assert_eq!(
+        writer.send_command(&[b"XACK", b"s", b"g", b"1-0"]),
+        RespFrame::Integer(1)
+    );
+    assert_eq!(
+        writer.send_command(&[b"UNLINK", b"s"]),
+        RespFrame::Integer(1)
+    );
+    wait_for_lazyfree(&mut observer, 1, u64::MAX);
+
+    assert_eq!(writer.send_command(&[b"CONFIG", b"RESETSTAT"]), ok);
+    assert_eq!(
+        writer.send_command(&[b"XADD", b"s", b"1-0", b"a", b"b"]),
+        RespFrame::BulkString(Some(b"1-0".to_vec()))
+    );
+    assert_eq!(
+        writer.send_command(&[b"XGROUP", b"CREATE", b"s", b"g", b"$"]),
+        ok
+    );
+    assert_eq!(
+        writer.send_command(&[b"XGROUP", b"DESTROY", b"s", b"g"]),
+        RespFrame::Integer(1)
+    );
+    assert_eq!(
+        writer.send_command(&[b"UNLINK", b"s"]),
+        RespFrame::Integer(1)
+    );
+    wait_for_lazyfree(&mut observer, 0, u64::MAX);
+    send_shutdown_nosave(port);
+}
+
+#[test]
+fn tcp_lazyfree_sets() {
+    exercise_lazyfree_sets(|port| spawn_frankenredis(port, None));
+}
+
+#[test]
+fn tcp_lazyfree_streams() {
+    exercise_lazyfree_streams(|port| spawn_frankenredis(port, None));
+}
+
+#[test]
+fn tcp_lazyfree_legacy_redis_reference() {
+    exercise_lazyfree_sets(spawn_legacy_redis);
+    exercise_lazyfree_streams(spawn_legacy_redis);
+}
+
 #[test]
 fn tcp_replicaof_command_connects_to_legacy_primary_and_replicates_writes() {
     let primary_port = reserve_port();

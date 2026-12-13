@@ -962,6 +962,11 @@ pub struct UpstreamStreamSkeleton {
 }
 
 impl UpstreamStreamSkeleton {
+    /// Iterate over the retained radix keys without decoding any listpacks.
+    pub fn macro_node_ids(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.nodes.iter().map(|&(ms, seq, _)| (ms, seq))
+    }
+
     /// Decode every entry in the record, borrowing field names and values
     /// directly out of the retained macro-node blobs.
     pub fn entries(&self) -> Result<Vec<BorrowedStreamEntry<'_>>, UpstreamStreamError> {
