@@ -117,7 +117,7 @@ def child(argv, work, env):
             stop_proc(proc)
 
 
-def start(stack, role, binary, digest, debug, env, defaults):
+def start(stack, role, binary, digest, debug, env, defaults, *, port=None):
     work = Path(tempfile.mkdtemp(prefix=f"fr-{role}-"))
     flag = "--help" if role == "candidate" else "--version"
     info = subprocess.run([binary, flag], cwd=work, env=env, timeout=5,
@@ -126,9 +126,10 @@ def start(stack, role, binary, digest, debug, env, defaults):
     if info.returncode or not re.search(pattern, info.stdout):
         raise ValueError(f"{role} wrong binary or version: {binary}")
 
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
+    if port is None:
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
     argv = [binary, "--bind", "127.0.0.1", "--port", str(port)]
     if not defaults:
         argv.extend(["--save", "", "--appendonly", "no"])

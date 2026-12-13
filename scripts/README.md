@@ -142,6 +142,18 @@ and report actually establish that.
 
 ## Invocation conventions
 
+The tracking gate runs six invalidation scenarios followed by isolated
+memory-pressure tests on fresh loopback servers. The latter preserve the
+order of RESP3 pushes and replies through a PING barrier. Only the separate
+diagnostic sample inserts INFO between SETBIT and GETBIT. The last line
+identifies an event log with the binary hashes and ordered frame evidence.
+
+```sh
+python3 -B scripts/tracking_invalidation_lifecycle_gate.py --eviction \
+  --bin target/release-perf/frankenredis \
+  --redis-bin legacy_redis_code/redis/src/redis-server
+```
+
 Most standalone differential gates take a Redis oracle and a FrankenRedis server in one of
 these forms:
 

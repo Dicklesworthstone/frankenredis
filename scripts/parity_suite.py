@@ -3,8 +3,7 @@
 
 A single entry point that runs the modern, self-contained parity gates against a
 vendored redis 7.2.4 oracle and prints a PASS/FAIL scorecard (exit non-zero on
-any failure). Intended as a release-readiness / migration-safety check — proves
-fr is behavior-byte-exact and bidirectionally interop-compatible with redis.
+any failure). Each result covers only the cases exercised by that gate.
 
 Two gate classes are run:
   * self-orchestrating cross-compat gates (spin up their own server quartets):
@@ -23,12 +22,30 @@ shared and accumulates dumps -- and that was not hypothetical: a /tmp/dump.rdb
 carrying two Lua FUNCTION libraries made resp3_reply_type_gate report two
 divergences that belonged to the oracle, not to fr (frankenredis-1zpr7).
 """
-import sys, os, time, socket, subprocess, tempfile
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+import _live_pair as pair
 from _respread import cmd as resp_cmd
 
-REDIS_BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "legacy_redis_code/redis/src/redis-server")
-FR_BIN = os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else "/tmp/fr_rdb")
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = Path(__file__).resolve().parent
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("redis", nargs="?", help="trusted Redis 7.2.4 executable")
+parser.add_argument("fr", nargs="?", help="trusted FrankenRedis executable")
+args = parser.parse_args()
+try:
+    REDIS_BIN = str(pair.select_binary("oracle", args.redis, (pair.DEFAULT_REDIS,)))
+    FR_BIN = str(pair.select_binary("candidate", args.fr, (pair.DEFAULT_FR,)))
+    if pair.sha256_file(Path(REDIS_BIN)) == pair.sha256_file(Path(FR_BIN)):
+        parser.error("identical executables cannot serve as both oracle and candidate")
+except (ValueError, OSError) as exc:
+    parser.error(str(exc))
 
 
 def _free_port(preferred):
@@ -49,7 +66,8 @@ def _free_port(preferred):
     return preferred
 
 
-ORACLE_PORT, FR_PORT = _free_port(29951), _free_port(29952)
+ORACLE_PORT = _free_port(29951)
+FR_PORT = _free_port(ORACLE_PORT + 1)
 # Self-orchestrating gates start their own server quartets; give each a base port
 # we've verified is free for the same stale-server reason.
 SO_PORTS = {name: _free_port(base) for name, base in (
@@ -90,7 +108,10 @@ def wait_up(port, deadline=8):
 
 def run_gate(name, argv):
     try:
-        r = subprocess.run([sys.executable, os.path.join(HERE, name)] + argv,
+        gate = (HERE / name).resolve()
+        if gate.parent != HERE or not gate.is_file() or gate.suffix != ".py":
+            return False, f"invalid or missing gate {name}"
+        r = subprocess.run([sys.executable, "-B", str(gate), *argv],
                            capture_output=True, text=True, timeout=180)
         ok = r.returncode == 0
         tail = (r.stdout.strip().splitlines() or ["(no output)"])[-1]
@@ -116,6 +137,10 @@ SELF_ORCH = [
     # before registering: "OK: 670 index/range/count boundary cases byte-exact vs
     # redis 7.2.4 (LRANGE/GETRANGE/LPOS/SINTERCARD/ZRANGE*/BITCOUNT/BITPOS/ZRANK)".
     ("index_range_boundary_gate.py", ["--redis-bin", REDIS_BIN, "--bin", FR_BIN]),
+    # The lifecycle cases still run. Each maxmemory case needs its own
+    # servers so an OOM cannot contaminate the next test on the shared pair.
+    ("tracking_invalidation_lifecycle_gate.py",
+     ["--eviction", "--redis-bin", REDIS_BIN, "--bin", FR_BIN]),
 ]
 # Gates invoked positionally: <oracle_port> <fr_port>
 PORT_BASED = [
@@ -138,7 +163,6 @@ PORT_BASED = [
     ("copy_command_differ.py", [str(ORACLE_PORT), str(FR_PORT)]),
     ("lpos_differ.py", [str(ORACLE_PORT), str(FR_PORT)]),
     ("multikey_pop_differ.py", [str(ORACLE_PORT), str(FR_PORT)]),
-    ("tracking_invalidation_lifecycle_gate.py", [str(ORACLE_PORT), str(FR_PORT)]),
     ("client_tracking_differential_probe.py", [str(ORACLE_PORT), str(FR_PORT)]),
     ("multi_conn_differential_probe.py", [str(ORACLE_PORT), str(FR_PORT)]),
     ("digest_state_fuzz.py", [str(ORACLE_PORT), str(FR_PORT), "4", "1200"]),
@@ -356,36 +380,21 @@ def main():
 
     # --- self-orchestrating cross-compat gates ---
     for name, argv in SELF_ORCH:
-        if not os.path.exists(os.path.join(HERE, name)):
-            continue
         ok, tail = run_gate(name, argv)
         results.append((name, ok, tail))
 
     # --- shared fr+redis pair for port-based gates ---
-    procs = []
     os.environ["ORACLE_PORT"] = str(ORACLE_PORT)
     os.environ["FR_PORT"] = str(FR_PORT)
-    try:
-        # A FRESHLY CREATED directory, not /tmp. This block used to pass cwd="/tmp"
-        # and the docstring claimed the oracle "is started from a clean cwd so it
-        # never loads stale dump.rdb" -- but /tmp is shared and accumulates dumps,
-        # so the claim was false and the contamination was real and observed:
-        # /tmp/dump.rdb held the `ratom` and `goodlib` Lua libraries left by
-        # function_load_compile_error_differ, redis restores FUNCTION libraries from
-        # RDB at startup, and resp3_reply_type_gate then reported 2 divergences --
-        # FUNCTION STATS libraries_count 2 vs 0 and FUNCTION LIST 2 entries vs empty.
-        # Those were the ORACLE carrying state, not an fr bug: with a clean cwd the
-        # gate passes. mkdtemp per run makes the docstring's promise actually true.
-        # (frankenredis-1zpr7)
-        oracle_cwd = tempfile.mkdtemp(prefix="parity-oracle-")
-        fr_cwd = tempfile.mkdtemp(prefix="parity-fr-")
-        procs.append(subprocess.Popen(
-            [REDIS_BIN, "--port", str(ORACLE_PORT), "--save", "", "--appendonly", "no",
-             "--enable-debug-command", "yes"],
-            cwd=oracle_cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        procs.append(subprocess.Popen(
-            [FR_BIN, "--port", str(FR_PORT), "--enable-debug-command", "yes"],
-            cwd=fr_cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    with ExitStack() as stack:
+        # Preserve fresh working directories (frankenredis-1zpr7) and verify
+        # the PID and executable on each shared socket before sending commands.
+        oracle = Path(REDIS_BIN)
+        candidate = Path(FR_BIN)
+        rp, _ = pair.start(stack, "oracle", oracle, pair.sha256_file(oracle),
+                           True, None, False, port=ORACLE_PORT)
+        fp, _ = pair.start(stack, "candidate", candidate, pair.sha256_file(candidate),
+                           True, None, True, port=FR_PORT)
         pair_ok = wait_up(ORACLE_PORT) and wait_up(FR_PORT)
         # Backstop health check: confirm the oracle we reached is a real redis
         # 7.2.4 (a wedged/stale/wrong server answers PING but reports a tiny
@@ -405,31 +414,20 @@ def main():
                 pair_ok = False
                 print(f"  [ABORT] oracle health check on :{ORACLE_PORT} failed: {e}")
         for name, argv in PORT_BASED:
-            if not os.path.exists(os.path.join(HERE, name)):
-                continue
             if not pair_ok:
                 results.append((name, False, "fr/redis pair did not start"))
                 continue
             ok, tail = run_gate(name, argv)
             results.append((name, ok, tail))
         for name in ARGPARSE_BASED:
-            if not os.path.exists(os.path.join(HERE, name)):
-                continue
             if not pair_ok:
                 results.append((name, False, "fr/redis pair did not start"))
                 continue
             ok, tail = run_gate(name, ["--oracle", str(ORACLE_PORT), "--fr", str(FR_PORT)]
                                 + ARGPARSE_EXTRA.get(name, []))
             results.append((name, ok, tail))
-    finally:
-        for p in procs:
-            p.terminate()
-        time.sleep(0.3)
-        for p in procs:
-            try:
-                p.kill()
-            except Exception:
-                pass
+        if rp.poll() is not None or fp.poll() is not None:
+            raise RuntimeError("shared parity server exited during verification")
 
     # --- scorecard ---
     print("\n" + "=" * 72)
@@ -441,7 +439,11 @@ def main():
         print(f"  [{mark}] {name:<40} {tail[:80]}")
     print("-" * 72)
     print(f"  {passed}/{len(results)} gates passed")
-    sys.exit(0 if passed == len(results) else 1)
+    sys.exit(0 if results and passed == len(results) else 1)
 
 
-main()
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, ValueError, OSError, EOFError, subprocess.SubprocessError) as exc:
+        sys.exit(f"parity suite failed: {exc}")

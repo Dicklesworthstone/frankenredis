@@ -16,10 +16,27 @@ cycle's timer). A background reader thread captures every push so an invalidatio
 interleaved with a command reply is never lost.
 
 Usage: tracking_invalidation_lifecycle_gate.py <oracle_port> <fr_port>  Exit 0=parity,1=diverge.
+       tracking_invalidation_lifecycle_gate.py --eviction --bin FR --redis-bin REDIS
+The pressure cases own fresh processes, since changing maxmemory on shared
+ports could evict unrelated keys. They compare ordered frames through a barrier.
 """
-import socket, sys, time, re, threading
+from contextlib import ExitStack
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
 
-def conn(p): return socket.create_connection(("127.0.0.1", p), timeout=5)
+import _live_pair as pair
+from _respread import conn, encode_command, frame_len
+
 def send(s, *a):
     b=b"*%d\r\n"%len(a)
     for x in a:
@@ -34,7 +51,8 @@ class Reader(threading.Thread):
             try: d=s.sock.recv(65536)
             except socket.timeout: continue
             except OSError: break
-            if d: s.buf+=d
+            if not d: break
+            s.buf+=d
     def stop(s): s.alive=False
 
 def inv_keys(buf):
@@ -54,19 +72,21 @@ def scenario(label, port_pair, body):
     global div
     res={}
     for port, who in port_pair:
-        A=conn(port); rd=Reader(A); rd.start()
-        send(A,"HELLO","3"); time.sleep(0.15)
-        send(A,"FLUSHALL"); time.sleep(0.1)
-        send(A,"CLIENT","TRACKING","ON"); time.sleep(0.1)
-        B=conn(port)
-        res[who]=body(A, B, rd)
-        rd.stop()
+        with conn(port) as A, conn(port) as B:
+            rd=Reader(A); rd.start()
+            try:
+                send(A,"HELLO","3"); time.sleep(0.15)
+                send(A,"FLUSHALL"); time.sleep(0.1)
+                send(A,"CLIENT","TRACKING","ON"); time.sleep(0.1)
+                res[who]=body(A, B, rd)
+            finally:
+                rd.stop()
+                rd.join(timeout=1)
     if res["oracle"]!=res["fr"]:
         div+=1
         print(f"DIVERGE {label}\n  oracle invalidated: {res['oracle']}\n  fr     invalidated: {res['fr']}")
 
-def main():
-    op=int(sys.argv[1]); fp=int(sys.argv[2])
+def lifecycle(op, fp):
     pair=[(op,"oracle"),(fp,"fr")]
 
     def track(A, key="tk", val="v"):
@@ -118,7 +138,287 @@ def main():
         return inv_keys(rd.buf[mark:])
     scenario("untracked-isolated", pair, s_isolated)
 
-    if div: print(f"\nFAIL: {div} divergence(s)"); sys.exit(1)
+    if div:
+        print(f"\nFAIL: {div} lifecycle divergence(s)")
+        return 1
     print("OK: tracked-key invalidation lifecycle (del/overwrite/pexpire/lazy-expire/flush/isolation) byte-exact vs redis 7.2.4")
+    return 0
 
-if __name__=="__main__": main()
+INVALIDATE = b">2\r\n$10\r\ninvalidate\r\n*1\r\n$12\r\nvolatile-key\r\n"
+ZERO, ONE, PONG = b":0\r\n", b":1\r\n", b"+PONG\r\n"
+REDIRECT = (b"*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n"
+            b"*1\r\n$12\r\nvolatile-key\r\n")
+PRESSURE_CASES = (
+    "tracked", "retained", "existing", "range", "bitfield", "untracked",
+    "headroom", "noeviction", "no_victim", "forced", "delete", "sample",
+    "redirect", "broken_redirect",
+)
+
+
+class Wire:
+    """Keep surplus frames, including a push and scalar in one TCP segment."""
+
+    def __init__(self, stream, inputs, chunk_size=65536):
+        self.stream, self.inputs = stream, inputs
+        self.chunk_size = chunk_size
+        self.buffer = b""
+
+    def read(self):
+        while (length := frame_len(self.buffer)) is None:
+            self.buffer += pair.receive(self.stream, self.chunk_size)
+            if len(self.buffer) > 2**21:
+                raise ValueError("unexpectedly large test frame")
+        frame, self.buffer = self.buffer[:length], self.buffer[length:]
+        if not frame.endswith(b"\r\n"):
+            raise ValueError("invalid test frame terminator")
+        return frame
+
+    def send(self, *args):
+        request = encode_command(args)
+        self.inputs.update(request)
+        self.stream.sendall(request)
+
+    def command(self, *args, expected=b"+OK\r\n"):
+        self.send(*args)
+        result = self.read()
+        if expected is not None and result != expected:
+            raise ValueError(f"{args[0]} precondition failed ({result[:1]!r})")
+        return result
+
+    def through(self, terminal):
+        frames = []
+        for _ in range(16):
+            frames.append(self.read())
+            if frames[-1] == terminal:
+                return frames
+        raise ValueError("reply barrier not reached")
+
+    def info(self):
+        return parse_info(self.command("INFO", expected=None))
+
+    def client_id(self):
+        raw = self.command("CLIENT", "ID", expected=None)
+        if not raw.startswith(b":") or int(raw[1:]) <= 0:
+            raise ValueError("invalid client ID")
+        return int(raw[1:])
+
+
+def parse_info(raw):
+    if not raw.startswith(b"=") or not raw.partition(b"\r\n")[2].startswith(b"txt:"):
+        raise ValueError("expected RESP3 verbatim INFO")
+    fields = dict(line.split(b":", 1) for line in raw.splitlines() if b":" in line)
+    return {key: int(fields[key.encode()]) for key in (
+        "used_memory", "mem_not_counted_for_evict", "mem_clients_normal",
+        "maxmemory", "evicted_keys", "expired_keys", "blocked_clients",
+    )}
+
+
+def check_order(frames, expected, delta, evict):
+    if evict and delta == 0:
+        return "no_eviction"
+    if delta != int(evict):
+        return "wrong_eviction_count"
+    if frames == expected:
+        return "parity_ok"
+    if frames.count(INVALIDATE) > expected.count(INVALIDATE):
+        return "duplicate_or_unexpected_push"
+    if INVALIDATE in expected and INVALIDATE not in frames:
+        return "wrong_victim" if any(f.startswith(b">") for f in frames) else "missing_push"
+    if INVALIDATE in expected and frames.index(INVALIDATE) > expected.index(INVALIDATE):
+        return "late_push"
+    return "wrong_order_or_victim"
+
+
+def check_recorder():
+    # Real byte streams, both coalesced and split at every possible byte.
+    frames = [b"%1\r\n+proto\r\n:3\r\n", b"=7\r\ntxt:abc\r\n", INVALIDATE, ZERO]
+    for chunk_size in (1, 65536):
+        tx, rx = socket.socketpair()
+        with tx, rx:
+            tx.sendall(b"".join(frames))
+            tx.shutdown(socket.SHUT_WR)
+            wire = Wire(rx, hashlib.sha256(), chunk_size)
+            if [wire.read() for _ in frames] != frames or wire.buffer:
+                raise ValueError("lost or reordered buffered frames")
+    for bad, delta, reason in (
+        ([ZERO, ONE], 0, "no_eviction"),
+        ([ZERO, INVALIDATE], 1, "late_push"),
+        ([ZERO], 1, "missing_push"),
+        ([INVALIDATE, INVALIDATE, ZERO], 1, "duplicate_or_unexpected_push"),
+    ):
+        if check_order(bad, [INVALIDATE, ZERO], delta, True) != reason:
+            raise ValueError(f"failed negative control {reason}")
+
+
+def exercise(port, case, inputs, data):
+    with ExitStack() as stack:
+        client = Wire(stack.enter_context(conn(port)), inputs)
+        if not client.command("HELLO", "3", expected=None).startswith(b"%"):
+            raise ValueError("HELLO 3 negotiation failed")
+        data["client_id"] = client.client_id()
+        redir = case in ("redirect", "broken_redirect")
+        if redir:
+            target = Wire(stack.enter_context(conn(port)), inputs)
+            target_id = data["target_id"] = target.client_id()
+            target.command("SUBSCRIBE", "__redis__:invalidate", expected=(
+                b"*3\r\n$9\r\nsubscribe\r\n$20\r\n__redis__:invalidate\r\n:1\r\n"))
+            client.command("CLIENT", "TRACKING", "ON", "REDIRECT", target_id)
+        elif case != "untracked":
+            client.command("CLIENT", "TRACKING", "ON")
+        if case == "retained":
+            client.command("ECHO", b"a" * 320000,
+                           expected=b"$320000\r\n" + b"a" * 320000 + b"\r\n")
+        if case == "existing":
+            client.command("SET", "big-key", "a")
+        before = data["before"] = client.info()
+        headroom = 2**21 if case in ("headroom", "delete", "forced", "broken_redirect") else 102400
+        limit = before["used_memory"] - before["mem_not_counted_for_evict"] + headroom
+        policy = "noeviction" if case == "noeviction" else "volatile-random"
+        client.command("CONFIG", "SET", "maxmemory", limit)
+        client.command("CONFIG", "SET", "maxmemory-policy", policy)
+        if case == "no_victim":
+            client.command("SET", "volatile-key", "x")
+        else:
+            client.command("SETEX", "volatile-key", 10000, "x")
+        client.command("GET", "volatile-key", expected=b"$1\r\nx\r\n")
+        if case == "sample":
+            data["before_growth"] = client.info()
+        if case == "range":
+            client.command("SETRANGE", "big-key", 200000, "x", expected=b":200001\r\n")
+        elif case == "bitfield":
+            client.command("BITFIELD", "big-key", "SET", "u8", 1600000, 0,
+                           expected=b"*1\r\n:0\r\n")
+        elif case not in ("delete", "broken_redirect"):
+            client.command("SETBIT", "big-key", 1600000, 0, expected=ZERO)
+
+        # Only the separate sample case may refresh memory between SETBIT and
+        # GETBIT. Keep a push delivered before the INFO frame in wire order.
+        early = []
+        if case == "sample":
+            client.send("INFO")
+            raw = client.read()
+            while raw.startswith(b">"):
+                early.append(raw)
+                raw = client.read()
+            data["after_growth"] = parse_info(raw)
+        if case == "forced":
+            client.command("CONFIG", "SET", "maxmemory", 1)
+        if case == "broken_redirect":
+            target.command("QUIT")
+            with conn(port) as writer:
+                Wire(writer, inputs).command("SET", "volatile-key", "y")
+            expected = [b">2\r\n$21\r\ntracking-redir-broken\r\n:%d\r\n" % target_id, PONG]
+        elif case == "delete":
+            client.send("DEL", "volatile-key")
+            expected = [ONE, INVALIDATE, PONG]
+        else:
+            client.send("GETBIT", "big-key", 0)
+            client.send("EXISTS", "volatile-key")
+            survives = case in ("headroom", "noeviction", "no_victim")
+            expected = [ZERO, ONE if survives else ZERO, PONG]
+            if not survives and case not in ("untracked", "redirect"):
+                expected.insert(0, INVALIDATE)
+        client.send("PING")
+        frames = early + client.through(PONG)
+        if case == "redirect":
+            target.send("PING", "barrier")
+            terminal = b"*2\r\n$4\r\npong\r\n$7\r\nbarrier\r\n"
+            frames.extend(target.through(terminal))
+            expected.extend([REDIRECT, terminal])
+        data["frames"] = [f.hex() for f in frames]
+        data["expected"] = [f.hex() for f in expected]
+        after = data["after"] = client.info()
+        delta = after["evicted_keys"] - before["evicted_keys"]
+        evict = case not in ("headroom", "noeviction", "no_victim", "delete", "broken_redirect")
+        reason = check_order(frames, expected, delta, evict)
+        if after["expired_keys"] != before["expired_keys"] or after["blocked_clients"]:
+            return "expiry_or_blocking"
+        if after["maxmemory"] != (1 if case == "forced" else limit):
+            return "wrong_budget"
+        if case not in ("delete", "broken_redirect"):
+            # A zero GETBIT reply alone cannot distinguish the intended
+            # zero-filled string from an eviction of the wrong key.
+            if client.command("STRLEN", "big-key", expected=None) != b":200001\r\n":
+                return "wrong_victim"
+        if case in ("noeviction", "no_victim", "tracked", "headroom"):
+            write = client.command("SET", "oom-probe", "x", expected=None)
+            data["write_reply"] = write.hex()
+            if reason == "parity_ok":
+                if case == "headroom" and write != b"+OK\r\n":
+                    return "unexpected_refusal"
+                if case != "headroom" and not write.startswith(b"-OOM "):
+                    return "missing_oom"
+        return reason
+
+
+def eviction():
+    check_recorder()
+    candidate, oracle = pair.binaries()
+    work = Path(tempfile.mkdtemp(prefix="tracking-eviction-"))
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=pair.ROOT, text=True, timeout=10,
+    ).strip()
+    with ExitStack() as stack:
+        fp, fr_port = pair.start(stack, "candidate", *candidate, False, None, False)
+        rp, rd_port = pair.start(stack, "oracle", *oracle, False, None, False)
+        errors = lifecycle(rd_port, fr_port)
+        if fp.poll() is not None or rp.poll() is not None:
+            raise RuntimeError("lifecycle server exited early")
+    failed = []
+    compared = 0
+    for case in PRESSURE_CASES:
+        for role, (binary, digest) in (("oracle", oracle), ("candidate", candidate)):
+            path = work / f"{case}-{role}.json"
+            inputs = hashlib.sha256()
+            data = {"case": case, "role": role}
+            begin = time.monotonic()
+            try:
+                with ExitStack() as stack:
+                    proc, port = pair.start(stack, role, binary, digest, False, None, False)
+                    data["pid"] = proc.pid
+                    reason = exercise(port, case, inputs, data)
+                    if proc.poll() is not None:
+                        reason = "early_exit"
+                code = int(reason != "parity_ok")
+                compared += 1
+            except (ValueError, KeyError, OSError, EOFError, RuntimeError,
+                    subprocess.TimeoutExpired) as exc:
+                reason, code = "harness_failure", 2
+                data["error"] = str(exc)
+            errors = max(errors, code)
+            if code:
+                failed.append(f"{case}-{role}={reason}")
+            with path.open("x") as output:
+                json.dump(data, output, sort_keys=True)
+            event = dict(
+                schema_version="fr_testlog_v1", ts_utc=datetime.now(timezone.utc).isoformat(),
+                suite_id="tracking_eviction", test_or_scenario_id=f"{case}-{role}",
+                packet_id="FR-P2C-002", mode="strict", seed=0, verification_path="e2e",
+                revision=revision, candidate_sha256=candidate[1], oracle_sha256=oracle[1],
+                input_digest=inputs.hexdigest(), output_digest=pair.sha256_file(path),
+                duration_ms=round((time.monotonic() - begin) * 1000),
+                outcome="fail" if code else "pass", reason_code=reason, exit_code=code,
+                replay_cmd=shlex.join([sys.executable, "-B", __file__, "--eviction",
+                                       "--bin", str(candidate[0]), "--redis-bin", str(oracle[0]),
+                                       "--fr-sha256", candidate[1], "--redis-sha256", oracle[1]]),
+                artifact_refs=[str(path)],
+            )
+            with (work / "events.jsonl").open("a") as out:
+                print(json.dumps(event), file=out)
+            print(json.dumps(event), flush=True)
+    if not compared or compared != 2 * len(PRESSURE_CASES):
+        errors = 2
+    verdict = "FAIL" if errors else "PASS"
+    print(f"{verdict}: lifecycle and {compared} pressure runs {' '.join(failed)} {work}/events.jsonl")
+    return errors
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--eviction"]:
+        sys.argv.pop(1)
+        try:
+            sys.exit(eviction())
+        except (ValueError, OSError, EOFError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"tracking harness failed: {error}", file=sys.stderr)
+            sys.exit(2)
+    sys.exit(lifecycle(int(sys.argv[1]), int(sys.argv[2])))
