@@ -88,6 +88,27 @@ def main():
         if not ok:
             raise SystemExit(f"unexpected {label} result, see {log}")
 
+    # A PONG from an occupied benchmark port cannot authorize a reset.
+    with contextlib.ExitStack() as stack:
+        with contextlib.redirect_stdout(sys.stderr):
+            server, port = pair.start(stack, "oracle", rd, rhash, False, None, False)
+            other, _ = pair.start(stack, "candidate", fr, fhash, False, None, False)
+        client = stack.enter_context(contextlib.closing(pair.RespClient(port)))
+        pair.require_ok(client, "SET", "marker", "unchanged")
+        child = [sys.executable, "-B", "scripts/_live_pair.py", "--benchmark-child"]
+        endpoint = ["127.0.0.1", port]
+        run("wrong_child", child + ["reset", *endpoint, other.pid, fr], 2, "PID mismatch")
+        if sys.platform.startswith("linux"):
+            run("wrong_executable", child + ["reset", *endpoint, server.pid, fr], 2,
+                "executable mismatch")
+        if client.cmd("GET", "marker") != ("$", b"unchanged"):
+            raise AssertionError("unverified server received a reset")
+        run("verified_child", child + ["ready", *endpoint, server.pid, rd], 0, rhash)
+        run("verified_reset", child + ["reset", *endpoint, server.pid, rd], 0,
+            f"reset verified child pid={server.pid}")
+        if client.cmd("DBSIZE") != (":", 0):
+            raise AssertionError("verified benchmark reset had no effect")
+
     absent = work / "absent"
     for name in pair.GATES:
         gate = [sys.executable, "-B", f"scripts/{name}_gate.py"]

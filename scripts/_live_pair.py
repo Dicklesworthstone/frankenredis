@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from rc2_whole_system_qualification import (
     DEFAULT_FR, DEFAULT_REDIS, ROOT, RespClient, RespError,
@@ -117,6 +118,49 @@ def child(argv, work, env):
             stop_proc(proc)
 
 
+def require_server_pid(client, pid):
+    server = client.cmd_ok("INFO", "server")
+    if not isinstance(server, bytes) or f"process_id:{pid}".encode() not in server.splitlines():
+        raise RuntimeError(f"server PID mismatch, expected process {pid}")
+    return server
+
+
+def benchmark_child(action, host, port, pid, binary):
+    """Keep the ownership check and the benchmark reset on the same connection."""
+    if action not in ("ready", "reset") or pid <= 1:
+        raise ValueError("invalid benchmark child arguments")
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            client = RespClient(port, host, timeout=2)
+            break
+        except ConnectionRefusedError:
+            os.kill(pid, 0)
+            if action != "ready" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+    with closing(client):
+        require_server_pid(client, pid)
+        if sys.platform.startswith("linux"):
+            proc = Path(f"/proc/{pid}")
+            status = (proc / "status").read_text().splitlines()
+            if not any(row.split() == ["PPid:", str(os.getppid())] for row in status):
+                raise RuntimeError("benchmark server is not a child of the calling process")
+            if not (proc / "exe").samefile(binary):
+                raise RuntimeError("benchmark executable mismatch")
+        else:
+            parent = subprocess.check_output(
+                ["ps", "-o", "ppid=", "-p", str(pid)], text=True, timeout=3,
+            )
+            if int(parent) != os.getppid():
+                raise RuntimeError("benchmark server is not a child of the calling process")
+        if action == "reset":
+            require_ok(client, "FLUSHALL")
+            print(f"reset verified child pid={pid}")
+        else:
+            print(sha256_file(binary))
+
+
 def start(stack, role, binary, digest, debug, env, defaults, *, port=None, extra_args=()):
     work = Path(tempfile.mkdtemp(prefix=f"fr-{role}-"))
     flag = "--help" if role == "candidate" else "--version"
@@ -144,9 +188,7 @@ def start(stack, role, binary, digest, debug, env, defaults, *, port=None, extra
     except (TimeoutError, RuntimeError) as exc:
         raise type(exc)(f"{role} startup failed, see {work / 'server.log'}: {exc}") from exc
     with closing(RespClient(port, timeout=2)) as client:
-        server = client.cmd_ok("INFO", "server")
-        if not isinstance(server, bytes) or f"process_id:{proc.pid}".encode() not in server.splitlines():
-            raise RuntimeError(f"{role} PID mismatch on port {port}")
+        server = require_server_pid(client, proc.pid)
         if role == "oracle" and b"redis_version:7.2.4" not in server.splitlines():
             raise RuntimeError("oracle version mismatch")
     executable = Path(f"/proc/{proc.pid}/exe") if sys.platform.startswith("linux") else binary
@@ -229,10 +271,14 @@ def run_required():
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) == 7 and sys.argv[1] == "--benchmark-child":
+            benchmark_child(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]),
+                            Path(sys.argv[6]))
+            sys.exit(0)
         sys.exit(run_required())
     except subprocess.TimeoutExpired as exc:
         print(f"TIMEOUT: {exc}", file=sys.stderr)
         sys.exit(3)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, EOFError, RuntimeError, RespError, subprocess.CalledProcessError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         sys.exit(2)

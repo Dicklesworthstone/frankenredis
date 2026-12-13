@@ -18,13 +18,13 @@ Options:
   --help                  Show this help text
 
 Description:
-  Builds FrankenRedis and fr-bench in release mode, runs the standard workload
+  Builds FrankenRedis and fr-bench with release-perf, runs the standard workload
   suite against FrankenRedis and legacy Redis, and writes normalized JSON
   baseline artifacts into baselines/.
 
 Notes:
-  - When `rch` is available, the Rust build is offloaded via:
-      rch exec -- env CARGO_TARGET_DIR="$REPO_ROOT/target" cargo build --release -p fr-server -p fr-bench
+  - Builds require a successful disk preflight and a remote rch worker.
+  - --skip-build expects binaries in target/release-perf.
   - Legacy Redis is expected at `legacy_redis_code/redis/src/redis-server`.
   - Output files use the normalized schema `frankenredis_baseline/v1`.
 USAGE
@@ -86,7 +86,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-fr_version="v0.1.0"
+preflight="$repo_root/scripts/_live_pair.py"
 legacy_version="$(
   "$repo_root/legacy_redis_code/redis/src/redis-server" --version \
     | sed -n 's/.* v=\([0-9.][0-9.]*\).*/\1/p'
@@ -95,25 +95,13 @@ if [[ -z "$legacy_version" ]]; then
   legacy_version="unknown"
 fi
 
-fr_bin="$repo_root/target/release/frankenredis"
-bench_bin="$repo_root/target/release/fr-bench"
+fr_bin="$repo_root/target/release-perf/frankenredis"
+bench_bin="$repo_root/target/release-perf/fr-bench"
 legacy_bin="$repo_root/legacy_redis_code/redis/src/redis-server"
-redis_cli="$repo_root/legacy_redis_code/redis/src/redis-cli"
 server_mode="${FRANKENREDIS_MODE:-hardened}"
 
-tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/fr-baselines.XXXXXX")"
 server_pid=""
-server_log=""
-
-cleanup() {
-  if [[ -n "$server_pid" ]] && kill -0 "$server_pid" 2>/dev/null; then
-    "$redis_cli" -h "$bind_addr" -p "$port" SHUTDOWN NOSAVE >/dev/null 2>&1 || true
-    kill "$server_pid" >/dev/null 2>&1 || true
-    wait "$server_pid" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$tmp_dir"
-}
-trap cleanup EXIT
+server_bin=""
 
 require_executable() {
   local path="$1"
@@ -128,68 +116,38 @@ build_release_binaries() {
     return
   fi
 
-  if command -v rch >/dev/null 2>&1; then
-    (
-      cd "$repo_root"
-      rch exec -- env CARGO_TARGET_DIR="$repo_root/target" \
-        cargo build --release -p fr-server -p fr-bench
-    )
-  else
-    (
-      cd "$repo_root"
-      cargo build --release -p fr-server -p fr-bench
-    )
-  fi
-}
-
-wait_for_ping() {
-  local attempt
-  for attempt in $(seq 1 100); do
-    if "$redis_cli" -h "$bind_addr" -p "$port" PING >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.1
-  done
-  echo "error: server on ${bind_addr}:${port} did not become ready" >&2
-  if [[ -n "$server_log" ]] && [[ -f "$server_log" ]]; then
-    echo "server log:" >&2
-    tail -n 80 "$server_log" >&2 || true
-  fi
-  exit 1
+  (
+    cd "$repo_root" || exit 1
+    sbh check --need 20G
+    RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build -j 2 \
+      --profile release-perf -p fr-server -p fr-bench
+  )
 }
 
 stop_server() {
   if [[ -z "$server_pid" ]]; then
     return
   fi
-  "$redis_cli" -h "$bind_addr" -p "$port" SHUTDOWN NOSAVE >/dev/null 2>&1 || true
   kill "$server_pid" >/dev/null 2>&1 || true
   wait "$server_pid" >/dev/null 2>&1 || true
   server_pid=""
 }
 
-start_frankenredis() {
-  stop_server
-  server_log="$tmp_dir/frankenredis.log"
-  "$fr_bin" --bind "$bind_addr" --port "$port" --mode "$server_mode" \
-    >"$server_log" 2>&1 &
-  server_pid="$!"
-  wait_for_ping
-}
+trap stop_server EXIT
 
-start_legacy_redis() {
+start_server() {
+  local name="$1"
+  server_bin="$2"
+  shift 2
   stop_server
-  mkdir -p "$tmp_dir/legacy"
-  server_log="$tmp_dir/legacy-redis.log"
-  "$legacy_bin" \
-    --bind "$bind_addr" \
-    --port "$port" \
-    --save "" \
-    --appendonly no \
-    --dir "$tmp_dir/legacy" \
-    >"$server_log" 2>&1 &
+  mkdir "$tmp_dir/$name"
+  (
+    cd "$tmp_dir/$name" || exit 1
+    exec "$server_bin" --bind "$bind_addr" --port "$port" --save "" --appendonly no "$@"
+  ) >"$tmp_dir/$name/server.log" 2>&1 &
   server_pid="$!"
-  wait_for_ping
+  python3 -B "$preflight" --benchmark-child ready "$bind_addr" "$port" "$server_pid" "$server_bin" \
+    >"$tmp_dir/$name/server.sha256"
 }
 
 normalize_report() {
@@ -251,7 +209,7 @@ run_benchmark() {
   local raw_path="$tmp_dir/${server_name}_${workload_name}_raw.json"
   local final_path="$out_dir/${server_name}_${version}_${workload_name}.json"
 
-  "$redis_cli" -h "$bind_addr" -p "$port" FLUSHALL >/dev/null
+  python3 -B "$preflight" --benchmark-child reset "$bind_addr" "$port" "$server_pid" "$server_bin"
 
   local cmd=(
     "$bench_bin"
@@ -273,14 +231,16 @@ run_benchmark() {
   echo "wrote $final_path"
 }
 
-mkdir -p "$out_dir"
 build_release_binaries
 require_executable "$fr_bin"
 require_executable "$bench_bin"
 require_executable "$legacy_bin"
-require_executable "$redis_cli"
+mkdir -p "$out_dir"
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/fr-baselines.XXXXXX")"
+echo "server logs and executable digests: $tmp_dir"
 
-start_frankenredis
+start_server frankenredis "$fr_bin" --mode "$server_mode"
+fr_version="sha256-$(<"$tmp_dir/frankenredis/server.sha256")"
 run_benchmark "frankenredis" "$fr_version" "set" "set" 1 0
 run_benchmark "frankenredis" "$fr_version" "get" "get" 1 100
 run_benchmark "frankenredis" "$fr_version" "mixed" "mixed" 1 50
@@ -288,7 +248,7 @@ run_benchmark "frankenredis" "$fr_version" "pipeline16" "set" 16 0
 run_benchmark "frankenredis" "$fr_version" "incr" "incr" 1 0
 stop_server
 
-start_legacy_redis
+start_server redis "$legacy_bin"
 run_benchmark "redis" "$legacy_version" "set" "set" 1 0
 run_benchmark "redis" "$legacy_version" "get" "get" 1 100
 run_benchmark "redis" "$legacy_version" "mixed" "mixed" 1 50

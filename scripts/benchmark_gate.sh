@@ -28,7 +28,7 @@ Environment:
   FR_BENCH_BASELINE_RSS_KB      Reference server peak RSS in KiB (VmHWM) from a prior run;
                                 unset = RSS is recorded in the report but not enforced
                                 (checked-in baseline JSONs predate RSS capture)
-  FR_BENCH_BUILD_RUNNER         auto|rch|local (default: auto)
+  FR_BENCH_BUILD_RUNNER         rch or auto (both require remote execution)
 
 Description:
   Builds FrankenRedis + fr-bench, runs the standard benchmark workload suite
@@ -38,8 +38,7 @@ Description:
   regress past the configured thresholds.
 
 Notes:
-  - The build step is offloaded with `rch exec -- ...` when available (or when
-    `FR_BENCH_BUILD_RUNNER=rch`).
+  - Builds require a successful disk preflight and a remote rch worker.
   - Baseline auto-discovery picks the newest matching
     `baselines/frankenredis_*_<workload>.json`.
   - Artifacts are preserved; this script does not delete its output directory.
@@ -63,7 +62,7 @@ throughput_drop_pct="${FR_BENCH_THROUGHPUT_DROP_PCT:-15}"
 p99_regression_pct="${FR_BENCH_P99_REGRESSION_PCT:-10}"
 rss_regression_pct="${FR_BENCH_RSS_REGRESSION_PCT:-10}"
 baseline_rss_kb="${FR_BENCH_BASELINE_RSS_KB:-}"
-build_runner="${FR_BENCH_BUILD_RUNNER:-auto}"
+build_runner="${FR_BENCH_BUILD_RUNNER:-rch}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -137,27 +136,15 @@ manifest_path="$artifact_root/workloads.tsv"
 report_path="$artifact_root/gate_report.json"
 summary_path="$artifact_root/summary.md"
 
-mkdir -p "$raw_dir" "$candidate_dir" "$compare_dir" "$log_dir"
-: >"$manifest_path"
-
 fr_bin="$repo_root/target/release-perf/frankenredis"
 bench_bin="$repo_root/target/release-perf/fr-bench"
 fec_bin="$repo_root/target/release-perf/fr-fec"
-repo_redis_cli="$repo_root/legacy_redis_code/redis/src/redis-cli"
-if [[ -x "$repo_redis_cli" ]]; then
-  redis_cli="$repo_redis_cli"
-elif command -v redis-cli >/dev/null 2>&1; then
-  redis_cli="$(command -v redis-cli)"
-else
-  echo "error: redis-cli not found in legacy_redis_code or PATH" >&2
-  exit 1
-fi
+preflight="$repo_root/scripts/_live_pair.py"
 server_pid=""
 server_log=""
 
 cleanup() {
   if [[ -n "$server_pid" ]] && kill -0 "$server_pid" 2>/dev/null; then
-    "$redis_cli" -h "$bind_addr" -p "$port" SHUTDOWN NOSAVE >/dev/null 2>&1 || true
     kill "$server_pid" >/dev/null 2>&1 || true
     wait "$server_pid" >/dev/null 2>&1 || true
   fi
@@ -177,66 +164,29 @@ build_release_binaries() {
     return
   fi
 
-  local cargo_cmd=(cargo build -j 2 --profile release-perf -p fr-server -p fr-bench -p fr-fec)
   case "$build_runner" in
-    auto)
-      if command -v rch >/dev/null 2>&1; then
-        (
-          cd "$repo_root"
-          RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- "${cargo_cmd[@]}"
-        )
-      else
-        (
-          cd "$repo_root"
-          env CARGO_TARGET_DIR="$repo_root/target" "${cargo_cmd[@]}"
-        )
-      fi
-      ;;
-    rch)
-      if ! command -v rch >/dev/null 2>&1; then
-        echo "error: FR_BENCH_BUILD_RUNNER=rch but rch is not available" >&2
-        exit 1
-      fi
-      (
-        cd "$repo_root"
-        RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- "${cargo_cmd[@]}"
-      )
-      ;;
-    local)
-      (
-        cd "$repo_root"
-        env CARGO_TARGET_DIR="$repo_root/target" "${cargo_cmd[@]}"
-      )
-      ;;
-    *)
-      echo "error: FR_BENCH_BUILD_RUNNER must be auto, rch, or local" >&2
-      exit 1
-      ;;
+    rch|auto) ;;
+    *) echo "error: builds require remote rch, local compilation disabled" >&2; exit 1 ;;
   esac
-}
-
-wait_for_ping() {
-  local attempt
-  for attempt in $(seq 1 100); do
-    if "$redis_cli" -h "$bind_addr" -p "$port" PING >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.1
-  done
-  echo "error: server on ${bind_addr}:${port} did not become ready" >&2
-  if [[ -n "$server_log" ]] && [[ -f "$server_log" ]]; then
-    echo "server log:" >&2
-    tail -n 80 "$server_log" >&2 || true
-  fi
-  exit 1
+  (
+    cd "$repo_root" || exit 1
+    sbh check --need 20G
+    RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build -j 2 \
+      --profile release-perf -p fr-server -p fr-bench -p fr-fec
+  )
 }
 
 start_frankenredis() {
   server_log="$log_dir/frankenredis.log"
-  "$fr_bin" --bind "$bind_addr" --port "$port" --mode "$server_mode" \
-    >"$server_log" 2>&1 &
+  local work
+  work="$(mktemp -d "$log_dir/server.XXXXXX")"
+  (
+    cd "$work" || exit 1
+    exec "$fr_bin" --bind "$bind_addr" --port "$port" --mode "$server_mode" --save "" --appendonly no
+  ) >"$server_log" 2>&1 &
   server_pid="$!"
-  wait_for_ping
+  python3 -B "$preflight" --benchmark-child ready "$bind_addr" "$port" "$server_pid" "$fr_bin" \
+    >"$work/server.sha256"
 }
 
 resolve_baseline_path() {
@@ -280,7 +230,7 @@ run_workload() {
   local compare_json_path="$compare_dir/${workload_name}.json"
   local compare_text_path="$compare_dir/${workload_name}.txt"
 
-  "$redis_cli" -h "$bind_addr" -p "$port" FLUSHALL >/dev/null
+  python3 -B "$preflight" --benchmark-child reset "$bind_addr" "$port" "$server_pid" "$fr_bin"
 
   local cmd=(
     "$bench_bin"
@@ -521,8 +471,8 @@ build_release_binaries
 require_executable "$fr_bin"
 require_executable "$bench_bin"
 require_executable "$fec_bin"
-require_executable "$redis_cli"
-
+mkdir -p "$raw_dir" "$candidate_dir" "$compare_dir" "$log_dir"
+: >"$manifest_path"
 start_frankenredis
 run_workload "set" "set" 1 0
 run_workload "get" "get" 1 100
