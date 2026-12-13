@@ -72,6 +72,9 @@ verify_p0_gates() {
     python3 -O -B scripts/dsr_v1_verdict.py --self-test \
         --report "$out_dir/dsr_v1_verdict_selftest.json" \
         --jsonl "$out_dir/dsr_v1_verdict_selftest.jsonl" 2>&1 | tee "$out_dir/dsr_v1_verdict_selftest.log"
+    python3 -O -B scripts/slo_recompute_audit_gate.py \
+        --report "$out_dir/slo_recompute_audit.json" \
+        --jsonl "$out_dir/slo_recompute_audit.jsonl" 2>&1 | tee "$out_dir/slo_recompute_audit.log"
     local fec_bin=""
     for cand in "$ROOT/target/release-perf/fr-fec" "$ROOT/target/release/fr-fec" "$ROOT/target/debug/fr-fec"; do
         if [[ -x "$cand" ]]; then
@@ -162,6 +165,7 @@ python3 scripts/doc_truth_gate.py
 python3 scripts/error_literal_census.py
 python3 scripts/command_arity_gate.py
 python3 -O -B scripts/dsr_v1_verdict.py --self-test
+python3 -O -B scripts/slo_recompute_audit_gate.py
 
 echo "=== [2/4] Rust formatting & workspace check/clippy via fail-closed rch ==="
 sbh check --need 20G
