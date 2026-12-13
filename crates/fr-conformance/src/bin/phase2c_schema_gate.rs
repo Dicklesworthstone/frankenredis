@@ -66,6 +66,12 @@ fn run() -> Result<ExitCode, String> {
                     .ok_or_else(|| "--mode requires strict|hardened|both".to_string())?;
                 trace_cfg.mode_label = value;
             }
+            "--repo-root" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--repo-root requires a path argument".to_string())?;
+                trace_cfg.repo_root = Some(PathBuf::from(value));
+            }
             "--fixture-root" => {
                 let value = iter
                     .next()
@@ -101,7 +107,7 @@ fn run() -> Result<ExitCode, String> {
         return run_trace_audit(args, trace_cfg);
     }
 
-    let default_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/phase2c");
+    let default_root = resolve_repo_root(None).join("artifacts/phase2c");
 
     let packet_dirs = if args.is_empty() {
         discover_phase2c_packets(&default_root)?
@@ -183,8 +189,7 @@ fn run() -> Result<ExitCode, String> {
 }
 
 fn run_optimization_gate(args: Vec<String>) -> Result<ExitCode, String> {
-    let default_root =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/optimization/phase2c-gate");
+    let default_root = resolve_repo_root(None).join("artifacts/optimization/phase2c-gate");
     let gate_root = match args.as_slice() {
         [] => default_root,
         [root] => PathBuf::from(root),
@@ -252,6 +257,7 @@ struct TraceAuditArgs {
     expected_candidate: Option<String>,
     expected_revision: Option<String>,
     mode_label: String,
+    repo_root: Option<PathBuf>,
     fixture_root: Option<PathBuf>,
     json_out: Option<PathBuf>,
     log_jsonl: Option<PathBuf>,
@@ -259,11 +265,28 @@ struct TraceAuditArgs {
     report_only: bool,
 }
 
+fn resolve_repo_root(explicit: Option<&std::path::Path>) -> PathBuf {
+    if let Some(root) = explicit {
+        return root.to_path_buf();
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor
+                .join("crates/fr-conformance/fixtures/phase2c")
+                .is_dir()
+            {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 fn run_trace_audit(args: Vec<String>, cfg: TraceAuditArgs) -> Result<ExitCode, String> {
     let started = Instant::now();
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let default_phase2c_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/phase2c");
-    let default_fixture_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let repo_root = resolve_repo_root(cfg.repo_root.as_deref());
+    let default_phase2c_root = repo_root.join("crates/fr-conformance/fixtures/phase2c");
+    let default_fixture_root = repo_root.join("crates/fr-conformance/fixtures");
 
     let packet_dirs = if args.is_empty() {
         discover_phase2c_packets(&default_phase2c_root)?
