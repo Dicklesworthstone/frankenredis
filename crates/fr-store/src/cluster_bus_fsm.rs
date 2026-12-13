@@ -1533,13 +1533,16 @@ fn migration_target(view: &mut ClusterBusView<'_>, now_ms: u64) -> Option<String
     );
     for (primary, replica) in replicas {
         let group = groups.entry(primary).or_default();
+        // Redis ranks donors by live count but breaks ties over *all*
+        // attached replica IDs. Two siblings can disagree about a timeout.
+        // Neither should take the lowest ID's place while it is still attached.
+        group.first = Some(group.first.map_or(replica, |first| first.min(replica)));
         if view.runtime.peer_is_fail(replica) {
             continue;
         }
         group.working += 1;
         if !view.runtime.peer_is_pfail(replica) {
             group.reachable += 1;
-            group.first = Some(group.first.map_or(replica, |first| first.min(replica)));
         }
     }
 
@@ -1847,6 +1850,33 @@ mod tests {
             cluster_bus_tick(&mut other.as_view(), now);
         }
         assert_eq!(other.replica_of, Some(id(2)));
+    }
+
+    #[test]
+    fn a_failed_lower_id_still_wins_the_migration_tie_until_detached() {
+        for confirmed in [false, true] {
+            let mut node = migration_node(5);
+            // Even without 4, both 5 and 7 are healthy so the barrier permits
+            // a move. Only the ID comparison keeps 5 from volunteering.
+            let mut extra = node.peers[&id(4)].clone();
+            extra.node_id = id(7);
+            extra.port = 7007;
+            extra.bus_port = 17007;
+            node.peers.insert(id(7), extra);
+            let health = node.runtime.peer_runtime.entry(id(4)).or_default();
+            health.pfail = !confirmed;
+            health.fail = confirmed;
+            for now in [1, 6_000] {
+                cluster_bus_tick(&mut node.as_view(), now);
+            }
+            assert_eq!(node.replica_of, Some(id(2)));
+            node.peers.remove(&id(4));
+            node.runtime.peer_runtime.remove(&id(4));
+            cluster_bus_tick(&mut node.as_view(), 6_001);
+            assert_eq!(node.replica_of, Some(id(2)));
+            cluster_bus_tick(&mut node.as_view(), 11_002);
+            assert_eq!(node.replica_of, Some(id(3)));
+        }
     }
 
     #[test]

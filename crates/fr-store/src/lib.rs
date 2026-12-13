@@ -647,7 +647,7 @@ pub enum PubSubMessage {
 /// Snapshot of runtime-managed multi-client Pub/Sub subscriptions installed
 /// around script execution (`EVAL`/`EVALSHA`/`FCALL`), allowing `redis.call`
 /// to observe live subscribers and queue messages for runtime delivery.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ScriptPubSubSnapshot {
     /// Active channel -> subscriber count (only non-zero entries).
     pub channel_counts: HashMap<Vec<u8>, usize>,
@@ -9165,9 +9165,22 @@ impl CommandHistogramTracker {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvictionBudget {
+    pub max_cycles: usize,
+    /// Redis checks elapsed time every 16 policy evictions. None disables
+    /// the timer without lifting the independent cycle limit.
+    pub time_limit: Option<std::time::Duration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvictionLoopResult {
     pub status: EvictionLoopStatus,
     pub failure: Option<EvictionLoopFailure>,
+    /// True only when the pass spent its entire cycle allowance and
+    /// pressure remains. Waiting for lazy free can also return Running.
+    pub cycle_budget_exhausted: bool,
+    /// A productive pass yielded to the event loop with work remaining.
+    pub time_slice_elapsed: bool,
     pub sampled_keys: usize,
     pub evicted_keys: usize,
     pub bytes_freed: usize,
@@ -12254,6 +12267,62 @@ impl Store {
         self.script_side_effect_records.clear();
     }
 
+    /// SCRIPT DEBUG YES needs an isolated keyspace, including DB permutations,
+    /// deadlines and stream metadata. No file handles, pending deliveries or
+    /// propagation queues are shared with the caller. A refusal must never
+    /// fall back to executing the script on the primary store.
+    pub fn isolated_script_snapshot(&self) -> Result<Box<Self>, &'static str> {
+        if self.cluster_enabled || self.sentinel_mode {
+            return Err("ERR Isolated script debugging requires a standalone data server");
+        }
+        // Avoid unbounded duplication on the event-loop thread. This is a
+        // limit on the source dataset estimate, not a process RSS guarantee.
+        if self.entries.len() > 100_000
+            || self.database_count > 1024
+            || self.actual_memory_usage_bytes_exact() > 64 * 1024 * 1024
+        {
+            return Err("ERR Dataset exceeds the isolated script debugging limit");
+        }
+        let mut copy = Box::new(Self::new());
+        copy.configure_database_count(self.database_count)?;
+        copy.logical_to_physical_db
+            .clone_from(&self.logical_to_physical_db);
+        copy.physical_to_logical_db
+            .clone_from(&self.physical_to_logical_db);
+        copy.displaced_db_slots = self.displaced_db_slots;
+        for (key, entry) in self.entries.iter() {
+            copy.internal_entries_insert_with_expiry(key, entry.clone(), self.expiry_ms(key));
+        }
+        copy.hash_field_expires.clone_from(&self.hash_field_expires);
+        copy.stream_groups.clone_from(&self.stream_groups);
+        copy.stream_last_ids.clone_from(&self.stream_last_ids);
+        copy.stream_entries_added
+            .clone_from(&self.stream_entries_added);
+        copy.stream_max_deleted_ids
+            .clone_from(&self.stream_max_deleted_ids);
+        copy.dispatch_client_ctx
+            .clone_from(&self.dispatch_client_ctx);
+        copy.script_pubsub_snapshot
+            .clone_from(&self.script_pubsub_snapshot);
+        copy.script_disable_deny_scripts = self.script_disable_deny_scripts;
+        copy.script_disk_write_denial = self.script_disk_write_denial;
+        copy.script_inner_disk_write_denial = self.script_inner_disk_write_denial;
+        copy.script_stale_replica = self.script_stale_replica;
+        copy.good_replicas_ok = self.good_replicas_ok;
+        copy.is_read_only_replica = self.is_read_only_replica;
+        copy.replica_expiry_mode = self.replica_expiry_mode;
+        copy.replica_expiry_read_only = self.replica_expiry_read_only;
+        copy.maxmemory_policy = self.maxmemory_policy;
+        copy.maxmemory_bytes_live = self.maxmemory_bytes_live;
+        copy.over_maxmemory_live = self.over_maxmemory_live;
+        copy.use_calibrated_maxmemory = self.use_calibrated_maxmemory;
+        copy.proto_max_bulk_len = self.proto_max_bulk_len;
+        copy.forward_hash_field_ttl_enabled = self.forward_hash_field_ttl_enabled;
+        copy.lua_random_state = self.lua_random_state;
+        copy.busy_reply_threshold_ms = self.busy_reply_threshold_ms;
+        Ok(copy)
+    }
+
     pub fn record_script_side_effect(&mut self, record: ScriptSideEffectRecord) {
         self.script_side_effect_records.push(record);
     }
@@ -13470,11 +13539,7 @@ impl Store {
             let entry = self.set_value_entry(value, now_ms);
             self.internal_entries_insert(destination, entry);
             self.dirty = self.dirty.saturating_add(1);
-        } else if self.internal_entries_remove(destination).is_some() {
-            // (perf) Use the empty-guarded helper instead of two unconditional removes: on a
-            // stream-free DB the destination is absent from both side-maps, so this skips two
-            // wasted foldhash+probes. Byte-identical (empty-map remove is a no-op). See DEL (5998y).
-            self.drop_stream_side_metadata(destination);
+        } else if self.delete_entry(destination, self.lazyfree_lazy_server_del) {
             self.dirty = self.dirty.saturating_add(1);
         }
         count
@@ -13704,11 +13769,18 @@ impl Store {
     }
 
     pub fn set_borrowed(&mut self, key: &[u8], value: &[u8], px_ttl_ms: Option<u64>, now_ms: u64) {
-        if self.has_expiry_due(now_ms) && evaluate_expiry(now_ms, self.expiry_ms(key)).should_evict
-        {
-            self.drop_if_expired(key, now_ms);
-        }
         let expires_at_ms = px_ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
+        self.set_with_abs_expiry_borrowed(key, value, expires_at_ms, now_ms);
+    }
+
+    fn replace_with_borrowed_string(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        expires_at_ms: Option<u64>,
+        assigns_expiry: bool,
+        now_ms: u64,
+    ) {
         let lfu_tracking_enabled = self.lfu_tracking_enabled();
         let next_lfu_freq = if lfu_tracking_enabled {
             self.entries.get(key).map_or(LFU_INIT_VAL, |entry| {
@@ -13725,7 +13797,12 @@ impl Store {
         if lfu_tracking_enabled {
             entry.mark_redis_lfu_clock_field();
         }
-        self.internal_entries_insert_with_expiry_impl::<true>(key, entry, expires_at_ms, true);
+        self.internal_entries_insert_with_expiry_impl::<true>(
+            key,
+            entry,
+            expires_at_ms,
+            assigns_expiry,
+        );
         self.dirty = self.dirty.saturating_add(1);
     }
 
@@ -13883,6 +13960,12 @@ impl Store {
         let (old_expiry, old_was_stream, old_was_hash, old_cache_mask, old_heap, new_heap) =
             match self.entries.lookup(key) {
                 KeyLookup::Found(node_idx) => {
+                    if self.lazyfree_lazy_server_del
+                        && !self.entries.node_value(node_idx).value.is_string_like()
+                    {
+                        self.replace_with_borrowed_string(key, value, None, true, now_ms);
+                        return;
+                    }
                     let entry = self.entries.node_value_mut(node_idx);
                     let old_heap = if track_heap {
                         entry.value.actual_heap_bytes()
@@ -13995,6 +14078,13 @@ impl Store {
         let lfu_decay_time = self.lfu_decay_time;
         let (old_was_stream, old_was_hash, old_cache_mask) = match self.entries.lookup(key) {
             KeyLookup::Found(node_idx) => {
+                if self.lazyfree_lazy_server_del
+                    && !self.entries.node_value(node_idx).value.is_string_like()
+                {
+                    let expiry = self.expiry_ms(key);
+                    self.replace_with_borrowed_string(key, value, expiry, false, now_ms);
+                    return;
+                }
                 let entry = self.entries.node_value_mut(node_idx);
                 let old_was_stream = matches!(&entry.value, Value::Stream(_));
                 let old_was_hash = matches!(&entry.value, Value::Hash(_));
@@ -14908,6 +14998,18 @@ impl Store {
                 if !is_xx {
                     return false;
                 }
+                if self.lazyfree_lazy_server_del
+                    && !self.entries.node_value(node_idx).value.is_string_like()
+                {
+                    self.replace_with_borrowed_string(
+                        key,
+                        value,
+                        Some(expires_at_ms),
+                        true,
+                        now_ms,
+                    );
+                    return true;
+                }
                 let entry = self.entries.node_value_mut(node_idx);
                 let old_was_stream = matches!(&entry.value, Value::Stream(_));
                 let old_was_hash = matches!(&entry.value, Value::Hash(_));
@@ -15040,6 +15142,14 @@ impl Store {
         value: Vec<u8>,
         now_ms: u64,
     ) -> Option<Vec<u8>> {
+        if self.lazyfree_lazy_server_del
+            && self
+                .entries
+                .get(key.as_slice())
+                .is_some_and(|entry| !entry.value.is_string_like())
+        {
+            return self.set_with_abs_expiry_recycling(key, value, None, now_ms);
+        }
         let old_expiry = if self.expires_count != 0 {
             self.expiry_ms(key.as_slice())
         } else {
@@ -15163,10 +15273,6 @@ impl Store {
         } else {
             0
         };
-        // (perf) Empty-guarded helper vs two unconditional removes: a SET EXAT/PXAT/KEEPTTL that
-        // overwrites a non-stream key on a stream-free DB skips two wasted foldhash+probes.
-        // Byte-identical (empty-map remove is a no-op). See DEL (5998y).
-        self.drop_stream_side_metadata(key.as_slice());
         let mut entry = Entry::new(canonical_string_value(value), now_ms);
         entry.lfu_freq = next_lfu_freq;
         entry.lfu_last_touch_min = lfu_access_minutes(now_ms);
@@ -15189,25 +15295,7 @@ impl Store {
         {
             self.drop_if_expired(key, now_ms);
         }
-        let lfu_tracking_enabled = self.lfu_tracking_enabled();
-        let next_lfu_freq = if lfu_tracking_enabled {
-            self.entries.get(key).map_or(LFU_INIT_VAL, |entry| {
-                entry
-                    .current_lfu_freq(now_ms, self.lfu_decay_time)
-                    .saturating_add(1)
-            })
-        } else {
-            0
-        };
-        self.drop_stream_side_metadata(key);
-        let mut entry = Entry::new(canonical_string_value_from_slice(value), now_ms);
-        entry.lfu_freq = next_lfu_freq;
-        entry.lfu_last_touch_min = lfu_access_minutes(now_ms);
-        if lfu_tracking_enabled {
-            entry.mark_redis_lfu_clock_field();
-        }
-        self.internal_entries_insert_with_expiry(key, entry, expires_at_ms);
-        self.dirty = self.dirty.saturating_add(1);
+        self.replace_with_borrowed_string(key, value, expires_at_ms, true, now_ms);
     }
 
     /// Returns the current absolute expiry timestamp for a key, if any.
@@ -15315,11 +15403,8 @@ impl Store {
     /// Redis lazyfree.c uses a strict threshold of 64 allocations. A packed
     /// set with hundreds of elements still has one allocation. Use the same
     /// sticky encoding flags as OBJECT ENCODING, even after CONFIG changes.
-    fn expensive_to_free(&self, key: &[u8]) -> bool {
+    fn expensive_to_free(&self, key: &[u8], entry: &Entry) -> bool {
         const LIMIT: usize = LAZYFREE_THRESHOLD;
-        let Some(entry) = self.entries.get(key) else {
-            return false;
-        };
         match &entry.value {
             Value::Hash(h) => {
                 h.len() > LIMIT && entry.has_flag(ENTRY_FORCE_HASH_HASHTABLE_ENCODING)
@@ -15363,10 +15448,53 @@ impl Store {
         self.del_inner(keys, now_ms, false)
     }
 
+    fn defer_entry(&mut self, entry: Entry, groups: Option<StreamGroupState>) {
+        let bytes = entry
+            .value
+            .actual_heap_bytes()
+            .saturating_add(groups.as_ref().map_or(0, |g| g.len().saturating_mul(256)));
+        self.defer_drop((entry, groups), 1, bytes);
+    }
+
+    /// Redis dbSetValue releases the displaced object independently of user DEL.
+    /// The new entry is already visible. Never remove the key here, or KEEPTTL,
+    /// WATCH and the new-key notification would observe a second mutation.
+    /// Only an inline value remains available to a caller for buffer recycling.
+    fn release_replaced_entry(
+        &mut self,
+        key: &[u8],
+        old: Entry,
+        new_is_stream: bool,
+    ) -> Option<Entry> {
+        let defer = self.lazyfree_lazy_server_del && self.expensive_to_free(key, &old);
+        let mut groups = None;
+        if matches!(&old.value, Value::Hash(_)) {
+            self.hash_field_ttl_clear_for_key(key);
+        } else if matches!(&old.value, Value::Stream(_)) {
+            // COPY and RESTORE install the incoming PEL after this handoff.
+            groups = self.stream_groups.remove(key);
+            if !new_is_stream {
+                self.stream_last_ids.remove(key);
+                self.stream_entries_added.remove(key);
+                self.stream_max_deleted_ids.remove(key);
+            }
+        }
+        if defer {
+            self.defer_entry(old, groups);
+            None
+        } else {
+            Some(old)
+        }
+    }
+
     /// Detach once for DEL, UNLINK, active and passive expiry, or eviction.
     /// The caller still owns notification, dirty and propagation semantics.
     fn delete_entry(&mut self, key: &[u8], lazy: bool) -> bool {
-        let defer = lazy && self.expensive_to_free(key);
+        let defer = lazy
+            && self
+                .entries
+                .get(key)
+                .is_some_and(|entry| self.expensive_to_free(key, entry));
         // Take the PEL before ordinary removal discards it. Defer an
         // expensive digest rebuild until the next explicit digest read.
         let groups = if defer {
@@ -15381,11 +15509,7 @@ impl Store {
         // Clear any retained metadata before a new value can reuse the name.
         self.drop_stream_side_metadata(key);
         if defer {
-            let bytes = entry
-                .value
-                .actual_heap_bytes()
-                .saturating_add(groups.as_ref().map_or(0, |g| g.len().saturating_mul(256)));
-            self.defer_drop((entry, groups), 1, bytes);
+            self.defer_entry(entry, groups);
         }
         true
     }
@@ -16643,15 +16767,7 @@ impl Store {
         entry.modification_count = old_entry.modification_count.wrapping_add(1);
         let old = self.entries.replace_node_value(node_idx, entry);
         self.invalidate_write_side_caches_for_mask(key, value_side_cache_mask(&old.value));
-        if matches!(&old.value, Value::Hash(_)) {
-            self.hash_field_ttl_clear_for_key(key);
-        }
-        if matches!(&old.value, Value::Stream(_)) {
-            self.stream_groups.remove(key);
-            self.stream_last_ids.remove(key);
-            self.stream_entries_added.remove(key);
-            self.stream_max_deleted_ids.remove(key);
-        }
+        self.release_replaced_entry(key, old, false);
         if let Some(old_exp) = old_expiry {
             let db = decode_db_key(key).map(|(db, _)| db).unwrap_or(0);
             self.expires_count = self.expires_count.saturating_sub(1);
@@ -19629,7 +19745,7 @@ impl Store {
             return Err(StoreError::KeyNotFound);
         };
         entry.refresh_db_add_metadata(now_ms);
-        self.internal_entries_remove(newkey);
+        self.delete_entry(newkey, self.lazyfree_lazy_server_del);
         if has_stream_metadata {
             self.stream_groups.remove(newkey);
             self.stream_last_ids.remove(newkey);
@@ -20679,28 +20795,13 @@ impl Store {
         self.update_expiry_deadline(old_expiry, new_expiry.map(std::num::NonZeroU64::get));
         Self::mark_digest_stale_fields(&mut self.digest_stale, &mut self.digest_mutations);
         if let Some(old) = old_entry {
-            // Whole-value replacement invalidates field deadlines even when
-            // the new value is another hash. Copy/rename callers explicitly
-            // install the source hash's metadata after replacing the entry.
-            if matches!(&old.value, Value::Hash(_)) {
-                self.hash_field_ttl_clear_for_key(key);
-            }
-            if matches!(&old.value, Value::Stream(_)) && !new_is_stream {
-                self.drop_stream_side_metadata(key);
-                if !self.stream_entries_added.is_empty() {
-                    self.stream_entries_added.remove(key);
-                }
-                if !self.stream_max_deleted_ids.is_empty() {
-                    self.stream_max_deleted_ids.remove(key);
-                }
-            }
             if old_expiry.is_some() {
                 self.expires_count = self.expires_count.saturating_sub(1);
                 if db < self.database_count {
                     self.db_expires_counts[db] = self.db_expires_counts[db].saturating_sub(1);
                 }
             }
-            Some(old)
+            self.release_replaced_entry(key, old, new_is_stream)
         } else {
             if db < self.database_count {
                 self.db_key_counts[db] = self.db_key_counts[db].saturating_add(1);
@@ -21030,7 +21131,10 @@ impl Store {
             maxmemory_bytes,
             not_counted_bytes,
             sample_limit,
-            max_cycles,
+            EvictionBudget {
+                max_cycles,
+                time_limit: None,
+            },
             safety_gate,
         )
         .0
@@ -21043,7 +21147,7 @@ impl Store {
         maxmemory_bytes: usize,
         not_counted_bytes: usize,
         sample_limit: usize,
-        max_cycles: usize,
+        budget: EvictionBudget,
         safety_gate: EvictionSafetyGateState,
     ) -> (EvictionLoopResult, Vec<MaxmemoryDeletion>) {
         let mut deletions = Vec::new();
@@ -21055,6 +21159,8 @@ impl Store {
                 EvictionLoopResult {
                     status: EvictionLoopStatus::Ok,
                     failure: None,
+                    cycle_budget_exhausted: false,
+                    time_slice_elapsed: false,
                     sampled_keys: 0,
                     evicted_keys: 0,
                     bytes_freed: 0,
@@ -21079,6 +21185,8 @@ impl Store {
                         EvictionLoopResult {
                             status: EvictionLoopStatus::Ok,
                             failure: None,
+                            cycle_budget_exhausted: false,
+                            time_slice_elapsed: false,
                             sampled_keys: 0,
                             evicted_keys: 0,
                             bytes_freed: 0,
@@ -21096,6 +21204,8 @@ impl Store {
                     EvictionLoopResult {
                         status: EvictionLoopStatus::Ok,
                         failure: None,
+                        cycle_budget_exhausted: false,
+                        time_slice_elapsed: false,
                         sampled_keys: 0,
                         evicted_keys: 0,
                         bytes_freed: 0,
@@ -21111,6 +21221,8 @@ impl Store {
                 EvictionLoopResult {
                     status: EvictionLoopStatus::Fail,
                     failure: Some(EvictionLoopFailure::SafetyGateSuppressed),
+                    cycle_budget_exhausted: false,
+                    time_slice_elapsed: false,
                     sampled_keys: 0,
                     evicted_keys: 0,
                     bytes_freed: 0,
@@ -21126,8 +21238,14 @@ impl Store {
         let mut evicted_keys = 0usize;
         let mut bytes_freed = 0usize;
         let mut waiting_for_release = false;
+        let mut completed_cycles = 0usize;
+        let mut policy_evictions = 0usize;
+        let mut yielded = false;
+        let timer = budget
+            .time_limit
+            .map(|limit| (std::time::Instant::now(), limit));
 
-        for _ in 0..max_cycles {
+        for _ in 0..budget.max_cycles {
             // The calibrated total includes detached allocations. Do not
             // evict unrelated keys to pay a charge already being released.
             // Snapshot before classifying so racing completion can only
@@ -21143,6 +21261,8 @@ impl Store {
                     EvictionLoopResult {
                         status: EvictionLoopStatus::Ok,
                         failure: None,
+                        cycle_budget_exhausted: false,
+                        time_slice_elapsed: false,
                         sampled_keys,
                         evicted_keys,
                         bytes_freed,
@@ -21202,45 +21322,53 @@ impl Store {
                         encode_db_key(db, logical_key)
                     };
                     deletions.push(MaxmemoryDeletion::Evicted(db_key));
+                    policy_evictions += 1;
+                    // Expiry can remove several keys in one cycle. Only
+                    // policy deletions advance Redis's time check.
+                    if policy_evictions.is_multiple_of(16)
+                        && let Some((started, limit)) = timer
+                    {
+                        yielded =
+                            limit.is_zero() || started.elapsed().as_micros() > limit.as_micros();
+                    }
                 }
             }
 
             let after_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
+            completed_cycles = completed_cycles.saturating_add(1);
             bytes_freed = bytes_freed.saturating_add(
                 before_state
                     .counted_usage_bytes
                     .saturating_sub(after_state.counted_usage_bytes),
             );
+            if yielded {
+                break;
+            }
         }
 
         let final_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
-        let result = if final_state.bytes_to_free == 0 {
-            EvictionLoopResult {
-                status: EvictionLoopStatus::Ok,
-                failure: None,
-                sampled_keys,
-                evicted_keys,
-                bytes_freed,
-                bytes_to_free_after: 0,
-            }
+        let (status, failure) = if final_state.bytes_to_free == 0 {
+            (EvictionLoopStatus::Ok, None)
         } else if evicted_keys > 0 || waiting_for_release {
-            EvictionLoopResult {
-                status: EvictionLoopStatus::Running,
-                failure: None,
-                sampled_keys,
-                evicted_keys,
-                bytes_freed,
-                bytes_to_free_after: final_state.bytes_to_free,
-            }
+            (EvictionLoopStatus::Running, None)
         } else {
-            EvictionLoopResult {
-                status: EvictionLoopStatus::Fail,
-                failure: Some(EvictionLoopFailure::NoCandidates),
-                sampled_keys,
-                evicted_keys,
-                bytes_freed,
-                bytes_to_free_after: final_state.bytes_to_free,
-            }
+            (
+                EvictionLoopStatus::Fail,
+                Some(EvictionLoopFailure::NoCandidates),
+            )
+        };
+        let result = EvictionLoopResult {
+            status,
+            failure,
+            cycle_budget_exhausted: final_state.bytes_to_free != 0
+                && completed_cycles == budget.max_cycles,
+            time_slice_elapsed: final_state.bytes_to_free != 0
+                && completed_cycles < budget.max_cycles
+                && yielded,
+            sampled_keys,
+            evicted_keys,
+            bytes_freed,
+            bytes_to_free_after: final_state.bytes_to_free,
         };
         (result, deletions)
     }
@@ -30341,6 +30469,24 @@ impl Store {
         Ok(count)
     }
 
+    // Redis also applies the server delete policy to the temporary result of
+    // SUNION/SDIFF. The reply must own its bytes (or finish borrowing them)
+    // before ownership of that result moves to the worker.
+    fn release_set_result(&mut self, result: SetValue) {
+        if self.lazyfree_lazy_server_del
+            && result.len() > LAZYFREE_THRESHOLD
+            && !Self::set_fits_intset(&result, self.set_max_intset_entries)
+            && !Self::set_fits_listpack(
+                &result,
+                self.set_max_listpack_entries,
+                self.set_max_listpack_value,
+            )
+        {
+            let bytes = result.allocated_heap_bytes();
+            self.defer_drop(result, 1, bytes);
+        }
+    }
+
     pub fn sunion<K: AsRef<[u8]>>(
         &mut self,
         keys: &[K],
@@ -30350,6 +30496,7 @@ impl Store {
             return Ok(Vec::new());
         };
         let mut v: Vec<Vec<u8>> = result.iter().map(|m| m.into_owned()).collect();
+        self.release_set_result(result);
         // (CrimsonHawk) sort_unstable: set members are unique, so there are no equal elements to reorder —
         // byte-identical to the stable sort, but pdqsort is faster and skips the stable-sort scratch alloc.
         v.sort_unstable();
@@ -30388,6 +30535,7 @@ impl Store {
                 sink(SmembersScanEvent::Member(m));
             }
         }
+        self.release_set_result(result);
         Ok(())
     }
 
@@ -30481,6 +30629,7 @@ impl Store {
             return Ok(Vec::new());
         };
         let mut v: Vec<Vec<u8>> = result.iter().map(|m| m.into_owned()).collect();
+        self.release_set_result(result);
         // (CrimsonHawk) sort_unstable: set members are unique, so there are no equal elements to reorder —
         // byte-identical to the stable sort, but pdqsort is faster and skips the stable-sort scratch alloc.
         v.sort_unstable();
@@ -30516,6 +30665,7 @@ impl Store {
                 sink(SmembersScanEvent::Member(m));
             }
         }
+        self.release_set_result(result);
         Ok(())
     }
 
@@ -30772,6 +30922,45 @@ impl Store {
         Ok(out)
     }
 
+    /// Redis spopWithCountCommand moves the survivors when at most one
+    /// member remains per five returned. The old table owns the reply
+    /// members until they have been copied, then goes to the lazy worker.
+    fn spop_keep_survivors(&mut self, key: &[u8], remaining: usize, now_ms: u64) -> Vec<Vec<u8>> {
+        let lfu = self.lfu_tracking_enabled();
+        let entry = self.entries.get_mut(key).expect("live set");
+        let Value::Set(old) = &mut entry.value else {
+            unreachable!("checked set cardinality")
+        };
+        let mut survivors = SetValue::new();
+        for _ in 0..remaining {
+            let index = Self::lcg_next_seed(&mut self.rng_seed) as usize % old.len();
+            old.pop_index_with(index, |member| {
+                survivors.insert_borrowed(
+                    member.expect("index bounded by live set size"),
+                    self.set_max_intset_entries,
+                );
+            });
+        }
+        let result: Vec<_> = old.iter().map(|m| m.into_owned()).collect();
+        let detached = std::mem::replace(old, survivors);
+        // Keep the key, TTL and LFU state. The survivors may fit into a
+        // packed encoding even if the displaced set needed a hash table.
+        entry.set_flag(ENTRY_FORCE_SET_HASHTABLE_ENCODING, false);
+        entry.set_flag(ENTRY_FORCE_SET_LISTPACK_ENCODING, false);
+        Self::refresh_set_encoding_flags(
+            entry,
+            self.set_max_intset_entries,
+            self.set_max_listpack_entries,
+            self.set_max_listpack_value,
+        );
+        entry.touch_write(now_ms, lfu);
+        Self::mark_digest_stale_fields(&mut self.digest_stale, &mut self.digest_mutations);
+        self.dirty = self.dirty.saturating_add(result.len() as u64);
+        let bytes = detached.allocated_heap_bytes();
+        self.defer_drop(detached, 1, bytes);
+        result
+    }
+
     /// SPOP key count — pop up to `count` members from a set.
     ///
     /// (perf) The historical `count`× `self.spop(key)` loop did one keyspace `get_mut` PER pop.
@@ -30798,6 +30987,26 @@ impl Store {
         // after the set is drained + the key removed. Hence there is no "wasted" draw to replay.
         if self.has_expiry_due(now_ms) && !self.drop_if_expired(key, now_ms) {
             return Ok(Vec::new());
+        }
+        // A lazy server-side replacement must detach the still-populated
+        // table. Draining it member by member leaves no work for the worker.
+        if self.lazyfree_lazy_server_del
+            && count > LAZYFREE_THRESHOLD
+            && let Some(size) = self.set_cardinality_no_stats(key, now_ms)
+            && size.saturating_sub(count) <= count / 5
+            && self.entries.get(key).is_some_and(|entry| {
+                entry.has_flag(ENTRY_FORCE_SET_HASHTABLE_ENCODING) && size > LAZYFREE_THRESHOLD
+            })
+        {
+            if count >= size {
+                // Redis replies using the one-input SUNION path. Its temporary
+                // set and the source have separate owners and free efforts.
+                let result = self.sunion(&[key], now_ms)?;
+                self.delete_entry(key, true);
+                self.dirty = self.dirty.saturating_add(size as u64);
+                return Ok(result);
+            }
+            return Ok(self.spop_keep_survivors(key, size - count, now_ms));
         }
         // (SilverBirch) ONE keyspace probe for the whole pop batch. Previously the non-LFU path did
         // a `get` for the cardinality + a `get_mut` for the pops (two probes), and the LFU path fell
@@ -32925,8 +33134,7 @@ impl Store {
                 ))
             }
         });
-        let removed = self.internal_entries_remove(dest).is_some();
-        self.drop_stream_side_metadata(dest);
+        let removed = self.delete_entry(dest, self.lazyfree_lazy_server_del);
         let Some(zs) = built else {
             if removed {
                 self.dirty = self.dirty.saturating_add(1);
@@ -42060,7 +42268,7 @@ impl Store {
             // bumps dirty / signals a change when the destination key
             // actually EXISTED (dbDelete returns non-zero). Deleting a
             // non-existent dest is a no-op — no dirty, no keyspace "del".
-            if self.internal_entries_remove(dest).is_some() {
+            if self.delete_entry(dest, self.lazyfree_lazy_server_del) {
                 self.dirty = self.dirty.saturating_add(1);
             }
         } else {
@@ -42193,7 +42401,7 @@ impl Store {
             (zs, count)
         };
 
-        let deleted = self.internal_entries_remove(dest).is_some();
+        let deleted = self.delete_entry(dest, self.lazyfree_lazy_server_del);
 
         if let Some(zs) = built {
             // (frankenredis-v4ba8) re-derive listpack/skiplist from the result.
@@ -42216,7 +42424,7 @@ impl Store {
         now_ms: u64,
     ) -> Result<usize, StoreError> {
         if keys.is_empty() {
-            if self.internal_entries_remove(dest).is_some() {
+            if self.delete_entry(dest, self.lazyfree_lazy_server_del) {
                 self.dirty = self.dirty.saturating_add(1);
             }
             return Ok(0);
@@ -42261,7 +42469,7 @@ impl Store {
         }
 
         if has_empty || min_card == 0 {
-            if self.internal_entries_remove(dest).is_some() {
+            if self.delete_entry(dest, self.lazyfree_lazy_server_del) {
                 self.dirty = self.dirty.saturating_add(1);
             }
             return Ok(0);
@@ -42406,7 +42614,7 @@ impl Store {
                 }
             }
         };
-        let deleted = self.internal_entries_remove(dest).is_some();
+        let deleted = self.delete_entry(dest, self.lazyfree_lazy_server_del);
 
         if let Some(result) = built {
             // (frankenredis-v4ba8) re-derive listpack/skiplist from the result.
@@ -44071,6 +44279,10 @@ impl Store {
         // COPY creates a new hash incarnation, while the field deadlines are
         // copied verbatim. MOVE uses this path and then removes the source.
         copied_hash_expiry.expired_count = None;
+        // Release the destination while its own stream groups still describe
+        // the old value. The source and its pending entries remain independent.
+        let copying_stream = matches!(&entry.value, Value::Stream(_));
+        self.internal_entries_insert_with_expiry(destination, entry, source_expiry);
 
         // (BlackThrush) Stream consumer-group / last-id / entries-added /
         // max-deleted-id side-maps only ever hold entries for STREAM keys. The
@@ -44081,7 +44293,7 @@ impl Store {
         // or a side-map is non-empty (stale dest metadata that must be cleared).
         // Correct because: empty maps + non-stream source ⇒ nothing to clear and
         // nothing to copy.
-        if matches!(entry.value, Value::Stream(_))
+        if copying_stream
             || !self.stream_groups.is_empty()
             || !self.stream_last_ids.is_empty()
             || !self.stream_entries_added.is_empty()
@@ -44109,7 +44321,6 @@ impl Store {
                     .insert(destination.to_vec(), max_deleted_id);
             }
         }
-        self.internal_entries_insert_with_expiry(destination, entry, source_expiry);
         self.replace_hash_field_expiry_metadata(destination, copied_hash_expiry);
         self.dirty = self.dirty.saturating_add(1);
         Ok(true)
@@ -44413,8 +44624,7 @@ impl Store {
     }
 
     pub fn store_sorted_set(&mut self, dest: &[u8], members: HashMap<Vec<u8>, f64>, now_ms: u64) {
-        let removed = self.internal_entries_remove(dest).is_some();
-        self.drop_stream_side_metadata(dest);
+        let removed = self.delete_entry(dest, self.lazyfree_lazy_server_del);
 
         if members.is_empty() {
             if removed {
@@ -44440,8 +44650,7 @@ impl Store {
         members: Vec<(Vec<u8>, f64)>,
         now_ms: u64,
     ) {
-        let removed = self.internal_entries_remove(dest).is_some();
-        self.drop_stream_side_metadata(dest);
+        let removed = self.delete_entry(dest, self.lazyfree_lazy_server_del);
 
         if members.is_empty() {
             if removed {
@@ -47848,24 +48057,14 @@ impl Store {
         } else {
             entry.set_restore_idletime(metadata.idletime_secs.unwrap_or(0), now_ms);
         }
-        let old_entry = self.internal_entries_insert_with_expiry(key, entry, expires_at_ms);
-        if let Some(old_entry) = old_entry {
-            // (frankenredis-33832) Inspect the replaced entry returned by
-            // `internal_entries_insert_with_expiry` directly instead of probing
-            // `self.entries.get(key)` a second time before the insert, and only
-            // clear hash-field TTL sidecars when the replaced value was a Hash.
-            if matches!(&old_entry.value, Value::Hash(_)) {
-                self.hash_field_ttl_clear_for_key(key);
-            } else if matches!(&old_entry.value, Value::Stream(_)) {
-                self.drop_stream_side_metadata(key);
-                if !self.stream_entries_added.is_empty() {
-                    self.stream_entries_added.remove(key);
-                }
-                if !self.stream_max_deleted_ids.is_empty() {
-                    self.stream_max_deleted_ids.remove(key);
-                }
-            }
+        // RESTORE writes the incoming stream metadata below. Clear the old
+        // watermarks now, leaving the old PEL for release_replaced_entry.
+        if matches!(&entry.value, Value::Stream(_)) {
+            self.stream_last_ids.remove(key);
+            self.stream_entries_added.remove(key);
+            self.stream_max_deleted_ids.remove(key);
         }
+        self.internal_entries_insert_with_expiry(key, entry, expires_at_ms);
         if !restored_hash_expiry.deadlines.is_empty() {
             self.replace_hash_field_expiry_metadata(key, restored_hash_expiry);
         }
@@ -58080,6 +58279,134 @@ mod tests {
     }
 
     #[test]
+    fn lazyfree_overwrites_keep_the_key_and_replace_only_the_old_value() {
+        let members: Vec<_> = (0..1024).map(|i| i.to_string().into_bytes()).collect();
+        for enabled in [false, true] {
+            for op in [
+                "plain",
+                "owned",
+                "keep",
+                "xx",
+                "relative",
+                "absolute",
+                "conditional",
+            ] {
+                let mut store = Store::new();
+                store.lazyfree_lazy_server_del = enabled;
+                store.lazyfree_lazy_user_del = !enabled;
+                store.sadd(b"k", &members, 0).unwrap();
+                assert!(store.expire_milliseconds(b"k", 500, 1));
+                let generation = store.keyspace_generation;
+                let version = store.key_modification_count(b"k", 2);
+                let dirty = store.dirty;
+                assert!(!store.set_cond_relexpire_borrowed(false, b"k", b"x", 10, 2));
+                assert!(store.set_plain_get_borrowed(b"k", b"x", 2).is_err());
+                assert_eq!(store.lazyfree_counts(), (0, 0));
+                assert_eq!(store.key_modification_count(b"k", 2), version);
+                match op {
+                    "plain" => store.set_plain_borrowed(b"k", b"x", 2),
+                    "owned" => store.set_plain_owned(b"k".to_vec(), b"x".to_vec(), 2),
+                    "keep" => store.set_keep_ttl_borrowed(b"k", b"x", 2),
+                    "xx" => assert!(store.setxx(b"k", b"x", 2)),
+                    "relative" => store.set_borrowed(b"k", b"x", Some(10), 2),
+                    "absolute" => store.set_with_abs_expiry_borrowed(b"k", b"x", Some(12), 2),
+                    "conditional" => {
+                        assert!(store.set_cond_relexpire_borrowed(true, b"k", b"x", 10, 2))
+                    }
+                    _ => unreachable!(),
+                }
+                let deadline = match op {
+                    "keep" => Some(501),
+                    "relative" | "absolute" | "conditional" => Some(12),
+                    _ => None,
+                };
+                assert_eq!(store.expiry_ms(b"k"), deadline, "{op}");
+                assert_eq!(store.expires_in_db(0), usize::from(deadline.is_some()));
+                assert_eq!(store.keyspace_generation, generation);
+                assert_eq!(store.key_modification_count(b"k", 2), version + 1);
+                assert_eq!(store.dirty, dirty + 1);
+                if let Some(worker) = &mut store.lazy_free {
+                    worker.join();
+                }
+                assert_eq!(store.lazyfree_counts(), (0, usize::from(enabled)), "{op}");
+                assert_eq!(store.get(b"k", 3).unwrap(), Some(b"x".to_vec()));
+            }
+        }
+    }
+
+    #[test]
+    fn lazyfree_copy_and_restore_leave_only_incoming_stream_metadata() {
+        for restore in [false, true] {
+            let mut store = Store::new();
+            store.lazyfree_lazy_server_del = true;
+            store.stream_node_max_entries = 1;
+            for id in 1..=100 {
+                store.xadd(b"dst", (id, 0), &[(b"f", b"v")], id).unwrap();
+            }
+            store
+                .xgroup_create(b"dst", b"old", (0, 0), false, 100)
+                .unwrap();
+            store
+                .xadd(b"src", (3, 0), &[(b"f", b"other")], 101)
+                .unwrap();
+            store
+                .xgroup_create(b"src", b"new", (0, 0), false, 101)
+                .unwrap();
+            if restore {
+                let payload = store.dump_key(b"src", 102).unwrap();
+                assert!(store.restore_key(b"dst", 0, &payload, false, 102).is_err());
+                assert_eq!(store.lazyfree_counts(), (0, 0));
+                store.restore_key(b"dst", 0, &payload, true, 102).unwrap();
+            } else {
+                assert!(!store.copy(b"src", b"dst", false, 102).unwrap());
+                assert_eq!(store.lazyfree_counts(), (0, 0));
+                assert!(store.copy(b"src", b"dst", true, 102).unwrap());
+            }
+            store.lazy_free.as_mut().unwrap().join();
+            assert_eq!(store.lazyfree_counts(), (0, 1));
+            for key in [b"src", b"dst"] {
+                let groups = &store.stream_groups[key.as_slice()];
+                assert_eq!(groups.len(), 1);
+                assert!(groups.contains_key(b"new".as_slice()));
+                assert_eq!(store.stream_last_ids[key.as_slice()], (3, 0));
+                assert_eq!(store.stream_entries_added[key.as_slice()], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn lazyfree_set_result_and_pop_own_distinct_objects() {
+        let mut members: Vec<_> = (0..1024).map(|i| i.to_string().into_bytes()).collect();
+        members.sort_unstable();
+        for (count, jobs) in [
+            (0, 0),
+            (1, 0),
+            (853, 0),
+            (854, 1),
+            (1023, 1),
+            (1024, 2),
+            (1025, 2),
+        ] {
+            let mut store = Store::new();
+            store.lazyfree_lazy_server_del = true;
+            store.sadd(b"k", &members, 0).unwrap();
+            assert!(store.expire_milliseconds(b"k", 500, 1));
+            let dirty = store.dirty;
+            let mut result = store.spop_count(b"k", count, 2).unwrap();
+            assert_eq!(result.len(), count.min(1024));
+            assert_eq!(store.dirty, dirty + result.len() as u64);
+            result.extend(store.smembers(b"k", 3).unwrap());
+            result.sort_unstable();
+            assert_eq!(result, members);
+            assert_eq!(store.expiry_ms(b"k"), (count < 1024).then_some(501));
+            if let Some(worker) = &mut store.lazy_free {
+                worker.join();
+            }
+            assert_eq!(store.lazyfree_counts(), (0, jobs), "{count}");
+        }
+    }
+
+    #[test]
     fn lazyfree_stream_radix_prefixes_straddle_the_strict_threshold() {
         // Redis 7.2.4 XINFO STREAM with one entry per macro node.
         // Changing milliseconds leaves a compressed sequence suffix per
@@ -59711,10 +60038,14 @@ mod tests {
             limit,
             0,
             2,
-            4,
+            super::EvictionBudget {
+                max_cycles: 4,
+                time_limit: None,
+            },
             EvictionSafetyGateState::default(),
         );
         assert_eq!(result.status, EvictionLoopStatus::Running);
+        assert!(!result.cycle_budget_exhausted);
         assert!(deletions.is_empty());
         release.send(()).unwrap();
         store.lazy_free.as_mut().unwrap().join();
@@ -59753,7 +60084,10 @@ mod tests {
                 64,
                 0,
                 2,
-                4,
+                super::EvictionBudget {
+                    max_cycles: 4,
+                    time_limit: None,
+                },
                 EvictionSafetyGateState::default(),
             );
             assert_eq!(result.evicted_keys, 1);
@@ -59979,9 +60313,54 @@ mod tests {
         let result =
             store.run_bounded_eviction_loop(0, 64, 0, 1, 1, EvictionSafetyGateState::default());
         assert_eq!(result.status, EvictionLoopStatus::Running);
+        assert!(result.cycle_budget_exhausted);
         assert!(result.evicted_keys >= 1);
         assert!(store.stat_evicted_keys >= 1);
         assert!(result.bytes_to_free_after > 0);
+    }
+
+    #[test]
+    fn isolated_debug_store_preserves_deadlines_without_leaking_mutations() {
+        let mut store = Store::new();
+        store.set(b"k".to_vec(), b"parent".to_vec(), Some(100), 0);
+        store.dispatch_client_ctx.authenticated_user = b"limited".to_vec();
+        store.script_disk_write_denial = Some("disk error");
+        store.over_maxmemory_live = true;
+        let mut isolated = store.isolated_script_snapshot().expect("bounded snapshot");
+        assert_eq!(isolated.dispatch_client_ctx, store.dispatch_client_ctx);
+        assert_eq!(isolated.script_disk_write_denial, Some("disk error"));
+        assert!(isolated.over_maxmemory_live);
+        assert!(isolated.exists_no_touch(b"k", 99));
+        assert!(!isolated.exists_no_touch(b"k", 100));
+        isolated.set(b"child".to_vec(), b"new".to_vec(), None, 100);
+        assert!(!store.exists_no_touch(b"child", 100));
+        assert!(store.exists_no_touch(b"k", 99));
+        store.cluster_enabled = true;
+        assert!(store.isolated_script_snapshot().is_err());
+    }
+
+    #[test]
+    fn eviction_zero_budget_is_distinct_from_no_candidate_and_last_cycle_success() {
+        let mut store = Store::new();
+        store.set(b"k".to_vec(), vec![b'x'; 512], None, 0);
+        let gate = EvictionSafetyGateState::default();
+        let exhausted = store.run_bounded_eviction_loop(1, 64, 0, 1, 0, gate);
+        assert!(exhausted.cycle_budget_exhausted);
+        assert_eq!(exhausted.evicted_keys, 0);
+        store.maxmemory_policy = MaxmemoryPolicy::Noeviction;
+        let no_candidate = store.run_bounded_eviction_loop(1, 64, 0, 1, usize::MAX, gate);
+        assert!(!no_candidate.cycle_budget_exhausted);
+        assert_eq!(
+            no_candidate.failure,
+            Some(EvictionLoopFailure::NoCandidates)
+        );
+        assert_eq!(store.dbsize_in_db(0), 1);
+        store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+        let recovered = store.run_bounded_eviction_loop(1, 64, 0, 1, 1, gate);
+        assert!(!recovered.cycle_budget_exhausted);
+        assert_eq!(recovered.status, EvictionLoopStatus::Ok);
+        assert_eq!(recovered.evicted_keys, 1);
+        assert_eq!(store.dbsize_in_db(0), 0);
     }
 
     #[test]
@@ -59996,6 +60375,7 @@ mod tests {
         let result =
             store.run_bounded_eviction_loop(0, 64, 0, 2, 16, EvictionSafetyGateState::default());
         assert_eq!(result.status, EvictionLoopStatus::Ok);
+        assert!(!result.cycle_budget_exhausted);
         assert!(result.evicted_keys >= 1);
         assert_eq!(store.stat_evicted_keys, result.evicted_keys as u64);
         assert_eq!(result.bytes_to_free_after, 0);
@@ -60014,7 +60394,10 @@ mod tests {
             64,
             0,
             5,
-            16,
+            super::EvictionBudget {
+                max_cycles: 16,
+                time_limit: None,
+            },
             EvictionSafetyGateState::default(),
         );
         assert_eq!(result.status, EvictionLoopStatus::Ok);
@@ -60257,6 +60640,7 @@ mod tests {
             Some(EvictionLoopFailure::SafetyGateSuppressed)
         );
         assert_eq!(store.dbsize_in_db(0), before_dbsize);
+        assert!(!result.cycle_budget_exhausted);
         assert_eq!(result.evicted_keys, 0);
     }
 
