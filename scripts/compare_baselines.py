@@ -24,7 +24,10 @@ def parse_args() -> argparse.Namespace:
 
 def load_json(path: Path) -> dict[str, Any]:
     with path.open(encoding="utf-8") as handle:
-        report = json.load(handle)
+        try:
+            report = json.load(handle)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON in {path} at {exc.lineno}:{exc.colno}") from exc
     if not isinstance(report, dict):
         raise ValueError(f"expected a report object in {path}")
     return report
@@ -63,6 +66,8 @@ def normalize(report: dict[str, Any], source: Path) -> dict[str, Any]:
 
     if schema in ("fr_bench_report/v1", "fr_bench_report/v2"):
         latency = report["latency_us"]
+        if not isinstance(latency, dict):
+            raise ValueError(f"invalid latency_us in {source}")
         return {
             **parameters,
             "source": str(source),
@@ -104,6 +109,10 @@ def compare(reference: dict[str, Any], candidate: dict[str, Any]) -> dict[str, A
     ]
     if mismatches:
         raise ValueError(f"workload mismatch: different {', '.join(mismatches)}")
+    for report in (reference, candidate):
+        for field in ("clients", "pipeline", "total_requests"):
+            if type(report[field]) is not int or report[field] <= 0:
+                raise ValueError(f"invalid {field} in {report['source']}")
     metrics = {}
     for key in ("ops_sec", "p50_us", "p95_us", "p99_us", "p999_us", "total_time_sec"):
         ref_value = float(reference[key])

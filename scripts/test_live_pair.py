@@ -47,6 +47,13 @@ def check_reader():
         must_reject(reason, pair.verify_output, output, 1, first, second)
 
 
+def read_report(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"invalid test input or comparison output in {path}: {exc}") from exc
+
+
 def main():
     check_reader()
     (fr, fhash), (rd, rhash) = pair.binaries()
@@ -92,16 +99,16 @@ def main():
     # readers. The v2 fixture exercises the schema, not a new measurement.
     reference = pair.ROOT / "baselines/redis_7.2.4_get.json"
     candidate = pair.ROOT / "baselines/frankenredis_v0.1.0_get.json"
-    raw = json.loads(candidate.read_text())["raw_report"]
+    raw = read_report(candidate)["raw_report"]
     v2 = dict(raw, schema_version="fr_bench_report/v2", trials=1, client_threads=2)
     compare = [sys.executable, "-B", "scripts/compare_baselines.py", "--json"]
     run("normalized", [*compare, reference, candidate], 0, '"delta_pct"')
-    expected = json.loads((work / "normalized.log").read_text())["metrics"]
+    expected = read_report(work / "normalized.log")["metrics"]
     for label, report in (("raw_v1", raw), ("raw_v2", v2)):
         path = work / f"{label}.json"
         path.write_text(json.dumps(report))
         run(label, [*compare, reference, path], 0, '"delta_pct"')
-        if json.loads((work / f"{label}.log").read_text())["metrics"] != expected:
+        if read_report(work / f"{label}.log")["metrics"] != expected:
             raise AssertionError(f"{label} changed the measured deltas")
     for field in ("clients", "pipeline", "keyspace", "datasize", "requests", "db",
                   "trials", "client_threads"):
@@ -113,6 +120,16 @@ def main():
     invalid = work / "invalid.json"
     invalid.write_text(json.dumps(dict(v2, ops_per_sec="NaN")))
     run("bad_metric", [*compare, reference, invalid], 1, "invalid benchmark metric: ops_sec")
+    truncated = work / "truncated.json"
+    truncated.write_text('{"workload":')
+    run("bad_report", [*compare, truncated, candidate], 1, f"invalid JSON in {truncated}")
+    empty = work / "zero-requests.json"
+    empty.write_text(json.dumps(dict(v2, requests=0)))
+    run("empty_run", [*compare, empty, empty], 1, "invalid total_requests")
+    mixed = work / "mixed.json"
+    mixed.write_text(json.dumps(dict(v2, workload="mixed", read_percent=10)))
+    run("different_mix", [*compare, pair.ROOT / "baselines/redis_7.2.4_mixed.json", mixed],
+        1, "workload mismatch: different read_percent")
 
     # A PONG from an occupied benchmark port cannot authorize a reset.
     with contextlib.ExitStack() as stack:

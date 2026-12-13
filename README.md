@@ -13,6 +13,21 @@
 
 > **FrankenRedis is a Rust server targeting Redis 7.2.4.** It speaks RESP2 and RESP3 and supports persistence, replication, Cluster and Sentinel. It is pre-1.0. Test your client, data files and failover procedure on copies before switching traffic.
 
+**Start here** · [Build from source](#from-source) · [Run a server](#quick-start) · [Check compatibility](#which-build-was-tested) · [Plan a migration](#migrating-from-vendored-redis) · [Embed the crates](#parse-and-emit-resp-without-running-a-server)
+
+### Follow a request through the server
+
+| If you're trying to understand… | Start with this example |
+|---|---|
+| How a client and server stay in sync on a busy socket | [Two commands split across reads](#two-commands-split-across-reads) and [errors inside a transaction](#when-a-transaction-can-fail) |
+| How to enumerate keys while the table grows | [A four-bucket SCAN](#a-four-bucket-scan) |
+| Why a replica requests the next byte and which write a client waits for | [PSYNC arithmetic](#psync-continuation-a-worked-numeric-example) and [two writers sharing a primary](#two-writers-sharing-a-primary) |
+| Why a nearby place can disappear from a sorted result | [Choosing the nearest three locations](#choosing-the-nearest-three-locations) |
+| When a cached value becomes stale | [A deadline at the millisecond boundary](#the-last-millisecond-of-a-key) and [an eviction during a read](#when-an-eviction-reaches-the-client) |
+| What survives a transfer or restart | [The bytes in DUMP](#the-bytes-in-dump), [field deadlines](#moving-a-hash-with-field-deadlines) and [recovery with sidecars](#recovery-with-sidecars) |
+| How to interpret a throughput or tail-latency result | [What a pipeline sample includes](#pipelining) and [what the regression gate compares](#the-regression-gate) |
+| Where to look when a server starts but behaves unexpectedly | [Effective configuration](#reading-the-effective-configuration) and [troubleshooting](#troubleshooting) |
+
 ### Which build was tested?
 
 The [December 12 comparison](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) records the inputs and results. The source on `main`, the tag and the two executables below have different evidence. Use `sha256sum` to identify a binary. The version string alone cannot distinguish the two 0.3.0 builds.
@@ -35,6 +50,17 @@ The [release comparison](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md#which-differences
 | Tracking | Failed a broken redirect | Reached eviction, then failed pressure and reply ordering cases |
 | Deferred free | Failed FLUSHDB ASYNC as well as other cases | Failed set memory and stream counter checks |
 | Extra wildcard CONFIG names over Redis | `rdb-fec` | `rdb-fec` and `aof-fec-segment-bytes` |
+
+### Reading the implementation alongside a running build
+
+The source paths below describe the design at `87836fac0`. The two executable hashes above predate that revision. The source and its regression tests explain what to check on a build of that revision. Neither executable verifies it.
+
+| Observable behavior | Where the decision happens | What to check on a server |
+|---|---|---|
+| A location query stops early | [fr-command](crates/fr-command/src/lib.rs) chooses cells. [fr-store](crates/fr-store/src/lib.rs) walks their sorted-set score ranges. | Compare the members of both the reply and the stored result in [the four-point example](#choosing-the-nearest-three-locations). |
+| A small request allocates a large string | The store records allocation growth. [fr-runtime](crates/fr-runtime/src/lib.rs) checks memory pressure and [fr-server](crates/fr-server/src/main.rs) serializes pending pushes. | Run [the tracked eviction case](#when-an-eviction-reaches-the-client) without adding a diagnostic read between the commands. |
+| A hash field expires independently of its key | [fr-persist](crates/fr-persist/src/lib.rs) owns the object body. The store adds the DUMP envelope and restores field metadata. | Compare [field deadlines](#moving-a-hash-with-field-deadlines) after a transfer and a restart. |
+| A library name contains quotes | [fr-config](crates/fr-config/src/lib.rs) tokenizes the header. The store validates the decoded name. | Try the [quoted library](#a-library-that-tests-more-than-the-checksum) from source and again after restoring a file. |
 
 ---
 
@@ -123,7 +149,7 @@ The replica issues `PSYNC` / `FULLRESYNC` against the primary, streams the RDB s
 | **Blocking ops** | Real socket-level blocking. | BLPOP/BRPOP/BLMOVE/BLMPOP/BRPOPLPUSH/BZPOPMIN/BZPOPMAX/BZMPOP/XREAD BLOCK/XREADGROUP BLOCK/WAIT/WAITAOF/CLIENT PAUSE with deadline tracking and session swap-out in the mio loop. |
 | **Conformance** | Bespoke differential + upstream Redis tests. | 5,076 fixture cases across 44 suite fixture files (plus manifest/exemption metadata); a pinned Redis 7.2.4 live-oracle parity matrix; a 72-assertion upstream Tcl hard gate; and a dedicated full-suite runner (`scripts/upstream_redis_tcl_full.py`, executed via `/dsr`) that runs every default Redis 7.2.4 `runtest` unit against FrankenRedis in external-server mode and records pass/skip/ignore/error counts plus exact unit completion. |
 | **Fuzzing** | 33 `cargo-fuzz` targets. | Parser (RESP, inline), command parse, RDB encode/decode/structured, AOF decoder/manifest, store bitops/HLL/scan/stream-groups, runtime execute_bytes/sequence/eventloop validators, Lua eval, function restore, PSYNC reply, MIGRATE/DUMP, client tracking, keyspace events, glob match, config file, TLS config, ACL rules, sentinel parsers. |
-| **Benchmarks** | Checked-in baselines + regression gate. | `crates/fr-bench` issues 15 workloads (`set`, `get`, `incr`, `lpush`, `lpop`, `hset`, `hget`, `xadd_maxlen`, `integer_get`, `mixed`, `zrange_withscores`, `lrange`, `hgetall`, `smembers`, `dump`), records HdrHistogram p50/p95/p99/p999, normalizes to `frankenredis_baseline/v1` JSON, and `scripts/benchmark_gate.sh` compares candidate runs against the checked-in baselines with tunable thresholds. |
+| **Benchmarks** | Checked-in baselines + regression gate. | [`fr-bench`](#what-fr-bench-measures) issues 15 workloads and records HdrHistogram p50/p95/p99/p999. The capture scripts normalize results to `frankenredis_baseline/v1` JSON. `scripts/benchmark_gate.sh` compares four workloads against recorded baselines with tunable thresholds. |
 
 ---
 
@@ -177,16 +203,18 @@ The scorecards' ratcheted matrix reads 7 wins / 6 losses / 2 neutral on its stab
 is currently **deferred**, so until it is un-defered the pipelined table should be read as a
 contention-sandbox measurement, not a release claim.
 
-To reproduce locally:
+To capture a local comparison and check a candidate against a fixed historical reference, use a quiet Linux host with a free loopback port and the [benchmark prerequisites](#build-the-bench-harness). Put new measurements in a separate directory so they cannot become their own reference.
 
 ```bash
-# Build, run both servers, capture normalized baseline JSON under baselines/
-./scripts/record_baselines.sh
+capture=$(mktemp -d) || exit 1
+./scripts/record_baselines.sh --out-dir "$capture"
 
-# Compare a candidate run against the checked-in baselines
+# Compare with the checked-in reference, with explicit percentage limits
 FR_BENCH_THROUGHPUT_DROP_PCT=10 FR_BENCH_P99_REGRESSION_PCT=20 \
-  ./scripts/benchmark_gate.sh
+  ./scripts/benchmark_gate.sh --baseline-prefix frankenredis_v0.1.0
 ```
+
+The capture runs FrankenRedis and Redis sequentially. The gate runs FrankenRedis against saved data. Neither run by itself establishes a speed advantage over a live competitor. See [the measurement protocol](docs/BENCH_METHODOLOGY.md) for interleaving, profiling, controls and attribution.
 
 ---
 
@@ -300,14 +328,14 @@ Performance work is gated on showing that observable behavior didn't change. Eac
 
 ## How a command flows through the stack
 
-Trace of a single `SET hello world` from the moment its bytes hit the socket until the `+OK\r\n` reply leaves it:
+Trace of a single `SET hello world` from the moment its bytes hit the socket until the `+OK\r\n` reply leaves it. The diagram shows the logical stages. The TCP server can borrow command arguments directly from the input buffer and specialize common requests. The general frame API is also available to [embedded callers](#drive-the-runtime-without-owning-a-socket).
 
 ```
 ┌─ 1. Wire bytes arrive on a connection token in mio. ────────────────────────┐
 │   *3\r\n$3\r\nSET\r\n$5\r\nhello\r\n$5\r\nworld\r\n                         │
 │                                                                              │
 │   fr-server reads them into ClientConnection::read_buf (a Vec<u8>            │
-│   pre-allocated to ~4 KiB and grown as needed under output-buffer limits).   │
+│   pre-allocated to 4 KiB). Input and output have separate limits.            │
 └──────────────────────────────────────────────────────────────────────────────┘
               │
               ▼
@@ -326,11 +354,11 @@ Trace of a single `SET hello world` from the moment its bytes hit the socket unt
 │       · Strict/Hardened mode gate (fr-config::RuntimePolicy).                │
 │       · ACL: is_command_allowed_for_argv(argv) — walks the user's            │
 │         ordered command rules plus key and channel pattern checks.          │
-│       · Subscription mode restriction (only SUBSCRIBE-family allowed).       │
+│       · Subscription restrictions depend on the negotiated protocol.        │
 │       · Transaction state: queue if in MULTI, dispatch if not.               │
-│       · Maxmemory pressure (skip on reads; eviction tick on writes).         │
-│   - Active-expire pulse: scan a bounded number of expiring keys, lazy-      │
-│     expire what's due. Bounded by configurable budget.                       │
+│       · Maxmemory policy can affect reads as well as writes.                │
+│   - Lazy expiry checks the key being accessed. The active cycle has         │
+│     its own sampling budget.                                                │
 │   - Threat-event preflight: if input shape matches a threat class           │
 │     (e.g. oversized bulk in hardened mode), record an event and             │
 │     decide via DecisionAction.                                               │
@@ -338,22 +366,22 @@ Trace of a single `SET hello world` from the moment its bytes hit the socket unt
               │
               ▼
 ┌─ 4. fr-command::dispatch_argv. ─────────────────────────────────────────────┐
-│   Matches the verb against ~231 distinct command-name arms.                  │
+│   Resolves the command ID and routes SET to its handler.                    │
 │   For SET: parses tail options (EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET),         │
-│   validates argv arity, calls Store::set with computed expires_at_ms,       │
-│   the value bytes, and the option flags.                                     │
+│   validates arity and selects the store operation for those options.        │
+│   Plain SET can pass borrowed key and value slices to the store.            │
 └──────────────────────────────────────────────────────────────────────────────┘
               │
               ▼
-┌─ 5. fr-store::Store::set. ──────────────────────────────────────────────────┐
+┌─ 5. fr-store string write. ─────────────────────────────────────────────────┐
 │   - Encodes the per-database key (encode_db_key prefix).                    │
 │   - Decides String encoding: int / embstr / raw based on payload shape      │
 │     and on Entry::force_raw_encoding stickiness.                            │
-│   - Constructs/updates Entry { value, expires_at_ms, last_access_ms,        │
-│     lfu_freq, lfu_last_touch_min, modification_count++, encoding flags }.    │
+│   - Updates the value, access metadata and modification state.              │
+│     Plain SET clears any existing deadline in the separate TTL index.       │
 │   - Bumps the dirty counter (visible in INFO Persistence).                  │
 │   - Touches WATCH per-key modification counters (for ABA detection).        │
-│   - If memory pressure, evicts per maxmemory-policy.                        │
+│   - Memory accounting feeds the eviction policy.                            │
 └──────────────────────────────────────────────────────────────────────────────┘
               │
               ▼
@@ -379,6 +407,39 @@ Trace of a single `SET hello world` from the moment its bytes hit the socket unt
 
 The whole path is single-threaded, which is a deliberate choice for determinism. The mio loop is `non-blocking I/O + one CPU core`, and that's where the deterministic-latency contract is actually enforced.
 
+### When a transaction can fail
+
+Run this in **one interactive `redis-cli` session** against a disposable database. Opening a connection for each line would put the commands in different sessions.
+
+```text
+> MULTI
+OK
+> SET qty 2
+QUEUED
+> HSET qty f v
+QUEUED
+> INCR qty
+QUEUED
+> EXEC
+1) OK
+2) (error) WRONGTYPE Operation against a key holding the wrong kind of value
+3) (integer) 3
+> GET qty
+"3"
+```
+
+The server can check the number of arguments to `HSET` as soon as it sees the command. The type of `qty` depends on the preceding `SET`, which is still sitting in the queue. At execution time the middle command fails, the increment succeeds, and the client receives one result per queued command in order. **Inspect every element of the EXEC reply.** Retrying the whole transaction on any error can repeat a successful write.
+
+Three outcomes have different implications for a client using [the runtime](crates/fr-runtime/src/lib.rs) over a single connection.
+
+| What happened | What to look for | What to do |
+|---|---|---|
+| A command has the wrong arity while queuing | An immediate error, then `EXECABORT` at `EXEC` | Correct the command. The queued writes did not execute. |
+| A second client changed a watched key before `EXEC` | Null transaction result | Read the new state and recompute the transaction. |
+| An individual operation failed during execution | An error inside the result array, as above | Check the successful operations before attempting a retry. |
+
+For an optimistic update, issue `WATCH` **before** reading the value used to make the decision. Another client can move the value from `2` to `9` and back to `2` between reads. Comparing the final bytes misses both writes. A watch lets the server detect the intervening modifications. A connection loss after sending `EXEC` is a separate case. The client may have missed the result of a committed write.
+
 ---
 
 ## Implementation deep-dives
@@ -387,7 +448,7 @@ Opt-in detail for engineers who want to understand the internals (algorithms, da
 
 ### Data engine internals (`fr-store`)
 
-Every key in FrankenRedis lives in `KeyspaceDict` (`crates/fr-store/src/keyspace_dict.rs`) mapping to a compact 40-byte `Entry` (expirations are kept in a separate per-DB table so non-expiring keys pay zero TTL bytes):
+The keyspace lives in [`KeyDict`](crates/fr-store/src/keyspace_dict.rs), a chaining hash table mapping key bytes to a compact 40-byte `Entry`. Deadlines live in a separate index, so a persistent key needs no timestamp in its entry. The main pieces are shown below.
 
 ```rust
 struct Entry {                   // compile-time asserted == 40 bytes
@@ -410,7 +471,7 @@ enum Value {                     // compile-time asserted == 24 bytes
 }
 ```
 
-**Why dual-index sorted sets?** Redis uses a hash table (member → score) and a skiplist (ordered by score, then member) for large sorted sets, and a compact listpack for small ones. FrankenRedis's `SortedSet` mirrors this directly: small sorted sets stay in a compact `Listpack`, and larger ones promote to a dual-indexed representation (member→score map + ordered index with `ZRankTreap` in `crates/fr-store/src/lib.rs`) providing `O(1)` `ZSCORE`/`ZADD` lookups and `O(log n)` rank/score/lex range queries with `f64::total_cmp` ordering.
+**Why dual-index sorted sets?** Redis uses a hash table (member → score) and a skiplist (ordered by score, then member) for large sorted sets, and a compact listpack for small ones. FrankenRedis's `SortedSet` keeps small sorted sets compact. Larger sets have a member→score map and ordered indexes including `ZRankTreap` in [fr-store](crates/fr-store/src/lib.rs). A score lookup by member is constant time on average. Changing a score also requires moving the member in score order. A rank query can use subtree sizes to skip entire branches, and a range query still has to visit the members it returns.
 
 **Encoding promotion is sticky.** Real Redis promotes encodings one-way: an `intset` that gets a non-integer member promotes to `listpack`, and once promoted it never demotes even if the offending member is removed. FrankenRedis enforces the same sticky contract via representation promotions and packed per-`Entry` `entry_flags` bits. The promotion paths are:
 
@@ -422,9 +483,40 @@ enum Value {                     // compile-time asserted == 24 bytes
 | Set | `intset` (all-integer members) | `listpack` (first non-integer) | `hashtable` (`CompactStrSet`, exceeds `set-max-listpack-{entries,value}`) |
 | SortedSet | `listpack` (small + short values) | `skiplist` (`ZRankTreap`, exceeds `zset-max-listpack-{entries,value}`) | — |
 
-`OBJECT ENCODING` reports the post-promotion name, which matters because real-world clients sometimes branch on it (e.g., to know whether a `HGETALL` is `O(n)` or `O(1)` in the hash size).
+`OBJECT ENCODING` reports the Redis encoding name. It helps explain the cost of a **single-field** lookup. A compact hash can scan a short run of pairs for `HGET`, while a large hash can look up a field by hash. `HGETALL` has to return every pair in either case. The encoding name also differs from the Rust allocation strategy. For instance, a sorted set reporting `skiplist` can use a tree for rank queries.
 
-**Keyspace `SCAN` uses Redis-style reverse-binary cursors.** FrankenRedis's keyspace `KeyspaceDict` (`crates/fr-store/src/keyspace_dict.rs`) uses incremental two-table rehashing with reverse-binary cursor traversal (`SCAN` survives table growth/shrink without missing keys), while `HSCAN`/`SSCAN`/`ZSCAN` short-circuit small-encoding values (returning all entries with cursor `0`) just like upstream does.
+Try this sequence with a fresh `colors` key and the default thresholds.
+
+| Command | Reply | What it demonstrates |
+|---|---|---|
+| `SADD colors 1 2` | `2` | Both members fit the integer representation. |
+| `OBJECT ENCODING colors` | `intset` | There is no need to store two strings. |
+| `SADD colors red` | `1` | One member needs a more general representation. |
+| `OBJECT ENCODING colors` | `listpack` | The small mixed set still fits a compact container. |
+| `SREM colors red` | `1` | The original two integers remain. |
+| `OBJECT ENCODING colors` | `listpack` | Removing the member does not undo this promotion. |
+
+This matters when reproducing memory use. Loading the two final members into an empty set can give a different result from replaying the same sequence of edits.
+
+#### A four-bucket SCAN
+
+The keyspace uses a **reverse-binary cursor**. In [`KeyDict::scan`](crates/fr-store/src/keyspace_dict.rs), the low bits of a key's hash select a bucket. The cursor visits buckets by reversing the bits of a counter. For four buckets, reversing the two-bit values `00 01 10 11` gives `00 10 01 11`.
+
+```text
+4 buckets        0       2       1       3
+                 |       |       |       |
+8 buckets       0 4     2 6     1 5     3 7
+```
+
+Suppose the first call finishes bucket 0 and returns cursor 2. Between calls the dictionary doubles. A key from the old bucket 2 can land in either 2 or 6, depending on the next hash bit. Resuming at 2 visits both. The same holds for the remaining pairs. Bucket 4 contains keys from the already visited bucket 0. The order lets the client resume without keeping a snapshot of all the names.
+
+The dictionary stores chain links as arena indices. Resizing rebuilds the bucket heads and links using the new mask. The tests `scan_never_misses_a_present_throughout_key_across_growth` and `scan_never_misses_a_present_throughout_key_across_shrink` exercise the guarantee for keys present throughout an iteration.
+
+* **Stop on returned cursor zero.** A selective `MATCH` can yield an empty batch with a nonzero cursor. Pass that cursor back unchanged.
+* **Treat COUNT as a hint.** The dictionary finishes a bucket chain before checking the sample budget and caps a sparse walk at ten times the requested count for positive counts. Small compact collections can return everything in one `HSCAN`, `SSCAN` or `ZSCAN` call.
+* **Make the consumer tolerate repeats.** A shrinking table can revisit a bucket. Keys created or removed during the walk may or may not appear. For a point-in-time inventory, use a snapshot.
+
+#### Hash field expiration
 
 **Hash field TTL** is an extension. Start with `--enable-hash-field-ttl yes` to expose `HEXPIRE`, `HTTL` and `HPERSIST`. The default is `no`. Millisecond variants such as `HPTTL` remain unavailable. Both tested FrankenRedis executables preserved a field deadline through SAVE and restart. Turning the flag off hid HTTL while HGET still read the live value. **DUMP followed by RESTORE and a separate MIGRATE COPY both lost the deadline on both builds** (`HTTL` changed from 3600 to -1). Avoid per-key migration of expiring fields on those builds. Preserve the source snapshot and check deadlines after a cold restore.
 
@@ -542,7 +634,7 @@ In strict mode every threat class defaults to `FailClosed` with `DriftSeverity::
 
 ### RDB v11 byte layout, walked
 
-A FrankenRedis RDB file from `BGSAVE` looks like this on the wire (annotated to match vendored byte-for-byte):
+The following diagram shows the structure of a standalone FrankenRedis snapshot. An RDB used as an AOF base can carry different auxiliary metadata.
 
 ```
 +----------------------------------------------------+
@@ -552,10 +644,9 @@ A FrankenRedis RDB file from `BGSAVE` looks like this on the wire (annotated to 
 | AUX header opcodes (0xFA <key-string> <val-string>)|
 |   "redis-ver"   → "7.2.4"   (REDIS_COMPAT_VERSION) |
 |   "frankenredis"→ "true"    (origin marker)        |
-|   (Other AUX fields like "redis-bits", "ctime",    |
-|    "used-mem", "aof-base" are also *accepted* on   |
-|    decode when produced by vendored Redis but are  |
-|    not emitted by FrankenRedis BGSAVE today.)      |
+|   AOF bases can include redis-bits, ctime,         |
+|   used-mem and aof-base=1 instead of the origin    |
+|   marker. FUNCTION2 records can precede the DBs.   |
 +----------------------------------------------------+
 | For each non-empty database:                       |
 |   SELECTDB     (0xFE) <db-index>                   |
@@ -578,23 +669,49 @@ Type tags currently understood:
 | 0  | `RDB_TYPE_STRING`           | Raw / embstr / int (encoded via length) |
 | 1  | `RDB_TYPE_LIST`             | Legacy linked list |
 | 2  | `RDB_TYPE_SET`              | Hash-table set |
+| 3  | `RDB_TYPE_ZSET`             | Legacy sorted set with text scores |
 | 4  | `RDB_TYPE_HASH`             | Plain hash table |
 | 5  | `RDB_TYPE_ZSET_2`           | Sorted set with binary LE double scores |
+| 9  | `RDB_TYPE_HASH_ZIPMAP`      | Legacy compact hash |
+| 10 | `RDB_TYPE_LIST_ZIPLIST`     | Legacy compact list |
 | 11 | `RDB_TYPE_SET_INTSET`       | Intset (all-integer set) |
-| 15 | `RDB_TYPE_STREAM_LISTPACKS`   | Stream — FrankenRedis encoding |
+| 12 | `RDB_TYPE_ZSET_ZIPLIST`     | Legacy compact sorted set |
+| 13 | `RDB_TYPE_HASH_ZIPLIST`     | Legacy compact hash |
+| 14 | `RDB_TYPE_LIST_QUICKLIST`   | Quicklist with ziplist nodes |
+| 15 | `RDB_TYPE_STREAM_LISTPACKS` | First upstream stream layout, also used by legacy private snapshots |
 | 16 | `RDB_TYPE_HASH_LISTPACK`    | Hash in listpack form |
 | 17 | `RDB_TYPE_ZSET_LISTPACK`    | Sorted set in listpack form |
 | 18 | `RDB_TYPE_LIST_QUICKLIST_2` | Quicklist of listpacks |
-| 19 | `RDB_TYPE_STREAM_LISTPACKS_2` | Stream — upstream 6.2+ |
+| 19 | `RDB_TYPE_STREAM_LISTPACKS_2` | Second upstream stream layout |
 | 20 | `RDB_TYPE_SET_LISTPACK`     | Set in listpack form |
-| 21 | `RDB_TYPE_STREAM_LISTPACKS_3` | Stream — upstream 7.4+ |
+| 21 | `RDB_TYPE_STREAM_LISTPACKS_3` | Third upstream stream layout, used by Redis 7.2.4 |
 | 100| `RDB_TYPE_HASH_WITH_TTLS`   | Private FrankenRedis hash with absolute field deadlines |
+| 101 | `RDB_TYPE_STREAM_PRIVATE` | Private stream representation for state that cannot round-trip through type 21 |
 
-**LZF compression.** Strings >20 B are LZF-compressed using a pure-Rust port of Marc Lehmann's algorithm. The wire format is the exact compressed-byte layout vendored emits, verified by round-trip fuzzing through both servers (`fuzz_rdb_encode_round_trip` and the live RDB corpus harvester).
+**LZF compression.** The [RDB string encoder](crates/fr-persist/src/lib.rs) uses a pure-Rust port of Marc Lehmann's algorithm. With compression enabled, strings longer than 20 bytes are candidates. The encoder budgets at most `input_length - 4` bytes for compressed data and compares the full encoded lengths, including the marker and length fields. It keeps the raw form if compression would waste space. Round-trip checks include `fuzz_rdb_encode_round_trip` and the live RDB corpus harvester.
 
-**CRC64 footer.** The hash is computed over every byte of the file from the `"REDIS"` magic through the EOF opcode, using the same `CRC64_REDIS_POLY` polynomial vendored uses. A trailing mismatched CRC fails closed in both strict and hardened mode (it's `PersistenceTampering`).
+**CRC64 footer.** The hash covers every byte from the `REDIS` magic through the EOF opcode, using `CRC64_REDIS_POLY`. When checksum verification is enabled, the reader rejects a mismatched nonzero checksum. An all-zero RDB footer means the producer disabled checksumming. Treat that file as unchecked. See [recovery with sidecars](#recovery-with-sidecars) for the separate question of authenticating the generation.
 
 **Function exports.** `FUNCTION DUMP` exports the libraries as FUNCTION2 records followed by a version and CRC64. Use `FUNCTION RESTORE` in an isolated target, check `FUNCTION LIST WITHCODE` and invoke a representative function. Keep the source libraries for rollback. The local binary failed to load a quoted library name that Redis accepted.
+
+#### The bytes in DUMP
+
+The value in the [wire example](#two-commands-split-across-reads) is also a useful small persistence fixture. For `SET hello world`, all three tested executables returned the same **17 bytes** from `DUMP hello`, excluding the outer RESP bulk string framing.
+
+```text
+offset   hex                         interpretation
+00       00                          RDB string object
+01       05                          five payload bytes
+02       77 6f 72 6c 64              world
+07       0b 00                       RDB version 11, little-endian
+09       70 0e 81 f7 2d 36 9b 4b     CRC64 of bytes 0 through 8
+```
+
+The key name, database number and key expiration are absent. An RDB file can describe all three around the object. A client passing a DUMP payload to `RESTORE` supplies the destination key and expiration separately, on a connection that has selected the destination database.
+
+Try `SET hello world PX 60000`. The same 17 bytes come back. Restoring those bytes with `RESTORE copy 0 <payload>` gives `GET copy` equal to `world` and `PTTL copy` equal to -1. **Zero in RESTORE means persistent.** The payload contains zero bytes, so keep it in a binary-safe buffer. Shell command substitution can silently drop those bytes.
+
+To keep a key's original deadline across a slow transfer, read its absolute `PEXPIRETIME` and use a positive timestamp with `RESTORE … ABSTTL` on a target with a synchronized clock. Treat -1 and -2 separately. Capture the value and deadline consistently, for example in a transaction on a quiescent copy. Reusing the original relative TTL at the destination extends the key's lifetime by the time spent in transit.
 
 ### Replication: offset arithmetic, FSM, and the backlog window
 
@@ -606,7 +723,24 @@ replica_ack_offset  = bytes the replica has confirmed receiving
 lag_bytes           = primary_offset - replica_ack_offset    (saturating)
 ```
 
-Offset arithmetic is saturating in both directions, so an ACK that briefly arrives ahead of the primary's local counter (clock drift, retransmit) cannot wrap a `u64`. `WAIT n_replicas timeout_ms` blocks the calling client until at least `n` replicas have an `ack_offset >= primary_offset_at_call_time` or the deadline fires. `WAITAOF` is the same shape but counts replicas whose **fsync'd** offset has caught up, which matters when the operator wants "the data is durable on the local AOF AND on the replica's AOF" semantics.
+Offsets count bytes in a particular replication history. Lag uses saturating subtraction to avoid unsigned underflow. The server also remembers a write offset for each client. `WAIT n_replicas timeout_ms` uses that client's last write as the target. `WAITAOF numlocal numreplicas timeout_ms` checks local and replica AOF sync progress and returns two counts. Inspect the returned counts even on a successful command reply. A timeout can leave either count below the requested threshold.
+
+#### Two writers sharing a primary
+
+Imagine that connections A and B write to the same primary, with one replica connected. The replica has sent an acknowledgment through byte 58.
+
+| Step | Event | What follows |
+|---|---|---|
+| 1 | A's last write ends at 58 | The replica has acknowledged A's write. |
+| 2 | B issues a later write | The primary offset advances. The replica has yet to acknowledge B's write. |
+| 3 | A issues `WAIT 1 150` | A can receive 1 immediately. |
+| 4 | B issues `WAIT 1 150` and no further ACK arrives | B receives 0 after the timeout. The write remains on the primary. |
+
+This sequence returned 1 and 0 respectively on all three tested executables with a test connection speaking the replica protocol. It checks the acknowledgment logic. It makes no claim about a replica persisting those bytes to disk.
+
+For applications using a connection pool, send the write and its wait on **the same connection**. A fresh connection has a different write history. In [fr-runtime](crates/fr-runtime/src/lib.rs), follow `last_write_offset` through the two wait handlers. The target stays fixed even while the server asks replicas for fresh acknowledgments.
+
+#### Replica handshake
 
 The handshake FSM on the replica side is:
 
@@ -642,9 +776,9 @@ The handshake FSM on the replica side is:
                                           restart from Init.
 ```
 
-The primary keeps a `BacklogWindow` (a ring of recent write-stream bytes) so that a CONTINUE can serve a reconnecting replica without falling back to FULLRESYNC. `repl-backlog-size` is hot-reloadable via `CONFIG SET`; the window is recomputed without dropping connected replicas.
+The primary retains recent replication bytes for reconnecting replicas. [`BacklogWindow`](crates/fr-repl/src/lib.rs) describes the replication ID and the retained offset range. The runtime supplies the bytes for a continuation. `repl-backlog-size` is adjustable via `CONFIG SET`. Shrinking the window can make a disconnected replica's requested byte unavailable.
 
-Replica chaining (replica-of-a-replica) works because the intermediate replica forwards its own primary-write-stream-bytes downstream; the downstream sees a normal primary, just with a different run-id. Integration tests exercise both `legacy-redis-primary → fr-replica` and `fr-primary → fr-replica → fr-downstream-replica` end-to-end.
+Replica chaining works because the intermediate replica forwards the upstream byte stream, preserving the database context and offset sequence. Integration tests exercise both `legacy-redis-primary → fr-replica` and `fr-primary → fr-replica → fr-downstream-replica` end-to-end.
 
 ### PSYNC continuation: a worked numeric example
 
@@ -653,25 +787,39 @@ Suppose a primary has been running for a while and the backlog window holds byte
 ```
 Replica state at reconnect:
   cached_master_repl_id = "5c4b3a..."
-  last_acked_offset     = 950_000
+  last_applied_offset   = 950_000
+  first_missing_byte    = 950_001
 
 Replica sends:
-  PSYNC 5c4b3a... 950000
+  PSYNC 5c4b3a... 950001
 
 Primary's decide_psync runs two checks (fr-repl::decide_psync):
   1. requested_replid.eq_ignore_ascii_case(backlog.replid)  →  YES
-  2. backlog.contains(requested_offset = 950000)             →  YES
-     (the backlog window is [300000, 1000000], so 950000 is in range)
+  2. backlog.contains(requested_offset = 950001)             →  YES
+     (retained bytes 300000 through 1000000, inclusive)
 
-Primary responds:
+Primary responds to a PSYNC2-capable replica:
   +CONTINUE <replid>
-  (no new repl-id needed because the existing one still matches)
 
-Primary then streams the 50_000 missing bytes from offset 950000 to 1000000
+Primary then streams the 50_000 missing bytes from offset 950001 to 1000000
 and resumes normal write propagation. No RDB snapshot is sent.
 ```
 
-If any check fails (replica had stale repl-id, or its offset is older than the backlog's oldest byte, or the gap exceeds the configured `repl-backlog-size`), the primary falls back to:
+The count is `1,000,000 − 950,001 + 1 = 50,000`. The ID is abbreviated for display. A replica without the PSYNC2 capability can receive plain `+CONTINUE`. With a matching ID and an active backlog, the boundaries are as follows.
+
+| Requested byte | Primary response | Reason |
+|---:|---|---|
+| 299,999 | Full synchronization | The first needed byte has fallen out of the window. |
+| 300,000 | Continue | The oldest retained byte is available. |
+| 1,000,000 | Continue | One byte remains. |
+| 1,000,001 | Continue | The replica is caught up and the initial replay is empty. |
+| 1,000,002 | Full synchronization | The request skips a byte the primary has yet to produce. |
+
+**A wire-level check.** With an initial offset of zero, the first `SET hello world` in a fresh replication session produced a 23-byte `SELECT 0` followed by the [35-byte SET](#two-commands-split-across-reads). The final offset was 58. Requesting byte 24 returned a stream beginning with `*3\r\n`. Requesting byte 25 also got a continuation, but its first bytes were `3\r\n`. The server can validate the byte range without knowing where the replica's command parser left off.
+
+The [replica request code](crates/fr-runtime/src/lib.rs) adds one to the last applied offset. At the other end, [fr-server](crates/fr-server/src/main.rs) subtracts one when calling `encoded_aof_stream_from_offset`, which takes the number of bytes already consumed. This conversion keeps the first byte of the next command in the stream.
+
+Full synchronization is required when the history is unavailable, the requested offset is outside the window, or the replication ID is unknown. A previous ID can still qualify through its cutover offset while those bytes remain available. A full synchronization looks like this.
 
 ```
 +FULLRESYNC <new-repl-id> 1000000
@@ -679,7 +827,7 @@ If any check fails (replica had stale repl-id, or its offset is older than the b
 <resume normal propagation>
 ```
 
-The CONTINUE path is essentially free; the FULLRESYNC path requires forking a child to snapshot the keyspace and streaming the whole dataset. `repl-backlog-size` exists to let operators trade memory for the probability that any given disconnect can recover via CONTINUE. As a rule of thumb, set it to `peak write throughput × tolerable disconnect window`.
+A continuation transfers the missing suffix. A full synchronization transfers the dataset and catches up on writes produced during synchronization. Size the backlog using **peak replication bytes per second × tolerated disconnect time**. For 2 MiB/s over 30 seconds the starting estimate is 60 MiB. Leave headroom for bursts and reconnect attempts. Measure the stream offset over time so the estimate includes protocol framing and database selection.
 
 ---
 
@@ -718,15 +866,46 @@ For each (lon, lat) pair:
   ZADD key hash member
 ```
 
-This gives two useful properties: (1) **nearby points have similar scores**, so `ZRANGEBYSCORE` over a tight score range is approximately a bounding-box query in geo space; (2) the inverse, `decode_geohash(score) → (lon, lat)`, is exact within the 26-bit quantization.
+All scores with a common high-bit prefix lie in one contiguous interval. That prefix describes a geographic cell. Two places on opposite sides of a cell boundary can be meters apart and have very different scores, so a single narrow interval around the center score can miss valid matches. Decoding a score gives the center of the quantized cell.
 
 `GEOSEARCH FROMLONLAT lon lat BYRADIUS r m` works by:
 
-1. Computing a coarse outer bounding geohash range that's guaranteed to contain every point within `r` meters of `(lon, lat)`.
-2. Pulling all members whose score is in that range (a `ZRANGEBYSCORE`).
-3. For each candidate, computing the **haversine** great-circle distance and discarding those farther than `r`.
+1. Choose a cell size for the search radius and latitude. Longitude degrees cover less ground as the query moves away from the equator.
+2. Visit score intervals for the center cell and up to eight neighbors. The radius search can fall back to a full ordered walk for a very wide search. See `geo_radius_cover_steps` and `geo_radius_cell_ranges` in [fr-command](crates/fr-command/src/lib.rs).
+3. Decode candidates, use a bounding box to reject obvious misses, then compute the **haversine** great-circle distance for the radius test. A corner of the bounding box can still be outside the circle.
 
 `GEODIST` is just step 3 between two members. The whole module is a few hundred lines of math on top of `fr-store`'s ZSet, with no separate index.
+
+#### Choosing the nearest three locations
+
+A dispatcher needs the three closest pickup points. A different application just needs three places inside its delivery radius. The difference is whether the search may stop at the third match. Try this in an empty database with `redis-cli`.
+
+```text
+GEOADD nyc -73.9733487 40.7648057 park -73.9903085 40.7362513 square -74.0131604 40.7126674 tower -73.9564142 40.7480973 east
+GEOSEARCH nyc FROMLONLAT -73.9798091 40.7598464 BYRADIUS 10 km ASC WITHDIST
+GEOSEARCH nyc FROMLONLAT -73.9798091 40.7598464 BYRADIUS 10 km ASC COUNT 3
+GEOSEARCH nyc FROMLONLAT -73.9798091 40.7598464 BYRADIUS 10 km COUNT 3 ANY
+GEOSEARCH nyc FROMLONLAT -73.9798091 40.7598464 BYRADIUS 10 km ASC COUNT 3 ANY
+```
+
+All four points qualify. In distance order they are `park` (0.7750 km), `east` (2.3651 km), `square` (2.7697 km) and `tower` (5.9530 km).
+
+| Query option | Redis 7.2.4 result on these inputs | Why |
+|---|---|---|
+| `ASC COUNT 3` | park, east, square | Choose the closest three from the full search. |
+| `COUNT 3 ANY` | tower, square, park | Stop after three qualifying hits in cell traversal order. |
+| `ASC COUNT 3 ANY` | park, square, tower | Sort those three hits by distance. The search has already stopped. |
+
+**Omit `ANY` when proximity determines who gets picked.** The exact subset chosen by `ANY` depends on traversal. The signed and local builds in the [comparison](#which-build-was-tested) both returned park, east, square for the last query. That difference also persists when the result becomes input to another command.
+
+```text
+GEOSEARCHSTORE out nyc FROMLONLAT -73.9798091 40.7598464 BYRADIUS 10 km ASC COUNT 3 ANY STOREDIST
+ZRANGE out 0 -1
+```
+
+All three servers report a stored count of 3. Reading back the members reveals the difference. With `STOREDIST`, the destination scores are distances in the requested unit. Use the original `nyc` key for further geographic queries.
+
+In the source, `geo_search_in_cell_order` passes a visitor to `zset_try_for_each_in_score_ranges`. A candidate counts only after the radius or box test accepts it. Once the collector reaches the requested limit, `ControlFlow::Break` ends both the current range and the walk over the remaining cells. The collector can then sort the selected members. A nearest-neighbor query without `ANY` has to consider qualifying points in later cells too.
 
 ### BITFIELD: atomic multi-counter ops on a single string
 
@@ -741,17 +920,29 @@ BITFIELD counter SET u8 0 42 INCRBY i16 #1 -3 OVERFLOW SAT INCRBY u4 #2 15
 - `u4 #2`: 4-bit unsigned int starting at offset `2 * 4 = 8` bits
 - `OVERFLOW {WRAP|SAT|FAIL}` selects what happens on overflow per Redis spec: WRAP (silent two's-complement wrap), SAT (saturate at type min/max), FAIL (return nil)
 
-FrankenRedis enforces the upstream **4 GiB bit-offset ceiling** on every operation (a parity fix from the April–May sweep) and clamps overflow per the active `OVERFLOW` mode. The single-call atomicity is real because the operations run inside one synchronous `BITFIELD` handler, so no other client can observe an intermediate state.
+On a missing key the example returns `[0, -3, 15]`. The first element is the **old** value returned by SET. The other two are the **new** values returned by INCRBY. Reading the underlying string gives four bytes.
+
+```text
+byte             0          1          2          3
+hex             2a         f0         ff         fd
+bits          00101010   11110000   11111111   11111101
+field         u8 = 42    u4 = 15    signed i16 = -3
+```
+
+Bit zero is the most significant bit of the first byte. The four-bit field therefore fills the high nibble of byte 1, leaving its low four bits unused. `#1` and `#2` refer to different widths here. Writing the same offsets in reverse order would still address the same bits.
+
+For ordinary clients, the starting byte of a field must be below `proto-max-bulk-len`. At the 512 MiB default, valid starting bit offsets run from 0 through 4,294,967,295. Width matters separately. A field can straddle the last byte. The handler applies the active `OVERFLOW` mode to each operation and runs the sequence synchronously, so another client cannot observe the intermediate values.
 
 ### Active-expire pulse (the lazy/active hybrid)
 
-Redis uses a two-pronged TTL strategy: **lazy** expiry (any access to an expired key drops it before returning the not-found reply) plus an **active** background cycle that periodically scans expiring keys. FrankenRedis ships both:
+Redis uses a two-pronged TTL strategy. **Lazy** expiry checks a key on access. An **active** cycle also reclaims memory from keys that nobody asks for again. On a primary with expiration enabled, [`Store::run_active_expire_cycle`](crates/fr-store/src/lib.rs) does the following work.
 
 ```
 fn run_active_expire_cycle(now_ms, start_cursor, sample_limit):
-  // Pull `sample_limit` keys starting from the cursor position in
-  // the sorted `ordered_keys` index (wrapping around at the end).
-  keys = ordered_keys.range(start_cursor..).take(sample_limit).chain(...wraparound...)
+  if sample_limit == 0 or no volatile keys: return empty result
+  if earliest_deadline > now_ms: return without moving the cursor
+  // Start at the cursor, wrap once if necessary, never sample a key twice.
+  keys = take_up_to(sample_limit, volatile_keys, start_cursor)
 
   evicted = 0
   for key in keys:
@@ -760,19 +951,79 @@ fn run_active_expire_cycle(now_ms, start_cursor, sample_limit):
       remove(key)
       evicted += 1
 
-  return ActiveExpireCycleResult { sampled, evicted, next_cursor }
+  return sampled count, eviction count, next cursor, deleted DB/key pairs
 ```
 
-This is a **deterministic cursor-based scan** rather than the random-sampling-with-25%-recurrence heuristic upstream uses. Every expiring key is eventually visited as the cursor walks the keyspace; the budget bound (`sample_limit`) prevents any one tick from monopolizing the loop. The trade-off versus upstream is more predictable progress and simpler reasoning, at slightly higher cost on workloads where most expirations cluster temporally. The cursor is persisted across ticks so the scan is fair across the keyspace, not biased toward whatever is at the front of the index.
+The cursor follows the ordered index of **keys with deadlines**. A million persistent keys therefore don't dilute a sample of ten expiring keys. When the index needs rebuilding, that work is separate from the sample limit. The limit bounds how many keys the cycle checks. The cost of releasing a large value can still vary.
+
+Consider three volatile keys in name order, `a`, `b`, `c`, with deadlines 900, 1,500 and 950 ms. At time 1,000 with a budget of two, the first pass removes `a`, keeps `b` and returns `c` as the next cursor. Starting at `c`, the next pass can remove it and wrap to `b`. Once only `b` remains, the earliest-deadline check can skip the walk until 1,500. An intervening read of `c` can expire it before the second pass.
+
+The cycle returns the logical database and key for each deletion. This gives the runtime the information it needs to propagate the right deletion even if two databases contain the same name. On a replica, the active cycle restricts its candidates to locally expiring keys. Deletions from the primary travel in replication order.
+
+#### The last millisecond of a key
+
+The [expiration predicate](crates/fr-expire/src/lib.rs) takes a clock reading as an argument. You can reason about the exact boundary without racing the network. For an existing deadline of 5,000 ms on a primary, the read path gives these results.
+
+| Clock (ms) | `PTTL` | Read outcome |
+|---:|---:|---|
+| 4,999 | 1 | The value is visible. |
+| 5,000 | 0 | This is the last millisecond in which a read can see it. |
+| 5,001 | -2 | The key is absent. |
+
+`-1` has a different meaning. The key exists and has no expiration. Setting a deadline also has its own boundary check. An explicit `PEXPIRE hello 0` on a live key requests immediate deletion. It returns 1 and the next `PTTL hello` returns -2. This distinction matters to callers that turn a remaining duration into a new expiration command.
 
 ### LRU / LFU eviction
 
-`maxmemory-policy {allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu, allkeys-random, volatile-random, volatile-ttl, noeviction}` triggers when adding a key would exceed `maxmemory`. Two pieces of FrankenRedis behavior are worth calling out explicitly:
+`maxmemory-policy` selects which keys can leave under memory pressure. The `allkeys-*` policies can select persistent keys. The `volatile-*` policies require a key with a deadline. `noeviction` leaves keys in place and can reject a command that needs memory. A volatile policy with no eligible keys can also produce an out-of-memory error.
 
-1. **Eviction selection merges samples into a persistent `EVPOOL_SIZE = 16` sorted pool.** `select_eviction_candidate` samples up to `maxmemory-samples` keys each round, merges their idle scores into a sorted 16-entry eviction pool (mirroring upstream `evict.c::evictionPoolPopulate`), and pops the highest-idle candidate while retaining runner-up candidates across rounds.
+1. **LRU, LFU and volatile TTL share a persistent `EVPOOL_SIZE = 16` sorted pool.** `select_eviction_candidate` merges samples into the pool and pops the highest-scoring eligible candidate. The runners-up can compete in the next round. Changing policy clears the pool when it is next populated. The random policies draw directly from their eligible populations.
 2. **LFU selection uses the decayed 8-bit frequency.** The counter is tracked per-`Entry` and exposed via `OBJECT FREQ`, using the standard logarithmic increment and minute-resolution decay arithmetic. Ties are resolved by access time and key bytes for deterministic selection.
 
-The LFU counter itself follows upstream `evict.c`: logarithmic increment so a hot key doesn't saturate the 8-bit counter to 255 immediately (it grows roughly like `log_2(access_count)` modulated by `lfu-log-factor`), plus a separate decay (`lfu-decay-time` minutes) so a once-hot-then-cold key doesn't stick forever.
+The LFU counter follows the probabilistic rule in Redis's `evict.c`. After decay, let `c` be the count and `f` the configured `lfu-log-factor`. For an unsaturated counter, the increment probability is approximately
+
+```text
+1 / (1 + max(0, c - 5) * f)
+```
+
+With the default factor of 10 the counter advances on every eligible touch at 5, on roughly one in eleven at 6, and on roughly one in 101 at 15. It saturates at 255. With a one-minute decay period, three whole idle minutes take a stored count of 15 down to an effective 12. This makes space for a changing working set. `OBJECT FREQ` is useful for ranking keys, but can't tell you the number of reads since startup.
+
+#### When an eviction reaches the client
+
+A client-side cache tracks a small key. The same connection extends a different string by one bit. This is a useful stress test because the command is tiny and the allocation can be large.
+
+The [tracking probe](scripts/tracking_invalidation_lifecycle_gate.py) starts fresh processes and negotiates RESP3 with `HELLO 3`. In its `tracked` case, it enables tracking, allows 102,400 bytes above the initial memory counted for eviction, and chooses `volatile-random`. There is exactly one eligible victim.
+
+| Step | What the client does | Why it matters |
+|---|---|---|
+| 1 | `SETEX volatile-key 10000 x`, then `GET volatile-key` | The read registers interest in the key. Its long TTL keeps natural expiry out of the way. |
+| 2 | `SETBIT big-key 1600000 0` | Bit offsets start at zero. Byte 200,000 requires a 200,001-byte string, even when writing a zero. The new string has no TTL. |
+| 3 | `GETBIT big-key 0`, `EXISTS volatile-key`, `PING` | The read gives the server a chance to act on memory pressure. The final reply marks the end of the observation. |
+
+Redis 7.2.4 sends the following frames in step 3. The first is a push. It consumes no outstanding request.
+
+```text
+push     invalidate ["volatile-key"]
+integer  0                             GETBIT
+integer  0                             EXISTS
+simple   PONG                          PING
+```
+
+Contrast that with the probe's explicit `DEL` under ample headroom. There the deleting client sees the integer reply 1, then the invalidation, then `PONG`. A client that pairs each incoming frame with the next outstanding request will misread the stream. Route push frames separately and preserve their position relative to replies.
+
+**Observation can affect the result.** A separate case inserts `INFO` after the allocation. A memory report can refresh accounting and hide a missed check on the ordinary path. The probe keeps those runs separate and checks the change in `evicted_keys` as well as the victim, number and order of pushes. A missing eviction, a missing push and a late push have different causes.
+
+Two implementation details explain why these are separate checks.
+
+1. **When to measure.** The store caches a heap estimate to avoid walking every value on each request. Counting mutations alone gives the same weight to flipping one existing bit and extending a string by 200,001 bytes. `pending_string_growth` accumulates allocation growth. When the cached total plus that growth reaches the configured limit, the store measures the live heap again. The estimate triggers a measurement. It doesn't directly choose a victim.
+2. **When to send.** At command admission, the runtime records how many messages are queued for the current client after eviction. `encode_eviction_pushes_before_reply` drains that prefix before the TCP reply. Messages produced later by the command itself stay in the queue, as do messages for a separate redirect connection. Moving the entire queue ahead of every reply would get the explicit deletion case wrong.
+
+```bash
+python3 -B scripts/tracking_invalidation_lifecycle_gate.py --eviction \
+  --bin ./target/release-perf/frankenredis \
+  --redis-bin ./legacy_redis_code/redis/src/redis-server
+```
+
+Redis 7.2.4 met the expectations in all 14 pressure cases. The local executable `77178c6c` met six. It missed the eviction in the ordinary tracked case and delivered the push late in the `INFO` case. The signed executable `f6082e1a` met two, diverged in eleven and could not complete one setup. Check the per-case result before relying on client-side caching under pressure.
 
 ### Glob matching (KEYS, SCAN MATCH, PSUBSCRIBE, ACL `~pattern`, …)
 
@@ -870,7 +1121,27 @@ Reading the request:
 
 Reading the reply: `+OK\r\n` is a RESP simple string carrying `OK`.
 
-Every fixture in `fr-conformance` is some variation of this: argv in, expected reply out, then the harness checks the wire bytes against vendored Redis.
+### Two commands split across reads
+
+Append a 24-byte `GET hello` to the 35-byte request above. Suppose the last four bytes arrive later. The escapes here stand for actual carriage return and line feed bytes.
+
+```text
+first 55 bytes  *3\r\n$3\r\nSET\r\n$5\r\nhello\r\n$5\r\nworld\r\n*2\r\n$3\r\nGET\r\n$5\r\nhel
+last   4 bytes  lo\r\n
+```
+
+| Input available | Complete command | Bytes consumed | Bytes still needed | Reply bytes |
+|---|---|---:|---:|---|
+| First 55 bytes | `SET hello world` | 35 | 4 for the pending GET | `+OK\r\n` |
+| Remaining 20 bytes plus 4 more | `GET hello` | 24 | 0 | `$5\r\nworld\r\n` |
+
+The parser reports how many bytes belong to a complete frame. The caller advances by that amount and keeps the incomplete suffix. Discarding all 55 bytes loses the next command. Replaying all 55 runs the first command twice, which is particularly visible with `INCR`. A client reading both replies from one socket read has the same bookkeeping problem in reverse.
+
+**Lengths count bytes.** The value in `$4\r\na\r\nb\r\n` is the four bytes `61 0d 0a 62`. The middle CRLF is data. Storing that value gives `STRLEN` of 4 and `GET` returns the embedded line break intact. Splitting a TCP stream on newlines would corrupt it.
+
+To follow this in the code, start with `parse_command_args_borrowed_into` in [fr-protocol](crates/fr-protocol/src/lib.rs) and its callers in [fr-server](crates/fr-server/src/main.rs). A borrowed argument can point into the receive buffer while the handler runs. A key that outlives that read needs storage of its own. This is the boundary between avoiding a temporary argument copy and retaining data in the keyspace.
+
+Command fixtures in [fr-conformance](crates/fr-conformance/fixtures) describe arguments and expected replies. A split read also involves socket buffering and scheduling. The [pipeline checks](scripts/large_pipeline_drain_gate.py) exercise the TCP server with a long pipeline, a large value and a mixed sequence.
 
 ---
 
@@ -910,21 +1181,29 @@ dedicated `[profile.release-perf]` profile the workspace root defines
 
 ### Build the bench harness
 
+The recording and regression scripts look in `target/release-perf/`. The standalone client can target a server that speaks RESP2. The scripts start their own servers and reset their databases between workloads, so use a dedicated host and an unused port.
+
 ```bash
-RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build -j 2 --release -p fr-bench
-./target/release/fr-bench --help
+sbh check --need 20G || exit 1
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build -j 2 \
+  --profile release-perf -p fr-server -p fr-bench -p fr-fec
+./target/release-perf/fr-bench --help
 ```
+
+With these binaries already present, `--skip-build` on either shell script reuses them. Recording also requires a built Redis 7.2.4 executable at `legacy_redis_code/redis/src/redis-server`. The gate requires `fr-fec` and the reference files with their envelopes and repair symbols. Both scripts default to hardened mode. Select strict mode with `FRANKENREDIS_MODE=strict` for recording and `--mode strict` for the gate.
 
 ### Build the conformance harness
 
 ```bash
 RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build -j 2 --release -p fr-conformance --bins
-./target/release/live_oracle_diff --help
+./target/release/live_oracle_diff command "$PWD/crates/fr-conformance/fixtures/core_strings.json" 127.0.0.1 6390
 ```
+
+The second command requires the [disposable reference server](#running-alongside-vendored-redis-for-differential-validation). An absolute fixture path works even when the binary was compiled on a worker with a different checkout path. For a build alone, stop after the first command.
 
 ### Workspace check / lint / test
 
-Use the [validation commands](#validation-commands). A remote refusal, including an unsupported `cargo fmt` invocation, leaves that check outstanding. Keep local fallback disabled. For a clean overlay include `legacy_redis_code/redis/src/commands` explicitly as described in [AGENTS.md](AGENTS.md).
+Use the [validation commands](#validation-commands). Formatting uses the remote `--job` option because the formatter runs without compiling the project. A remote refusal leaves that check outstanding. Keep local fallback disabled. For a clean overlay include `legacy_redis_code/redis/src/commands` explicitly as described in [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -972,7 +1251,7 @@ redis-cli -p 26379 SENTINEL SET mymaster down-after-milliseconds 5000
 
 ### Talk to it
 
-Any client that speaks RESP2 or RESP3 works: `redis-cli`, `iredis`, `hiredis`, `lettuce`, `node-redis`, `go-redis`, `redis-py`, etc.
+Try a RESP2 or RESP3 client such as `redis-cli`, `iredis`, `hiredis`, `lettuce`, `node-redis`, `go-redis` or `redis-py`. Start with a simple read and write, then test the features your client enables during connection setup.
 
 ```bash
 redis-cli -p 6379
@@ -986,9 +1265,9 @@ redis-cli -p 6379 acl whoami
 
 ## Configuration
 
-FrankenRedis reads `--config <path>` in standard `redis.conf` format. The exact same keys you'd use in vendored Redis 7.2.4 are recognised. CLI flags override config-file values.
+FrankenRedis reads `--config <path>` in Redis configuration syntax. CLI overrides are available for supported settings. Check the effective values after startup, especially before depending on persistence or transport settings. Acceptance of an option alone says little about what the process is serving.
 
-A minimal annotated config:
+The following configuration is for a private test directory. Start with an empty directory, replace the example password and choose a writable `dir`. Keep comments on their own lines. The parser can treat trailing text as extra arguments to a directive.
 
 ```conf
 # ---- Network ----
@@ -1000,13 +1279,14 @@ tcp-backlog     511
 # (Compatibility mode itself is a CLI flag: `--mode strict|hardened`,
 #  defaulting to strict — no config-file key for it.)
 requirepass     "change-me"
-# Or load a checked-in users file:
+# Or load a separately protected users file
 # aclfile       /etc/frankenredis/users.acl
 
 # ---- Persistence ----
 appendonly      yes
-appendfsync     everysec        # always | everysec | no
-dir             /var/lib/frankenredis
+# appendfsync accepts always, everysec or no
+appendfsync     everysec
+dir             ./
 dbfilename      dump.rdb
 
 # Background snapshot triggers (Redis style: <seconds> <changes>)
@@ -1016,9 +1296,9 @@ save            60  10000
 
 # ---- Memory ----
 maxmemory       4gb
-maxmemory-policy allkeys-lru     # noeviction | allkeys-lru | allkeys-lfu |
-                                  # allkeys-random | volatile-lru | volatile-lfu |
-                                  # volatile-ttl  | volatile-random
+# Choose noeviction, allkeys-lru, allkeys-lfu, allkeys-random,
+# volatile-lru, volatile-lfu, volatile-ttl or volatile-random
+maxmemory-policy allkeys-lru
 maxmemory-samples 5
 
 # ---- Replication ----
@@ -1057,7 +1337,22 @@ latency-monitor-threshold 0
 enable-debug-command no
 ```
 
-`CONFIG GET '*'` returns 230+ live keys (the static-defaults table in `fr-runtime` carries 232 entries; some are aliases for upstream spellings). `CONFIG REWRITE` writes back to the file passed via `--config`. Slave/replica aliases are emitted on both spellings (e.g. `slave-read-only` and `replica-read-only`).
+The three `save` lines describe alternative triggers. For example, 100 changes in 300 seconds can justify a snapshot even when the 3,600-second interval has not elapsed. **Check `CONFIG GET save` after startup.** With this exact file and a port override, Redis 7.2.4 and `77178c6c` reported `3600 1 300 100 60 10000`. The signed `f6082e1a` reported only `60 10000`. A successful manual `SAVE` on all three did not reveal the scheduling difference.
+
+### Reading the effective configuration
+
+Use an authenticated connection when `requirepass` is set. `CONFIG GET` reports the server's view. `CONFIG REWRITE` can write back to the file passed via `--config`. Make a copy before testing rewrite and restart. Query both spellings when a client relies on an alias such as `slave-read-only` and `replica-read-only`.
+
+| Probe on a fresh instance | Redis 7.2.4 | Signed `f6082e1a` | Local `77178c6c` |
+|---|---|---|---|
+| Number of name/value pairs in `CONFIG GET *` | 195 | 196 | 197 |
+| `CONFIG GET *fec*` | Empty | `rdb-fec` | `rdb-fec`, `aof-fec-segment-bytes` |
+| `CONFIG GET rdb-fec` | Empty | `no` | `no` |
+| `CONFIG GET aof-fec-segment-bytes` | Empty | Empty | `4194304` (4 MiB) |
+
+Use an exact lookup when checking a FrankenRedis extension. A wildcard enumerates visible names, which can differ from the settings accepted by name. In a shell, quote patterns such as `'*fec*'` to prevent filename expansion. For durability, verify the files, their generation records and a cold restart as well as the configuration value.
+
+In the [runtime source](crates/fr-runtime/src/lib.rs), `CONFIG_STATIC_HIDDEN_PARAMS` holds the two FEC settings for literal lookup. The server reads their live values for an exact match and omits the names from a pattern scan. This lets a management client request an extension explicitly while tools that enumerate the Redis configuration see the ordinary settings.
 
 ### CLI flags
 
@@ -1071,6 +1366,7 @@ frankenredis [options]
   --rdb <PATH>                        RDB snapshot file
   --config <PATH>                     redis.conf-compatible config file
   --replicaof <HOST> <PORT>           Become a replica of HOST:PORT
+  --enable-hash-field-ttl {no|yes}    Expose HEXPIRE, HTTL and HPERSIST at boot
   --masteruser <USER>                 Username for upstream AUTH
   --masterauth <PASS>                 Password for upstream AUTH
   --enable-debug-command {no|local|yes}
@@ -1088,9 +1384,8 @@ frankenredis [options]
   --experimental-key-sharded-set-get-workers <N>
                                       Key-affinity variant of the above (mutually
                                       exclusive with it)
-  --<config-key> <value>              Any redis.conf key, applied through CONFIG
-                                      SET at startup (e.g. --maxmemory-policy
-                                      allkeys-lru); an unknown key aborts startup
+  --<config-key> <value>              Supported config directive applied at startup
+                                      (e.g. --maxmemory-policy allkeys-lru)
   --help, -h                          Show help
 ```
 
@@ -1098,13 +1393,24 @@ frankenredis [options]
 
 ## Command surface
 
-The default server reports 241 via `COMMAND COUNT`. Counts below group command names. The boot-only `--enable-hash-field-ttl yes` option adds field expiration commands such as `HEXPIRE`, `HTTL` and `HPERSIST`. The default is `no`.
+The default server reports 241 via `COMMAND COUNT`. The boot-only `--enable-hash-field-ttl yes` option adds field expiration commands such as `HEXPIRE`, `HTTL` and `HPERSIST`. The default is `no`.
+
+The table groups related operations for lookup. Some rows expand a single command into subcommands or repeat a command under a related topic. To count the top-level names once, use the groups from `COMMAND DOCS`. Redis 7.2.4 and both tested FrankenRedis binaries returned the same distribution.
+
+| Group | Names | Group | Names | Group | Names | Group | Names |
+|---|---:|---|---:|---|---:|---|---:|
+| Sorted set | 35 | Generic | 29 | Server | 29 | List | 22 |
+| String | 22 | Set | 17 | Hash | 16 | Stream | 15 |
+| Geo | 10 | Pub/Sub | 9 | Scripting | 8 | Connection | 8 |
+| Bitmap | 7 | HyperLogLog | 5 | Transactions | 5 | Cluster | 4 |
+
+For example, the connection group includes `CLIENT` once. `COMMAND INFO CLIENT` describes its 18 subcommands. The existence of a descriptor establishes that the command is discoverable. Test the replies, effects and ordering your client actually uses.
 
 | Family | Count | Highlights |
 |---|---|---|
 | Strings | 22 | GET, SET (`EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL`/`NX`/`XX`/`GET`), SETEX, PSETEX, SETNX, APPEND, GETRANGE, SETRANGE, INCR, DECR, INCRBY, DECRBY, INCRBYFLOAT, GETEX, GETDEL, GETSET, MSET, MSETNX, MGET, LCS, SUBSTR, STRLEN |
-| Hashes | 16 | HSET, HGET, HGETALL, HMGET, HDEL, HINCRBY, HINCRBYFLOAT, HSCAN, HRANDFIELD (`COUNT`/`WITHVALUES`), HSETNX, HVALS, HKEYS, HLEN, HEXISTS, HSTRLEN |
-| Lists | 22 | LPUSH, RPUSH, LPOP/RPOP (`COUNT`), LRANGE, LTRIM, LINSERT, LPOS (`RANK`/`COUNT`/`MAXLEN`), LMOVE, RPOPLPUSH, LMPOP, BLPOP, BRPOP, BLMOVE, BLMPOP, BRPOPLPUSH |
+| Hashes | 16 | HSET, HGET, HGETALL, HMGET, HMSET, HDEL, HINCRBY, HINCRBYFLOAT, HSCAN, HRANDFIELD (`COUNT`/`WITHVALUES`), HSETNX, HVALS, HKEYS, HLEN, HEXISTS, HSTRLEN |
+| Lists | 22 | LPUSH, RPUSH, LPUSHX, RPUSHX, LPOP/RPOP (`COUNT`), LRANGE, LTRIM, LINDEX, LINSERT, LLEN, LREM, LSET, LPOS (`RANK`/`COUNT`/`MAXLEN`), LMOVE, RPOPLPUSH, LMPOP, BLPOP, BRPOP, BLMOVE, BLMPOP, BRPOPLPUSH |
 | Sets | 17 | SADD, SREM, SISMEMBER, SMISMEMBER, SCARD, SMEMBERS, SINTER, SUNION, SDIFF, SINTERSTORE, SUNIONSTORE, SDIFFSTORE, SINTERCARD, SRANDMEMBER (`COUNT`), SPOP (`COUNT`), SSCAN, SMOVE |
 | Sorted sets | 35 | ZADD (`NX`/`XX`/`GT`/`LT`/`CH`/`INCR`), ZRANGE (`BYSCORE`/`BYLEX`/`REV`/`LIMIT`/`WITHSCORES`), ZREVRANGE, ZRANGESTORE, ZRANGEBYSCORE/ZREVRANGEBYSCORE, ZRANGEBYLEX/ZREVRANGEBYLEX, ZPOPMIN/ZPOPMAX (`COUNT`), BZPOPMIN, BZPOPMAX, ZMPOP, BZMPOP, ZDIFF/ZUNION/ZINTER + STORE forms, ZINTERCARD, ZRANDMEMBER, ZINCRBY, ZRANK/ZREVRANK (`WITHSCORE`), ZSCORE, ZMSCORE, ZCOUNT, ZLEXCOUNT, ZCARD, ZREM, ZREMRANGEBYRANK/SCORE/LEX, ZSCAN |
 | Streams | 15 | XADD, XLEN, XDEL, XTRIM (`MAXLEN`/`MINID`, `~`/`=`), XRANGE/XREVRANGE/XPENDING/XAUTOCLAIM (exclusive `(N` bounds), XREAD (`BLOCK`/`STREAMS`), XREADGROUP, XCLAIM, XACK, XSETID, XINFO, XGROUP |
@@ -1115,10 +1421,10 @@ The default server reports 241 via `COMMAND COUNT`. Counts below group command n
 | Scripting | 8 | EVAL, EVALSHA, EVAL_RO, EVALSHA_RO, FCALL, FCALL_RO, FUNCTION, SCRIPT |
 | Transactions | 5 | MULTI, EXEC, DISCARD, WATCH, UNWATCH |
 | Server | 30+ | INFO, CONFIG (GET/SET/RESETSTAT/REWRITE/HELP), DBSIZE, FLUSHDB, FLUSHALL, SAVE, BGSAVE, BGREWRITEAOF, LASTSAVE, SWAPDB, SHUTDOWN, LATENCY, SLOWLOG, MONITOR, ROLE, COMMAND (COUNT/LIST/INFO/DOCS/GETKEYS/GETKEYSANDFLAGS), MEMORY (USAGE/STATS/DOCTOR), MODULE (LIST/LOAD/LOADEX/UNLOAD failure surfaces), LOLWUT, DEBUG, RESET, FAILOVER, WAIT, WAITAOF, TIME, REPLICAOF, SLAVEOF, READONLY, READWRITE, SYNC, PSYNC, REPLCONF, ASKING |
-| Client | 19 | CLIENT SETNAME / GETNAME / ID / LIST / INFO / KILL / PAUSE / UNPAUSE / UNBLOCK / TRACKING / TRACKINGINFO / CACHING / GETREDIR / NO-EVICT / NO-TOUCH / SETINFO / REPLY / GET / HELP |
+| Client | 18 | CLIENT SETNAME / GETNAME / ID / LIST / INFO / KILL / PAUSE / UNPAUSE / UNBLOCK / TRACKING / TRACKINGINFO / CACHING / GETREDIR / NO-EVICT / NO-TOUCH / SETINFO / REPLY / HELP |
 | Cluster | 20+ | CLUSTER INFO / MYID / SLOTS / SHARDS / NODES / KEYSLOT / RESET / ADDSLOTS / DELSLOTS / FLUSHSLOTS / FAILOVER / REPLICATE / REPLICAS / MEET / FORGET / SET-CONFIG-EPOCH / BUMPEPOCH / SAVECONFIG / LINKS / MYSHARDID / COUNTKEYSINSLOT / GETKEYSINSLOT / COUNT-FAILURE-REPORTS / ADDSLOTSRANGE / DELSLOTSRANGE / SETSLOT (live binary cluster bus gossip, PFAIL/FAIL quorum failover, manual FAILOVER [FORCE\|TAKEOVER], 60s FORGET ban, cross-node PUBLISH/SPUBLISH, MOVED/ASK routing and live slot migration) |
 | Connection | 8 | AUTH, HELLO, PING, ECHO, SELECT, QUIT, CLIENT, RESET |
-| ACL | 13 | All `ACL` subcommands listed above |
+| ACL | 13 | ACL CAT / DELUSER / DRYRUN / GENPASS / GETUSER / HELP / LIST / LOAD / LOG / SAVE / SETUSER / USERS / WHOAMI |
 | Keys | 24 | DEL, EXISTS, TYPE, EXPIRE, EXPIREAT, PEXPIRE, PEXPIREAT, TTL, PTTL, EXPIRETIME, PEXPIRETIME, PERSIST, KEYS, RANDOMKEY, RENAME, RENAMENX, MOVE, COPY, TOUCH, UNLINK, DUMP, RESTORE, OBJECT (`ENCODING`/`REFCOUNT`/`IDLETIME`/`FREQ`/`HELP`), SCAN (`MATCH`/`COUNT`/`TYPE`) |
 | Sort | 2 | SORT, SORT_RO (with `BY`/`GET`/`LIMIT`/`ALPHA`/`STORE` modifiers) |
 | Migrate | 1 | MIGRATE (DUMP/RESTORE over TCP) |
@@ -1139,12 +1445,66 @@ The default server reports 241 via `COMMAND COUNT`. Counts below group command n
 
 ### RDB v11
 
-- LZF compression on strings >20 bytes (pure-Rust port of Marc Lehmann's LZF, byte-for-byte compatible with vendored).
+- Optional LZF compression for strings longer than 20 bytes when the encoded result is smaller.
 - Opcodes: `AUX` (0xFA), `SELECTDB` (0xFE), `RESIZEDB` (0xFB), `EXPIRETIME_MS` (0xFC), `EOF` (0xFF).
 - CRC64 footer using the Redis polynomial.
 - Encoder selects a compact upstream type tag per value shape (listpack/intset/hashtable/skiplist/quicklist).
-- Decoder handles upstream type tags 11/16/17/18/19/20/21 including the two stream encodings.
+- The [object type table](#rdb-v11-byte-layout-walked) distinguishes the three upstream stream layouts, legacy containers and private extensions.
 - Check the RDB version and object types before importing. A field deadline uses a private object type. A function library can parse differently even with a valid checksum.
+
+### Moving a hash with field deadlines
+
+Suppose a hash contains a short-lived token and a durable account label. Checking only the current values after a migration can leave the token valid indefinitely. On a disposable FrankenRedis instance started with `--enable-hash-field-ttl yes`, try these commands in order.
+
+```text
+> HSET h f v keep stable
+(integer) 2
+> HEXPIRE h 3600 FIELDS 1 f
+1) (integer) 1
+> HTTL h FIELDS 2 f keep
+1) (integer) 3600
+2) (integer) -1
+> PTTL h
+(integer) -1
+```
+
+The first field's remaining seconds decrease as time passes. The second field is persistent. The enclosing key also has no deadline. `HPERSIST h FIELDS 1 f` removes the field deadline and leaves both values intact.
+
+The snapshot encoder in [fr-persist](crates/fr-persist/src/lib.rs) can represent all three lifetimes. The ordinary key deadline, when present, precedes the object. Private type 100 stores an RDB length for the field count, then one record per field.
+
+```text
+RDB string for field | RDB string for value | 8-byte little-endian deadline
+f                    | v                    | absolute Unix milliseconds
+keep                 | stable               | ff ff ff ff ff ff ff ff
+```
+
+An absolute deadline keeps time spent offline from being added back on restart. The all-ones value marks a persistent field. A hash can change its serialized representation without changing any field names or values. This is why a cached object must be checked after `HEXPIRE` and again after `HPERSIST`.
+
+The [transfer probe](scripts/dump_restore_differ.py) runs two complementary checks. Both commands start disposable servers using the executables you specify.
+
+```bash
+python3 -B scripts/dump_restore_differ.py \
+  --bin ./target/release-perf/frankenredis \
+  --redis-bin ./legacy_redis_code/redis/src/redis-server
+
+python3 -B scripts/dump_restore_differ.py --field-ttl \
+  --bin ./target/release-perf/frankenredis \
+  --redis-bin ./legacy_redis_code/redis/src/redis-server
+```
+
+| What the probe compares | What happened with `77178c6c` and `f6082e1a` |
+|---|---|
+| Ordinary values transferred in both directions with Redis 7.2.4 | All 14 keys matched in each direction. The stream check compares entries and length. It doesn't establish consumer group recovery. |
+| A hash with a binary field name, dumped once before setting its TTL | Both executables kept emitting the same ordinary type-16 payload after `HEXPIRE`. |
+| The independently saved type-100 hash | Both loaded the live deadline on restart. With the command flag off, `HGET` could still read the live value and `HTTL` was hidden. |
+| Per-key transfer and replay of the resulting `RESTORE` | `RESTORE`, `MIGRATE COPY` and restart from the destination AOF all showed a persistent field. The deadline was already missing from the source DUMP. |
+| Redis 7.2.4 given the private object with a valid checksum and `REPLACE` | Redis returned `ERR Bad data format` and retained the destination's original value. |
+
+The second probe obtains a reference object from a checksummed one-key SAVE file. It removes the encoded key name and constructs the DUMP version and checksum around the remaining type and body. This catches a writer and reader that agree with each other while both silently discard the same metadata. **Keep the original snapshot until the destination passes the field checks.**
+
+In the source, `encode_hash_with_ttls_body` serves both the snapshot writer and the per-key exporter. The decoder returns the number of bytes it consumed. A snapshot reader needs that length to find the next key. The private RESTORE path instead requires the body to end exactly at the version footer. It checks for duplicate fields before replacing the destination.
+
+The [round-trip test](crates/fr-runtime/tests/dump_restore_roundtrip.rs) uses a controlled clock. A nine-second field and a one-second field are created at 100 ms. Restoring at 3,100 ms should give `HTTL` results of 6 for the first, -2 for the elapsed field and -1 for a third persistent field. During historical replay, a later `HPERSIST` record may cancel an earlier deadline. Applying today's clock in the middle of that history could remove a field before its cancellation is read.
 
 ### Recovery with sidecars
 
@@ -1357,6 +1717,26 @@ redis-cli ACL DELUSER guide
 
 In Redis 7.2.4 and local binary `77178c6c`, the first check returns OK because the later read category grants GET again. The second denies GET. The third denies access to the key outside `cache:*`. The signed v0.3.0 binary denied the first request too. Test each user with both allowed and denied examples on the exact build you plan to deploy.
 
+### Which requests wait during a write pause?
+
+During a planned handoff, the distinction between an invalid write and a valid write waiting for permission to proceed affects both client timeouts and `INFO clients`. The following experiment uses independent connections, an empty database and a user named `viewer` with permission to read `FOO` but no permission to increment it.
+
+On an isolated server, the control connection issues `CLIENT PAUSE 30000 WRITE`. Three other connections each send one command. Using separate connections prevents a queued request from hiding the reply behind it.
+
+| Request during the pause | Redis 7.2.4 before unpause | Signed and local builds before unpause |
+|---|---|---|
+| An authorized writer sends `SET FOO` with the value missing | Wrong number of arguments | Waiting |
+| The authenticated viewer sends `INCR FOO` | `NOPERM` | Waiting |
+| An authorized writer sends `INCR FOO` | Waiting | Waiting |
+| Control connection checks `blocked_clients` | 1 | 3 |
+| Control connection reads `GET FOO` | Missing | Missing |
+
+After `CLIENT UNPAUSE`, the permitted increment returns 1 and all three servers agree on the final value. Both FrankenRedis builds also deliver the two delayed errors. A test that checks only the key afterward would miss the difference.
+
+The ordering question spans [the TCP command handler](crates/fr-server/src/main.rs) and [runtime policy](crates/fr-runtime/src/lib.rs). A server deciding which requests to park needs the command identity, arity and the current user's permissions. A rejected request still needs ordinary error handling, including transaction state and ACL logging. For an operator, a high blocked-client count during a pause can therefore include clients whose writes will never execute.
+
+`can_postpone_client_command` separates this eligibility check from dispatch. The TCP loop checks whether a pause applies before doing the extra work. It also distinguishes a replica connection from an ordinary client, so an acknowledgment can advance replication while application writes are paused. That distinction lets an operator check progress before handing off a primary.
+
 ---
 
 ## Conformance harness
@@ -1371,7 +1751,7 @@ RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 -p fr-c
 # on host:port. The binary takes positional <mode> <fixture> [host] [port]
 # plus optional --log-root / --json-out / --run-id / --case flags.
 ./target/release/live_oracle_diff \
-    command crates/fr-conformance/fixtures/core_zset.json 127.0.0.1 6390
+    command "$PWD/crates/fr-conformance/fixtures/core_zset.json" 127.0.0.1 6390
 
 # Orchestrate the broader Redis-vs-FrankenRedis parity matrix.
 ./target/release/live_oracle_orchestrator --matrix parity --host 127.0.0.1 --port 6390
@@ -1629,7 +2009,7 @@ Build `fr-bench` with the [bench harness command](#build-the-bench-harness). Kee
 
 ## Benchmarking methodology
 
-The Performance table above is the surface report; this is how the harness actually produces those numbers.
+The [client implementation](crates/fr-bench/src/main.rs) separates workload preparation, timed requests and report generation. Use the same workload, pipeline depth, data size, keyspace, client count and host conditions when comparing two runs.
 
 ### What `fr-bench` measures
 
@@ -1637,11 +2017,11 @@ The Performance table above is the surface report; this is how the harness actua
 
 1. Opens `--clients` TCP connections (default: 50) and authenticates if needed.
 2. Pre-fills the keyspace where the workload requires it (e.g. `LPOP` needs lists populated).
-3. Drives `--requests` total operations (default: 100,000) round-robin across the connections.
-4. For each request, samples `(send_unix_us, recv_unix_us)` and records `(recv − send)` into a `Histogram<u64>` (HdrHistogram, max value 60 s) at microsecond precision.
+3. Divides `--requests` total operations (default 100,000) among connections. Worker threads multiplex their sockets with `mio`. Each connection can complete its batches independently.
+4. Records a latency sample for each validated reply in a `Histogram<u64>`. The elapsed time uses a monotonic clock and includes client work as described below.
 5. At the end, computes `p50`, `p95`, `p99`, `p999`, `max`, `mean`, `samples`, plus `ops_per_sec = requests / total_time_sec`, `bytes_sent`, and `bytes_received`.
 
-Results are normalized into the `frankenredis_baseline/v1` JSON schema. Fifteen workload variants ship:
+`--json-out` produces `fr_bench_report/v2`. The capture scripts retain that report inside a normalized `frankenredis_baseline/v1` document. Use these spellings with `--workload`.
 
 | Workload | Shape |
 |---|---|
@@ -1649,37 +2029,63 @@ Results are normalized into the `frankenredis_baseline/v1` JSON schema. Fifteen 
 | `get`   | `GET key` (after pre-fill) |
 | `incr`  | `INCR key` |
 | `lpush` | `LPUSH key value` |
-| `lpop`  | `LPOP key` (after pre-fill of `requests / keyspace / pipeline` per key) |
+| `lpop`  | `LPOP key` after seeding each list with `ceil(requests / keyspace) + pipeline` elements |
 | `hset`  | `HSET key field value` |
 | `hget`  | `HGET key field` (after pre-fill) |
-| `xadd_maxlen` | `XADD key MAXLEN ~ 1000 * field value` stream append + trim |
-| `integer_get` | `GET` against integer-encoded keys |
-| `mixed` | 50% `GET` / 50% `SET` blend |
-| `zrange_withscores` | `ZRANGE key 0 -1 WITHSCORES` over pre-filled sorted sets |
-| `lrange` | `LRANGE key 0 -1` over pre-filled lists |
-| `hgetall` | `HGETALL key` over pre-filled hashes |
-| `smembers` | `SMEMBERS key` over pre-filled sets |
-| `dump` | `DUMP key` RDB serialization over pre-filled keys |
+| `xadd-maxlen` | `XADD key MAXLEN ~ 1000 * field value` stream append + trim |
+| `integer-get` | `GET` against integer values prefilled with `INCRBY` |
+| `mixed` | `GET` or `SET` selected by `--read-percent` (default 50) |
+| `zrange-withscores` | `ZRANGE key 0 -1 WITHSCORES` over a 64-member sorted set |
+| `lrange` | `LRANGE key 0 -1` over a 64-element list |
+| `hgetall` | `HGETALL key` over a 64-field hash |
+| `smembers` | `SMEMBERS key` over a 64-member set |
+| `dump` | `DUMP key` serializes a 64-member sorted set with integer scores |
 
 ### Pipelining
 
-`--pipeline N` sends `N` RESP commands per round-trip without waiting. That mode produces the `pipeline=16` numbers in the Performance table. Pipelined latency is intentionally higher per-request (the request waits for `N−1` siblings to also clear the queue) but throughput goes up substantially: Redis can do nearly an order of magnitude more ops/sec at `pipeline=16` than at `pipeline=1`.
+`--pipeline N` groups up to N commands on each connection. At depth 16 with 50 clients, up to 800 requests can be outstanding together. A connection refills when it has received all replies to its current batch. The last batch can be shorter.
+
+The worker takes one `Instant` before building the batch. Each request carries that start time. When the client parses and validates a reply, it records the elapsed microseconds for that particular request. For example, four replies completed at 90, 110, 125 and 160 µs contribute **four samples**. Dividing 160 by four gives 40 µs, a throughput calculation that describes none of the observed latencies.
+
+This distinction explains why a deeper pipeline can improve throughput while increasing p99. The sample includes command preparation, socket and server queuing, execution, transfer, parsing and validation. Compare it with server-side measurements such as [SLOWLOG](#slowlog-and-latency) before attributing a slow request to the data structure.
 
 ### Why HdrHistogram
 
-Mean and median latency are misleading for server workloads; the long tail is where user-visible jitter actually comes from. HdrHistogram lets you read `p99`, `p99.9`, and `max` with constant-time queries on a fixed-memory data structure with bounded relative precision. The harness uses microsecond buckets up to 60 s, which is enough headroom that no real request ever clips the top of the histogram (it would mean a 60-second timeout).
+Mean and median latency can hide a slow tail. Workers accumulate counts in bounded histograms with three significant digits, then merge those counts before computing percentiles. Averaging the workers' p99 values could give a quiet worker as much influence as a busy one. The standard request path clamps samples to 1 through 60,000,000 µs, so a maximum at the ceiling deserves investigation.
+
+With multiple `--trials`, the standard report sorts trials by throughput and selects the middle trial (the upper middle for an even count). Its latency distribution and byte totals come from that same trial. The throughput samples and bootstrap interval are separate fields. Check `client_cpu_pct` when available and record the client thread count. A load generator running out of CPU can make two servers appear to have the same limit.
 
 ### The regression gate
 
 `./scripts/benchmark_gate.sh` runs fresh `fr-bench` captures, compares them to the checked-in baselines, and exits non-zero if any workload regresses past the configured thresholds:
 
 ```bash
-FR_BENCH_THROUGHPUT_DROP_PCT=10   # fail if throughput drops more than 10%
-FR_BENCH_P99_REGRESSION_PCT=20    # fail if p99 grows more than 20%
-./scripts/benchmark_gate.sh
+FR_BENCH_THROUGHPUT_DROP_PCT=10 FR_BENCH_P99_REGRESSION_PCT=20 \
+  ./scripts/benchmark_gate.sh --baseline-prefix frankenredis_v0.1.0
 ```
 
-Each run writes raw per-workload reports, side-by-side comparisons, and an aggregate gate report under `artifacts/benchmark/<run-id>/`. The intent is that any optimization PR can attach the artifacts directory and let a reviewer see "what changed, by how much, and whether it stayed inside the gate."
+The example allows a 10% throughput drop and a 20% p99 increase. The defaults are 15% and 10% respectively. Set `FR_BENCH_BASELINE_RSS_KB` to a positive reference peak in KiB to enforce a memory budget as well. Without that reference the gate records Linux `VmHWM` for inspection. The default allowed increase is 10% via `FR_BENCH_RSS_REGRESSION_PCT`.
+
+| Question | Tool | Result |
+|---|---|---|
+| How do two disposable servers handle the same inputs? | [record_baselines.sh](scripts/record_baselines.sh) | Five captures per engine. SET, GET, mixed and INCR at depth 1, plus SET at depth 16. The FrankenRedis filenames include the server's SHA-256. |
+| Does a candidate stay inside the historical budgets? | [benchmark_gate.sh](scripts/benchmark_gate.sh) | Four depth-1 workloads. The gate verifies each reference with `fr-fec verify-gate` before using it. |
+| Where did a particular delta come from? | [compare_baselines.py](scripts/compare_baselines.py) | Per-metric reference, candidate, absolute difference and percentage difference. Positive throughput means faster. Positive latency means slower. |
+
+Use an explicit baseline prefix for repeatable comparisons. Without one, the gate chooses the newest matching file by modification time for each workload. Recording straight into `baselines/` can therefore change which file is selected. A fresh capture still needs its own verified sidecars before use as a gate reference.
+
+The [launcher](scripts/_live_pair.py) checks the child PID against `INFO server` and checks its parent. On Linux it also checks the executable through `/proc`. It sends `FLUSHALL` on the same connection it checked. A successful `PING` alone could be coming from an unrelated process occupying the requested port.
+
+You can inspect a comparison without starting any process that writes to a database. This example compares two archived GET reports. It demonstrates the report format only.
+
+```bash
+python3 -B scripts/compare_baselines.py --json \
+  baselines/redis_7.2.4_get.json baselines/frankenredis_v0.1.0_get.json
+```
+
+The first file is the reference. Each percentage is `100 × (candidate − reference) / reference`. The reader accepts normalized baselines and raw `fr_bench_report/v1` or `fr_bench_report/v2` files. It checks the workload, client count, request count and pipeline depth. It also compares recorded parameters such as keyspace size and worker count when available on both sides. Inspect missing metadata yourself before interpreting a historical comparison.
+
+Under `artifacts/benchmark/<run-id>/`, start with `summary.md` and `gate_report.json`. Follow `workloads.tsv` to the raw measurements, normalized candidate and comparison files. Keep the executable digests and logs with them. A result from a different host, mode or build needs that context even if the numeric workload parameters match.
 
 ### Isomorphism proofs
 
@@ -1781,7 +2187,9 @@ The discipline for new fixtures is "never invent expectations, observe them." Th
 
 1. Start vendored Redis 7.2.4 on a known port:
    ```bash
-   legacy_redis_code/redis/src/redis-server --port 6390 --save "" --appendonly no
+   oracle_dir=$(mktemp -d) || exit 1
+   legacy_redis_code/redis/src/redis-server --bind 127.0.0.1 --port 6390 \
+       --dir "$oracle_dir" --save "" --appendonly no
    ```
 2. Run the case through `redis-cli` (or a small Rust harness) against that
    port and capture the wire reply byte-for-byte.
@@ -1864,6 +2272,48 @@ redis-cli -p 6391 DBSIZE
 
 Omit `--aof` for the first load. An empty AOF can take precedence over the snapshot. Both tested binaries loaded a version-11 Redis snapshot with strings, a hash, databases 0 and 2, and an absolute key deadline. A second boot retained the values and exact deadline. Shutdown can rewrite the working copy. Compare all databases, deadlines, stream groups and functions in your own data before enabling writes. If you enable append-only persistence, verify that a base and manifest exist and survive another restart.
 
+#### A restart test that can catch a misplaced write
+
+Two databases can have the correct key counts while one contains the other's data. The following fixture makes that error visible. Each row describes a property to compare after loading a copy and again after restarting the destination.
+
+| Database | Inputs | Readback |
+|---|---|---|
+| 0 | `shared` contains the bytes `6b 00 ff 0d 0a` | Compare the five bytes, including NUL and CRLF, with a binary-safe client. |
+| 0 | Hash `h` has `a=A`, `b=B` and an absolute key deadline one hour ahead | `HMGET h b a` gives B then A. Compare `PEXPIRETIME h` exactly even when the remaining TTL differs. |
+| 0 | List `l` contains a, b, c. Set `s` contains z, x, y. | Compare `LRANGE l 0 -1` in order. Sort the members of `SMEMBERS s` before comparison. |
+| 0 | `ZADD z 1 b 1 a 3.5 c` | `ZRANGE z 0 -1 WITHSCORES` must break the tie as a then b and preserve the fractional score. |
+| 0 | `XADD x 1700000000000-1 kind login` | `XRANGE x - +` must preserve the full ID, field and value. |
+| 3 | `SET shared other` and a single `INCR counter` | Read `other` and `1`. A duplicated increment or a lost `SELECT` is observable. |
+
+The database sizes for this fixture are 6 and 2. Run the RDB and multipart AOF experiments separately. For AOF, start with an empty base and append the commands so the counter lives in the incremental file. Preserve the manifest, base and increment together. Compare a digest of the original files with the copy **before** starting the destination. After startup, compare the state. Writers can legitimately create a different byte representation of the same state.
+
+With the [three identified executables](#which-build-was-tested), this fixture matched in both directions between Redis and each FrankenRedis build, for both formats and both boots. Those 16 readbacks cover the values above. Consumer groups, function libraries, protected generations and expiring fields need their own checks.
+
+#### A library that tests more than the checksum
+
+Use the following two lines as **one** `FUNCTION LOAD` argument, preserving the quotes around the library name and the newline after the header.
+
+```lua
+#!lua name="prices"
+redis.register_function("price", function(keys, args) return 7 end)
+```
+
+In an interactive `redis-cli` session on a fresh instance, enter the escaped form below.
+
+```text
+FUNCTION LOAD "#!lua name=\"prices\"\nredis.register_function(\"price\", function(keys, args) return 7 end)"
+FUNCTION LIST WITHCODE
+FCALL price 0
+```
+
+Redis 7.2.4 returns the library name `prices` and the call returns 7. Both tested FrankenRedis binaries reject the name, leave the library list empty and return `ERR Function not found` for the call. The quotes are part of the header syntax. Splitting on whitespace alone can leave literal quote bytes in the name.
+
+The source uses `split_redis_args` to tokenize the metadata before `extract_lib_metadata` validates the library name. The tokenizer recognizes a quote that begins partway through a token, as it does after `name=`. A line containing many small quoted arguments also illustrates a memory trade-off. Reserving the entire remaining line for each argument can make total reserved capacity grow quadratically. The metadata path grows each token as needed.
+
+The [persisted library experiment](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) exercises the same issue through an RDB, an RDB preamble with a RESP tail and a multipart base. Validate the original code with `FUNCTION LIST WITHCODE` and a representative call on the receiving engine. A correct file checksum can coexist with an interpreter that rejects the library.
+
+#### Replication cutover
+
 For replication cutover, keep the old primary authoritative while the replica syncs. Fence writes, compare replication offsets and verify application state before promotion. A healthy link alone cannot show that the last write arrived. If verification fails before opening writes, route back to the original primary. Once the new primary accepts writes, reconcile divergence before rolling back.
 
 ### Running alongside vendored Redis for differential validation
@@ -1872,23 +2322,27 @@ The conformance harness is the supported way to run differential checks locally:
 
 ```bash
 # In one terminal: start vendored Redis on a non-standard port
-legacy_redis_code/redis/src/redis-server --port 6390 --save "" --appendonly no
+oracle_dir=$(mktemp -d) || exit 1
+legacy_redis_code/redis/src/redis-server --bind 127.0.0.1 --port 6390 \
+    --dir "$oracle_dir" --save "" --appendonly no
 
 # Then in another: run a single fixture against both runtimes and diff replies.
 # Arguments are <mode> <fixture> [host] [port].
 ./target/release/live_oracle_diff \
-    command crates/fr-conformance/fixtures/core_strings.json 127.0.0.1 6390
+    command "$PWD/crates/fr-conformance/fixtures/core_strings.json" 127.0.0.1 6390
 ```
 
-The harness reports any wire-byte differences with the case index, the argv, and the two replies side by side, which is exactly what `(frankenredis-<slug>)` commits typically reference.
+The tool compares the in-process runtime with the live Redis server. Failures identify the case name and show the expected Redis reply and actual runtime reply. Use `--case <name>` to narrow a command fixture and `--json-out <path>` to retain the report. A separate TCP test is necessary to exercise socket buffering, connection state and backpressure.
 
 ### Backup and disaster recovery
 
-The combination of AOF (`appendfsync everysec`) and periodic RDB (`save 3600 1`) gives you a 1-second loss bound on the AOF and an hour-bounded full-snapshot for fast cold restore. For DR specifically:
+Combine AOF (`appendfsync everysec`) with periodic RDB snapshots (`save 3600 1`) to balance replay time and the cost of syncing writes. These settings describe a sync policy and a snapshot trigger. A busy disk, a failed background save or a missing incremental segment can widen the recovery gap. Check the last successful operations and measure the gap by restoring a copy.
 
-- The RDB CRC64 footer guarantees that a corrupted file fails to load instead of loading partially.
+- Check the RDB checksum setting and footer. A disabled checksum cannot detect corruption. Preserve authenticated generation metadata when present.
 - The AOF manifest tracks base + history + incremental files so an interrupted `BGREWRITEAOF` doesn't lose the live AOF stream.
-- Hash field TTLs round-trip through RDB, so per-field expirations survive snapshots.
+- Compare field deadlines after a snapshot restore. The [hash transfer example](#moving-a-hash-with-field-deadlines) explains why per-key migration needs a separate check.
+
+An inexpensive recovery drill is to write a monotonically increasing application sequence number alongside each test batch. Keep the last acknowledged number outside the server. After restoring to a private port, read the recovered number and verify the corresponding data. The difference measures lost acknowledged batches for that run. Measure elapsed time from process start until the application can read the expected state as well.
 
 ### Capacity and tuning notes
 
@@ -1906,6 +2360,18 @@ The combination of AOF (`appendfsync everysec`) and periodic RDB (`save 3600 1`)
 | Testing a migration | Rehearse with the intended production mode and the exact binary |
 
 ---
+
+## Troubleshooting
+
+| Symptom | First check | How to interpret it |
+|---|---|---|
+| The build cannot find Redis command descriptions | Look for `legacy_redis_code/redis/src/commands/get.json` in the build input. | The command metadata is required even if no Redis process is running. Check the [pinned source setup](#from-source) and the worker overlay. |
+| Authentication succeeds but a command is denied | Try `ACL DRYRUN` with the same username, command and key. | Check the effective command rule and key pattern separately. See [the ACL example](#how-acl-rule-order-affects-get). |
+| A server answers PING but the application expects TLS | Verify the hostname and certificate on the client-facing listener. Check access to the backend separately. | A loopback TLS 1.3 proxy test with both builds returned PONG and rejected a wrong hostname. Direct local connections to the backend still used plaintext. |
+| A copied snapshot exists but reads return nil | Check `INFO persistence`, `INFO keyspace`, the selected database and the startup file paths. | An enabled AOF can take precedence. Rehearse on an independent copy with one input format at a time. |
+| A replica repeatedly performs full syncs | Compare the history ID and next required byte with the [backlog window](#psync-continuation-a-worked-numeric-example). | Measure bytes produced during the disconnect, including reconnect delays. A bigger backlog helps only if the history is still eligible. |
+| A tracked client receives an unexpected frame | Inspect the RESP type before consuming an outstanding request. | A push can arrive before the first reply. Check [the eviction trace](#when-an-eviction-reaches-the-client) for the expected sequence. |
+| The benchmark aborts before sending traffic | Check the build preflight, executable paths, port ownership and baseline sidecars. | Use a free loopback port and an explicit reference prefix. Leave an unrelated listener untouched. |
 
 ## FAQ
 
@@ -2008,7 +2474,7 @@ The set of commands a contributor runs before sending a PR. All Cargo invocation
 ```bash
 sbh check --need 20G || exit 1
 # Formatting, lints and workspace check
-RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo fmt --check
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec --job -- cargo fmt --all -- --check
 RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo check -j 2 --workspace --all-targets
 RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo clippy -j 2 --workspace --all-targets -- -D warnings
 
@@ -2021,8 +2487,9 @@ RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo run -j 2 -p fr-co
 
 # Benchmarks
 RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo bench -j 2
-./scripts/record_baselines.sh                    # writes baselines/
-./scripts/benchmark_gate.sh                      # gates a candidate run
+capture=$(mktemp -d) || exit 1
+./scripts/record_baselines.sh --out-dir "$capture"
+./scripts/benchmark_gate.sh --baseline-prefix frankenredis_v0.1.0
 ```
 
 For release candidates, run the complete upstream Redis 7.2.4 external-mode Tcl suite (`scripts/upstream_redis_tcl_full.py`) directly on a Tcl-equipped build host as part of the **`/dsr`** qualification pipeline (never GitHub Actions), inspect `artifacts/upstream_redis_tcl_full/report.json` and the raw Tcl log, and commit both in-tree; exact release requirements are documented in `AGENTS.md`.
@@ -2039,7 +2506,7 @@ For release candidates, run the complete upstream Redis 7.2.4 external-mode Tcl 
 - [`docs/planning/SECURITY_COMPATIBILITY_THREAT_MATRIX_V1.md`](docs/planning/SECURITY_COMPATIBILITY_THREAT_MATRIX_V1.md) — threat-class matrix
 - [`docs/planning/TEST_LOG_SCHEMA_V1.md`](docs/planning/TEST_LOG_SCHEMA_V1.md) — structured test log contract
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — threat model
-- [`artifacts/optimization/phase2-final/DELTA_REPORT.md`](artifacts/optimization/phase2-final/DELTA_REPORT.md) — historical (2026-04-13) Phase 2 performance delta
+- `artifacts/optimization/phase2-final/DELTA_REPORT.md` — historical (2026-04-13) Phase 2 performance delta, available only in checkouts retaining the local artifact
 - [`artifacts/optimization/throughput-gap/ISOMORPHISM_PROOF_LAZY_DIGEST.md`](artifacts/optimization/throughput-gap/ISOMORPHISM_PROOF_LAZY_DIGEST.md) — throughput-recovery proof
 
 ---
@@ -2081,13 +2548,13 @@ Pointers to the literature and to related projects whose decisions FrankenRedis 
 
 ## Repository statistics
 
-Source counts below use tracked files at `36e0f4607`. They include inline tests and exclude separate integration tests, examples, benches, generated build outputs and vendored Redis.
+Source counts below use tracked files at `87836fac0`. They include inline tests and exclude separate integration tests, examples, benches, generated build outputs and vendored Redis.
 
 | What | Count |
 |---|---|
 | Crates in the workspace | 16 |
 | Rust files under `crates/*/src` including subdirectories | 51 |
-| Lines in those tracked Rust files | 538,850 |
+| Lines in those tracked Rust files | 539,821 |
 | Conformance fixture cases | 5,076 |
 | Conformance fixture suite files | 44 |
 | Upstream Redis Tcl fast hard gate | 72 selected assertions |
@@ -2096,9 +2563,9 @@ Source counts below use tracked files at `36e0f4607`. They include inline tests 
 | Default server `COMMAND COUNT` in the three tested binaries | 241 |
 | RDB version emitted | 11 |
 | `unsafe` sites across all 16 crates | 73: `fr-simd` 46 (SIMD kernels), `fr-command` 11 (libc locale for `SORT ALPHA` + Lua collation), `fr-uring` 5 (io_uring, feature-gated), `fr-runtime` 11 (Unix signals, guarded `fork`, `kill`, `waitpid`, `_exit`) |
+| Tagged releases | Pre-1.0 (`v0.3.0` tagged on GitHub) |
 
 The scanner counts matching lines under `src`, including inline tests. The counts measure source occurrences only.
-| Tagged releases | Pre-1.0 (`v0.3.0` tagged on GitHub) |
 
 ---
 
@@ -2111,7 +2578,7 @@ The scanner counts matching lines under `src`, including inline tests. The count
 | **BGSAVE / BGREWRITEAOF** | Background snapshot / AOF rewrite, executed in a forked child process so the live server keeps serving traffic during the rewrite. |
 | **CRC64** | The 64-bit cyclic-redundancy-check polynomial Redis uses to fingerprint RDB files and `DUMP`/`RESTORE` payloads. Uses the Redis-specific polynomial. |
 | **DLRC** | Deterministic Latency Replication Core. The project's tagline for "strict command semantics + tail-aware scheduling + recoverable persistence." |
-| **DUMP / RESTORE** | Single-key serialization commands. `DUMP` returns the RDB-encoded value + CRC64; `RESTORE` injects it into another instance. The on-wire format is byte-compatible with vendored Redis 7.2.4. |
+| **DUMP / RESTORE** | Single-key serialization commands. `DUMP` returns the object, version and CRC64. `RESTORE` supplies a destination key and TTL. Check [private object types](#moving-a-hash-with-field-deadlines) before transferring between engines. |
 | **embstr** | "Embedded string": a Redis encoding for strings ≤44 bytes where the SDS header lives in the same allocation as the object header. FrankenRedis reports this via `OBJECT ENCODING`. |
 | **FCALL / FCALL_RO** | Function call. Invokes a function loaded by `FUNCTION LOAD`. The read-only variant rejects writes. |
 | **FrankenRedis modes** | `--mode strict` targets upstream behavior. `--mode hardened` adds policy checks on selected paths. |

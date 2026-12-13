@@ -405,6 +405,7 @@ def check_rule_7_rch_fail_closed(root: Path) -> List[Violation]:
             )
         ]
     prefix = "RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo "
+    fmt_prefix = "RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec --job -- cargo fmt "
     if not any(line.strip().startswith(prefix) for line in sec.group(1).splitlines()):
         violations.append(Violation(
             "R7_RCH_FAIL_CLOSED", "README.md", _line_of_offset(readme, sec.start()),
@@ -416,8 +417,8 @@ def check_rule_7_rch_fail_closed(root: Path) -> List[Violation]:
         command = line.strip().removeprefix("$ ")
         # A quoted example in prose can have surrounding text. Remove
         # complete, valid prefixes before looking for a second invocation.
-        remainder = command.replace(prefix, "")
-        if re.match(r"cargo\s", command) or "rch exec -- cargo" in remainder:
+        remainder = command.replace(prefix, "").replace(fmt_prefix, "")
+        if re.match(r"cargo\s", command) or re.search(r"rch exec (?:--job )?-- cargo\b", remainder):
             violations.append(
                 Violation(
                     rule_id="R7_RCH_FAIL_CLOSED",
@@ -753,9 +754,9 @@ def run_self_test(repo_root: Path) -> int:
         def m_r7(w: Path) -> None:
             p = w / "README.md"
             p.write_text(
-                "cargo build --release\n" + _read_text(p).replace(
-                    "RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo fmt --check",
-                    "rch exec -- cargo fmt --check",
+                "cargo build --release\nrch exec -- cargo fmt --check\n" + _read_text(p).replace(
+                    "RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec --job -- cargo fmt --all -- --check",
+                    "rch exec --job -- cargo fmt --all -- --check",
                 ),
                 encoding="utf-8",
             )
@@ -794,6 +795,7 @@ def run_self_test(repo_root: Path) -> int:
             if rule_id == "R7_RCH_FAIL_CLOSED":
                 caught = {v.observed for v in vs} == {
                     "cargo build --release", "rch exec -- cargo fmt --check",
+                    "rch exec --job -- cargo fmt --all -- --check",
                 }
             if not caught:
                 all_ok = False

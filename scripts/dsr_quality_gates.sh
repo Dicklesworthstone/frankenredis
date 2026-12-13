@@ -81,8 +81,10 @@ python3 scripts/error_literal_census.py
 python3 scripts/command_arity_gate.py
 
 echo "=== [2/4] Rust formatting & workspace check/clippy via fail-closed rch ==="
-# `cargo fmt` performs no compilation and is explicitly never-intercepted by rch.
-cargo fmt --all -- --check
+# Formatting is a non-compilation job. Keep the remote requirement and
+# propagate rustfmt's failure status just as we do for the compiler.
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec --job -- cargo fmt --all -- --check
+sbh check --need 20G
 run_rch_cargo check -j 1 --workspace --all-targets
 run_rch_cargo clippy -j 1 --workspace --all-targets -- -D warnings
 
