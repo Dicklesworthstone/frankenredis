@@ -243,9 +243,7 @@ pub fn rewrite_effect_command_for_propagation(
     // first; it is reply-independent and shares this one entry point so scripts
     // and MULTI/EXEC get it too (they previously propagated EXPIRE verbatim and
     // drifted the replica TTL).
-    if let Some(rewritten) =
-        rewrite_relative_expire_for_propagation(argv, now_ms, store.replica_expiry_policy().0)
-    {
+    if let Some(rewritten) = rewrite_relative_expire_for_propagation(argv, now_ms, store) {
         return Some(rewritten);
     }
 
@@ -565,7 +563,8 @@ pub fn rewrite_effect_command_for_propagation(
 /// expire.c/t_string.c `rewriteClientCommandVector(...)`:
 ///   EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT -> `PEXPIREAT key <ms>`
 ///   SETEX/PSETEX / `SET key val EX|PX|EXAT ...` -> `SET key val PXAT <ms>`
-///   GETEX EX|PX|EXAT|PXAT (future) -> `PEXPIREAT`, past -> `DEL`, PERSIST -> `PERSIST`
+///   GETEX EX|PX|EXAT|PXAT (future) -> `PEXPIREAT`, PERSIST -> `PERSIST`
+///   Immediate deletion by EXPIRE variants or GETEX -> `DEL` or `UNLINK`
 /// Returns `None` for a non-expire command or an absolute/no-expire form (those
 /// carry no relative drift and propagate verbatim). (frankenredis-mdrk8 / dt3v0)
 /// Replicas retain even past deadlines until an authoritative or locally owned
@@ -573,10 +572,21 @@ pub fn rewrite_effect_command_for_propagation(
 pub fn rewrite_relative_expire_for_propagation(
     argv: &[Vec<u8>],
     now_ms: u64,
-    is_replica: bool,
+    store: &Store,
 ) -> Option<Vec<Vec<u8>>> {
     let cmd = argv.first()?;
     let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    let deadline_effect = |abs_ms: i64| {
+        if abs_ms <= now && !store.replica_expiry_policy().0 && !fr_store::expiration_disabled() {
+            vec![store.expiry_deletion_command().to_vec(), argv[1].clone()]
+        } else {
+            vec![
+                b"PEXPIREAT".to_vec(),
+                argv[1].clone(),
+                abs_ms.to_string().into_bytes(),
+            ]
+        }
+    };
 
     #[derive(Clone, Copy)]
     enum ExpireRewriteKind {
@@ -679,14 +689,7 @@ pub fn rewrite_relative_expire_for_propagation(
             } else {
                 return None;
             };
-            if abs_ms <= now && !is_replica && !fr_store::expiration_disabled() {
-                return Some(vec![b"DEL".to_vec(), argv[1].clone()]);
-            }
-            Some(vec![
-                b"PEXPIREAT".to_vec(),
-                argv[1].clone(),
-                abs_ms.to_string().into_bytes(),
-            ])
+            Some(deadline_effect(abs_ms))
         }
         ExpireRewriteKind::Expire { is_ms, is_abs } => {
             if argv.len() < 3 {
@@ -699,14 +702,7 @@ pub fn rewrite_relative_expire_for_propagation(
                 (false, true) => value.saturating_mul(1000),
                 (true, true) => value,
             };
-            if abs_ms <= now && !is_replica && !fr_store::expiration_disabled() {
-                return Some(vec![b"DEL".to_vec(), argv[1].clone()]);
-            }
-            Some(vec![
-                b"PEXPIREAT".to_vec(),
-                argv[1].clone(),
-                abs_ms.to_string().into_bytes(),
-            ])
+            Some(deadline_effect(abs_ms))
         }
         ExpireRewriteKind::Restore => {
             if argv.len() < 4 {
@@ -19912,7 +19908,7 @@ fn info(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, C
         let _ = write!(
             info,
             "expire_cycle_cpu_milliseconds:{}\r\n",
-            store.stat_expire_cycle_cpu_milliseconds
+            store.stat_expire_cycle_time_us / 1_000
         );
         let _ = write!(info, "evicted_keys:{}\r\n", store.stat_evicted_keys);
         let _ = write!(info, "evicted_clients:{}\r\n", store.stat_evicted_clients);
@@ -31478,10 +31474,9 @@ fn latency_doctor_report(store: &Store) -> String {
     let mut report = String::from("I have reports for the following latency events:\n");
     for (event, latest_sample) in latest {
         let history = store.latency_history(&event);
-        let max = history
-            .iter()
-            .map(|sample| sample.duration_ms)
-            .max()
+        let max = store
+            .latency_tracker
+            .maximum_ms(&event)
             .unwrap_or(latest_sample.duration_ms);
         let _ = writeln!(
             report,
@@ -31514,10 +31509,8 @@ fn latency_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, Command
             .into_iter()
             .map(|(event, latest_sample)| {
                 let max = store
-                    .latency_history(&event)
-                    .iter()
-                    .map(|sample| sample.duration_ms)
-                    .max()
+                    .latency_tracker
+                    .maximum_ms(&event)
                     .unwrap_or(latest_sample.duration_ms);
                 RespFrame::Array(Some(vec![
                     RespFrame::BulkString(Some(event.into_bytes())),
@@ -67608,6 +67601,37 @@ mod tests {
     }
 
     #[test]
+    fn latency_latest_retains_peak_after_history_rollover_until_reset() {
+        let mut store = Store::new();
+        store.record_latency_sample("command", 91, 1);
+        for second in 2..=161 {
+            store.record_latency_sample("command", 4, second);
+        }
+        let history = store.latency_history("command");
+        assert_eq!(history.len(), 160);
+        assert_eq!(history[0].timestamp_sec, 2);
+        assert!(history.iter().all(|sample| sample.duration_ms == 4));
+        let latest = dispatch_argv(&[b"LATENCY".to_vec(), b"LATEST".to_vec()], &mut store, 0);
+        assert_eq!(
+            latest.unwrap(),
+            RespFrame::Array(Some(vec![RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"command".to_vec())),
+                RespFrame::Integer(161),
+                RespFrame::Integer(4),
+                RespFrame::Integer(91),
+            ]))]))
+        );
+        let reset = dispatch_argv(
+            &[b"LATENCY".to_vec(), b"RESET".to_vec(), b"COMMAND".to_vec()],
+            &mut store,
+            0,
+        );
+        assert_eq!(reset.unwrap(), RespFrame::Integer(1));
+        store.record_latency_sample("command", 2, 162);
+        assert_eq!(store.latency_tracker.maximum_ms("command"), Some(2));
+    }
+
+    #[test]
     fn latency_history_and_reset_use_store_samples() {
         let mut store = Store::new();
         store.record_latency_sample("command", 5, 10);
@@ -75405,7 +75429,7 @@ mod tests {
         store.stat_expired_keys = 3;
         store.stat_evicted_keys = 2;
         store.stat_expired_stale_perc = 50;
-        store.stat_expire_cycle_cpu_milliseconds = 7;
+        store.stat_expire_cycle_time_us = 7_000;
         store.record_slowlog(&[b"GET".to_vec(), b"k".to_vec()], 20_000, 1);
         store.record_command_histogram("GET", 100);
 
@@ -75421,7 +75445,7 @@ mod tests {
         assert_eq!(store.stat_expired_keys, 0);
         assert_eq!(store.stat_evicted_keys, 0);
         assert_eq!(store.stat_expired_stale_perc, 0);
-        assert_eq!(store.stat_expire_cycle_cpu_milliseconds, 0);
+        assert_eq!(store.stat_expire_cycle_time_us, 0);
         // (frankenredis-wqdrw) Per upstream, CONFIG RESETSTAT does NOT
         // clear the slowlog (frankenredis-0vneu); the dedicated
         // SLOWLOG RESET command handles that. The previously-recorded
@@ -75514,7 +75538,7 @@ mod tests {
         store.stat_expired_keys = 3;
         store.stat_evicted_keys = 2;
         store.stat_expired_stale_perc = 50;
-        store.stat_expire_cycle_cpu_milliseconds = 7;
+        store.stat_expire_cycle_time_us = 7_999;
         store.stat_keyspace_hits = 11;
         store.stat_keyspace_misses = 4;
         store.stat_unexpected_error_replies = 2;

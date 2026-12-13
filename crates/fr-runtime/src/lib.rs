@@ -6315,17 +6315,8 @@ impl ServerState {
             &cycle_result.evicted_db_keys,
             active_session,
         );
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        self.store.stat_expire_cycle_cpu_milliseconds = self
-            .store
-            .stat_expire_cycle_cpu_milliseconds
-            .saturating_add(elapsed_ms);
-        // Upstream expire.c:313: latencyAddSampleIfNeeded("expire-cycle", elapsed/1000).
-        let threshold_ms = self.store.latency_tracker.threshold_ms;
-        if threshold_ms > 0 && elapsed_ms >= threshold_ms {
-            self.store
-                .record_latency_sample("expire-cycle", elapsed_ms, now_ms / 1000);
-        }
+        self.store
+            .record_expire_cycle_duration(start.elapsed(), now_ms);
         self.store.stat_expired_stale_perc = if cycle_result.sampled_keys == 0 {
             0
         } else {
@@ -6393,11 +6384,7 @@ impl ServerState {
         evicted_db_keys: &[Vec<u8>],
         active_session: Option<&ClientSession>,
     ) {
-        let op: &[u8] = if self.lazyfree_lazy_expire_enabled() {
-            b"UNLINK"
-        } else {
-            b"DEL"
-        };
+        let op = self.store.expiry_deletion_command();
         self.propagate_key_removals_with_active(
             evicted_db_keys.iter().map(|key| (key.as_slice(), op)),
             active_session,
@@ -6413,16 +6400,8 @@ impl ServerState {
         if deletions.is_empty() {
             return;
         }
-        let expire_op: &[u8] = if self.lazyfree_lazy_expire_enabled() {
-            b"UNLINK"
-        } else {
-            b"DEL"
-        };
-        let evict_op: &[u8] = if self
-            .config_overrides
-            .get("lazyfree-lazy-eviction")
-            .is_some_and(|value| value.eq_ignore_ascii_case("yes"))
-        {
+        let expire_op = self.store.expiry_deletion_command();
+        let evict_op: &[u8] = if self.store.lazyfree_lazy_eviction {
             b"UNLINK"
         } else {
             b"DEL"
@@ -6627,14 +6606,6 @@ impl ServerState {
         for (owner_id, target_id) in broken_redirects {
             self.record_broken_tracking_redirect(owner_id, target_id, active_session);
         }
-    }
-
-    /// Whether `lazyfree-lazy-expire` is enabled (so expiry propagates UNLINK
-    /// instead of DEL). Defaults to disabled, matching upstream. (frankenredis-wqrb6)
-    fn lazyfree_lazy_expire_enabled(&self) -> bool {
-        self.config_overrides
-            .get("lazyfree-lazy-expire")
-            .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
     }
 
     /// Whether `lazyfree-lazy-server-del` is enabled: a server-side delete
@@ -8575,6 +8546,9 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement.server_repl_backlog_size = original.server_repl_backlog_size;
     replacement.server_maxclients = original.server_maxclients;
     replacement.maxmemory_bytes_live = original.maxmemory_bytes_live;
+    replacement.use_calibrated_maxmemory = original.use_calibrated_maxmemory;
+    replacement.slowlog_log_slower_than_us = original.slowlog_log_slower_than_us;
+    replacement.slowlog_max_len = original.slowlog_max_len;
     replacement.forward_hash_field_ttl_enabled = original.forward_hash_field_ttl_enabled;
     replacement.active_expire_enabled = original.active_expire_enabled;
     replacement.pause_cron = original.pause_cron;
@@ -10247,7 +10221,7 @@ impl Runtime {
         preserve_store_load_context(&mut self.server.store, &original_store);
         self.server
             .store
-            .inherit_key_lifecycle_watches(&mut original_store, now_ms);
+            .inherit_live_state_after_load(&mut original_store, now_ms);
         // Replaying persisted mutations reconstructs state, not new unsaved
         // work. Automatic RDB saves count only changes made after this load.
         self.server.store.dirty_at_last_save = self.server.store.dirty;
@@ -10292,7 +10266,7 @@ impl Runtime {
         preserve_store_load_context(&mut store, &self.server.store);
         store.dirty_at_last_save = store.dirty;
         store.mark_saved_at(now_ms);
-        store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
+        store.inherit_live_state_after_load(&mut self.server.store, now_ms);
         self.server.store = store;
         self.mark_aof_dataset_replaced();
         Ok(counts.loaded)
@@ -10449,7 +10423,7 @@ impl Runtime {
                     // thresholds, eviction policy, keyspace notifications) and
                     // server identity across the reload — the RDB holds only data.
                     preserve_store_load_context(&mut store, &self.server.store);
-                    store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
+                    store.inherit_live_state_after_load(&mut self.server.store, now_ms);
                     self.server.store = store;
                     // (frankenredis-n01zc) Upstream rdbLoad repopulates the SAME
                     // server.db structs in place, so the calling client stays on its
@@ -10516,7 +10490,7 @@ impl Runtime {
         // (frankenredis-hpfey) Carry CONFIG SET state + server identity across the
         // in-memory reload — the RDB round-trip holds only data.
         preserve_store_load_context(&mut store, &self.server.store);
-        store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
+        store.inherit_live_state_after_load(&mut self.server.store, now_ms);
         self.server.store = store;
         // (frankenredis-n01zc) Same rule as the rdb-path branch: the client keeps
         // its selected db across DEBUG RELOAD. The old `selected_db = 0` reset
@@ -10583,7 +10557,7 @@ impl Runtime {
                 u64::try_from(counts.expired).unwrap_or(u64::MAX);
             store.stat_rdb_last_load_keys_loaded = u64::try_from(counts.loaded).unwrap_or(u64::MAX);
             preserve_store_load_context(&mut store, &self.server.store);
-            store.inherit_key_lifecycle_watches(&mut self.server.store, load_ms);
+            store.inherit_live_state_after_load(&mut self.server.store, load_ms);
             self.server.store = store;
             return RespFrame::SimpleString("OK".to_string());
         }
@@ -11281,7 +11255,7 @@ impl Runtime {
                     store.dirty = store.dirty.saturating_add(1);
                 }
                 self.discard_incomplete_replication_unit();
-                store.inherit_key_lifecycle_watches(&mut self.server.store, now_ms);
+                store.inherit_live_state_after_load(&mut self.server.store, now_ms);
                 self.server.store = store;
                 if saved_snapshot {
                     self.server.last_save_time_sec = self.server.store.last_save_time_sec;
@@ -12450,7 +12424,7 @@ impl Runtime {
             ("keyspace_misses", store.stat_keyspace_misses),
             (
                 "expire_cycle_cpu_milliseconds",
-                store.stat_expire_cycle_cpu_milliseconds,
+                store.stat_expire_cycle_time_us / 1_000,
             ),
             ("tracking_total_keys", store.stat_tracking_total_keys as u64),
             (
@@ -61841,12 +61815,16 @@ impl Runtime {
         }
         self.sync_effective_server_hz();
         self.server.store.lazyfree_lazy_server_del = self.server.lazyfree_lazy_server_del_enabled();
-        self.server.store.lazyfree_lazy_expire = self.server.lazyfree_lazy_expire_enabled();
+        self.server.store.lazyfree_lazy_expire = self
+            .server
+            .config_overrides
+            .get("lazyfree-lazy-expire")
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
         self.server.store.lazyfree_lazy_eviction = self
             .server
             .config_overrides
             .get("lazyfree-lazy-eviction")
-            .is_some_and(|value| value.eq_ignore_ascii_case("yes"));
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
         self.server.store.lazyfree_lazy_user_del = self
             .server
             .config_overrides
@@ -66968,11 +66946,6 @@ replica_announced:{replica_announced}\r\n",
         // command's own record, so a later queued command that recreates the key
         // isn't undone by a stale DEL on the replica. Active expiry runs outside
         // this execution unit; it must not emit effects between queued commands.
-        let expiry_op: &[u8] = if self.server.lazyfree_lazy_expire_enabled() {
-            b"UNLINK"
-        } else {
-            b"DEL"
-        };
         // Pure store commands inside EXEC cannot mutate dispatch_client_ctx, so
         // refresh once on demand and invalidate only when a non-fast command runs.
         let mut dispatch_ctx_synced = false;
@@ -67203,7 +67176,10 @@ replica_announced:{replica_announced}\r\n",
                         transaction_dirty = true;
                         transaction_aof.push((
                             key_db,
-                            vec![expiry_op.to_vec(), logical.clone()],
+                            vec![
+                                self.server.store.expiry_deletion_command().to_vec(),
+                                logical.clone(),
+                            ],
                             targets,
                         ));
                     }
@@ -78475,7 +78451,7 @@ mod tests {
         assert!(stats.evicted_keys >= 1);
         assert!(rt.server.store.stat_expired_keys >= 1);
         assert!(rt.server.store.stat_expired_stale_perc >= 1);
-        assert!(rt.server.store.stat_expire_cycle_cpu_milliseconds <= 10);
+        assert!(rt.server.store.stat_expire_cycle_time_us <= 10_000);
 
         assert_eq!(
             rt.execute_frame(command(&[b"TTL", b"fr:p2c:008:exp"]), 10),
@@ -78606,7 +78582,7 @@ mod tests {
         rt.server.store.stat_expired_keys = 3;
         rt.server.store.stat_evicted_keys = 2;
         rt.server.store.stat_expired_stale_perc = 50;
-        rt.server.store.stat_expire_cycle_cpu_milliseconds = 7;
+        rt.server.store.stat_expire_cycle_time_us = 7_000;
         rt.server.store.stat_keyspace_hits = 11;
         rt.server.store.stat_keyspace_misses = 4;
         rt.server.store.stat_rejected_connections = 2;
@@ -78630,7 +78606,7 @@ mod tests {
         assert_eq!(rt.server.store.stat_expired_keys, 0);
         assert_eq!(rt.server.store.stat_evicted_keys, 0);
         assert_eq!(rt.server.store.stat_expired_stale_perc, 0);
-        assert_eq!(rt.server.store.stat_expire_cycle_cpu_milliseconds, 0);
+        assert_eq!(rt.server.store.stat_expire_cycle_time_us, 0);
         assert_eq!(rt.server.store.stat_keyspace_hits, 0);
         assert_eq!(rt.server.store.stat_keyspace_misses, 0);
         assert_eq!(rt.server.store.stat_rejected_connections, 0);
@@ -84751,11 +84727,12 @@ mod tests {
         // (frankenredis-mdrk8) The propagation form must be the absolute
         // PEXPIREAT so a replica's deadline matches the master's exactly.
         let now = 1_000_000_u64;
+        let store = fr_store::Store::new();
         let rw = |argv: &[&[u8]]| {
             fr_command::rewrite_relative_expire_for_propagation(
                 &argv.iter().map(|a| a.to_vec()).collect::<Vec<_>>(),
                 now,
-                false,
+                &store,
             )
         };
         let pexpireat = |key: &[u8], ms: i64| {
@@ -86259,6 +86236,81 @@ mod tests {
             assert_eq!(
                 rt.encoded_aof_stream_from_offset(offset),
                 fr_persist::encode_aof_stream(&expected)
+            );
+        }
+    }
+
+    #[test]
+    fn immediate_expiry_replays_the_configured_deletion_before_reuse() {
+        let ok = RespFrame::SimpleString("OK".into());
+        for lazy in [true, false] {
+            let (mut rt, path) = propagation_test_runtime("immediate_expiry");
+            rt.server.replication_runtime_state.ensure_replica(42);
+            assert_eq!(rt.execute_frame(command(&[b"SELECT", b"2"]), 0), ok);
+            let flag: &[u8] = if lazy { b"yes" } else { b"no" };
+            let delete: &[u8] = if lazy { b"UNLINK" } else { b"DEL" };
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[b"CONFIG", b"SET", b"lazyfree-lazy-expire", flag]),
+                    1
+                ),
+                ok
+            );
+            assert_eq!(rt.execute_frame(command(&[b"SET", b"k", b"41"]), 2), ok);
+            rt.flush_aof_for_stop(2).expect("persist seed");
+            let before = propagation_incremental_records(&rt, &path).len();
+            let offset = rt.replication_primary_offset().0;
+            let mut expected = Vec::new();
+            for args in [
+                vec![b"EXPIRE".as_slice(), b"k", b"0"],
+                vec![b"PEXPIRE", b"k", b"-1"],
+                vec![b"EXPIREAT", b"k", b"1"],
+                vec![b"PEXPIREAT", b"k", b"1000"],
+                vec![b"GETEX", b"k", b"PXAT", b"1"],
+            ] {
+                let reply = rt.execute_frame(command(&args), 1_000);
+                if args[0] == b"GETEX" {
+                    assert_eq!(reply, RespFrame::BulkString(Some(b"1".to_vec())));
+                } else {
+                    assert_eq!(reply, RespFrame::Integer(1));
+                }
+                assert_eq!(
+                    rt.execute_frame(command(&[b"INCR", b"k"]), 1_000),
+                    RespFrame::Integer(1)
+                );
+                expected.extend(propagation_records(&[&[delete, b"k"], &[b"INCR", b"k"]]));
+            }
+            // Inside a script the rewritten effect must remain in the atomic group.
+            let script = b"redis.call('PEXPIRE', KEYS[1], 0); return redis.call('INCR', KEYS[1])";
+            assert_eq!(
+                rt.execute_frame(command(&[b"EVAL", script, b"1", b"k"]), 1_000),
+                RespFrame::Integer(1)
+            );
+            expected.extend(propagation_records(&[
+                &[b"MULTI"],
+                &[delete, b"k"],
+                &[b"INCR", b"k"],
+                &[b"EXEC"],
+            ]));
+            assert_eq!(
+                rt.encoded_aof_stream_from_offset(offset),
+                fr_persist::encode_aof_stream(&expected)
+            );
+            rt.flush_aof_for_stop(1_001).expect("persist effects");
+            assert_eq!(
+                &propagation_incremental_records(&rt, &path)[before..],
+                expected.as_slice()
+            );
+            let mut recovered = Runtime::default_strict();
+            recovered.set_aof_path(path.clone());
+            recovered.load_aof(2_000).expect("replay expiry effects");
+            assert_eq!(
+                recovered.execute_frame(command(&[b"SELECT", b"2"]), 2_001),
+                ok
+            );
+            assert_eq!(
+                recovered.execute_frame(command(&[b"GET", b"k"]), 2_001),
+                RespFrame::BulkString(Some(b"1".to_vec()))
             );
         }
     }
@@ -110024,6 +110076,51 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
+    fn reload_keeps_expiration_monitor_and_background_job_accounting() {
+        let mut rt = Runtime::default_strict();
+        rt.set_enable_debug_command("yes");
+        let ok = RespFrame::SimpleString("OK".to_string());
+        for (setting, value) in [
+            ("latency-monitor-threshold", "20"),
+            ("lazyfree-lazy-expire", "yes"),
+            ("lazyfree-lazy-eviction", "yes"),
+        ] {
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[b"CONFIG", b"SET", setting.as_bytes(), value.as_bytes()]),
+                    1,
+                ),
+                ok
+            );
+        }
+        let members: Vec<_> = (0..1024).map(|i| i.to_string().into_bytes()).collect();
+        rt.enable_calibrated_memory(819_200);
+        let store = &mut rt.server.store;
+        store.stat_used_memory_peak = 2_097_152;
+        store.stat_clients_normal_mem_bytes = 65_536;
+        store.sadd(b"old", &members, 2).unwrap();
+        assert!(store.expire_milliseconds(b"old", 10, 2));
+        assert_eq!(store.get(b"old", 13).unwrap(), None);
+        store.record_expire_cycle_duration(std::time::Duration::from_millis(28), 100);
+        assert_eq!(rt.execute_frame(command(&[b"DEBUG", b"RELOAD"]), 200), ok);
+
+        let store = &mut rt.server.store;
+        assert!(store.lazyfree_lazy_expire && store.lazyfree_lazy_eviction);
+        assert!(store.use_calibrated_maxmemory);
+        assert_eq!(store.stat_used_memory_startup, 819_200);
+        assert_eq!(store.stat_used_memory_peak, 2_097_152);
+        assert_eq!(store.stat_clients_normal_mem_bytes, 65_536);
+        let (pending, completed) = store.lazyfree_counts();
+        assert_eq!(pending + completed, 1);
+        assert_eq!(store.stat_expired_keys, 1);
+        assert!(store.stat_expire_cycle_time_us >= 28_000);
+        assert_eq!(store.latency_tracker.threshold_ms, 20);
+        assert_eq!(store.latency_tracker.maximum_ms("expire-cycle"), Some(28));
+        store.record_expire_cycle_duration(std::time::Duration::from_millis(23), 1_100);
+        assert_eq!(store.latency_history("expire-cycle").len(), 2);
+    }
+
+    #[test]
     fn debug_reload_preserves_store_backed_config() {
         let mut rt = Runtime::default_strict();
         rt.set_enable_debug_command("yes");
@@ -124567,10 +124664,12 @@ mod rdb_key_integrity_tests {
             ),
             RespFrame::SimpleString("OK".to_string())
         );
+        // Exercise threshold admission as well as command formatting. The
+        // cycle duration here is deterministic and independent of host speed.
         rt.server
             .store
-            .record_latency_sample("expire-cycle", 35, 100);
-        rt.server.store.record_latency_sample("expire-del", 34, 100);
+            .record_expire_cycle_duration(std::time::Duration::from_millis(35), 1_100);
+        rt.server.store.record_latency_sample("expire-del", 34, 1);
         let latest = rt.execute_frame(command(&[b"LATENCY", b"LATEST"]), 2_000);
         let latest_text = String::from_utf8_lossy(&latest.to_bytes()).into_owned();
         assert!(latest_text.contains("expire-cycle"), "{latest_text}");
@@ -124582,9 +124681,7 @@ mod rdb_key_integrity_tests {
         };
         let graph_text = String::from_utf8(graph).expect("utf8");
         assert!(
-            graph_text.contains("expire-cycle")
-                && graph_text.contains("high")
-                && graph_text.contains("low"),
+            graph_text.contains("expire-cycle - high 35 ms, low 35 ms"),
             "{graph_text}"
         );
     }

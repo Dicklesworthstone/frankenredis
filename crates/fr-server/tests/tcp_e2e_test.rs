@@ -6115,6 +6115,69 @@ fn parse_info_u64(frame: &RespFrame, field: &str) -> u64 {
 }
 
 #[test]
+fn tcp_expiry_counts_only_background_releases_and_allows_key_reuse() {
+    let port = reserve_port();
+    let _server = spawn_frankenredis(port, None);
+    let mut client = BufferedTcpClient::connect(port);
+    let members: Vec<_> = (0..1024).map(|i| i.to_string()).collect();
+    let mut sadd: Vec<&[u8]> = vec![b"SADD", b"old"];
+    sadd.extend(members.iter().map(String::as_bytes));
+    let ok = RespFrame::SimpleString("OK".into());
+    for deferred in [true, false] {
+        let flag: &[u8] = if deferred { b"yes" } else { b"no" };
+        assert_eq!(
+            client.send_command(&[b"CONFIG", b"SET", b"lazyfree-lazy-expire", flag]),
+            ok
+        );
+        for natural in [true, false] {
+            assert_eq!(client.send_command(&[b"CONFIG", b"RESETSTAT"]), ok);
+            assert_eq!(client.send_command(&sadd), RespFrame::Integer(1024));
+            let ttl: &[u8] = if natural { b"25" } else { b"0" };
+            assert_eq!(
+                client.send_command(&[b"PEXPIRE", b"old", ttl]),
+                RespFrame::Integer(1)
+            );
+            // Do not touch the key while waiting for cron. A read could expire
+            // it on demand and hide a broken active-expire path.
+            let stop = Instant::now() + Duration::from_secs(5);
+            loop {
+                let stats = client.send_command(&[b"INFO", b"stats"]);
+                let expired = parse_info_u64(&stats, "expired_keys");
+                if expired == u64::from(natural) {
+                    break;
+                }
+                assert!(
+                    expired == 0 && Instant::now() < stop,
+                    "expired_keys={expired}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(client.send_command(&[b"SET", b"old", b"new", b"NX"]), ok);
+            loop {
+                let memory = client.send_command(&[b"INFO", b"memory"]);
+                if parse_info_u64(&memory, "lazyfree_pending_objects") == 0 {
+                    assert_eq!(
+                        parse_info_u64(&memory, "lazyfreed_objects"),
+                        u64::from(deferred)
+                    );
+                    break;
+                }
+                assert!(Instant::now() < stop, "lazyfree queue did not drain");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                client.send_command(&[b"GET", b"old"]),
+                RespFrame::BulkString(Some(b"new".to_vec()))
+            );
+            assert_eq!(
+                client.send_command(&[b"DEL", b"old"]),
+                RespFrame::Integer(1)
+            );
+        }
+    }
+}
+
+#[test]
 fn tcp_large_multibulk_releases_query_memory_with_the_writer_connected() {
     let port = reserve_port();
     let _server = spawn_frankenredis(port, None);

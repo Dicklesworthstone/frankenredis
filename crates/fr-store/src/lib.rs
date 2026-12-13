@@ -8383,8 +8383,14 @@ pub struct LatencySample {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct LatencySeries {
+    samples: VecDeque<LatencySample>,
+    max_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LatencyTracker {
-    events: HashMap<String, VecDeque<LatencySample>>,
+    events: HashMap<String, LatencySeries>,
     pub threshold_ms: u64,
 }
 
@@ -8392,7 +8398,17 @@ impl LatencyTracker {
     const MAX_SAMPLES_PER_EVENT: usize = 160;
 
     pub fn record_sample(&mut self, event: &str, duration_ms: u64, now_sec: u64) {
-        let samples = self.events.entry(event.to_string()).or_default();
+        let series = self.events.entry(event.to_string()).or_default();
+        series.max_ms = series.max_ms.max(duration_ms);
+        let samples = &mut series.samples;
+        // Redis latencyAddSample keeps the worst observation per second.
+        // LATEST also exposes the peak since RESET, even after ring rollover.
+        if let Some(last) = samples.back_mut()
+            && last.timestamp_sec == now_sec
+        {
+            last.duration_ms = last.duration_ms.max(duration_ms);
+            return;
+        }
         samples.push_back(LatencySample {
             timestamp_sec: now_sec,
             duration_ms,
@@ -8407,8 +8423,9 @@ impl LatencyTracker {
         let mut latest: Vec<(String, LatencySample)> = self
             .events
             .iter()
-            .filter_map(|(event, samples)| {
-                samples
+            .filter_map(|(event, series)| {
+                series
+                    .samples
                     .back()
                     .copied()
                     .map(|sample| (event.clone(), sample))
@@ -8422,8 +8439,13 @@ impl LatencyTracker {
     pub fn history(&self, event: &str) -> Vec<LatencySample> {
         self.events
             .get(event)
-            .map(|samples| samples.iter().copied().collect())
+            .map(|series| series.samples.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn maximum_ms(&self, event: &str) -> Option<u64> {
+        self.events.get(event).map(|series| series.max_ms)
     }
 
     pub fn reset(&mut self, events: &[&str]) -> usize {
@@ -8433,10 +8455,12 @@ impl LatencyTracker {
             return count;
         }
 
-        events
-            .iter()
-            .filter(|event| self.events.remove(**event).is_some())
-            .count()
+        // RESET compares event names case-insensitively. HISTORY uses the
+        // original event spelling. Repeated arguments count each removal once.
+        let before = self.events.len();
+        self.events
+            .retain(|name, _| !events.iter().any(|event| name.eq_ignore_ascii_case(event)));
+        before - self.events.len()
     }
 }
 
@@ -9679,6 +9703,12 @@ impl KeyLifecycleRegistry {
     }
 }
 
+struct CachedMemoryRemoval {
+    before_dirty: u64,
+    est_remaining: Option<usize>,
+    actual_value_remaining: Option<(usize, bool)>,
+}
+
 #[derive(Debug)]
 pub struct Store {
     /// The keyspace dict. Uses `foldhash` (a fast, HashDoS-resistant, pure-
@@ -10317,8 +10347,9 @@ pub struct Store {
     pub stat_evicted_clients: u64,
     /// Percentage of expired keys found during active-expire sampling.
     pub stat_expired_stale_perc: u64,
-    /// Cumulative CPU time spent in active-expire cycles.
-    pub stat_expire_cycle_cpu_milliseconds: u64,
+    /// Redis accumulates microseconds across cycles and divides only when
+    /// reporting INFO. Rounding each cheap cycle first loses almost all work.
+    pub stat_expire_cycle_time_us: u64,
     /// Slow log ring buffer shared by runtime and command dispatch paths.
     pub slowlog: VecDeque<SlowlogEntry>,
     /// Next slow log entry ID.
@@ -10903,7 +10934,7 @@ impl Default for Store {
             stat_evicted_keys: 0,
             stat_evicted_clients: 0,
             stat_expired_stale_perc: 0,
-            stat_expire_cycle_cpu_milliseconds: 0,
+            stat_expire_cycle_time_us: 0,
             slowlog: VecDeque::new(),
             slowlog_id_counter: 0,
             slowlog_log_slower_than_us: 10_000,
@@ -12457,7 +12488,7 @@ impl Store {
         self.stat_evicted_keys = 0;
         self.stat_evicted_clients = 0;
         self.stat_expired_stale_perc = 0;
-        self.stat_expire_cycle_cpu_milliseconds = 0;
+        self.stat_expire_cycle_time_us = 0;
         self.stat_keyspace_hits = 0;
         self.stat_keyspace_misses = 0;
         self.stat_rejected_connections = 0;
@@ -12594,6 +12625,22 @@ impl Store {
     pub fn record_latency_sample(&mut self, event: &str, duration_ms: u64, now_sec: u64) {
         self.latency_tracker
             .record_sample(event, duration_ms, now_sec);
+    }
+
+    pub fn record_expire_cycle_duration(&mut self, elapsed: std::time::Duration, now_ms: u64) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.stat_expire_cycle_time_us = self.stat_expire_cycle_time_us.saturating_add(micros);
+        // The threshold applies to this cycle alone, even when the cumulative
+        // time crosses an entire millisecond during this call.
+        self.record_threshold_latency("expire-cycle", elapsed, now_ms);
+    }
+
+    fn record_threshold_latency(&mut self, event: &str, elapsed: std::time::Duration, now_ms: u64) {
+        let threshold = self.latency_tracker.threshold_ms;
+        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        if threshold != 0 && duration_ms >= threshold {
+            self.record_latency_sample(event, duration_ms, now_ms / 1000);
+        }
     }
 
     #[must_use]
@@ -15329,6 +15376,8 @@ impl Store {
         let Some(entry) = self.internal_entries_remove(key) else {
             return false;
         };
+        // Clear any retained metadata before a new value can reuse the name.
+        self.drop_stream_side_metadata(key);
         if defer {
             let bytes = entry
                 .value
@@ -15370,18 +15419,6 @@ impl Store {
                 self.drop_if_expired(key, now_ms);
             }
             if self.delete_entry(key, lazy) {
-                // (perf) Only stream keys ever populate `stream_groups` / `stream_last_ids`, so
-                // when both side-maps are empty (a DB with no streams — the common case) the two
-                // `remove` calls are pure wasted foldhash+probes on every deleted key. Guard on
-                // `is_empty()`: an empty-map `remove` is already a no-op, so this is byte-identical
-                // (a stale entry keeps the map non-empty and still gets removed). Mirrors the
-                // empty-sidemap fast-exit guard used elsewhere. O(1) check vs 2 hash+probes/key.
-                if !self.stream_groups.is_empty() {
-                    self.stream_groups.remove(key);
-                }
-                if !self.stream_last_ids.is_empty() {
-                    self.stream_last_ids.remove(key);
-                }
                 // Record the key actually removed so the command layer fires a
                 // "del"/"unlink" keyspace event ONLY for real removals — upstream
                 // delGenericCommand notifies per successful dbDelete, never for
@@ -15395,6 +15432,34 @@ impl Store {
         }
         self.dirty = self.dirty.saturating_add(removed);
         removed
+    }
+
+    /// The propagated verb follows the configured policy even when the value
+    /// is small enough to free inline or the background queue is full.
+    #[must_use]
+    pub fn expiry_deletion_command(&self) -> &'static [u8] {
+        if self.lazyfree_lazy_expire {
+            b"UNLINK"
+        } else {
+            b"DEL"
+        }
+    }
+
+    /// Natural expiry shares the same deletion timer on access and in cron.
+    /// A deadline in the past supplied by EXPIRE is an explicit "del" instead.
+    fn remove_expired_key(&mut self, key: &[u8], now_ms: u64) -> bool {
+        let start = (self.latency_tracker.threshold_ms > 0).then(std::time::Instant::now);
+        let memory_removal = self.prepare_cached_memory_removal(key);
+        if !self.delete_entry(key, self.lazyfree_lazy_expire) {
+            return false;
+        }
+        self.dirty = self.dirty.saturating_add(1);
+        self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
+        self.adjust_cached_memory_usage_after_remove(memory_removal);
+        if let Some(start) = start {
+            self.record_threshold_latency("expire-del", start.elapsed(), now_ms);
+        }
+        true
     }
 
     /// Drain the keys removed by the most recent `del()` call (see the field).
@@ -15929,8 +15994,7 @@ impl Store {
             && (deadline_ms <= 0 || (!self.replica_expiry_mode && !expiration_disabled()))
         {
             self.notify_keyspace_event(NOTIFY_GENERIC, "del", logical_key, db);
-            self.internal_entries_remove(key);
-            self.drop_stream_side_metadata(key);
+            self.delete_entry(key, self.lazyfree_lazy_expire);
             self.stream_max_deleted_ids.remove(key);
             self.dirty = self.dirty.saturating_add(1);
             return true;
@@ -16014,15 +16078,14 @@ impl Store {
                 && !expiration_disabled())
         {
             // (frankenredis-08t0x) Upstream expire.c::expireGenericCommand, when
-            // the deadline is already in the past on a master, deletes the key
-            // synchronously and fires NOTIFY_GENERIC "del" — NOT the "expired"
-            // event, which is reserved for natural lazy/active expiry. Verified
+            // the deadline is already in the past on a primary, unlinks the key
+            // immediately and fires NOTIFY_GENERIC "del". The "expired" event
+            // is reserved for natural lazy/active expiry. Verified
             // differentially vs vendored 7.2.4 (EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT
             // with a past deadline all emit "del"). Mirrors the relative-time
             // sibling expire_milliseconds above.
             self.notify_keyspace_event(NOTIFY_GENERIC, "del", logical_key, db);
-            self.internal_entries_remove(key);
-            self.drop_stream_side_metadata(key);
+            self.delete_entry(key, self.lazyfree_lazy_expire);
             self.dirty = self.dirty.saturating_add(1);
             return true;
         }
@@ -21106,14 +21169,9 @@ impl Store {
                 let Some(candidate) = self.select_eviction_candidate(now_ms, sample_limit) else {
                     break;
                 };
+                let start = (self.latency_tracker.threshold_ms > 0).then(std::time::Instant::now);
                 let memory_removal = self.prepare_cached_memory_removal(candidate.as_slice());
-                if self.delete_entry(candidate.as_slice(), self.lazyfree_lazy_eviction) {
-                    // (frankenredis-53w9n-sib) Only a stream key ever populates these two maps, so
-                    // on a no-stream DB (the common maxmemory-cache case) the pair are wasted
-                    // foldhash+probes per evicted key. Route through the is_empty-guarded helper —
-                    // byte-identical (empty-map remove is a no-op; a non-stream evicted key is
-                    // absent from both maps regardless). Completes the stream side-map guard family.
-                    self.drop_stream_side_metadata(candidate.as_slice());
+                if self.delete_entry(&candidate, self.lazyfree_lazy_eviction) {
                     evicted_keys = evicted_keys.saturating_add(1);
                     self.stat_evicted_keys = self.stat_evicted_keys.saturating_add(1);
                     self.dirty = self.dirty.saturating_add(1);
@@ -21128,6 +21186,9 @@ impl Store {
                     // the cache was not fresh it no-ops and the normal periodic
                     // O(N) recompute still corrects it.
                     self.adjust_cached_memory_usage_after_remove(memory_removal);
+                    if let Some(start) = start {
+                        self.record_threshold_latency("eviction-del", start.elapsed(), now_ms);
+                    }
                     // Emit evicted keyspace notification (use logical key)
                     // (cc_fr) borrow the logical key from the local `candidate` (used only in
                     // this by-ref notify, its last use) — the owned copy was redundant.
@@ -21272,33 +21333,18 @@ impl Store {
             }
             let should_evict = evaluate_expiry(now_ms, expiry).should_evict;
             if should_evict {
-                // Emit expired notification before removal (use logical key)
-                // (cc_fr) borrow the logical key from the `keys_to_check` element (used only in
-                // this by-ref notify) — no owned copy needed; internal_entries_remove below only
-                // shared-borrows `key`, not `self`, so the borrow stays valid.
+                // The logical name borrows the sampled key, so it remains
+                // valid for notification after removal from the dictionary.
                 let (db, logical_key) = self.decode_logical_db_key(key_slice);
                 let propagated_key = if self.displaced_db_slots == 0 {
                     key_slice.to_vec()
                 } else {
                     encode_db_key(db, logical_key)
                 };
-                self.notify_keyspace_event(NOTIFY_EXPIRED, "expired", logical_key, db);
-                let latency_threshold_ms = self.latency_tracker.threshold_ms;
-                let del_started = (latency_threshold_ms > 0).then(std::time::Instant::now);
-                let memory_removal = self.prepare_cached_memory_removal(key_slice);
-                if !self.delete_entry(key_slice, self.lazyfree_lazy_expire) {
+                if !self.remove_expired_key(key_slice, now_ms) {
                     continue;
                 }
-                self.drop_stream_side_metadata(key_slice);
-                self.dirty = self.dirty.saturating_add(1);
-                self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
-                self.adjust_cached_memory_usage_after_remove(memory_removal);
-                if let Some(started) = del_started {
-                    let del_elapsed_ms = started.elapsed().as_millis() as u64;
-                    if del_elapsed_ms >= latency_threshold_ms {
-                        self.record_latency_sample("expire-del", del_elapsed_ms, now_ms / 1000);
-                    }
-                }
+                self.notify_keyspace_event(NOTIFY_EXPIRED, "expired", logical_key, db);
                 evicted_keys = evicted_keys.saturating_add(1);
                 // (frankenredis-wqrb6) Record the logical-db-encoded key so the runtime
                 // can propagate the expiry deletion to replicas + AOF.
@@ -41133,10 +41179,7 @@ impl Store {
         {
             return false;
         }
-        if should_evict && self.delete_entry(key, self.lazyfree_lazy_expire) {
-            self.drop_stream_side_metadata(key);
-            self.dirty = self.dirty.saturating_add(1);
-            self.stat_expired_keys = self.stat_expired_keys.saturating_add(1);
+        if should_evict && self.remove_expired_key(key, now_ms) {
             // (frankenredis-1d2xf) Record the logical-db-encoded key so the runtime can
             // propagate this lazy-expiry deletion to replicas + AOF, ordered
             // before the triggering command's own propagation.
@@ -44178,10 +44221,23 @@ impl Store {
             .watch(encode_db_key(logical_db, key), was_present)
     }
 
-    /// Carry active WATCH registrations into a successfully replaced dataset.
-    /// Call only after loading and validation have succeeded, so a failed
-    /// reload leaves the original transaction observations untouched.
-    pub fn inherit_key_lifecycle_watches(&mut self, previous: &mut Store, now_ms: u64) {
+    /// Move process-local observations and pending jobs only when committing a
+    /// validated dataset. A failed load must leave the live server untouched.
+    pub fn inherit_live_state_after_load(&mut self, previous: &mut Store, now_ms: u64) {
+        // The worker owns detached values and its own counters. Retain the
+        // worker itself so completions can still be reported after the swap.
+        self.lazy_free = previous.lazy_free.take();
+        self.latency_tracker = std::mem::take(&mut previous.latency_tracker);
+        self.stat_expire_cycle_time_us = previous.stat_expire_cycle_time_us;
+        self.stat_expired_keys = previous.stat_expired_keys;
+        self.stat_evicted_keys = previous.stat_evicted_keys;
+        self.stat_used_memory_startup = previous.stat_used_memory_startup;
+        self.stat_used_memory_peak = previous.stat_used_memory_peak;
+        self.stat_used_memory_rss = previous.stat_used_memory_rss;
+        self.stat_clients_normal_mem_bytes = previous.stat_clients_normal_mem_bytes;
+        self.stat_clients_replica_mem_bytes = previous.stat_clients_replica_mem_bytes;
+
+        // Invalidate WATCH against both the outgoing and incoming datasets.
         let Some(registry) = previous.key_lifecycle_watches.take() else {
             return;
         };
@@ -56596,6 +56652,43 @@ mod tests {
     }
 
     #[test]
+    fn expire_cycle_time_accumulates_without_manufacturing_latency_events() {
+        use std::time::Duration;
+
+        let mut store = Store::new();
+        store.record_expire_cycle_duration(Duration::from_millis(32), 900);
+        assert!(store.latency_latest().is_empty());
+        store.latency_tracker.threshold_ms = 20;
+        store.record_expire_cycle_duration(Duration::from_micros(19_999), 1_000);
+        store.record_expire_cycle_duration(Duration::from_micros(2), 1_001);
+        assert_eq!(store.stat_expire_cycle_time_us, 52_001);
+        assert!(store.latency_latest().is_empty());
+
+        store.record_expire_cycle_duration(Duration::from_millis(20), 1_010);
+        assert_eq!(store.latency_history("expire-cycle")[0].duration_ms, 20);
+        store.record_expire_cycle_duration(Duration::from_millis(29), 1_040);
+        store.record_expire_cycle_duration(Duration::from_millis(22), 1_065);
+        store.record_threshold_latency("expire-del", Duration::from_millis(24), 1_090);
+        assert_eq!(store.stat_expire_cycle_time_us, 123_001);
+        store.reset_info_stats();
+        assert_eq!(store.stat_expire_cycle_time_us, 0);
+        assert_eq!(
+            store.latency_history("expire-cycle"),
+            vec![LatencySample {
+                timestamp_sec: 1,
+                duration_ms: 29,
+            }]
+        );
+        assert_eq!(store.latency_history("expire-del")[0].duration_ms, 24);
+        assert_eq!(store.latency_reset(&["EXPIRE-DEL", "expire-del"]), 1);
+        assert_eq!(store.latency_tracker.maximum_ms("expire-del"), None);
+        assert_eq!(store.latency_tracker.maximum_ms("expire-cycle"), Some(29));
+        store.stat_expire_cycle_time_us = u64::MAX - 1;
+        store.record_expire_cycle_duration(Duration::from_micros(2), 2_000);
+        assert_eq!(store.stat_expire_cycle_time_us, u64::MAX);
+    }
+
+    #[test]
     fn latency_tracker_records_latest_history_and_reset() {
         let mut store = Store::new();
 
@@ -57899,6 +57992,59 @@ mod tests {
 
         // Observable post-state matches between the two configs.
         assert_eq!(off.entries, on.entries);
+    }
+
+    #[test]
+    fn expiry_detaches_only_eligible_values_and_preserves_deletion_semantics() {
+        let members: Vec<_> = (0..1024).map(|i| i.to_string().into_bytes()).collect();
+        let key = encode_db_key(2, b"old");
+        for deferred in [false, true] {
+            for trigger in ["active", "read", "relative", "absolute"] {
+                let mut store = Store::new();
+                store.lazyfree_lazy_expire = deferred;
+                store.lazyfree_lazy_user_del = !deferred;
+                store.sadd(&key, &members, 1).unwrap();
+                assert_eq!(store.object_encoding_raw(&key), Some("hashtable"));
+                assert!(store.expire_milliseconds(&key, 5, 100));
+                store.notify_keyspace_events = NOTIFY_KEYEVENT | NOTIFY_GENERIC | NOTIFY_EXPIRED;
+                let dirty = store.dirty;
+                match trigger {
+                    "active" => {
+                        let cycle = store.run_active_expire_cycle(106, None, 16);
+                        assert_eq!(cycle.evicted_db_keys, vec![key.clone()]);
+                    }
+                    "read" => {
+                        assert_eq!(store.get(&key, 106).unwrap(), None);
+                        assert_eq!(store.take_lazy_expired_propagation(), vec![key.clone()]);
+                    }
+                    "relative" => assert!(store.expire_milliseconds(&key, 0, 101)),
+                    "absolute" => assert!(store.expire_at_milliseconds(&key, 100, 101)),
+                    _ => unreachable!(),
+                }
+                assert!(store.take_lazy_expired_propagation().is_empty());
+                assert_eq!(store.dirty, dirty + 1);
+                let natural = matches!(trigger, "active" | "read");
+                assert_eq!(store.stat_expired_keys, u64::from(natural));
+                let event = if natural { "expired" } else { "del" };
+                assert_eq!(
+                    store.drain_keyspace_notifications(),
+                    vec![(
+                        format!("__keyevent@2__:{event}").into_bytes(),
+                        b"old".to_vec()
+                    )]
+                );
+                let (pending, completed) = store.lazyfree_counts();
+                assert_eq!(pending + completed, usize::from(deferred), "{trigger}");
+                assert!(!store.exists_no_stat(&key, 106));
+                store.set(key.clone(), b"new".to_vec(), None, 107);
+                if let Some(queue) = &mut store.lazy_free {
+                    queue.join();
+                }
+                assert_eq!(store.lazyfree_counts(), (0, usize::from(deferred)));
+                assert_eq!(store.expiry_ms(&key), None);
+                assert_eq!(store.get(&key, 108).unwrap(), Some(b"new".to_vec()));
+            }
+        }
     }
 
     #[test]
@@ -96492,7 +96638,7 @@ mod tests {
         // Oversized (>64B) write promotes each retained collection lazily to its full encoding.
         let big = vec![b'Z'; 80];
         dst.hset(b"dst:h", b"bigf".to_vec(), big.clone(), 100).unwrap();
-        dst.sadd(b"dst:s", &[big.clone()], 100).unwrap();
+        dst.sadd(b"dst:s", std::slice::from_ref(&big), 100).unwrap();
         dst.zadd(b"dst:z", &[(99.5, big)], 100).unwrap();
         assert_eq!(dst.object_encoding(b"dst:h", 100), Some("hashtable"));
         assert_eq!(dst.object_encoding(b"dst:s", 100), Some("hashtable"));
@@ -99199,7 +99345,7 @@ mod tests {
         // Update score across compact-score width (1B int -> 9B non-integer float) in-place/realloc.
         assert_eq!(
             store
-                .zadd(b"z_pack", &[(3.1415926535, b"m01".to_vec())], now)
+                .zadd(b"z_pack", &[(std::f64::consts::PI, b"m01".to_vec())], now)
                 .unwrap(),
             0
         );
