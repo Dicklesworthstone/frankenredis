@@ -65,11 +65,34 @@ verify_p0_gates() {
         --log-jsonl "$out_dir/lazyfree_lifecycle.jsonl" 2>&1 | tee "$out_dir/lazyfree_lifecycle.log"
     python3 -B scripts/dump_restore_differ.py --field-ttl \
         --bin "$fr" --redis-bin "$rd" 2>&1 | tee "$out_dir/dump_restore_field_ttl.log"
-    if [[ -n "$gate_bin" && -x "$gate_bin" ]]; then
-        python3 -B scripts/phase2c_traceability_gate.py \
-            --gate-bin "$gate_bin" --bin "$fr" --redis-bin "$rd" \
-            --log-jsonl "$out_dir/phase2c_traceability.jsonl" 2>&1 | tee "$out_dir/phase2c_traceability.log"
+    python3 -O -B scripts/policy_controller_gate.py \
+        --bin "$fr" --redis-bin "$rd" \
+        --report "$out_dir/policy_controller.json" \
+        --jsonl "$out_dir/policy_controller.jsonl" 2>&1 | tee "$out_dir/policy_controller.log"
+    python3 -O -B scripts/dsr_v1_verdict.py --self-test \
+        --report "$out_dir/dsr_v1_verdict_selftest.json" \
+        --jsonl "$out_dir/dsr_v1_verdict_selftest.jsonl" 2>&1 | tee "$out_dir/dsr_v1_verdict_selftest.log"
+    local fec_bin=""
+    for cand in "$ROOT/target/release-perf/fr-fec" "$ROOT/target/release/fr-fec" "$ROOT/target/debug/fr-fec"; do
+        if [[ -x "$cand" ]]; then
+            fec_bin="$cand"
+            break
+        fi
+    done
+    local old_bin="${FR_PREVIOUS_RELEASE_BIN:-/data/tmp/frankenredis-review.SwhmkFqn/frankenredis}"
+    if [[ -n "$fec_bin" && -x "$old_bin" ]]; then
+        python3 -O -B scripts/cold_upgrade_durability_gate.py \
+            --bin "$fr" --old-bin "$old_bin" --redis-bin "$rd" --fr-fec "$fec_bin" \
+            --report "$out_dir/cold_upgrade_durability.json" \
+            --jsonl "$out_dir/cold_upgrade_durability.jsonl" 2>&1 | tee "$out_dir/cold_upgrade_durability.log"
     fi
+    if [[ -z "$gate_bin" || ! -x "$gate_bin" ]]; then
+        echo "FAIL: phase2c_schema_gate binary missing or non-executable (build -p fr-conformance --bin phase2c_schema_gate)" >&2
+        return 1
+    fi
+    python3 -B scripts/phase2c_traceability_gate.py \
+        --gate-bin "$gate_bin" --bin "$fr" --redis-bin "$rd" \
+        --log-jsonl "$out_dir/phase2c_traceability.jsonl" 2>&1 | tee "$out_dir/phase2c_traceability.log"
 }
 
 if [[ "${1:-}" == "--verify-live-only" ]]; then
@@ -138,6 +161,7 @@ python3 scripts/doc_truth_gate.py --self-test
 python3 scripts/doc_truth_gate.py
 python3 scripts/error_literal_census.py
 python3 scripts/command_arity_gate.py
+python3 -O -B scripts/dsr_v1_verdict.py --self-test
 
 echo "=== [2/4] Rust formatting & workspace check/clippy via fail-closed rch ==="
 sbh check --need 20G
