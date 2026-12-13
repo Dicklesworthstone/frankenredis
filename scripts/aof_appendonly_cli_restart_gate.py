@@ -26,7 +26,7 @@ tests in fr-conformance own the intermediate millisecond boundaries.
     aof_appendonly_cli_restart_gate.py --bin FR --redis-bin REDIS
 """
 from contextlib import ExitStack, closing, contextmanager
-import json
+from hmac import compare_digest
 from pathlib import Path
 import re
 import subprocess
@@ -49,7 +49,7 @@ def require(condition, reason):
 
 
 def load_cases(path=FIXTURE):
-    fixture = json.loads(path.read_bytes())
+    fixture = pair.read_object(path)
     cases = fixture["cases"]
     require(fixture["suite"] == "persist_replay" and len(cases) == 23 and
             len({c["name"] for c in cases}) == len(cases), "incomplete replay fixture")
@@ -103,7 +103,7 @@ def restart(role, engine, arm):
     with boot(role, engine, work, arm) as client:
         require(client.cmd("DBSIZE") == (":", KEYS), f"{role} {arm} lost keys")
         after = digest(client)
-        require(after == before, f"{role} {arm} digest changed {before} -> {after}")
+        require(compare_digest(after, before), f"{role} {arm} digest changed {before} -> {after}")
     print(f"{role} {arm}: {KEYS} keys digest={after} incremental_bytes={size}")
     return after
 

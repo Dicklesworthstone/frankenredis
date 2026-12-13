@@ -16,6 +16,7 @@ import time
 import _live_pair as pair
 import aof_appendonly_cli_restart_gate as aof
 import blocking_fairness_gate as blocking
+import replication_cross_compat_gate as replication
 import rc2_slo_and_rebaseline as slo
 
 
@@ -54,6 +55,34 @@ def check_reader():
     must_reject("inconsistent", pair.verify_output, starts + success, 1, second, first)
 
 
+def check_report_pair(work):
+    # Small files exercise the identity check only. No simulated measurements.
+    work.mkdir()
+    invalid = work / "invalid.json"
+    invalid.write_bytes(b"{")
+    must_reject("invalid JSON", pair.read_object, invalid)
+    invalid.write_bytes(b"[]")
+    must_reject("expected a JSON object", pair.read_object, invalid)
+    inputs = []
+    for role in ("fr", "rd"):
+        path = work / role
+        path.write_bytes(role.encode())
+        inputs.append((path, pair.sha256_file(path)))
+    (_, fr), (_, rd) = pair.snapshot_binaries(work / "bin", *inputs)
+    must_reject("changed during staging", pair.snapshot_binaries, work / "stale",
+                (inputs[0][0], rd), inputs[1])
+    (work / "live.log").write_text(f"PASS: 1 live comparisons, candidate={fr} oracle={rd}\n")
+    ok = {"fr_elf_sha256": fr, "redis_elf_sha256": rd, "all_passed": True}
+    for name in ("rc2_whole_system_qualification", "memory_calibration_gate"):
+        (work / f"{name}_report.json").write_text(json.dumps(ok))
+    pair.check_report_binaries(work)
+    for field, value in (("fr_elf_sha256", rd), ("redis_elf_sha256", fr), ("all_passed", 1)):
+        (work / "memory_calibration_gate_report.json").write_text(json.dumps({**ok, field: value}))
+        must_reject("memory_calibration_gate", pair.check_report_binaries, work)
+    (work / "live.log").write_text(f"PASS: 1 live comparisons, candidate={rd} oracle={fr}\n")
+    must_reject("live comparison", pair.check_report_binaries, work)
+
+
 def check_replay_fixture(work):
     cases = aof.load_cases()
     ids = aof.case_ids(cases)
@@ -66,10 +95,30 @@ def check_replay_fixture(work):
         must_reject("missing replay", aof.load_cases, path)
 
 
+def check_replication_fixture(work):
+    cases = replication.load_cases()
+    ids = replication.case_ids(cases)
+    if len(set(ids)) != pair.GATES["replication_cross_compat"] or len(ids) != 5:
+        raise AssertionError("incomplete replication selection")
+    fixture = pair.read_object(replication.FIXTURE)
+    fixture["cases"][-1]["steps"].pop()
+    path = work / "missing-psync.json"
+    path.write_text(json.dumps(fixture))
+    must_reject("unexpected online handshake", replication.load_cases, path)
+    valid = b"+" + b"a" * 40 + b"\r\n"
+    if replication.mismatches(valid, valid):
+        raise AssertionError("rejected valid digest")
+    for bad in (b"-ERR\r\n", b"+" + b"0" * 40 + b"\r\n", valid[:-1]):
+        if not replication.mismatches(bad, bad):
+            raise AssertionError("accepted invalid digest")
+    if not replication.mismatches(valid, valid.replace(b"a", b"b")):
+        raise AssertionError("ignored digest divergence")
+
+
 def check_blocking_fixture(work):
     cases = blocking.load_cases()
     ids = blocking.case_ids(cases)
-    if len(set(ids)) != pair.GATES["blocking_fairness"] or len(ids) != 181:
+    if len(set(ids)) != pair.GATES["blocking_fairness"] or len(ids) != 185:
         raise AssertionError("blocking gate must exercise the full fixture, waits and FIFO cases")
     for kind, expected in (("bulk", b"$-1\r\n"), ("null_array", b"*-1\r\n")):
         if blocking.fixture_wire({"kind": kind, "value": None}) != expected:
@@ -150,8 +199,10 @@ def main():
     check_slo_measurements()
     (fr, fhash), (rd, rhash) = pair.binaries()
     work = Path(tempfile.mkdtemp(prefix="test-live-pair-"))
+    check_report_pair(work / "report-pair")
     check_blocking_fixture(work)
     check_replay_fixture(work)
+    check_replication_fixture(work)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=pair.ROOT,
                                        text=True, timeout=10).strip()
     # Real exited and non-listening processes, without a substitute server.

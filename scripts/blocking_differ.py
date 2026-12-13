@@ -11,7 +11,7 @@ the waiter's reply (and FIFO ordering across two waiters) is compared to redis.
 Timeouts use fractional seconds so the suite stays fast.
 
 Usage: blocking_differ.py --bin FRANKENREDIS --redis-bin REDIS_SERVER
-Exit 0 if byte-exact, else 1.
+Exit 0 for byte-exact agreement, 1 for divergence, 2 or 3 for harness failure.
 """
 from contextlib import ExitStack, closing
 import sys
@@ -164,8 +164,7 @@ def main():
     with pair.live_pair() as (fp, rp), ExitStack() as stack:
         o = run(rp, stack)
         f = run(fp, stack)
-        require(len(o) == 35, "incomplete blocking/CAS comparison")
-        pair.check_cases(o, f, o)
+        require(len(o) == 35 and list(o) == list(f), "incomplete blocking/CAS comparison")
     diffs = 0
     for k in o:
         if o[k] != f.get(k):

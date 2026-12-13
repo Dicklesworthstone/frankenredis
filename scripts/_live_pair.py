@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -80,7 +81,48 @@ def select_binary(role, selected, defaults):
     return path.resolve(strict=True)
 
 
-def binaries(argv=None, *, description=None):
+def snapshot_binaries(directory, candidate, oracle):
+    """Keep the same executables across all checks even if target/ is rebuilt."""
+    directory.mkdir(mode=0o700)
+    pinned = []
+    for (binary, digest), name in ((candidate, "frankenredis"), (oracle, "redis-server")):
+        path = directory / name
+        with binary.open("rb") as src, path.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        if sha256_file(path) != digest:
+            raise ValueError(f"{name} changed during staging")
+        path.chmod(0o500)
+        pinned.append((path, digest))
+    return tuple(pinned)
+
+
+def read_object(path):
+    try:
+        value = json.loads(path.read_bytes())
+    except ValueError as exc:
+        raise ValueError(f"{path}: invalid JSON: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return value
+
+
+def check_report_binaries(directory):
+    """Bind the two independently written JSON reports to the live run."""
+    candidate = sha256_file(directory / "bin/frankenredis")
+    oracle = sha256_file(directory / "bin/redis-server")
+    lines = (directory / "live.log").read_text().splitlines()
+    verdict = rf"PASS: [1-9]\d* live comparisons, candidate={candidate} oracle={oracle}"
+    if not lines or not re.fullmatch(verdict, lines[-1]) or candidate == oracle:
+        raise ValueError("live comparison binary mismatch")
+    for name in ("rc2_whole_system_qualification", "memory_calibration_gate"):
+        report = read_object(directory / f"{name}_report.json")
+        if (report.get("all_passed") is not True
+                or report.get("fr_elf_sha256") != candidate
+                or report.get("redis_elf_sha256") != oracle):
+            raise ValueError(f"{name} unsuccessful or binary mismatch")
+
+
+def binaries(argv=None, *, description=None, allow_snapshot=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--bin", default=os.environ.get("FR_BIN"),
                         help="trusted FrankenRedis executable (defaults to FR_BIN)")
@@ -88,6 +130,9 @@ def binaries(argv=None, *, description=None):
                         help="trusted Redis 7.2.4 executable (defaults to REDIS_BIN)")
     parser.add_argument("--fr-sha256")
     parser.add_argument("--redis-sha256")
+    if allow_snapshot:
+        parser.add_argument("--snapshot-dir", type=Path,
+                            help="stage verified executables in a new private directory")
     args = parser.parse_args(argv)
     fr = select_binary("candidate", args.bin, (
         DEFAULT_FR, ROOT / "target/release/frankenredis", ROOT / "target/debug/frankenredis",
@@ -104,6 +149,8 @@ def binaries(argv=None, *, description=None):
                                    ("oracle", rhash, args.redis_sha256)):
         if supplied is not None and supplied != digest:
             raise ValueError(f"{role} SHA-256 mismatch")
+    if allow_snapshot and args.snapshot_dir:
+        return snapshot_binaries(args.snapshot_dir.absolute(), (fr, fhash), (rd, rhash))
     return (fr, fhash), (rd, rhash)
 
 
@@ -227,7 +274,7 @@ GATES = {
     "active_expire_reaping": 3, "config_persistence_reload": 13,
     "object_encoding_boundary": 23, "index_range_boundary": 670,
     "reload_encoding_survival": 18, "aof_appendonly_cli_restart": 26,
-    "blocking_fairness": 181,
+    "replication_cross_compat": 5, "blocking_fairness": 185,
 }
 
 
@@ -265,7 +312,7 @@ def verify_output(output, minimum, candidate, oracle, expected_ids=None, starts_
 
 
 def run_required():
-    (fr, fhash), (rd, rhash) = binaries()
+    (fr, fhash), (rd, rhash) = binaries(allow_snapshot=True)
     total = 0
     for name, minimum in GATES.items():
         expected = None
@@ -278,6 +325,11 @@ def run_required():
             cases = aof.load_cases()
             expected = aof.case_ids(cases)
             starts = 2 * len(aof.ARMS) + len(cases)
+        elif name == "replication_cross_compat":
+            import replication_cross_compat_gate as replication
+            cases = replication.load_cases()
+            expected = replication.case_ids(cases)
+            starts = len(cases) + len(replication.DIRECTIONS)
         result = subprocess.run(
             [sys.executable, "-B", str(ROOT / "scripts" / f"{name}_gate.py"),
              "--bin", str(fr), "--redis-bin", str(rd), "--fr-sha256", fhash, "--redis-sha256", rhash],
@@ -287,6 +339,10 @@ def run_required():
             print(f"{name} failed: {result.stdout}{result.stderr}", file=sys.stderr)
             return result.returncode
         total += verify_output(result.stdout, minimum, fhash, rhash, expected, starts)
+        if any(arg.split("=", 1)[0] == "--snapshot-dir" for arg in sys.argv[1:]):
+            for line in result.stdout.splitlines():
+                if line.startswith(("STARTED ", "COMPARED ")):
+                    print(line)
         print(f"{name}: {result.stdout.splitlines()[-1]}")
     if not total:
         raise ValueError("empty gate inventory")
@@ -296,6 +352,9 @@ def run_required():
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) == 3 and sys.argv[1] == "--check-report-binaries":
+            check_report_binaries(Path(sys.argv[2]))
+            sys.exit(0)
         if len(sys.argv) == 7 and sys.argv[1] == "--benchmark-child":
             benchmark_child(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]),
                             Path(sys.argv[6]))

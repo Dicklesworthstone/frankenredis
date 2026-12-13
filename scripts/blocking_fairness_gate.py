@@ -2,9 +2,7 @@
 """blocking_fairness_gate.py — multi-blocked-client FIFO fairness differential
 gate vs vendored redis 7.2.4.
 
-The existing blocking_differ.py / blocking_edge_differ.py gates use a SINGLE
-blocked waiter. This gate stresses the orthogonal dimension: when N clients
-block on the SAME key, redis serves the LONGEST-waiting client first (FIFO by
+When N clients block on the SAME key, Redis serves the longest-waiting client first (FIFO by
 block order), one push wakes EXACTLY one waiter, and a multi-element / MULTI-EXEC
 push serves the front-of-queue waiters in order. Those are the wake-queue
 ordering invariants that a single-waiter test cannot observe.
@@ -20,7 +18,6 @@ N-blockers-vs-M-pushes partial service, and a blocked pop served by MULTI/EXEC.
 Usage: blocking_fairness_gate.py --bin FRANKENREDIS --redis-bin REDIS_SERVER
 """
 from contextlib import ExitStack, closing
-import json
 import time
 
 import _live_pair as pair
@@ -31,6 +28,10 @@ from rc2_whole_system_qualification import RespClient, parse_info_map
 FIXTURE = pair.ROOT / "crates/fr-conformance/fixtures/core_blocking.json"
 MOVES = (("BLMOVE", "src", "dst", "LEFT", "RIGHT"), ("BRPOPLPUSH", "src", "dst"))
 MODES = ("exec", "natural", "default", "timeout", "error", "push")
+ACK_TIMEOUTS = (
+    (("WAIT", "1", "75"), (":", 0)),
+    (("WAITAOF", "0", "1", "75"), ("*", [(":", 0), (":", 0)])),
+)
 NULL_ARRAY = b"*-1\r\n"
 
 
@@ -56,7 +57,7 @@ def fixture_wire(expect):
 
 
 def load_cases(path=FIXTURE):
-    fixture = json.loads(path.read_bytes())
+    fixture = pair.read_object(path)
     cases = fixture["cases"]
     require(fixture["suite"] == "core_blocking" and len(cases) == 119,
             "incomplete core_blocking fixture")
@@ -183,6 +184,8 @@ def case_ids(cases):
             ids.append("wait/" + case["name"])
     ids.extend(f"resp{version}/{move[0]}/{mode}" for version in (2, 3)
                for move in MOVES for mode in MODES)
+    ids.extend(f"resp{version}/{args[0]}/timeout" for version in (2, 3)
+               for args, _ in ACK_TIMEOUTS)
     ids.extend("fifo/" + tag for tag, *_ in SCENARIOS)
     return ids
 
@@ -229,6 +232,20 @@ def run(port, cases, oracle):
                             require(admin.cmd("LRANGE", "dst", "0", "-1") == ("*", [("$", b"v")]),
                                     f"{name} failed to move exactly one value")
                     record(name, reply, expected)
+        # A write and its durability barrier belong to the same connection.
+        # Read both frames through a buffered reader in case they coalesce.
+        with closing(RespClient(port, timeout=3)) as writer:
+            for version in (2, 3):
+                writer.cmd_ok("HELLO", str(version))
+                for args, expected in ACK_TIMEOUTS:
+                    pair.require_ok(writer, "SET", "ack", args[0])
+                    start = time.monotonic()
+                    writer.sock.sendall(encode_command(args) + encode_command(("PING",)))
+                    reply = writer.read_reply()
+                    require(time.monotonic() - start + 0.001 >= int(args[-1]) / 1000,
+                            f"premature {args[0]} completion")
+                    require(writer.read_reply() == ("+", "PONG"), f"reply order after {args[0]}")
+                    record(f"resp{version}/{args[0]}/timeout", reply, expected)
         for tag, blockers, feeder, served in SCENARIOS:
             results["fifo/" + tag] = run_fifo(port, admin, blockers, feeder, served)
     return results

@@ -19,18 +19,29 @@ resync without another full sync, and check non-idempotent INCR replay in DB 3.
 
 Both servers launched with --enable-debug-command. Self-orchestrating.
 
-Usage: replication_cross_compat_gate.py [--planted-negative] <redis-server-bin> <fr-bin> [base_port]
+Usage: replication_cross_compat_gate.py --bin FR --redis-bin REDIS
+       replication_cross_compat_gate.py --planted-negative
 """
-import argparse
+from contextlib import ExitStack, closing
+import re
+import secrets
 import subprocess
+import sys
 import time
 
+import _live_pair as pair
 from _respread import assert_ok, assert_seed, cmd, conn
+from rc2_whole_system_qualification import RespClient, encode_resp
 
 
-DEFAULT_REDIS_BIN = "legacy_redis_code/redis/src/redis-server"
-DEFAULT_FR_BIN = "/tmp/fr_repl"
-DEFAULT_BASE = 29821
+SUITE = "fr_p2c_006_replication_handshake"
+FIXTURE = pair.ROOT / "crates/fr-conformance/fixtures" / f"{SUITE}.json"
+ONLINE_STEPS = {
+    "happy_path_no_auth": ["ping", "replconf", "psync"],
+    "happy_path_auth_required": ["ping", "auth", "replconf", "psync"],
+    "allow_multiple_replconf_before_psync": ["ping", "replconf", "replconf", "psync"],
+}
+DIRECTIONS = ("candidate-to-oracle", "oracle-to-candidate")
 
 
 def q(port, a):
@@ -42,38 +53,27 @@ def q(port, a):
         s.close()
 
 
-def wait_up(port, deadline=8):
-    t0 = time.time()
-    while time.time() - t0 < deadline:
-        try:
-            if b"PONG" in q(port, ["PING"]):
-                return True
-        except (OSError, ValueError):
-            time.sleep(0.1)
-    return False
-
-
 def wait_link_up(port, deadline=10):
-    t0 = time.time()
-    while time.time() - t0 < deadline:
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
         try:
-            if b"master_link_status:up" in q(port, ["INFO", "replication"]):
+            if b"master_link_status:up" in q(port, ["INFO", "replication"]).splitlines():
                 return True
         except (OSError, ValueError):
-            continue
+            pass
         time.sleep(0.2)
     return False
 
 
 def digests_converge(p_master, p_replica, deadline=6):
     """Poll until replica digest == master digest (online propagation settled)."""
-    t0 = time.time()
+    end = time.monotonic() + deadline
     last = (None, None)
-    while time.time() - t0 < deadline:
-        dm = q(p_master, ["DEBUG", "DIGEST"]).strip()
-        dr = q(p_replica, ["DEBUG", "DIGEST"]).strip()
+    while time.monotonic() < end:
+        dm = q(p_master, ["DEBUG", "DIGEST"])
+        dr = q(p_replica, ["DEBUG", "DIGEST"])
         last = (dm, dr)
-        if dm == dr:
+        if not mismatches(dm, dr):
             return True, last
         time.sleep(0.3)
     return False, last
@@ -188,122 +188,138 @@ def apply_checked(port, writes, phase):
 
 def mismatches(expected, actual):
     """The gate predicate, isolated so the planted negative exercises it."""
-    return expected != actual
+    return (expected != actual or not re.fullmatch(rb"\+[0-9a-f]{40}\r\n", expected)
+            or expected == b"+" + b"0" * 40 + b"\r\n")
 
 
 def planted_negative():
     """Must fail: a differing full digest reply cannot pass this gate."""
-    oracle = b"$40\r\n0123456789abcdef0123456789abcdef01234567\r\n"
-    wrong = b"$40\r\n0123456789abcdef0123456789abcdef01234568\r\n"
-    if not mismatches(oracle, wrong):
+    oracle = b"+0123456789abcdef0123456789abcdef01234567\r\n"
+    wrong = b"+0123456789abcdef0123456789abcdef01234568\r\n"
+    if mismatches(oracle, oracle) or not mismatches(oracle, wrong):
         print("PLANTED NEGATIVE MISSED: unequal replication digests compared equal")
         return 0
     print("PLANTED NEGATIVE DETECTED: unequal replication digest replies fail the gate")
     return 1
 
 
-def parse_args():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("redis_bin", nargs="?", default=DEFAULT_REDIS_BIN)
-    parser.add_argument("fr_bin", nargs="?", default=DEFAULT_FR_BIN)
-    parser.add_argument("base_port", nargs="?", type=int, default=DEFAULT_BASE)
-    parser.add_argument(
-        "--planted-negative",
-        action="store_true",
-        help="prove this gate rejects a deliberately different complete digest reply",
-    )
-    return parser.parse_args()
+def load_cases(path=FIXTURE):
+    """Only the online traces describe wire sessions. Invalid local transitions
+    (e.g. receiving a reply before sending PSYNC) belong to the replica FSM test.
+    """
+    fixture = pair.read_object(path)
+    cases = fixture["cases"]
+    if (fixture["suite"] != SUITE or len(cases) != 8 or
+            len({case["name"] for case in cases}) != 8):
+        raise ValueError("incomplete handshake fixture")
+    online = [case for case in cases if case["expect_state"] == "online"]
+    if {case["name"]: case["steps"] for case in online} != ONLINE_STEPS:
+        raise ValueError("unexpected online handshake steps")
+    for case in online:
+        needs_auth = "auth" in case["steps"]
+        if case["auth_required"] is not needs_auth or case["accept_psync_reply"] is not True:
+            raise ValueError("invalid online handshake expectations")
+    return online
 
 
-def main(args):
-    if args.planted_negative:
-        return planted_negative()
+def case_ids(cases):
+    return [case["name"] for case in cases] + list(DIRECTIONS)
 
-    redis_bin, fr_bin, base = args.redis_bin, args.fr_bin, args.base_port
-    procs = []
+
+def handshake(role, engine, case):
+    with ExitStack() as stack:
+        _, port = pair.start(stack, role, *engine, False, None, False)
+        admin = stack.enter_context(closing(RespClient(port, timeout=3)))
+        pair.require_ok(admin, "SET", "handshake:seed", "snapshot-value")
+        token = secrets.token_hex(16)
+        if case["auth_required"]:
+            pair.require_ok(admin, "CONFIG", "SET", "requirepass", token)
+            if admin.cmd("AUTH", token) != ("+", "OK"):
+                raise ValueError("admin reauthentication failed")
+
+        replica = stack.enter_context(closing(RespClient(port, timeout=10)))
+        for index, step in enumerate(case["steps"]):
+            if step == "ping":
+                expect = ("-", "NOAUTH Authentication required.") if case["auth_required"] else ("+", "PONG")
+                if replica.cmd("PING") != expect:
+                    raise ValueError("wrong pre-auth PING reply")
+            elif step == "auth":
+                if replica.cmd("AUTH", token) != ("+", "OK"):
+                    raise ValueError("replica authentication failed")
+            elif step == "replconf":
+                repeated = case["steps"][index - 1] == "replconf"
+                args = ("capa", "psync2") if repeated else ("listening-port", "0")
+                pair.require_ok(replica, "REPLCONF", *args)
+            elif step == "psync":
+                # A length-prefixed replication RDB has no trailing bulk CRLF.
+                replica.sock.sendall(encode_resp("PSYNC", "?", "-1"))
+                if not re.fullmatch(rb"\+FULLRESYNC [0-9a-f]{40} [0-9]+", replica._read_line()):
+                    raise ValueError("missing FULLRESYNC")
+                header = replica._read_line()
+                if not re.fullmatch(rb"\$[1-9][0-9]{0,6}", header):
+                    raise ValueError("invalid snapshot size")
+                rdb = replica._read_exact(int(header[1:]))
+                if (not rdb.startswith(b"REDIS0011") or b"handshake:seed" not in rdb
+                        or b"snapshot-value" not in rdb):
+                    raise ValueError("incomplete replication snapshot")
+
+        pair.require_ok(admin, "SET", "first", "value")
+        for frame in ((b"SELECT", b"0"), (b"SET", b"first", b"value")):
+            if replica.read_reply() != ("*", [("$", arg) for arg in frame]):
+                raise ValueError("invalid first online replication frames")
+
+
+def topology(primary, replica, label):
     failures = []
-    try:
-        # ---- phase 1: fr master, redis replica ----
-        procs.append(subprocess.Popen([fr_bin, "--port", str(base), "--enable-debug-command", "yes"],
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        if not wait_up(base):
-            raise SystemExit("fr master did not start")
-        assert_ok(q(base, ["FLUSHALL"]), "fr master FLUSHALL")
-        apply_checked(base, SEED, "fr master seed")
-        procs.append(subprocess.Popen(
-            [redis_bin, "--port", str(base + 1), "--replicaof", "127.0.0.1", str(base),
-             "--save", "", "--enable-debug-command", "yes"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        if not wait_up(base + 1):
-            raise SystemExit("redis replica did not start")
-        if not wait_link_up(base + 1):
-            failures.append(("fr-master<-redis-replica", "link never came up", ""))
-        else:
-            ok, (dm, dr) = digests_converge(base, base + 1)
+    with ExitStack() as stack:
+        _, source = pair.start(stack, *primary, True, None, False)
+        assert_ok(q(source, ["FLUSHALL"]), f"{label} FLUSHALL")
+        apply_checked(source, SEED, f"{label} seed")
+        _, sink = pair.start(stack, *replica, True, None, False,
+                             extra_args=("--replicaof", "127.0.0.1", str(source)))
+        if not wait_link_up(sink):
+            raise ValueError(f"{label} link never came up")
+        for phase in ("full-sync", "online"):
+            if phase == "online":
+                apply_checked(source, ONLINE, f"{label} online")
+            ok, (dm, dr) = digests_converge(source, sink)
             if not ok:
-                failures.append(("fr-master<-redis-replica full-sync", dm, dr))
-            apply_checked(base, ONLINE, "fr master online")
-            ok, (dm, dr) = digests_converge(base, base + 1)
-            if not ok:
-                failures.append(("fr-master<-redis-replica online", dm, dr))
-            # WAIT durability-ack: fr master must report the 1 connected replica
-            # acknowledging the latest write offset (clients gate write durability
-            # on this). WAIT 1 <timeout> -> :1 once the redis replica ACKs.
-            writer = conn(base)
-            try:
-                assert_ok(cmd(writer, "SET", "wait_probe", "v"), "fr master WAIT probe")
-                w = cmd(writer, "WAIT", "1", "2000").strip()
-                if w != b":1":
-                    failures.append(("fr-master WAIT 1 (replica ack)", b":1", w))
-            finally:
-                writer.close()
-            check_partial_resync(base, base + 1, "fr-master<-redis-replica", failures)
-
-        # ---- phase 2: redis master, fr replica ----
-        procs.append(subprocess.Popen(
-            [redis_bin, "--port", str(base + 2), "--save", "", "--enable-debug-command", "yes"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        if not wait_up(base + 2):
-            raise SystemExit("redis master did not start")
-        assert_ok(q(base + 2, ["FLUSHALL"]), "redis master FLUSHALL")
-        apply_checked(base + 2, SEED, "redis master seed")
-        procs.append(subprocess.Popen(
-            [fr_bin, "--port", str(base + 3), "--replicaof", "127.0.0.1", str(base + 2),
-             "--enable-debug-command", "yes"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        if not wait_up(base + 3):
-            raise SystemExit("fr replica did not start")
-        if not wait_link_up(base + 3):
-            failures.append(("redis-master<-fr-replica", "link never came up", ""))
-        else:
-            ok, (dm, dr) = digests_converge(base + 2, base + 3)
-            if not ok:
-                failures.append(("redis-master<-fr-replica full-sync", dm, dr))
-            apply_checked(base + 2, ONLINE, "redis master online")
-            ok, (dm, dr) = digests_converge(base + 2, base + 3)
-            if not ok:
-                failures.append(("redis-master<-fr-replica online", dm, dr))
-            check_partial_resync(base + 2, base + 3, "redis-master<-fr-replica", failures)
-    finally:
-        for p in procs:
-            p.terminate()
-        time.sleep(0.3)
-        for p in procs:
-            try:
-                p.kill()
-            except ProcessLookupError:
-                continue
-
-    print("=" * 60)
+                failures.append((f"{label} {phase}", dm, dr))
+        with closing(conn(source)) as writer:
+            assert_ok(cmd(writer, "SET", "wait_probe", "v"), f"{label} WAIT probe")
+            assert_seed(cmd(writer, "WAIT", "1", "2000"), 1, f"{label} replica ACK")
+        assert_reply(q(sink, ["GET", "wait_probe"]), b"$1\r\nv\r\n", f"{label} acknowledged value")
+        check_partial_resync(source, sink, label, failures)
     if failures:
-        print(f"FAIL - {len(failures)} replication divergence(s):")
-        for phase, m, r in failures:
-            print(f"  [{phase}]\n    master={m}\n    replica={r}")
-        return 1
-    print("PASS - replication wire-compatible fr <-> redis 7.2.4 both roles"
-          " (full + partial PSYNC resync, DB-isolated exact-once INCR, WAIT replica-ack,"
-          " DEBUG DIGEST identical)")
+        raise ValueError(f"replication divergence: {failures!r}")
+
+
+def main():
+    if sys.argv[1:] == ["--planted-negative"]:
+        return planted_negative()
+    candidate, oracle = pair.binaries()
+    cases = load_cases()
+    observed = {"candidate": [], "oracle": []}
+    for role, engine in (("oracle", oracle), ("candidate", candidate)):
+        for case in cases:
+            handshake(role, engine, case)
+            observed[role].append(case["name"])
+    fr, rd = ("candidate", *candidate), ("oracle", *oracle)
+    for source, sink in ((fr, rd), (rd, fr)):
+        label = f"{source[0]}-to-{sink[0]}"
+        topology(source, sink, label)
+        observed[source[0]].append(label)
+        observed[sink[0]].append(label)
+    pair.check_cases(case_ids(cases), observed["candidate"], observed["oracle"])
+    print("OK: 3 live handshakes and 2 mixed topologies passed full and partial PSYNC,"
+          " DB-isolated exact-once INCR, WAIT and DEBUG DIGEST")
     return 0
 
 
-raise SystemExit(main(parse_args()))
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, OSError, EOFError, RuntimeError, pair.RespError,
+            subprocess.TimeoutExpired) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(2)

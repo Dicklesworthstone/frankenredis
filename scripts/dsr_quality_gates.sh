@@ -6,7 +6,7 @@
 #
 # Modes:
 #   --mode quick        (default) Fast static/doc gates + rch cargo fmt/check/clippy
-#   --mode pre-release  Full release qualification: quick gates + release-perf build +
+#   --mode pre-release  Quick gates + workspace tests + release-perf build + live checks +
 #                       7-stage whole-system chaos qualification + memory calibration gate +
 #                       strict verification of committed 89/89 upstream Redis 7.2.4 Tcl receipt.
 #
@@ -25,7 +25,9 @@ verify_tcl_receipt() {
 }
 
 verify_live_pairs() {
-    python3 -B scripts/_live_pair.py --bin "$1" --redis-bin "$2"
+    local fr="$1" rd="$2"
+    shift 2
+    python3 -B scripts/_live_pair.py --bin "$fr" --redis-bin "$rd" "$@"
 }
 
 if [[ "${1:-}" == "--verify-live-only" ]]; then
@@ -81,10 +83,10 @@ python3 scripts/error_literal_census.py
 python3 scripts/command_arity_gate.py
 
 echo "=== [2/4] Rust formatting & workspace check/clippy via fail-closed rch ==="
+sbh check --need 20G
 # Formatting is a non-compilation job. Keep the remote requirement and
 # propagate rustfmt's failure status just as we do for the compiler.
 RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec --job -- cargo fmt --all -- --check
-sbh check --need 20G
 run_rch_cargo check -j 1 --workspace --all-targets
 run_rch_cargo clippy -j 1 --workspace --all-targets -- -D warnings
 
@@ -93,7 +95,10 @@ if [[ "$MODE" == "quick" ]]; then
     exit 0
 fi
 
-echo "=== [3/4] Release-perf build, 7-stage qualification & memory calibration ==="
+echo "=== [3/4] Workspace tests, release-perf build, 7-stage qualification & memory calibration ==="
+# The live probes cover successful replication sessions and cold AOF loads.
+# Invalid local transitions and simulated-clock assertions run in Rust.
+run_rch_cargo test -j 2 --workspace
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     run_rch_cargo build -j 1 --profile release-perf -p fr-server --bin frankenredis
     run_rch_cargo build -j 1 --profile release-perf -p fr-bench --bin fr-bench
@@ -111,17 +116,23 @@ if [[ ! -x "$REDIS_BIN" ]]; then
     exit 1
 fi
 
-verify_live_pairs "$FR_BIN" "$REDIS_BIN"
+# Stage one verified pair for every subsequent process. A concurrent build
+# may replace target/release-perf while qualification is running.
+RUN_DIR="$(mktemp -d "$ROOT/artifacts/quality.XXXXXXXX")"
+echo "Qualification evidence in $RUN_DIR"
+verify_live_pairs "$FR_BIN" "$REDIS_BIN" --snapshot-dir "$RUN_DIR/bin" 2>&1 | tee "$RUN_DIR/live.log"
+FR_BIN="$RUN_DIR/bin/frankenredis"
+REDIS_BIN="$RUN_DIR/bin/redis-server"
 
 python3 scripts/rc2_whole_system_qualification.py \
     --fr "$FR_BIN" \
     --redis "$REDIS_BIN" \
-    --json-out "$ROOT/artifacts/rc2_whole_system_qualification_report.json"
+    --json-out "$RUN_DIR/rc2_whole_system_qualification_report.json"
 
 python3 scripts/memory_calibration_gate.py \
     --fr "$FR_BIN" \
     --redis "$REDIS_BIN" \
-    --json-out "$ROOT/artifacts/memory_calibration_gate_report.json" \
+    --json-out "$RUN_DIR/memory_calibration_gate_report.json" \
     --enforce
 
 echo "=== [4/4] Verify durable 89/89 upstream Redis 7.2.4 Tcl receipt (fail-closed) ==="
@@ -141,4 +152,5 @@ for path in artifacts/upstream_redis_tcl_full/{report.json,runtest.log}; do
     fi
 done
 
+python3 -B scripts/_live_pair.py --check-report-binaries "$RUN_DIR"
 echo "PASS: all dsr pre-release quality gates succeeded."

@@ -1936,6 +1936,45 @@ The harness can execute the same case on both FrankenRedis and a live Redis 7.2.
 
 The main conformance workflow pins the oracle to Redis 7.2.4 and runs the broad `parity` matrix. The separate complete-upstream workflow runs Redis's own default Tcl suite and preserves its report as release evidence.
 
+#### When the same command has two correct replies
+
+Take an empty `jobs` list and run `BLMOVE jobs running LEFT RIGHT 0.05`. On a normal connection the server registers a waiter. If no job arrives before the deadline, Redis 7.2.4 sends a null **array** in RESP2. Queue that command inside `MULTI` and call `EXEC`. The transaction cannot wait for another client, so the move returns a null **bulk string** inside the transaction's result array. `BRPOPLPUSH` follows the same rules.
+
+| What the client observes | RESP2 bytes | RESP3 bytes |
+|---|---|---|
+| Deadline expires, or `CLIENT UNBLOCK id TIMEOUT` releases the waiter | `*-1\r\n` | `_\r\n` |
+| `EXEC` returns one empty move | `*1\r\n$-1\r\n` | `*1\r\n_\r\n` |
+| A producer pushes `v` before the deadline | `$1\r\nv\r\n` | `$1\r\nv\r\n` |
+
+Many client libraries decode both RESP2 nulls to the same host value. The [blocking comparisons](scripts/blocking_fairness_gate.py) keep the wire bytes. For a FIFO test a second connection reads `CLIENT LIST ID` and waits for each client's blocked flag before registering the next waiter. A single push must satisfy the oldest waiter. The probe checks the destination list, unblocks the remaining clients and checks that no waiter leaks into the next case. This separates service order from the order in which the test process happens to read its sockets.
+
+Durability barriers use a different completion path. With no replicas and append-only persistence disabled, `WAIT 1 75` times out with the integer `0`. `WAITAOF 0 1 75` returns two counts, `[0, 0]`. The probe issues a write on the same connection as the barrier so the server uses that writer's offset. A pipelined `PING` checks that the count arrives before `PONG`.
+
+#### Following a fixture across process boundaries
+
+Three suites need more than a single request and reply. Their dedicated probes run alongside the single-connection matrix. The counts below describe different observations and overlap with the Rust tests.
+
+| Input | Live experiment | What the result establishes |
+|---|---|---|
+| [119 blocking cases](crates/fr-conformance/fixtures/core_blocking.json) | Replay the original arguments in order. For the 28 empty results, also run a separate wait on the wire. | The fixture's immediate result, the waiter's completion and the contents of the affected keys can each be checked independently. |
+| [23 AOF streams](crates/fr-conformance/fixtures/persist_replay.json) | [Start a new process per stream](scripts/aof_appendonly_cli_restart_gate.py) with a multipart manifest, the original records and a distinct final control key. | Finding the control key in the selected database proves the loader reached the tail even when every application key should be absent. Compare terminal values and the dataset digest. The Rust suite checks intermediate deadlines with a simulated clock. |
+| [8 handshake traces](crates/fr-conformance/fixtures/fr_p2c_006_replication_handshake.json) | [Exercise the three online sessions](scripts/replication_cross_compat_gate.py) through `FULLRESYNC`, the length-prefixed RDB and the first online `SELECT` and `SET`. | The probe covers authentication and repeated `REPLCONF`. Five other traces describe invalid transitions inside the replica, such as receiving a PSYNC reply before sending a request. The Rust state-machine test covers all eight traces. |
+
+The replication probe also runs a mixed pair in both directions. After the initial snapshot and online writes, it disconnects the replica and increments a counter in database 3. A second full snapshot could conceal a broken backlog, so the full-sync count must stay fixed while the partial-sync count increases. A final increment and `WAIT` on the same writer fence the read. The replica must return `5` in database 3 and an absent key in database 0. A lost or duplicated increment leaves a visible difference that repeating a `SET` could hide.
+
+To reproduce the live comparisons with two existing binaries, run from the repository root.
+
+```bash
+fr=target/release-perf/frankenredis
+rd=legacy_redis_code/redis/src/redis-server
+bash scripts/dsr_quality_gates.sh --verify-live-only "$fr" "$rd"
+
+# Run the focused blocking and WATCH transaction checks separately.
+python3 -B scripts/blocking_differ.py --bin "$fr" --redis-bin "$rd"
+```
+
+The runner starts isolated loopback servers, checks their process IDs and verifies the executable hashes. It rejects missing cases, duplicate IDs and stale binary selections. The hashes identify what actually ran. Connecting a binary to a source revision also requires its build record.
+
 ---
 
 ## Fuzzing
@@ -2480,6 +2519,17 @@ The CHANGELOG's Phase 11 section is largely the output of this workflow. The met
 | Recheck a probe | `./target/release/adversarial_triage --manifest <path>` (see `--help`) |
 
 ### Verification & Release Qualification (`/dsr` + fail-closed `rch`)
+
+The [project quality registry](scripts/dsr-repos.yaml) makes the [pre-release script](scripts/dsr_quality_gates.sh) a required `dsr` check. Select it for a single invocation without editing the host's registry.
+
+```bash
+DSR_REPOS_FILE="$PWD/scripts/dsr-repos.yaml" \
+  dsr quality --tool frankenredis --work-dir "$PWD"
+```
+
+Use `--dry-run` to inspect the selected command. A dry run executes no checks. The full command runs the static checks, applies the disk preflight before remote Cargo work, runs the workspace tests and builds the `release-perf` executables. It then runs the live comparisons, whole-system tests and memory calibration, and verifies the committed upstream Tcl evidence. The live-only invocation above can diagnose an existing executable independently of build capacity. It cannot qualify a release.
+
+Each pre-release run prints its own `artifacts/quality.XXXXXXXX` directory. The runner copies both executables into `bin/` there, hashes each copy against its source and makes it read-only. Another build can replace `target/release-perf/frankenredis` while the tests run without changing which server starts at the next stage. The final check compares the executable hashes in `live.log`, the whole-system report and the memory report against those copies. Keep the directory together to investigate a failure.
 
 FrankenRedis does **not** use GitHub Actions for CI or releases (GitHub Actions is intentionally disabled). All compilation, verification, quality checks, cross-platform builds, signing, and releases run via fail-closed `rch` (`RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo ...`) and **`/dsr`** (`dsr quality`, `dsr build`, `dsr release`, `dsr fallback`):
 

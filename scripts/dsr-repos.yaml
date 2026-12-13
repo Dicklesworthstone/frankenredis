@@ -1,0 +1,9 @@
+# Quality registry for dsr quality --tool frankenredis. Build hosts and
+# signing credentials stay in the operator's separate release configuration.
+tools:
+  frankenredis:
+    repo: Dicklesworthstone/frankenredis
+    language: rust
+    binary_name: frankenredis
+    required_checks:
+      - bash scripts/dsr_quality_gates.sh --mode pre-release

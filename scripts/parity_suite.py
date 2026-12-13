@@ -71,7 +71,7 @@ FR_PORT = _free_port(ORACLE_PORT + 1)
 # Self-orchestrating gates start their own server quartets; give each a base port
 # we've verified is free for the same stale-server reason.
 SO_PORTS = {name: _free_port(base) for name, base in (
-    ("rdb", 29961), ("aof", 29971), ("repl", 29981),
+    ("rdb", 29961), ("aof", 29971),
     ("replf", 29991), ("aoff", 29671), ("rdbc", 29761),
     # (frankenredis-4ib91) needs FOUR consecutive ports: redis+fr for the argv
     # form and again for the config-file form, plus one it starts and expects to
@@ -125,7 +125,7 @@ def run_gate(name, argv):
 SELF_ORCH = [
     ("rdb_cross_compat_gate.py", [REDIS_BIN, FR_BIN, str(SO_PORTS["rdb"])]),
     ("aof_cross_compat_gate.py", [REDIS_BIN, FR_BIN, str(SO_PORTS["aof"])]),
-    ("replication_cross_compat_gate.py", [REDIS_BIN, FR_BIN, str(SO_PORTS["repl"])]),
+    ("replication_cross_compat_gate.py", ["--bin", FR_BIN, "--redis-bin", REDIS_BIN]),
     ("replication_digest_fuzz.py", [REDIS_BIN, FR_BIN, str(SO_PORTS["replf"]), "3", "500"]),
     ("aof_roundtrip_digest_fuzz.py", [REDIS_BIN, FR_BIN, str(SO_PORTS["aoff"]), "2", "4"]),
     ("rdb_changes_save_gate.py", [REDIS_BIN, FR_BIN, str(SO_PORTS["rdbc"])]),
