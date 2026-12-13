@@ -390,6 +390,79 @@ def server_delete_trials(port, pid, samples):
     return trials
 
 
+def replica_trials(primary, follower, engines, mode, samples):
+    """Distinguish a replicated UNLINK from DEL under a primary-only lazy policy."""
+    def start(role, *extra):
+        opts = ("--mode", mode) if role == "candidate" else ()
+        return _live_pair.start(stack, role, *engines[role], False, None, False,
+                                extra_args=opts + extra)
+
+    def wait_for(label, predicate):
+        deadline = time.monotonic() + 16
+        while not predicate():
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{primary}->{follower}: timeout waiting for {label}")
+            time.sleep(0.01)
+
+    def link_up():
+        return parse_info_map(replica.cmd_ok("INFO", "replication"))["master_link_status"] == "up"
+
+    def check_sync():
+        # A second snapshot could conceal a missing online deletion.
+        info = parse_info_map(writer.cmd_ok("INFO", "stats"))
+        counts = [int(info[k]) for k in ("sync_full", "sync_partial_ok")]
+        if counts != [1, 0] or not link_up():
+            raise AssertionError(f"{primary}->{follower}: unstable replication link {counts}")
+        return counts
+
+    results = {}
+    with ExitStack() as stack:
+        source, port = start(primary)
+        writer = stack.enter_context(closing(RespClient(port)))
+        watcher = stack.enter_context(closing(RespClient(port)))
+        if primary == "oracle":
+            writer.cmd_ok("CONFIG", "SET", "repl-diskless-sync-delay", "0")
+        target, peer = start(follower, "--replicaof", "127.0.0.1", str(port))
+        replica = stack.enter_context(closing(RespClient(peer)))
+        wait_for("replica link", link_up)
+        writer.cmd_ok("SET", "start", "yes")
+        wait_for("initial write", lambda: replica.cmd("GET", "start") == ("$", b"yes"))
+        check_sync()
+        replica.cmd_ok("CONFIG", "SET", "lazyfree-lazy-user-del", "no")
+        for op, policy in (("UNLINK", "no"), ("DEL", "yes"), ("DEL", "no"), ("UNLINK", "yes")):
+            key = f"lf:{op}:{policy}"
+            writer.cmd_ok("CONFIG", "SET", "lazyfree-lazy-user-del", policy)
+            for first in (0, 512):
+                if writer.cmd("SADD", key, *map(str, range(first, first + 512))) != (":", 512):
+                    raise AssertionError(f"{key}: incomplete seed on primary")
+            wait_for("replicated set", lambda: replica.cmd("SCARD", key) == (":", 1024))
+            before = [wait_lazyfree_drain(c)["lazyfreed_objects"] for c in (writer, replica)]
+            if watcher.cmd("WATCH", key) != ("+", "OK"):
+                raise AssertionError(f"{key}: WATCH did not register")
+            if writer.cmd(op, key, key, "missing") != (":", 1):
+                raise AssertionError(f"{key}: duplicate or missing key counted")
+            wait_for("online deletion", lambda: replica.cmd("EXISTS", key) == (":", 0))
+            if (watcher.cmd("MULTI") != ("+", "OK")
+                    or watcher.cmd("SET", key, "wrong") != ("+", "QUEUED")
+                    or watcher.cmd("EXEC") != ("*", None) or writer.cmd("EXISTS", key) != (":", 0)):
+                raise AssertionError(f"{key}: WATCH did not abort the transaction")
+            writer.cmd_ok("SET", key, "replacement")
+            wait_for("key reuse", lambda: replica.cmd("GET", key) == ("$", b"replacement"))
+            after = [wait_lazyfree_drain(c)["lazyfreed_objects"] for c in (writer, replica)]
+            delta = [a - b for a, b in zip(after, before)]
+            expected = [int(op == "UNLINK" or policy == "yes"), int(op == "UNLINK")]
+            samples.append({"trial": key, "primary": primary, "replica": follower,
+                            "primary_pid": source.pid, "replica_pid": target.pid,
+                            "sync": check_sync(), "before": before, "after": after,
+                            "delta": delta, "expected": expected})
+            if primary == follower == "oracle" and delta != expected:
+                raise AssertionError(f"{key}: Redis control expected {expected}, got {delta}")
+            results[key] = delta
+        _live_pair.require_server_pid(writer, source.pid)
+        _live_pair.require_server_pid(replica, target.pid)
+    return results
+
+
 def run_self_test() -> None:
     before = {"lazyfreed_objects": 8, "lazyfree_pending_objects": 0}
     require_completion("single", before, dict(before, lazyfreed_objects=9), 1)
@@ -439,9 +512,10 @@ def main() -> int:
             report = logs.enter_context(args.log_jsonl.open("w", encoding="utf-8"))
         for mode in ("strict", "hardened"):
             t0 = time.monotonic()
-            results, errors, lifecycle = {}, {}, {}
+            results, errors, lifecycle, replication = {}, {}, {}, {}
+            engines = {"oracle": oracle, "candidate": candidate}
             refs = []
-            for role, engine in (("oracle", oracle), ("candidate", candidate)):
+            for role, engine in engines.items():
                 samples = []
                 opts = ("--mode", mode) if role == "candidate" else ()
                 errors[role] = {}
@@ -456,9 +530,17 @@ def main() -> int:
                                 results[role] = server_delete_trials(port, proc.pid, samples)
                             if proc.poll() is not None:
                                 raise AssertionError(f"early process exit {proc.returncode}")
-                    except (AssertionError, OSError, RuntimeError, RespError, ValueError, KeyError) as exc:
+                    except (AssertionError, OSError, EOFError, RuntimeError, RespError, ValueError, KeyError) as exc:
                         errors[role][lane] = str(exc)
                         print(f"FAIL {mode}/{role}/{lane}: {exc}", file=sys.stderr)
+                replication[role] = {}
+                for peer in engines:
+                    lane = f"{role}->{peer}"
+                    try:
+                        replication[role][peer] = replica_trials(role, peer, engines, mode, samples)
+                    except (AssertionError, OSError, EOFError, RuntimeError, RespError, ValueError, KeyError) as exc:
+                        errors[role][lane] = str(exc)
+                        print(f"FAIL {mode}/{lane}: {exc}", file=sys.stderr)
                 if report is not None:
                     path = args.log_jsonl.with_name(f"{args.log_jsonl.name}.{mode}.{role}.jsonl")
                     with path.open("w", encoding="utf-8") as trace:
@@ -476,14 +558,22 @@ def main() -> int:
                             and all("lifecycle" not in err for err in errors.values()))
             if not lifecycle_ok:
                 print(f"FAIL {mode}/lifecycle: {lifecycle}", file=sys.stderr)
-            ok = bool(paired) and not any(errors.values()) and not missing and not diffs and lifecycle_ok
+            reference = replication["oracle"].get("oracle", {})
+            replication_ok = len(reference) == 4 and all(
+                replication[src].get(dst) == reference for src in engines for dst in engines
+            )
+            if not replication_ok:
+                print(f"FAIL {mode}/replication: {replication}", file=sys.stderr)
+            ok = (bool(paired) and not any(errors.values()) and not missing and not diffs
+                  and lifecycle_ok and replication_ok)
             failed |= not ok
             print(f"{mode}: lifecycle={'pass' if lifecycle_ok else 'fail'}, "
+                  f"replication={'pass' if replication_ok else 'fail'}, "
                   f"{len(paired)} paired server-delete trials, {len(diffs)} mismatches, "
                   f"{len(missing)} unpaired")
 
             def result_digest(role):
-                payload = [lifecycle.get(role), results.get(role), errors.get(role)]
+                payload = [lifecycle.get(role), results.get(role), replication[role], errors[role]]
                 return sha256_hex(json.dumps(payload, sort_keys=True).encode())
 
             record = {
@@ -500,7 +590,8 @@ def main() -> int:
                 "expected_digest": result_digest("oracle"),
                 "actual_digest": result_digest("candidate"),
                 "state_before": {"mode": mode, "fresh_processes": True},
-                "state_after": {"lifecycle": lifecycle, "server_delete_trials": len(paired),
+                "state_after": {"lifecycle": lifecycle, "replication": replication,
+                                "server_delete_trials": len(paired),
                                 "mismatches": diffs, "unpaired": missing, "errors": errors},
                 "duration_ms": int((time.monotonic() - t0) * 1000),
                 "outcome": "pass" if ok else "fail",

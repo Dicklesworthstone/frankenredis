@@ -1195,6 +1195,19 @@ FrankenRedis executables `3b493211` and `5472ae1b` differed from Redis in 19 of 
 
 Snapshot recovery answers a separate question. On `3b493211` and Redis `e837dbb2`, a writer replaced a 100,000-member set either directly or after `UNLINK` and immediately requested `BGSAVE`. All four fresh processes loaded exactly one key containing the replacement. Checking the snapshot alone would have missed the difference in how the servers released the old set.
 
+#### Following a deletion across a replication link
+
+The primary and replica can have different policies for `DEL`. To see which behavior crosses the link, enable `lazyfree-lazy-user-del` on the primary alone. Delete a large hash-table set and wait for both queues to drain. The two completion counters make the distinction visible.
+
+| Request | Primary | Replica |
+|---|---:|---:|
+| `DEL k k missing` | 1 | 0 |
+| `UNLINK k k missing` | 1 | 1 |
+
+Both requests return one. The replica applies its own policy to `DEL`, while `UNLINK` asks each server to estimate the work explicitly. With the primary policy disabled, the first row becomes zero on both servers and the second stays the same.
+
+The probe runs all four cases with Redis and FrankenRedis in each role, including same-engine pairs. It first waits until the replica holds all 1,024 members. A second client watches the key on the primary. After the replica sees the deletion, the watcher tries to write a marker in a transaction. `EXEC` must return a null array and the key must stay absent. Only then does the writer reuse the name. The replica must show the replacement without another full or partial synchronization. Checking both intermediate states prevents a later write or snapshot from concealing a missing deletion.
+
 #### Reading the counters together
 
 Use one persistent connection for the write and a second for observation. Record the writer's `CLIENT ID` before sending a large request. From the observer, sample `DBSIZE`, `INFO memory` and `CLIENT LIST ID <writer-id>` immediately after deletion, again after a second, and once more after the writer disconnects.
