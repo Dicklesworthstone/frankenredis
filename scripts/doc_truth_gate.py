@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
@@ -387,21 +388,27 @@ def check_rule_7_rch_fail_closed(root: Path) -> List[Violation]:
                 observed="missing section",
             )
         ]
-    base_offset = sec.start()
-    block = sec.group(1)
-    for m in re.finditer(r"^(.*rch exec -- cargo.*)$", block, re.M):
-        line_text = m.group(1)
-        if (
-            "RCH_REQUIRE_REMOTE=1" not in line_text
-            or "env -u CARGO_TARGET_DIR" not in line_text
-        ):
+    prefix = "RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo "
+    if not any(line.strip().startswith(prefix) for line in sec.group(1).splitlines()):
+        violations.append(Violation(
+            "R7_RCH_FAIL_CLOSED", "README.md", _line_of_offset(readme, sec.start()),
+            "at least one remote validation command", "none",
+        ))
+    # Installation, conformance and fuzzing commands are copied independently.
+    # Also catch a completely bare Cargo line, which has no 'rch exec' to match.
+    for number, line in enumerate(readme.splitlines(), 1):
+        command = line.strip().removeprefix("$ ")
+        # A quoted example in prose can have surrounding text. Remove
+        # complete, valid prefixes before looking for a second invocation.
+        remainder = command.replace(prefix, "")
+        if re.match(r"cargo\s", command) or "rch exec -- cargo" in remainder:
             violations.append(
                 Violation(
                     rule_id="R7_RCH_FAIL_CLOSED",
                     file="README.md",
-                    line=_line_of_offset(readme, base_offset + m.start()),
+                    line=number,
                     expected="RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo ...",
-                    observed=line_text.strip(),
+                    observed=command,
                 )
             )
     return violations
@@ -533,6 +540,62 @@ def check_rule_9_scorecard_provenance(root: Path) -> List[Violation]:
     return violations
 
 
+# Specific regressions from the two 0.3.0 binaries. These prose checks
+# supplement the live tests and cannot certify a new binary.
+STALE_CLAIMS = {
+    "acl_order": r"\bdeny[- ]first (?:precedence|acl|rule)|explicit deny\s*>\s*explicit allow",
+    "cluster_bus": r"\b(?:no|without) (?:cluster bus|gossip or automatic failover)\b",
+    "lua_debug": r"\b(?:supports? (?:the )?interactive lua debugger|script debug opens (?:an? )?debugger)",
+    "hash_files": r"\b(?:a 7\.4-produced file loads|(?:loads?|reads?|supports?) (?:all )?redis 7\.4 (?:rdb )?files)\b",
+    "active_tail": r"\b(?:protects?|repairs?|covers?) (?:every |all |the )?(?:unsealed|active) (?:incremental )?aof tails?\b",
+    "saturation": r"\b(?:p|pipeline)\s*=\s*1\s+(?:saturates the server|is server[- ]saturated)\b",
+    "ledger": r"\bevery (?:malformed frame|threat ?event|rejection) is (?:logged|appended|recorded)\b",
+    "continuous_fuzzing": r"\b(?:fuzz targets|they) are run continuously\b",
+    "repair": r"\bautomatic startup sidecar replacement remains disabled\b",
+}
+
+
+def capability_violations(rel: str, text: str) -> List[Violation]:
+    result = []
+    for number, line in enumerate(text.splitlines(), 1):
+        plain = line.lower().replace("**", "").replace("`", "")
+        for claim, pattern in STALE_CLAIMS.items():
+            for match in re.finditer(pattern, plain):
+                if re.search(r"\b(?:not|cannot|never|doesn't|can't) (?:\w+ )?$", plain[:match.start()]):
+                    continue
+                result.append(Violation("R10_CAPABILITY_SCOPE", rel, number,
+                                        f"qualify {claim} against the tested build", line.strip()))
+    return result
+
+
+def check_rule_10_capability_scope(root: Path) -> List[Violation]:
+    return [
+        violation
+        for rel in ("README.md", "docs/THREAT_MODEL.md")
+        for violation in capability_violations(rel, _read_text(root / rel))
+    ]
+
+
+def tracked_inventory(root: Path) -> dict:
+    """Count only committed src modules, including inline tests, at an identified HEAD."""
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(root), *args], stderr=subprocess.PIPE, timeout=15,
+        )
+
+    try:
+        revision = git("rev-parse", "--verify", "HEAD").decode().strip()
+        names = git("ls-tree", "-rz", "--name-only", revision, "--", "crates").split(b"\0")
+        paths = [os.fsdecode(p) for p in names if re.fullmatch(rb"crates/[^/]+/src/.+\.rs", p)]
+        if not paths:
+            return {"status": "unverified", "reason": "no tracked Rust source modules"}
+        lines = sum(git("show", f"{revision}:{path}").count(b"\n") for path in paths)
+        return dict(status="measured", revision=revision, rust_src_files=len(paths),
+                    rust_src_lines=lines)
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"status": "unverified", "reason": str(error)}
+
+
 ALL_CHECKS = [
     ("R1_WORKSPACE_CRATES", check_rule_1_workspace_crates),
     ("R2_UNSAFE_COUNTS", check_rule_2_unsafe_counts),
@@ -543,6 +606,7 @@ ALL_CHECKS = [
     ("R7_RCH_FAIL_CLOSED", check_rule_7_rch_fail_closed),
     ("R8_BANNED_CONTRADICTIONS", check_rule_8_banned_contradictions),
     ("R9_SCORECARD_PROVENANCE", check_rule_9_scorecard_provenance),
+    ("R10_CAPABILITY_SCOPE", check_rule_10_capability_scope),
 ]
 
 
@@ -600,7 +664,7 @@ def _copy_minimal_fixture_repo(src_root: Path, dst_root: Path) -> None:
 
 
 def run_self_test(repo_root: Path) -> int:
-    """Planted-negative self-test proving every single one of the 9 rules fails loudly on drift."""
+    """Start with clean inputs and exercise each detection rule independently."""
     with tempfile.TemporaryDirectory(prefix="fr_doc_truth_selftest_") as td:
         base = Path(td) / "base"
         _copy_minimal_fixture_repo(repo_root, base)
@@ -673,7 +737,7 @@ def run_self_test(repo_root: Path) -> int:
         def m_r7(w: Path) -> None:
             p = w / "README.md"
             p.write_text(
-                _read_text(p).replace(
+                "cargo build --release\n" + _read_text(p).replace(
                     "RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo fmt --check",
                     "rch exec -- cargo fmt --check",
                 ),
@@ -711,6 +775,10 @@ def run_self_test(repo_root: Path) -> int:
         all_ok = True
         for rule_id, fn in cases:
             caught, vs = mutate_and_verify(rule_id, fn)
+            if rule_id == "R7_RCH_FAIL_CLOSED":
+                caught = {v.observed for v in vs} == {
+                    "cargo build --release", "rch exec -- cargo fmt --check",
+                }
             if not caught:
                 all_ok = False
             results.append(
@@ -721,7 +789,29 @@ def run_self_test(repo_root: Path) -> int:
                 }
             )
 
-        report = {"self_test_ok": all_ok, "cases_tested": len(cases), "results": results}
+        # Plant each old claim on its own in both documents. Matching another
+        # row or another rule must never count as catching the planted row.
+        examples = (
+            "Deny-first precedence at dispatch",
+            "The cluster has no gossip or automatic failover.",
+            "The server supports the interactive Lua debugger.",
+            "It reads all Redis 7.4 RDB files.",
+            "FEC protects every unsealed AOF tail.",
+            "P=1 saturates the server.",
+            "Every malformed frame is logged.",
+            "Fuzz targets are run continuously.",
+            "Automatic startup sidecar replacement remains disabled.",
+        )
+        for rel in ("README.md", "docs/THREAT_MODEL.md"):
+            original = _read_text(base / rel).rstrip() + "\n"
+            for example in examples:
+                vs = capability_violations(rel, original + example)
+                caught = (len(vs) == 1 and vs[0].observed == example
+                          and vs[0].line == original.count("\n") + 1)
+                all_ok &= caught
+                results.append(dict(rule_id="R10_CAPABILITY_SCOPE", planted_negative_caught=caught,
+                                    violations=[asdict(v) for v in vs]))
+        report = {"self_test_ok": all_ok, "cases_tested": len(results), "results": results}
         print(json.dumps(report, indent=2))
         return 0 if all_ok else 1
 
@@ -738,7 +828,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run planted-negative self-tests across all 9 rules",
+        help="Run planted-negative self-tests across all rules",
     )
     args = parser.parse_args(argv)
 
@@ -749,6 +839,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     report = {
         "ok": len(violations) == 0,
         "rules_checked": [rid for rid, _ in ALL_CHECKS],
+        "committed_inventory": tracked_inventory(args.root),
         "violation_count": len(violations),
         "violations": [asdict(v) for v in violations],
     }
