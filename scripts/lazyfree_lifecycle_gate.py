@@ -17,12 +17,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _live_pair
-from rc2_whole_system_qualification import ROOT, RespClient, parse_info_map, sha256_file
+from rc2_whole_system_qualification import ROOT, RespClient, RespError, parse_info_map
 
 
 def utc_now() -> str:
@@ -54,24 +53,29 @@ def resp_encode(*parts: str | bytes) -> bytes:
 
 def sample_memory(obs: RespClient) -> dict[str, int]:
     info = parse_info_map(obs.cmd_ok("INFO", "memory"))
-    return {
-        "used_memory": int(info.get("used_memory", "0")),
-        "used_memory_rss": int(info.get("used_memory_rss", "0")),
-        "lazyfree_pending_objects": int(info.get("lazyfree_pending_objects", "0")),
-        "lazyfreed_objects": int(info.get("lazyfreed_objects", "0")),
-        "mem_clients_normal": int(info.get("mem_clients_normal", "0")),
-    }
+    return {key: int(info[key]) for key in (
+        "used_memory", "used_memory_rss", "lazyfree_pending_objects",
+        "lazyfreed_objects", "mem_clients_normal",
+    )}
 
 
 def wait_lazyfree_drain(obs: RespClient, timeout_s: float = 5.0) -> dict[str, int]:
     deadline = time.monotonic() + timeout_s
     last = sample_memory(obs)
-    while time.monotonic() < deadline:
+    while last["lazyfree_pending_objects"]:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"lazyfree queue did not drain: {last}")
+        time.sleep(0.01)
         last = sample_memory(obs)
-        if last["lazyfree_pending_objects"] == 0:
-            return last
-        time.sleep(0.05)
     return last
+
+
+def require_completion(label: str, before: dict, after: dict, expected: int) -> int:
+    delta = after["lazyfreed_objects"] - before["lazyfreed_objects"]
+    if after["lazyfree_pending_objects"] or delta != expected:
+        raise AssertionError(f"{label}: expected {expected} completions, got {delta}, "
+                             f"pending={after['lazyfree_pending_objects']}")
+    return delta
 
 
 def load_100k_set(writer: RespClient, key: str, count: int = 100_000, chunk: int = 1000) -> None:
@@ -80,7 +84,81 @@ def load_100k_set(writer: RespClient, key: str, count: int = 100_000, chunk: int
         writer.cmd_ok("SADD", key, *members)
 
 
-def run_engine_suite(port: int, role: str) -> dict:
+def check_wide_request(obs, port, pid, operation, samples):
+    """Keep the original writer alive across the upstream reclamation bound."""
+    def observe(phase):
+        memory = sample_memory(obs)
+        client = obs.cmd_ok("CLIENT", "LIST", "ID", writer_id)
+        fields = dict(part.split(b"=", 1) for part in client.split() if b"=" in part)
+        item = {"trial": operation, "phase": phase, **memory, "keys": obs.cmd_ok("DBSIZE"),
+                "writer_open": bool(client), "elapsed_ms": (time.monotonic_ns() - start) // 1_000_000}
+        if client:
+            if fields.get(b"id") != writer_id.encode():
+                raise AssertionError("CLIENT LIST returned a different writer")
+            for name in ("qbuf", "qbuf-free", "tot-mem"):
+                item[name] = int(fields[name.encode()])
+        if sys.platform == "linux":
+            pages = Path(f"/proc/{pid}/statm").read_text().split()
+            item["process_rss"] = int(pages[1]) * os.sysconf("SC_PAGE_SIZE")
+        samples.append(item)
+        return item
+
+    obs.cmd_ok("FLUSHDB", "SYNC")
+    wait_lazyfree_drain(obs)
+    with closing(RespClient(port, timeout=15)) as writer:
+        writer_id = str(writer.cmd_ok("CLIENT", "ID"))
+        start = time.monotonic_ns()
+        before = observe("before")
+        members = [str(i) for i in range(100_000)]
+        if operation == "EXISTS":
+            # Same number of arguments and bytes as SADD myset 0 ... 99999.
+            if writer.cmd("EXISTS", "key", *members) != (":", 0):
+                raise AssertionError("read-only control found an existing key")
+        elif writer.cmd("SADD", "myset", *members) != (":", 100_000):
+            raise AssertionError("single-frame SADD did not add all members")
+        peak = observe("peak")
+        if operation != "EXISTS":
+            if (obs.cmd("SCARD", "myset") != (":", 100_000)
+                    or peak["used_memory"] <= before["used_memory"] + 1_000_000):
+                raise AssertionError(f"{operation}: missing collection or uncharged growth")
+            if operation == "UNLINK":
+                if writer.cmd("UNLINK", "myset") != (":", 1):
+                    raise AssertionError("UNLINK failed to detach the set")
+            elif writer.cmd("FLUSHDB", "ASYNC") != ("+", "OK"):
+                raise AssertionError("FLUSHDB ASYNC failed")
+        removed = time.monotonic()
+        first = observe("removed")
+        if first["keys"] or obs.cmd("PING") != ("+", "PONG"):
+            raise AssertionError(f"{operation}: keys remained visible or observer stalled")
+        after = first
+        deadline = removed + 5.0
+        while True:
+            if (not after["lazyfree_pending_objects"]
+                    and after["used_memory"] < 2 * before["used_memory"]
+                    and (operation == "EXISTS" or after["used_memory"] < peak["used_memory"])):
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{operation}: writer-open memory did not settle: {after}")
+            time.sleep(0.05)
+            after = observe("waiting")
+        require_completion(operation, before, after, int(operation != "EXISTS"))
+        # A separate diagnostic sample, never the deadline for the Tcl assertion.
+        time.sleep(max(0, removed + 1.0 - time.monotonic()))
+        held = observe("writer-held")
+        if not held["writer_open"]:
+            raise AssertionError("writer disappeared during the retention measurement")
+        require_completion(operation, before, held, int(operation != "EXISTS"))
+    deadline = time.monotonic() + 2.0
+    while observe("writer-closed")["writer_open"]:
+        if time.monotonic() >= deadline:
+            raise AssertionError("disconnected writer still reported by CLIENT LIST")
+        time.sleep(0.01)
+    obs.cmd_ok("CONFIG", "RESETSTAT")
+    if observe("reset")["lazyfreed_objects"]:
+        raise AssertionError("RESETSTAT left completed objects")
+
+
+def run_engine_suite(port: int, role: str, pid: int, mode: str, samples: list) -> dict:
     """Run all lazyfree, stream effort-threshold, cycle-stability and buffer-control scenarios."""
     summary: dict[str, object] = {}
 
@@ -93,34 +171,30 @@ def run_engine_suite(port: int, role: str) -> dict:
         cycle_after_mem: list[int] = []
         for trial_name, close_writer in (("keep_writer", False), ("close_writer", True)):
             before = wait_lazyfree_drain(obs)
-            writer = RespClient(port, timeout=15)
-            try:
+            with closing(RespClient(port, timeout=15)) as writer:
                 load_100k_set(writer, "lf:set100k")
                 if obs.cmd("SCARD", "lf:set100k") != (":", 100_000):
                     raise AssertionError(f"{role}/{trial_name}: SCARD != 100000")
                 peak = sample_memory(obs)
-                writer.cmd_ok("UNLINK", "lf:set100k")
+                if writer.cmd("UNLINK", "lf:set100k") != (":", 1):
+                    raise AssertionError(f"{role}/{trial_name}: failed UNLINK")
                 if close_writer:
                     writer.close()
                 # Logical removal and foreground progress must be immediate.
                 if obs.cmd("EXISTS", "lf:set100k") != (":", 0) or obs.cmd("PING") != ("+", "PONG"):
                     raise AssertionError(f"{role}/{trial_name}: key still visible or foreground blocked after UNLINK")
                 after = wait_lazyfree_drain(obs, timeout_s=5.0)
-            finally:
-                writer.close()
-            # Ensure memory settles once lazyfree completes.
-            deadline = time.monotonic() + 5.0
-            while after["used_memory"] > before["used_memory"] + (peak["used_memory"] - before["used_memory"]) * 0.25 and time.monotonic() < deadline:
-                time.sleep(0.05)
-                after = sample_memory(obs)
+                # The keep-writer trial must not rely on disconnect to pass.
+                deadline = time.monotonic() + 5.0
+                target = before["used_memory"] + (peak["used_memory"] - before["used_memory"]) * 0.25
+                while after["used_memory"] > target and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    after = sample_memory(obs)
 
-            freed_delta = after["lazyfreed_objects"] - before["lazyfreed_objects"]
+            samples.append({"trial": trial_name, "before": before, "peak": peak, "after": after})
+            freed_delta = require_completion(f"{role}/{trial_name}", before, after, 1)
             reclaimed = peak["used_memory"] - after["used_memory"]
             growth = peak["used_memory"] - before["used_memory"]
-            if after["lazyfree_pending_objects"] != 0:
-                raise AssertionError(f"{role}/{trial_name}: lazyfree_pending_objects stuck at {after['lazyfree_pending_objects']}")
-            if freed_delta != 1:
-                raise AssertionError(f"{role}/{trial_name}: expected lazyfreed_objects delta == 1, got {freed_delta}")
             if growth <= 1_000_000 or reclaimed < int(growth * 0.70):
                 raise AssertionError(
                     f"{role}/{trial_name}: insufficient reclamation: before={before['used_memory']} peak={peak['used_memory']} after={after['used_memory']}"
@@ -137,6 +211,8 @@ def run_engine_suite(port: int, role: str) -> dict:
         before_fl = wait_lazyfree_drain(obs)
         with closing(RespClient(port, timeout=15)) as writer:
             load_100k_set(writer, "lf:flushset")
+            if obs.cmd("SCARD", "lf:flushset") != (":", 100_000):
+                raise AssertionError(f"{role}: incomplete FLUSHDB seed")
             peak_fl = sample_memory(obs)
             writer.cmd_ok("FLUSHDB", "ASYNC")
             if obs.cmd("DBSIZE") != (":", 0) or obs.cmd("PING") != ("+", "PONG"):
@@ -148,7 +224,9 @@ def run_engine_suite(port: int, role: str) -> dict:
                 after_fl = sample_memory(obs)
         fl_growth = peak_fl["used_memory"] - before_fl["used_memory"]
         fl_reclaimed = peak_fl["used_memory"] - after_fl["used_memory"]
-        if after_fl["lazyfree_pending_objects"] != 0 or fl_reclaimed < int(fl_growth * 0.70):
+        samples.append({"trial": "flush", "before": before_fl, "peak": peak_fl, "after": after_fl})
+        require_completion(f"{role}/FLUSHDB ASYNC", before_fl, after_fl, 1)
+        if fl_growth <= 1_000_000 or fl_reclaimed < int(fl_growth * 0.70):
             raise AssertionError(
                 f"{role}: FLUSHDB ASYNC failed reclamation: before={before_fl} peak={peak_fl} after={after_fl}"
             )
@@ -158,7 +236,7 @@ def run_engine_suite(port: int, role: str) -> dict:
             raise AssertionError(f"{role}: CONFIG RESETSTAT did not zero lazyfreed_objects: {post_reset}")
         summary["flushdb_async_and_resetstat"] = {"reclaimed_ok": True, "resetstat_zeroed": True}
 
-        # 3. 1,000-record stream with stream-node-max-entries 5 + XGROUP/XREADGROUP/XDEL/XACK + UNLINK -> MUST lazyfree (delta >= 1)
+        # 3. A 1,000-record stream with pending deliveries is one detached key.
         obs.cmd_ok("CONFIG", "SET", "stream-node-max-entries", "5")
         with closing(RespClient(port, timeout=15)) as writer:
             # Pipeline 1000 XADD entries quickly.
@@ -166,17 +244,23 @@ def run_engine_suite(port: int, role: str) -> dict:
             for i in range(1000):
                 wire.extend(resp_encode("XADD", "lf:big_stream", "*", "f", f"val_{i:04d}"))
             writer.sock.sendall(bytes(wire))
-            ids = [writer.read_reply()[1] for _ in range(1000)]
+            replies = [writer.read_reply() for _ in range(1000)]
+            ids = [value for kind, value in replies if kind == "$" and value]
+            if len(set(ids)) != 1000 or obs.cmd("XLEN", "lf:big_stream") != (":", 1000):
+                raise AssertionError(f"{role}: incomplete stream population")
             writer.cmd_ok("XGROUP", "CREATE", "lf:big_stream", "g1", "0")
             writer.cmd_ok("XREADGROUP", "GROUP", "g1", "c1", "COUNT", "50", "STREAMS", "lf:big_stream", ">")
-            writer.cmd_ok("XACK", "lf:big_stream", "g1", *ids[:20])
-            writer.cmd_ok("XDEL", "lf:big_stream", *ids[:10])
+            if (writer.cmd("XACK", "lf:big_stream", "g1", *ids[:20]) != (":", 20)
+                    or writer.cmd("XDEL", "lf:big_stream", *ids[:10]) != (":", 10)
+                    or writer.cmd("XDEL", "lf:big_stream", *ids[20:30]) != (":", 10)
+                    or obs.cmd_ok("XPENDING", "lf:big_stream", "g1")[0] != (":", 30)):
+                raise AssertionError(f"{role}: unexpected stream pending list or deletion count")
             before_big = wait_lazyfree_drain(obs)
-            writer.cmd_ok("UNLINK", "lf:big_stream")
+            if writer.cmd("UNLINK", "lf:big_stream") != (":", 1):
+                raise AssertionError(f"{role}: large stream not removed")
             after_big = wait_lazyfree_drain(obs, timeout_s=5.0)
-        big_delta = after_big["lazyfreed_objects"] - before_big["lazyfreed_objects"]
-        if big_delta < 1 or after_big["lazyfree_pending_objects"] != 0:
-            raise AssertionError(f"{role}: 1000-entry stream (node cap 5) did not lazyfree: before={before_big} after={after_big}")
+        samples.append({"trial": "large_stream", "before": before_big, "after": after_big})
+        big_delta = require_completion(f"{role}/large stream", before_big, after_big, 1)
         summary["large_stream_unlink"] = {"lazyfreed_delta": big_delta}
 
         # 4. Small stream after XGROUP DESTROY + UNLINK -> MUST free synchronously (delta == 0)
@@ -185,13 +269,14 @@ def run_engine_suite(port: int, role: str) -> dict:
                 writer.cmd_ok("XADD", "lf:small_stream", "*", "f", f"s{i}")
             writer.cmd_ok("XGROUP", "CREATE", "lf:small_stream", "g_small", "0")
             writer.cmd_ok("XREADGROUP", "GROUP", "g_small", "c1", "COUNT", "1", "STREAMS", "lf:small_stream", ">")
-            writer.cmd_ok("XGROUP", "DESTROY", "lf:small_stream", "g_small")
+            if writer.cmd("XGROUP", "DESTROY", "lf:small_stream", "g_small") != (":", 1):
+                raise AssertionError(f"{role}: small stream group still present")
             before_small = wait_lazyfree_drain(obs)
-            writer.cmd_ok("UNLINK", "lf:small_stream")
+            if writer.cmd("UNLINK", "lf:small_stream") != (":", 1):
+                raise AssertionError(f"{role}: small stream not removed")
             after_small = wait_lazyfree_drain(obs, timeout_s=5.0)
-        small_delta = after_small["lazyfreed_objects"] - before_small["lazyfreed_objects"]
-        if small_delta != 0 or after_small["lazyfree_pending_objects"] != 0:
-            raise AssertionError(f"{role}: small stream after XGROUP DESTROY unexpectedly lazyfreed: delta={small_delta}")
+        samples.append({"trial": "small_stream", "before": before_small, "after": after_small})
+        small_delta = require_completion(f"{role}/small stream", before_small, after_small, 0)
         summary["small_stream_unlink"] = {"lazyfreed_delta": small_delta}
 
         # 5. Large read/reply buffer control (ECHO 512 KiB, no stored collection) -> close writer -> memory returns to baseline.
@@ -207,7 +292,8 @@ def run_engine_suite(port: int, role: str) -> dict:
             buf_writer.close()
         time.sleep(0.15)
         after_echo_closed = sample_memory(obs)
-        # Neither open (after full reply flush) nor closed writer may retain >= 384 KiB of ghost buffer charges.
+        samples.append({"trial": "echo", "before": baseline_buf, "open": after_echo_open,
+                        "after": after_echo_closed})
         retained_after_close = after_echo_closed["used_memory"] - baseline_buf["used_memory"]
         if retained_after_close > 256 * 1024:
             raise AssertionError(
@@ -219,16 +305,103 @@ def run_engine_suite(port: int, role: str) -> dict:
             "retained_under_256k_after_close": True,
             "open_clients_normal_under_256k": after_echo_open["mem_clients_normal"] < 256 * 1024,
         }
+        if mode == "strict":
+            for operation in ("UNLINK", "FLUSHDB", "EXISTS"):
+                check_wide_request(obs, port, pid, operation, samples)
+            summary["single_request_members"] = 100_000
+        _live_pair.require_server_pid(obs, pid)
 
     return summary
 
 
+def server_delete_trials(port, pid, samples):
+    """Compare live replies and completed work with the user policy set oppositely."""
+    trials = {}
+    members = [str(i) for i in range(1024)]
+    expected = sorted(m.encode() for m in members)
+    with closing(RespClient(port)) as writer, closing(RespClient(port)) as obs:
+        _live_pair.require_server_pid(writer, pid)
+        for enabled in ("no", "yes"):
+            writer.cmd_ok("CONFIG", "SET", "lazyfree-lazy-server-del", enabled)
+            writer.cmd_ok("CONFIG", "SET", "lazyfree-lazy-user-del", "yes" if enabled == "no" else "no")
+            for command in (
+                "SET k x", "SET k x XX", "SET k x NX", "SET k x KEEPTTL",
+                "SET k x EX 30", "SET k x XX PX 30000", "SET k x NX PX 30000",
+                "MSET k x", "GETSET k x", "SET k x GET", "COPY src k REPLACE",
+                "RENAME src k", "RENAMENX src k", "RESTORE k 0 payload REPLACE",
+                "SUNIONSTORE k empty", "SUNIONSTORE k other", "ZUNIONSTORE k 1 empty",
+                "BITOP OR k src", "SUNION k", "SDIFF k other", "SINTER k", "SMEMBERS k",
+                "SPOP k 0", "SPOP k 1", "SPOP k 853", "SPOP k 854", "SPOP k 1023",
+                "SPOP k 1024", "SPOP k 1025", "DEL k", "UNLINK k",
+            ):
+                label = f"{enabled}/{command}"
+                writer.cmd_ok("FLUSHDB", "SYNC")
+                writer.cmd_ok("SET", "src", "x")
+                writer.cmd_ok("SADD", "other", "unrelated")
+                # Both strict and hardened modes can accept these same two frames.
+                for start in (0, 512):
+                    if writer.cmd("SADD", "k", *members[start:start+512]) != (":", 512):
+                        raise AssertionError(f"{label}: seed failed")
+                if writer.cmd("EXPIRE", "k", "300") != (":", 1):
+                    raise AssertionError(f"{label}: missing key")
+                expiry = obs.cmd_ok("PEXPIRETIME", "k")
+                args = command.split()
+                if args[0] == "RESTORE":
+                    args[3] = writer.cmd_ok("DUMP", "src")
+                before = wait_lazyfree_drain(obs)
+                kind, reply = writer.cmd(*args)
+                after = wait_lazyfree_drain(obs)
+                delta = after["lazyfreed_objects"] - before["lazyfreed_objects"]
+                key_type = obs.cmd_ok("TYPE", "k")
+                deadline = obs.cmd_ok("PEXPIRETIME", "k")
+                ttl = "kept" if deadline == expiry else "replaced" if deadline > 0 else deadline
+                if key_type == "set":
+                    stored = obs.cmd_ok("SMEMBERS", "k")
+                    live = sorted(m for tag, m in stored if tag == "$")
+                    if len(live) != len(stored):
+                        raise AssertionError(f"{label}: unexpected stored member type")
+                else:
+                    live = []
+                if kind == "*":
+                    values = sorted(m for tag, m in reply if tag == "$")
+                    if len(values) != len(reply):
+                        raise AssertionError(f"{label}: unexpected member type")
+                    if args[0] == "SPOP":
+                        if len(values) != min(1024, int(args[-1])) or sorted(values + live) != expected:
+                            raise AssertionError(f"{label}: lost or repeated member")
+                        reply = len(values)
+                    else:
+                        if values != expected:
+                            raise AssertionError(f"{label}: incorrect set result")
+                        reply = len(values)
+                if key_type == "string" and obs.cmd("GET", "k") != ("$", b"x"):
+                    raise AssertionError(f"{label}: wrong replacement")
+                if key_type == "set" and args[0] != "SPOP":
+                    wanted = [b"unrelated"] if args[0] == "SUNIONSTORE" else expected
+                    if live != wanted:
+                        raise AssertionError(f"{label}: wrong stored set")
+                if isinstance(reply, bytes):
+                    reply = reply.hex()
+                trials[label] = [kind, reply, key_type, len(live), ttl, delta]
+                samples.append({"trial": label, "before": before, "after": after,
+                                "input_sha256": sha256_hex(resp_encode(*args)),
+                                "result": trials[label]})
+        _live_pair.require_server_pid(obs, pid)
+    return trials
+
+
 def run_self_test() -> None:
-    """Deliberately failing control: prove zero lazyfreed_objects after 100k UNLINK is caught."""
-    fake_delta = 0
-    if fake_delta == 1:
-        raise AssertionError("SELF-TEST FAILED")
-    print("SELF-TEST PASS: missing lazyfree completion (lazyfreed_objects delta=0 on 100k set) is caught")
+    before = {"lazyfreed_objects": 8, "lazyfree_pending_objects": 0}
+    require_completion("single", before, dict(before, lazyfreed_objects=9), 1)
+    require_completion("inline", before, before, 0)
+    for label, completed, pending in (("missing", 8, 0), ("double", 10, 0), ("pending", 9, 1)):
+        after = {"lazyfreed_objects": completed, "lazyfree_pending_objects": pending}
+        try:
+            require_completion(label, before, after, 1)
+        except AssertionError:
+            continue
+        raise AssertionError(f"validator accepted {label} completion")
+    print("SELF-TEST PASS: completion check detects missing, double and outstanding releases")
 
 
 def main() -> int:
@@ -255,35 +428,65 @@ def main() -> int:
     if args.redis_sha256:
         bin_argv.extend(["--redis-sha256", args.redis_sha256])
     candidate, oracle = _live_pair.binaries(bin_argv)
-    fr_bin, fr_sha = candidate
-    rd_bin, rd_sha = oracle
+    fr_sha, rd_sha = candidate[1], oracle[1]
     revision = git_revision()
-    records: list[dict] = []
-
-    with tempfile.TemporaryDirectory(prefix="fr-lazyfree-gate-") as tmp:
-        work = Path(tmp)
+    run_self_test()
+    failed = False
+    with ExitStack() as logs:
+        report = None
+        if args.log_jsonl is not None:
+            args.log_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            report = logs.enter_context(args.log_jsonl.open("w", encoding="utf-8"))
         for mode in ("strict", "hardened"):
             t0 = time.monotonic()
-            fr_dir = work / f"fr_{mode}"
-            rd_dir = work / f"rd_{mode}"
-            fr_dir.mkdir(parents=True, exist_ok=True)
-            rd_dir.mkdir(parents=True, exist_ok=True)
-            with ExitStack() as stack:
-                _, fr_port = _live_pair.start(
-                    stack, "candidate", fr_bin, fr_sha, False, os.environ.copy(), False,
-                    extra_args=("--mode", mode), data_dir=fr_dir,
-                )
-                _, rd_port = _live_pair.start(
-                    stack, "oracle", rd_bin, rd_sha, False, os.environ.copy(), False,
-                    data_dir=rd_dir,
-                )
-                rd_res = run_engine_suite(rd_port, f"oracle/{mode}")
-                fr_res = run_engine_suite(fr_port, f"candidate/{mode}")
-            if fr_res != rd_res:
-                raise AssertionError(f"lazyfree parity mismatch ({mode}):\n  fr={fr_res}\n  rd={rd_res}")
-            exp_digest = sha256_hex(json.dumps(rd_res, sort_keys=True).encode())
-            act_digest = sha256_hex(json.dumps(fr_res, sort_keys=True).encode())
-            records.append({
+            results, errors, lifecycle = {}, {}, {}
+            refs = []
+            for role, engine in (("oracle", oracle), ("candidate", candidate)):
+                samples = []
+                opts = ("--mode", mode) if role == "candidate" else ()
+                errors[role] = {}
+                for lane in ("lifecycle", "server-delete"):
+                    try:
+                        with ExitStack() as stack:
+                            proc, port = _live_pair.start(stack, role, *engine, False, None, False,
+                                                          extra_args=opts)
+                            if lane == "lifecycle":
+                                lifecycle[role] = run_engine_suite(port, role, proc.pid, mode, samples)
+                            else:
+                                results[role] = server_delete_trials(port, proc.pid, samples)
+                            if proc.poll() is not None:
+                                raise AssertionError(f"early process exit {proc.returncode}")
+                    except (AssertionError, OSError, RuntimeError, RespError, ValueError, KeyError) as exc:
+                        errors[role][lane] = str(exc)
+                        print(f"FAIL {mode}/{role}/{lane}: {exc}", file=sys.stderr)
+                if report is not None:
+                    path = args.log_jsonl.with_name(f"{args.log_jsonl.name}.{mode}.{role}.jsonl")
+                    with path.open("w", encoding="utf-8") as trace:
+                        for item in samples:
+                            trace.write(json.dumps(item, separators=(",", ":")) + "\n")
+                    refs.append(path.name)
+            expected, actual = results.get("oracle", {}), results.get("candidate", {})
+            paired = expected.keys() & actual.keys()
+            missing = sorted(expected.keys() ^ actual.keys())
+            diffs = sorted(k for k in paired if expected[k] != actual[k])
+            for key in diffs:
+                print(f"DIFF {mode}/{key}: oracle={expected.get(key)} candidate={actual.get(key)}")
+            lifecycle_ok = (bool(lifecycle.get("oracle"))
+                            and lifecycle.get("oracle") == lifecycle.get("candidate")
+                            and all("lifecycle" not in err for err in errors.values()))
+            if not lifecycle_ok:
+                print(f"FAIL {mode}/lifecycle: {lifecycle}", file=sys.stderr)
+            ok = bool(paired) and not any(errors.values()) and not missing and not diffs and lifecycle_ok
+            failed |= not ok
+            print(f"{mode}: lifecycle={'pass' if lifecycle_ok else 'fail'}, "
+                  f"{len(paired)} paired server-delete trials, {len(diffs)} mismatches, "
+                  f"{len(missing)} unpaired")
+
+            def result_digest(role):
+                payload = [lifecycle.get(role), results.get(role), errors.get(role)]
+                return sha256_hex(json.dumps(payload, sort_keys=True).encode())
+
+            record = {
                 "schema_version": "fr_testlog_v1",
                 "ts_utc": utc_now(),
                 "suite_id": "lazyfree_lifecycle_gate",
@@ -293,28 +496,30 @@ def main() -> int:
                 "revision": revision,
                 "candidate_sha256": fr_sha,
                 "oracle_sha256": rd_sha,
-                "input_digest": sha256_hex(f"lazyfree_5_scenarios_{mode}".encode()),
-                "expected_digest": exp_digest,
-                "actual_digest": act_digest,
-                "state_before": {"mode": mode, "scenarios": 5},
-                "state_after": fr_res,
+                "input_digest": sha256_hex(Path(__file__).read_bytes() + mode.encode()),
+                "expected_digest": result_digest("oracle"),
+                "actual_digest": result_digest("candidate"),
+                "state_before": {"mode": mode, "fresh_processes": True},
+                "state_after": {"lifecycle": lifecycle, "server_delete_trials": len(paired),
+                                "mismatches": diffs, "unpaired": missing, "errors": errors},
                 "duration_ms": int((time.monotonic() - t0) * 1000),
-                "outcome": "pass",
-                "reason_code": "lazyfree_parity_ok",
-                "exit_code": 0,
-                "replay_cmd": "python3 scripts/lazyfree_lifecycle_gate.py --bin <candidate-bin> --redis-bin <redis-7.2.4-bin>",
-                "artifact_refs": ["<log-jsonl>"],
-            })
-            print(f"PASS {mode}: 100k UNLINK (keep/close), FLUSHDB ASYNC, 1k/small streams, 512k ECHO buffer control match Redis 7.2.4")
+                "outcome": "pass" if ok else "fail",
+                "reason_code": "lazyfree_parity_ok" if ok else "lazyfree_mismatch",
+                "exit_code": int(not ok),
+                "replay_cmd": ("python3 scripts/lazyfree_lifecycle_gate.py --bin <candidate-bin> "
+                               f"--redis-bin <redis-7.2.4-bin> --fr-sha256 {fr_sha} "
+                               f"--redis-sha256 {rd_sha} --log-jsonl lazyfree.jsonl"),
+                "artifact_refs": refs,
+            }
+            if report is not None:
+                report.write(json.dumps(record, separators=(",", ":")) + "\n")
+                report.flush()
 
-        run_self_test()
-
-    if args.log_jsonl is not None:
-        args.log_jsonl.parent.mkdir(parents=True, exist_ok=True)
-        args.log_jsonl.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
+    if failed:
+        return 1
 
     print(
-        f"PASS — lazyfree lifecycle gate verified (strict+hardened, 10 paired runs, "
+        f"PASS — lazyfree lifecycle gate verified (strict+hardened, "
         f"candidate={fr_sha[:12]}, oracle={rd_sha[:12]})"
     )
     return 0

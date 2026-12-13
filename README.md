@@ -1177,6 +1177,24 @@ For streams, the current entries-per-node limit says little about an older strea
 
 The worker starts on demand. A queue of 64 jobs limits the backlog by job count. A single job can own a whole database, so its byte cost still matters. When the queue is full or the thread cannot start, the event loop drops the value inline and gives it no background completion credit. A flush can also spend time walking keys in a shared dictionary or computing an uncached memory estimate before handoff. The persistence paths retire an idle worker before checking whether a fork is safe. With a busy worker, the single-thread check directs the operation to synchronous persistence.
 
+#### What an overwrite costs
+
+Replacing a large set with a three-byte string can put the cost of destroying the set on the client's request path. Redis separates `lazyfree-lazy-server-del`, which covers values discarded while executing another command, from `lazyfree-lazy-user-del`, which controls an explicit `DEL`. With the former enabled and the latter disabled, `SET k new KEEPTTL` can leave the name and deadline intact while handing the previous set to a worker. A failed `SET k new NX` leaves the original set in place and has nothing to hand off.
+
+The unit of work matters for commands that build intermediate sets. For example, start with a hash table containing the integers 0 through 1,023. Redis 7.2.4 uses the size of the remainder to decide which members to move during `SPOP`. The table shows the change in `lazyfreed_objects` after the queue drains with server-side lazy deletion enabled.
+
+| Request on a fresh copy | Work performed by Redis | Completed objects |
+|---|---|---:|
+| `SPOP k 853` | Five times the 171 survivors exceeds 853. Pop members from the existing table. | 0 |
+| `SPOP k 854` | Five times the 170 survivors fits within 854. Move the survivors into a new set and release the old table. | 1 |
+| `SPOP k 1024` | Build the reply through the single-input union path, then discard both its temporary set and the source. | 2 |
+
+The [lifecycle probe](scripts/lazyfree_lifecycle_gate.py) runs 31 operations with the two settings opposed, then reverses them. It drains previous work before sampling. For random pops it combines the reply and the surviving members and checks that every original member occurs exactly once. It also checks the reply type, stored value, deadline behavior and completion count. An independent process runs the large-request checks so a failure there still leaves a usable comparison of the 62 operations.
+
+FrankenRedis executables `3b493211` and `5472ae1b` differed from Redis in 19 of the 62 comparisons in each mode. All 19 involved the completion count. For example, replacing the large set with `SET k x` completed one background release on Redis and zero on both executables. On `f6082e1a` the count differed in 22 cases per mode, including explicit `UNLINK`. These measurements identify binaries by SHA-256 prefix.
+
+Snapshot recovery answers a separate question. On `3b493211` and Redis `e837dbb2`, a writer replaced a 100,000-member set either directly or after `UNLINK` and immediately requested `BGSAVE`. All four fresh processes loaded exactly one key containing the replacement. Checking the snapshot alone would have missed the difference in how the servers released the old set.
+
 #### Reading the counters together
 
 Use one persistent connection for the write and a second for observation. Record the writer's `CLIENT ID` before sending a large request. From the observer, sample `DBSIZE`, `INFO memory` and `CLIENT LIST ID <writer-id>` immediately after deletion, again after a second, and once more after the writer disconnects.
