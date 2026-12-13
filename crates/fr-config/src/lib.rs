@@ -121,7 +121,7 @@ impl SensitiveFile {
 #[cfg(unix)]
 fn claim_warning(next: &std::sync::atomic::AtomicU64, now: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    next.fetch_update(Relaxed, Relaxed, |deadline| {
+    next.try_update(Relaxed, Relaxed, |deadline| {
         (now >= deadline).then_some(now.saturating_add(60))
     })
     .is_ok()
@@ -306,7 +306,549 @@ impl RuntimePolicy {
             },
         }
     }
+
+    /// Evaluate a consequential policy site using explicit deterministic rules.
+    ///
+    /// Fixed rules never invent a calibrated probability or confidence score.
+    #[must_use]
+    pub fn decide_fixed_audited(
+        &self,
+        threat: ThreatClass,
+        preferred_deviation: Option<HardenedDeviationCategory>,
+    ) -> AuditedDecision {
+        let (action, severity) = self.decide(threat, preferred_deviation);
+        let fallback_reason = match (self.mode, action) {
+            (Mode::Strict, _) => DecisionFallbackReason::StrictModeOverride,
+            (Mode::Hardened, DecisionAction::RejectNonAllowlisted) => {
+                DecisionFallbackReason::NonAllowlistedDeviation
+            }
+            _ => DecisionFallbackReason::None,
+        };
+        AuditedDecision {
+            action,
+            severity,
+            kind: DecisionKind::FixedRule {
+                rule_version: POLICY_RULE_VERSION,
+            },
+            rule_version: POLICY_RULE_VERSION,
+            calibrated_confidence: None,
+            fallback_reason,
+            expected_loss_fail_closed: None,
+            expected_loss_bounded_defense: None,
+        }
+    }
+
+    /// Evaluate an optional risk-estimated decision under an asymmetric loss table,
+    /// falling back deterministically to `FailClosed` on strict mode, non-allowlisted
+    /// deviations, missing/non-finite/stale signals, drift threshold breaches, or ties.
+    ///
+    /// Security invariant: degraded confidence or calibration drift can NEVER expand
+    /// privileges beyond `self.decide(threat, preferred_deviation)`.
+    #[must_use]
+    pub fn decide_calibrated_or_fallback(
+        &self,
+        threat: ThreatClass,
+        preferred_deviation: Option<HardenedDeviationCategory>,
+        signal: &RiskSignal,
+        loss_table: &AsymmetricLossTable,
+        model_version: &'static str,
+    ) -> AuditedDecision {
+        let fixed = self.decide_fixed_audited(threat, preferred_deviation);
+        if fixed.action != DecisionAction::BoundedDefense {
+            return fixed;
+        }
+
+        let fail_closed_with =
+            |reason: DecisionFallbackReason, loss_fc: Option<f64>, loss_bd: Option<f64>| {
+                AuditedDecision {
+                    action: DecisionAction::FailClosed,
+                    severity: DriftSeverity::S0,
+                    kind: DecisionKind::CalibratedRisk {
+                        model_version,
+                        calibration_metric: "brier_score",
+                        max_brier: signal.max_brier_drift,
+                    },
+                    rule_version: POLICY_RULE_VERSION,
+                    calibrated_confidence: None,
+                    fallback_reason: reason,
+                    expected_loss_fail_closed: loss_fc,
+                    expected_loss_bounded_defense: loss_bd,
+                }
+            };
+
+        if loss_table.validate().is_err() {
+            return fail_closed_with(DecisionFallbackReason::NonFiniteSignal, None, None);
+        }
+        let Some(hostile_prob) = signal.hostile_probability else {
+            return fail_closed_with(DecisionFallbackReason::MissingSignal, None, None);
+        };
+        if !hostile_prob.is_finite() {
+            return fail_closed_with(DecisionFallbackReason::NonFiniteSignal, None, None);
+        }
+        if !(0.0_f64..=1.0_f64).contains(&hostile_prob) {
+            return fail_closed_with(DecisionFallbackReason::OutOfRangeProbability, None, None);
+        }
+        if signal.signal_age_ms > signal.max_signal_age_ms {
+            return fail_closed_with(DecisionFallbackReason::StaleSignal, None, None);
+        }
+        let Some(drift) = signal.observed_brier_drift else {
+            return fail_closed_with(DecisionFallbackReason::MissingSignal, None, None);
+        };
+        if !drift.is_finite()
+            || !signal.max_brier_drift.is_finite()
+            || signal.max_brier_drift < 0.0_f64
+        {
+            return fail_closed_with(DecisionFallbackReason::NonFiniteSignal, None, None);
+        }
+        if drift < 0.0_f64 {
+            return fail_closed_with(DecisionFallbackReason::OutOfRangeProbability, None, None);
+        }
+        if drift > signal.max_brier_drift {
+            return fail_closed_with(DecisionFallbackReason::DriftThresholdExceeded, None, None);
+        }
+
+        let loss_fc = loss_table.expected_loss_fail_closed(hostile_prob);
+        let loss_bd = loss_table.expected_loss_bounded_defense(hostile_prob);
+        if !loss_fc.is_finite() || !loss_bd.is_finite() {
+            return fail_closed_with(DecisionFallbackReason::NonFiniteSignal, None, None);
+        }
+
+        if (loss_bd - loss_fc).abs() <= f64::EPSILON {
+            fail_closed_with(
+                DecisionFallbackReason::TieBrokenFailClosed,
+                Some(loss_fc),
+                Some(loss_bd),
+            )
+        } else if loss_bd < loss_fc {
+            AuditedDecision {
+                action: DecisionAction::BoundedDefense,
+                severity: DriftSeverity::S1,
+                kind: DecisionKind::CalibratedRisk {
+                    model_version,
+                    calibration_metric: "brier_score",
+                    max_brier: signal.max_brier_drift,
+                },
+                rule_version: POLICY_RULE_VERSION,
+                calibrated_confidence: Some(1.0_f64 - hostile_prob),
+                fallback_reason: DecisionFallbackReason::None,
+                expected_loss_fail_closed: Some(loss_fc),
+                expected_loss_bounded_defense: Some(loss_bd),
+            }
+        } else {
+            fail_closed_with(
+                DecisionFallbackReason::LowConfidenceFailClosed,
+                Some(loss_fc),
+                Some(loss_bd),
+            )
+        }
+    }
 }
+
+pub const POLICY_RULE_VERSION: &str = "fr_policy_rules_v1";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DecisionKind {
+    FixedRule {
+        rule_version: &'static str,
+    },
+    CalibratedRisk {
+        model_version: &'static str,
+        calibration_metric: &'static str,
+        max_brier: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecisionFallbackReason {
+    None,
+    StrictModeOverride,
+    NonAllowlistedDeviation,
+    MissingSignal,
+    NonFiniteSignal,
+    OutOfRangeProbability,
+    StaleSignal,
+    DriftThresholdExceeded,
+    LowConfidenceFailClosed,
+    TieBrokenFailClosed,
+}
+
+impl DecisionFallbackReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::StrictModeOverride => "strict_mode_override",
+            Self::NonAllowlistedDeviation => "non_allowlisted_deviation",
+            Self::MissingSignal => "missing_signal",
+            Self::NonFiniteSignal => "non_finite_signal",
+            Self::OutOfRangeProbability => "out_of_range_probability",
+            Self::StaleSignal => "stale_signal",
+            Self::DriftThresholdExceeded => "drift_threshold_exceeded",
+            Self::LowConfidenceFailClosed => "low_confidence_fail_closed",
+            Self::TieBrokenFailClosed => "tie_broken_fail_closed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsymmetricLossTable {
+    pub loss_fail_closed_when_benign: f64,
+    pub loss_fail_closed_when_hostile: f64,
+    pub loss_bounded_defense_when_benign: f64,
+    pub loss_bounded_defense_when_hostile: f64,
+}
+
+impl AsymmetricLossTable {
+    #[must_use]
+    pub const fn conservative_default() -> Self {
+        Self {
+            loss_fail_closed_when_benign: 4.0,
+            loss_fail_closed_when_hostile: 1.0,
+            loss_bounded_defense_when_benign: 1.0,
+            loss_bounded_defense_when_hostile: 10.0,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.loss_fail_closed_when_benign,
+            self.loss_fail_closed_when_hostile,
+            self.loss_bounded_defense_when_benign,
+            self.loss_bounded_defense_when_hostile,
+        ];
+        if values.iter().any(|v| !v.is_finite() || *v < 0.0_f64) {
+            return Err("loss table values must be finite and non-negative");
+        }
+        if self.loss_bounded_defense_when_hostile <= self.loss_fail_closed_when_hostile {
+            return Err(
+                "hostile loss must be strictly higher for bounded defense than fail-closed",
+            );
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn expected_loss_fail_closed(&self, hostile_prob: f64) -> f64 {
+        (hostile_prob * self.loss_fail_closed_when_hostile)
+            + ((1.0_f64 - hostile_prob) * self.loss_fail_closed_when_benign)
+    }
+
+    #[must_use]
+    pub fn expected_loss_bounded_defense(&self, hostile_prob: f64) -> f64 {
+        (hostile_prob * self.loss_bounded_defense_when_hostile)
+            + ((1.0_f64 - hostile_prob) * self.loss_bounded_defense_when_benign)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RiskSignal {
+    pub hostile_probability: Option<f64>,
+    pub signal_age_ms: u64,
+    pub max_signal_age_ms: u64,
+    pub observed_brier_drift: Option<f64>,
+    pub max_brier_drift: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuditedDecision {
+    pub action: DecisionAction,
+    pub severity: DriftSeverity,
+    pub kind: DecisionKind,
+    pub rule_version: &'static str,
+    pub calibrated_confidence: Option<f64>,
+    pub fallback_reason: DecisionFallbackReason,
+    pub expected_loss_fail_closed: Option<f64>,
+    pub expected_loss_bounded_defense: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoldoutSample {
+    pub predicted_prob: f64,
+    pub observed_hostile: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoldoutCalibrationReport {
+    pub sample_count: usize,
+    pub brier_score: f64,
+    pub expected_calibration_error: f64,
+    pub observed_loss_fixed_fail_closed: f64,
+    pub observed_loss_calibrated: f64,
+    pub drift_alarm: bool,
+}
+
+pub fn evaluate_calibration_holdout(
+    samples: &[HoldoutSample],
+    loss_table: &AsymmetricLossTable,
+    max_brier_drift: f64,
+) -> Result<HoldoutCalibrationReport, &'static str> {
+    loss_table.validate()?;
+    if samples.is_empty() {
+        return Err("holdout population must be non-empty");
+    }
+    if !max_brier_drift.is_finite() || max_brier_drift < 0.0_f64 {
+        return Err("max_brier_drift must be finite and non-negative");
+    }
+
+    let mut brier_sum = 0.0_f64;
+    let mut fixed_loss_sum = 0.0_f64;
+    let mut calibrated_loss_sum = 0.0_f64;
+    let mut bin_counts = [0_usize; 10];
+    let mut bin_prob_sum = [0.0_f64; 10];
+    let mut bin_obs_sum = [0.0_f64; 10];
+
+    for sample in samples {
+        if !sample.predicted_prob.is_finite()
+            || !(0.0_f64..=1.0_f64).contains(&sample.predicted_prob)
+        {
+            return Err("holdout predicted_prob must be finite and within [0.0, 1.0]");
+        }
+        let y = if sample.observed_hostile {
+            1.0_f64
+        } else {
+            0.0_f64
+        };
+        let diff = sample.predicted_prob - y;
+        brier_sum += diff * diff;
+
+        let bin = ((sample.predicted_prob * 10.0_f64).floor() as usize).min(9);
+        bin_counts[bin] += 1;
+        bin_prob_sum[bin] += sample.predicted_prob;
+        bin_obs_sum[bin] += y;
+
+        fixed_loss_sum += if sample.observed_hostile {
+            loss_table.loss_fail_closed_when_hostile
+        } else {
+            loss_table.loss_fail_closed_when_benign
+        };
+        let loss_bd = loss_table.expected_loss_bounded_defense(sample.predicted_prob);
+        let loss_fc = loss_table.expected_loss_fail_closed(sample.predicted_prob);
+        let choose_bd = (loss_bd - loss_fc).abs() > f64::EPSILON && loss_bd < loss_fc;
+        calibrated_loss_sum += match (choose_bd, sample.observed_hostile) {
+            (true, true) => loss_table.loss_bounded_defense_when_hostile,
+            (true, false) => loss_table.loss_bounded_defense_when_benign,
+            (false, true) => loss_table.loss_fail_closed_when_hostile,
+            (false, false) => loss_table.loss_fail_closed_when_benign,
+        };
+    }
+
+    let n = samples.len() as f64;
+    let brier_score = brier_sum / n;
+    let mut ece = 0.0_f64;
+    for bin in 0..10 {
+        if bin_counts[bin] > 0 {
+            let count = bin_counts[bin] as f64;
+            let avg_prob = bin_prob_sum[bin] / count;
+            let avg_obs = bin_obs_sum[bin] / count;
+            ece += (count / n) * (avg_prob - avg_obs).abs();
+        }
+    }
+
+    Ok(HoldoutCalibrationReport {
+        sample_count: samples.len(),
+        brier_score,
+        expected_calibration_error: ece,
+        observed_loss_fixed_fail_closed: fixed_loss_sum / n,
+        observed_loss_calibrated: calibrated_loss_sum / n,
+        drift_alarm: brier_score > max_brier_drift,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecisionSiteDescriptor {
+    pub site_id: &'static str,
+    pub subsystem: &'static str,
+    pub symbol: &'static str,
+    pub kind: DecisionKind,
+    pub fallback_action: DecisionAction,
+    pub invariant_boundary: &'static str,
+    pub test_selector: &'static str,
+}
+
+/// Complete inventory of consequential decision sites across FrankenRedis.
+///
+/// Every active production decision site is an explicit deterministic fixed rule
+/// (`DecisionKind::FixedRule`) with `calibrated_confidence = None` — no fabricated
+/// probabilities and no autonomous model bypass of strict compatibility, ACLs,
+/// ordering, or repair proofs.
+pub const CONSEQUENTIAL_DECISION_SITES: [DecisionSiteDescriptor; 16] = [
+    DecisionSiteDescriptor {
+        site_id: "fr-config.policy.decide",
+        subsystem: "fr-config",
+        symbol: "RuntimePolicy::decide",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "strict mode always FailClosed; hardened only allows listed categories",
+        test_selector: "fixed_rule_audit_inventory_and_calibrated_fallback_invariants",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-config.compat.gate",
+        subsystem: "fr-config",
+        symbol: "CompatibilityGate::hardened",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "strict preserves Redis INT_MAX/proto-max-bulk-len; hardened clamps 1024/8MiB",
+        test_selector: "strict_gate_is_redis_compatible_hardened_gate_caps",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-config.tls.allowlist",
+        subsystem: "fr-config",
+        symbol: "evaluate_tls_hardened_deviation",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "external TLS per xzdbc; nonzero tls-port fails closed",
+        test_selector: "fr_p2c_009_u013_hardened_gate_rejects_non_allowlisted_deviation",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-eventloop.tick.budget",
+        subsystem: "fr-eventloop",
+        symbol: "TickBudget",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "deterministic per-tick read/write/timer bounds; no phase reordering",
+        test_selector: "fr_p2c_001_unit_contract_smoke",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-eventloop.expire.budget",
+        subsystem: "fr-eventloop",
+        symbol: "plan_active_expire_cycle",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "deterministic active-expire sample cap and modulo DB cursor rotation",
+        test_selector: "fr_p2c_008_u002_active_expire_cycle_budget_is_deterministic",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-runtime.admission.auth_acl",
+        subsystem: "fr-runtime",
+        symbol: "Runtime::execute_frame_admission",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "NOAUTH and ACL NOPERM precede command mutation; no probabilistic bypass",
+        test_selector: "fr_p2c_004_u005_noauth_gate_runs_before_dispatch",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-runtime.auth.backoff",
+        subsystem: "fr-runtime",
+        symbol: "AuthBackoffState",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "bounded hardened exponential backoff; strict replies unchanged",
+        test_selector: "hardened_auth_backoff_throttles_bounds_memory_and_tls_port_fails_closed",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-runtime.memory.eviction",
+        subsystem: "fr-runtime",
+        symbol: "Runtime::enforce_maxmemory_before_dispatch",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "deterministic maxmemory-policy selection and OOM rejection before writes",
+        test_selector: "maxmemory_pass_propagates_expiry_and_eviction_in_logical_db_order",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-server.connection.admission",
+        subsystem: "fr-server",
+        symbol: "accept_over_maxclients",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "excess connections receive -ERR max number of clients reached before close",
+        test_selector: "accept_over_maxclients_replies_error_before_close",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-server.dispatch.frame_budget",
+        subsystem: "fr-server",
+        symbol: "process_buffered_frames",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "bounded per-client frame slice under contention (128 frames) vs single-client (4096)",
+        test_selector: "process_buffered_frames_defers_after_per_client_frame_budget",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-server.parser.rejection",
+        subsystem: "fr-server",
+        symbol: "handle_parse_error",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "terminal parse error replies -ERR, closes socket, logs once with null confidence",
+        test_selector: "tcp_parser_rejections_reach_ledger",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-server.pause.admission",
+        subsystem: "fr-server",
+        symbol: "ClientPauseAdmission",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "arity/unknown/ACL errors reject before queueing under CLIENT PAUSE",
+        test_selector: "tcp_pause_write_rejects_bad_arity_and_denied_commands_before_queueing",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-repl.psync.fallback",
+        subsystem: "fr-repl",
+        symbol: "decide_psync",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "replid or backlog mismatch deterministically falls back to FULLRESYNC",
+        test_selector: "fr_p2c_006_u002_psync_rejects_replid_mismatch",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-sentinel.failover.selection",
+        subsystem: "fr-sentinel",
+        symbol: "select_slave",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "deterministic replica priority/offset/runid ranking and peer quorum gating",
+        test_selector: "select_slave_prefers_lower_priority",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-persist.aof.recovery",
+        subsystem: "fr-persist",
+        symbol: "recover_aof_records",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "complete corruption fails closed without mutating stored dataset",
+        test_selector: "aof_eof_recovery_rejects_complete_corruption",
+    },
+    DecisionSiteDescriptor {
+        site_id: "fr-fec.generation.binding",
+        subsystem: "fr-fec",
+        symbol: "verify_sidecar_generation_binding",
+        kind: DecisionKind::FixedRule {
+            rule_version: POLICY_RULE_VERSION,
+        },
+        fallback_action: DecisionAction::FailClosed,
+        invariant_boundary: "cryptographic SHA-256 source_hash and RFC 6330 decode proof required; stale sidecars rejected",
+        test_selector: "gate_rejects_stale_sidecars_without_replacing_newer_primary_or_backup",
+    },
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedConfigFile {
@@ -2492,5 +3034,331 @@ mod tests {
         assert_eq!(hardened.max_bulk_len, 8 * 1024 * 1024);
         assert_eq!(RuntimePolicy::hardened().gate, hardened);
         assert_eq!(RuntimePolicy::hardened().mode, Mode::Hardened);
+    }
+
+    #[test]
+    fn fixed_rule_audit_inventory_and_calibrated_fallback_invariants() {
+        use super::{
+            AsymmetricLossTable, CONSEQUENTIAL_DECISION_SITES, DecisionFallbackReason,
+            DecisionKind, HoldoutSample, POLICY_RULE_VERSION, RiskSignal,
+            evaluate_calibration_holdout,
+        };
+
+        // 1. Every consequential decision site across all 6 subsystems is explicitly enumerated,
+        //    classified as FixedRule (never fabricating confidence), and carries a non-empty test selector.
+        let mut subsystems = std::collections::BTreeSet::new();
+        let mut site_ids = std::collections::BTreeSet::new();
+        for site in CONSEQUENTIAL_DECISION_SITES {
+            assert!(
+                site_ids.insert(site.site_id),
+                "duplicate site_id {}",
+                site.site_id
+            );
+            subsystems.insert(site.subsystem);
+            assert!(
+                matches!(
+                    site.kind,
+                    DecisionKind::FixedRule { rule_version } if rule_version == POLICY_RULE_VERSION
+                ),
+                "site {} must declare fixed rule version",
+                site.site_id
+            );
+            assert_eq!(site.fallback_action, DecisionAction::FailClosed);
+            assert!(!site.test_selector.is_empty());
+        }
+        for required in [
+            "fr-config",
+            "fr-eventloop",
+            "fr-runtime",
+            "fr-server",
+            "fr-repl",
+            "fr-sentinel",
+            "fr-persist",
+            "fr-fec",
+        ] {
+            assert!(
+                subsystems.contains(required),
+                "missing subsystem '{required}' in CONSEQUENTIAL_DECISION_SITES"
+            );
+        }
+
+        // 2. Fixed rules NEVER invent confidence and repeat identically across every threat/mode/category.
+        let strict = RuntimePolicy::default();
+        let hardened = RuntimePolicy::hardened();
+        let all_threats = [
+            ThreatClass::ParserAbuse,
+            ThreatClass::MetadataAmbiguity,
+            ThreatClass::VersionSkew,
+            ThreatClass::ResourceExhaustion,
+            ThreatClass::PersistenceTampering,
+            ThreatClass::ReplicationOrderAttack,
+            ThreatClass::AuthPolicyConfusion,
+            ThreatClass::ConfigDowngradeAbuse,
+        ];
+        let all_categories = [
+            None,
+            Some(HardenedDeviationCategory::BoundedParserDiagnostics),
+            Some(HardenedDeviationCategory::BoundedReplayRepair),
+            Some(HardenedDeviationCategory::ResourceClamp),
+            Some(HardenedDeviationCategory::MetadataSanitization),
+        ];
+        for threat in all_threats {
+            for category in all_categories {
+                let s1 = strict.decide_fixed_audited(threat, category);
+                let s2 = strict.decide_fixed_audited(threat, category);
+                assert_eq!(s1, s2);
+                assert_eq!(s1.action, DecisionAction::FailClosed);
+                assert_eq!(s1.calibrated_confidence, None);
+                assert_eq!(
+                    s1.fallback_reason,
+                    DecisionFallbackReason::StrictModeOverride
+                );
+
+                let h1 = hardened.decide_fixed_audited(threat, category);
+                let h2 = hardened.decide_fixed_audited(threat, category);
+                assert_eq!(h1, h2);
+                assert_eq!(h1.calibrated_confidence, None);
+            }
+        }
+
+        // 3. Calibrated evaluator NEVER expands privileges in strict mode or for non-allowlisted deviations.
+        let loss = AsymmetricLossTable::conservative_default();
+        let benign_signal = RiskSignal {
+            hostile_probability: Some(0.05),
+            signal_age_ms: 10,
+            max_signal_age_ms: 1_000,
+            observed_brier_drift: Some(0.04),
+            max_brier_drift: 0.12,
+        };
+        let strict_eval = strict.decide_calibrated_or_fallback(
+            ThreatClass::ParserAbuse,
+            Some(HardenedDeviationCategory::BoundedParserDiagnostics),
+            &benign_signal,
+            &loss,
+            "shadow_v1",
+        );
+        assert_eq!(strict_eval.action, DecisionAction::FailClosed);
+        assert_eq!(strict_eval.calibrated_confidence, None);
+        assert_eq!(
+            strict_eval.fallback_reason,
+            DecisionFallbackReason::StrictModeOverride
+        );
+
+        let mut restricted_hardened = RuntimePolicy::hardened();
+        restricted_hardened
+            .hardened_allowlist
+            .retain(|c| *c != HardenedDeviationCategory::BoundedParserDiagnostics);
+        let non_allowlisted = restricted_hardened.decide_calibrated_or_fallback(
+            ThreatClass::ParserAbuse,
+            Some(HardenedDeviationCategory::BoundedParserDiagnostics),
+            &benign_signal,
+            &loss,
+            "shadow_v1",
+        );
+        assert_eq!(non_allowlisted.action, DecisionAction::RejectNonAllowlisted);
+        assert_eq!(
+            non_allowlisted.fallback_reason,
+            DecisionFallbackReason::NonAllowlistedDeviation
+        );
+
+        // 4. Calibrated evaluator in hardened mode allows BoundedDefense when benign & well-calibrated,
+        //    and deterministically falls back to FailClosed on missing, NaN, out-of-range, stale,
+        //    drift-breaching, high-risk, or exact-tie inputs.
+        let ok_eval = hardened.decide_calibrated_or_fallback(
+            ThreatClass::ParserAbuse,
+            Some(HardenedDeviationCategory::BoundedParserDiagnostics),
+            &benign_signal,
+            &loss,
+            "shadow_v1",
+        );
+        assert_eq!(ok_eval.action, DecisionAction::BoundedDefense);
+        assert_eq!(ok_eval.fallback_reason, DecisionFallbackReason::None);
+        assert!(
+            ok_eval
+                .calibrated_confidence
+                .is_some_and(|c| (c - 0.95).abs() < 1e-9)
+        );
+
+        // Exact tie: 1 + 9p = 4 - 3p => 12p = 3 => p = 0.25 -> must break tie FailClosed!
+        let tie_signal = RiskSignal {
+            hostile_probability: Some(0.25),
+            ..benign_signal
+        };
+        let tie_eval = hardened.decide_calibrated_or_fallback(
+            ThreatClass::ParserAbuse,
+            Some(HardenedDeviationCategory::BoundedParserDiagnostics),
+            &tie_signal,
+            &loss,
+            "shadow_v1",
+        );
+        assert_eq!(tie_eval.action, DecisionAction::FailClosed);
+        assert_eq!(
+            tie_eval.fallback_reason,
+            DecisionFallbackReason::TieBrokenFailClosed
+        );
+        assert_eq!(tie_eval.calibrated_confidence, None);
+
+        let fallback_cases = [
+            (
+                RiskSignal {
+                    hostile_probability: None,
+                    ..benign_signal
+                },
+                DecisionFallbackReason::MissingSignal,
+            ),
+            (
+                RiskSignal {
+                    hostile_probability: Some(f64::NAN),
+                    ..benign_signal
+                },
+                DecisionFallbackReason::NonFiniteSignal,
+            ),
+            (
+                RiskSignal {
+                    hostile_probability: Some(1.5),
+                    ..benign_signal
+                },
+                DecisionFallbackReason::OutOfRangeProbability,
+            ),
+            (
+                RiskSignal {
+                    signal_age_ms: 5_000,
+                    ..benign_signal
+                },
+                DecisionFallbackReason::StaleSignal,
+            ),
+            (
+                RiskSignal {
+                    observed_brier_drift: None,
+                    ..benign_signal
+                },
+                DecisionFallbackReason::MissingSignal,
+            ),
+            (
+                RiskSignal {
+                    observed_brier_drift: Some(-0.01),
+                    ..benign_signal
+                },
+                DecisionFallbackReason::OutOfRangeProbability,
+            ),
+            (
+                RiskSignal {
+                    observed_brier_drift: Some(0.25),
+                    ..benign_signal
+                },
+                DecisionFallbackReason::DriftThresholdExceeded,
+            ),
+            (
+                RiskSignal {
+                    hostile_probability: Some(0.80),
+                    ..benign_signal
+                },
+                DecisionFallbackReason::LowConfidenceFailClosed,
+            ),
+        ];
+        for (sig, expected_reason) in fallback_cases {
+            let out = hardened.decide_calibrated_or_fallback(
+                ThreatClass::ParserAbuse,
+                Some(HardenedDeviationCategory::BoundedParserDiagnostics),
+                &sig,
+                &loss,
+                "shadow_v1",
+            );
+            assert_eq!(out.action, DecisionAction::FailClosed);
+            assert_eq!(out.fallback_reason, expected_reason);
+            assert_eq!(out.calibrated_confidence, None);
+        }
+
+        // Invalid loss table fails closed even with a benign signal.
+        let bad_loss = AsymmetricLossTable {
+            loss_bounded_defense_when_hostile: 0.5,
+            ..loss
+        };
+        assert!(bad_loss.validate().is_err());
+        let bad_loss_eval = hardened.decide_calibrated_or_fallback(
+            ThreatClass::ParserAbuse,
+            Some(HardenedDeviationCategory::BoundedParserDiagnostics),
+            &benign_signal,
+            &bad_loss,
+            "shadow_v1",
+        );
+        assert_eq!(bad_loss_eval.action, DecisionAction::FailClosed);
+        assert_eq!(
+            bad_loss_eval.fallback_reason,
+            DecisionFallbackReason::NonFiniteSignal
+        );
+
+        // Holdout input validation rejects empty, non-finite, and negative thresholds.
+        assert!(evaluate_calibration_holdout(&[], &loss, 0.12).is_err());
+        assert!(
+            evaluate_calibration_holdout(
+                &[HoldoutSample {
+                    predicted_prob: f64::NAN,
+                    observed_hostile: false,
+                }],
+                &loss,
+                0.12
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_calibration_holdout(
+                &[HoldoutSample {
+                    predicted_prob: 0.25,
+                    observed_hostile: false,
+                }],
+                &loss,
+                -0.01
+            )
+            .is_err()
+        );
+
+        // 5. Holdout calibration catches planted distribution shift via drift_alarm.
+        let calibrated_holdout = [
+            HoldoutSample {
+                predicted_prob: 0.05,
+                observed_hostile: false,
+            },
+            HoldoutSample {
+                predicted_prob: 0.10,
+                observed_hostile: false,
+            },
+            HoldoutSample {
+                predicted_prob: 0.90,
+                observed_hostile: true,
+            },
+            HoldoutSample {
+                predicted_prob: 0.95,
+                observed_hostile: true,
+            },
+        ];
+        let good_report = evaluate_calibration_holdout(&calibrated_holdout, &loss, 0.12)
+            .expect("good holdout report");
+        assert!(!good_report.drift_alarm);
+        assert!(good_report.brier_score < 0.02);
+        assert!(good_report.observed_loss_calibrated < good_report.observed_loss_fixed_fail_closed);
+
+        let shifted_holdout = [
+            HoldoutSample {
+                predicted_prob: 0.05,
+                observed_hostile: true,
+            },
+            HoldoutSample {
+                predicted_prob: 0.10,
+                observed_hostile: true,
+            },
+            HoldoutSample {
+                predicted_prob: 0.10,
+                observed_hostile: true,
+            },
+            HoldoutSample {
+                predicted_prob: 0.95,
+                observed_hostile: false,
+            },
+        ];
+        let drift_report =
+            evaluate_calibration_holdout(&shifted_holdout, &loss, 0.12).expect("drift report");
+        assert!(drift_report.drift_alarm);
+        assert!(drift_report.brier_score > 0.50);
     }
 }

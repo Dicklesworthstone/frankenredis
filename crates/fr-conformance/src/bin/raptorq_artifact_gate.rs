@@ -9,9 +9,8 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fr_fec::{
-    CODEC_ID_RAPTORQ_1_8_1, DEFAULT_CODEC_ID, ENVELOPE_SCHEMA_VERSION, ScrubOutcome,
-    decode_artifact, encode_artifact, envelope_to_json, scrub, serialize_symbol_stream,
-    verify_sidecar_gate,
+    CODEC_ID_RAPTORQ_1_8_1, ENVELOPE_SCHEMA_VERSION, ScrubOutcome, decode_artifact,
+    encode_artifact, envelope_to_json, scrub, serialize_symbol_stream, verify_sidecar_gate,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -444,20 +443,47 @@ fn usage() -> String {
 }
 
 fn repo_root() -> PathBuf {
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor.join("Cargo.toml").is_file()
+                && ancestor.join("crates/fr-conformance/fixtures").is_dir()
+            {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
     let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     candidate.canonicalize().unwrap_or(candidate)
+}
+
+fn is_sidecar_or_decode_output(name: &str) -> bool {
+    name.ends_with(".envelope.json")
+        || name.ends_with(".symbols")
+        || name.ends_with(".raptorq.json")
+        || name.ends_with(".decode_proof.json")
 }
 
 fn collect_artifact_targets(
     repo_root: &Path,
     include_phase2c: bool,
 ) -> Result<Vec<String>, String> {
+    // Explicit long-lived durability targets across baselines, fixtures, manifests,
+    // release logs, reproduction ledgers, and protected snapshots. Decode proofs
+    // and sidecar outputs live strictly outside protected inputs (artifacts/durability)
+    // to prevent self-referential recursion.
     let seed_targets = [
         "baselines/round1_conformance_baseline.json",
         "baselines/round2_protocol_negative_baseline.json",
         "crates/fr-conformance/fixtures/core_strings.json",
-        "golden_outputs/core_strings.json",
         "crates/fr-persist/tests/golden/stream_type21_vendored_redis_724.dump",
+        "artifacts/evidence/LEDGER_CONTRACT.md",
+        "artifacts/optimization/ISOMORPHISM_PROOF_ROUND1.md",
+        "artifacts/optimization/ISOMORPHISM_PROOF_ROUND2.md",
+        "artifacts/rc2_whole_system_qualification_report.json",
+        "artifacts/rc2_slo_rebaseline_report.json",
+        "artifacts/memory_calibration_gate_report.json",
+        "artifacts/upstream_redis_tcl_full/report.json",
+        "artifacts/upstream_redis_tcl_full/runtest.log",
     ];
     let mut seen = BTreeSet::new();
 
@@ -478,7 +504,7 @@ fn collect_artifact_targets(
             if path.is_file()
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && name.ends_with(".json")
-                && !name.ends_with(".envelope.json")
+                && !is_sidecar_or_decode_output(name)
             {
                 seen.insert(format!("baselines/{name}"));
             }
@@ -496,9 +522,27 @@ fn collect_artifact_targets(
             if path.is_file()
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && name.ends_with(".json")
-                && !name.ends_with(".envelope.json")
+                && !is_sidecar_or_decode_output(name)
             {
                 seen.insert(format!("crates/fr-conformance/fixtures/{name}"));
+            }
+        }
+    }
+
+    // Dynamically include all golden manifests and protected persistence snapshots
+    let persist_golden_dir = repo_root.join("crates/fr-persist/tests/golden");
+    if persist_golden_dir.is_dir() {
+        let entries = fs::read_dir(&persist_golden_dir)
+            .map_err(|err| format!("failed to read {}: {err}", persist_golden_dir.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|err| format!("failed to read entry in persist golden: {err}"))?;
+            let path = entry.path();
+            if path.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && !is_sidecar_or_decode_output(name)
+            {
+                seen.insert(format!("crates/fr-persist/tests/golden/{name}"));
             }
         }
     }
@@ -703,6 +747,13 @@ mod tests {
         assert!(targets.contains(
             &"crates/fr-persist/tests/golden/stream_type21_vendored_redis_724.dump".to_string()
         ));
+        assert!(targets.contains(
+            &"crates/fr-persist/tests/golden/manifest_base_and_incremental.golden".to_string()
+        ));
+        assert!(targets.contains(&"artifacts/evidence/LEDGER_CONTRACT.md".to_string()));
+        assert!(
+            targets.contains(&"artifacts/optimization/ISOMORPHISM_PROOF_ROUND1.md".to_string())
+        );
         assert!(targets.contains(&"crates/fr-conformance/fixtures/core_strings.json".to_string()));
         assert!(
             targets
@@ -711,12 +762,12 @@ mod tests {
 
         for target in &targets {
             assert!(
-                !target.ends_with(".envelope.json"),
-                "found envelope target: {target}"
+                !target.starts_with("artifacts/durability/"),
+                "decode outputs must stay outside protected inputs: {target}"
             );
             assert!(
-                !target.ends_with(".symbols"),
-                "found symbols target: {target}"
+                !is_sidecar_or_decode_output(target),
+                "found sidecar or decode-output target: {target}"
             );
             assert!(
                 repo.join(target).is_file(),
@@ -777,7 +828,10 @@ mod tests {
         let parsed_syms =
             fr_fec::deserialize_symbol_stream(&sym_bytes).expect("parse canonical symbols");
         assert_eq!(parsed_env.schema_version, ENVELOPE_SCHEMA_VERSION);
-        assert_eq!(parsed_env.codec_id.as_deref(), Some(DEFAULT_CODEC_ID));
+        assert_eq!(
+            parsed_env.codec_id.as_deref(),
+            Some(fr_fec::DEFAULT_CODEC_ID)
+        );
         assert!(matches!(
             scrub(&parsed_env, &parsed_syms, 1_788_700_000_100),
             ScrubOutcome::Clean

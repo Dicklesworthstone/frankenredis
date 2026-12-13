@@ -548,12 +548,9 @@ fn run_replication_schedule(seed: u64, events: &[FaultEvent]) -> Result<(), (Str
         }
 
         // Periodic TCP retransmit / PSYNC catchup for lagging unpartitioned replicas.
-        if primary_alive && tick % 4 == 0 {
-            for r in 0..3 {
-                if let Some(next_w) = primary_log
-                    .iter()
-                    .find(|w| w.prev_offset == replica_offsets[r])
-                {
+        if primary_alive && tick.is_multiple_of(4) {
+            for (r, &offset) in replica_offsets.iter().enumerate() {
+                if let Some(next_w) = primary_log.iter().find(|w| w.prev_offset == offset) {
                     net.send(
                         now,
                         0,
@@ -726,7 +723,7 @@ fn make_sentinel_node(
 
 fn run_sentinel_dst_seed(seed: u64, inject_split_brain: bool) -> Result<(), (String, String)> {
     let mut rng = SplitMix64::new(seed);
-    let node_count = if seed % 3 == 0 { 5 } else { 3 };
+    let node_count = if seed.is_multiple_of(3) { 5 } else { 3 };
     let quorum = (node_count / 2 + 1) as u32;
     let initial_master_port = 6379u16;
     let replica_ports = [6380u16, 6381u16];
@@ -751,10 +748,10 @@ fn run_sentinel_dst_seed(seed: u64, inject_split_brain: bool) -> Result<(), (Str
             master_port: initial_master_port,
             master_config_epoch: 0,
         };
-        for j in 0..node_count {
+        for (j, node) in nodes.iter_mut().enumerate().take(node_count) {
             if i != j {
-                let act = process_hello_message(&nodes[j], &hello, init_now);
-                apply_discovery_action(&mut nodes[j], act, init_now);
+                let act = process_hello_message(node, &hello, init_now);
+                apply_discovery_action(node, act, init_now);
             }
         }
     }
@@ -806,12 +803,12 @@ fn run_sentinel_dst_seed(seed: u64, inject_split_brain: bool) -> Result<(), (Str
         }
 
         // 1. Mark primary S_DOWN once outage begins (tick >= 1) and evaluate O_DOWN + peer asks + failover_step.
-        for i in 0..node_count {
+        for (i, node) in nodes.iter_mut().enumerate().take(node_count) {
             let now_i = clock.now_for(i);
-            nodes[i].previous_time = now_i;
+            node.previous_time = now_i;
 
             // Keep replica links fresh so replicas stay eligible for promotion.
-            if let Some(master) = nodes[i].get_master_mut("mymaster") {
+            if let Some(master) = node.get_master_mut("mymaster") {
                 if tick >= 1 && master.addr.port == initial_master_port {
                     master.flags.insert(InstanceFlags::S_DOWN);
                     if master.s_down_since_time == 0 {
@@ -825,21 +822,21 @@ fn run_sentinel_dst_seed(seed: u64, inject_split_brain: bool) -> Result<(), (Str
             }
 
             // Evaluate O_DOWN from peer votes.
-            if let Some(master) = nodes[i].get_master("mymaster") {
+            if let Some(master) = node.get_master("mymaster") {
                 let votes = peer_o_down_votes(master);
                 let res = evaluate_o_down(master, &votes, now_i);
-                if let Some(m_mut) = nodes[i].get_master_mut("mymaster") {
+                if let Some(m_mut) = node.get_master_mut("mymaster") {
                     apply_o_down_result(m_mut, &res, now_i);
                 }
             }
 
             // Advance pure failover FSM.
-            let ios = failover_step(&mut nodes[i], "mymaster", now_i);
+            let ios = failover_step(node, "mymaster", now_i);
             for io in ios {
                 // Record leader election whenever a sentinel promotes a replica!
                 if let FailoverIo::PromoteReplica { .. } = io {
-                    let myid = nodes[i].myid_hex();
-                    let fe = nodes[i]
+                    let myid = node.myid_hex();
+                    let fe = node
                         .get_master("mymaster")
                         .map(|m| m.failover_epoch)
                         .unwrap_or(0);
@@ -856,11 +853,11 @@ fn run_sentinel_dst_seed(seed: u64, inject_split_brain: bool) -> Result<(), (Str
                         }
                     }
                 }
-                apply_failover_io_result(&mut nodes[i], &io, true, now_i);
+                apply_failover_io_result(node, &io, true, now_i);
                 if let FailoverIo::PromoteReplica {
                     ref replica_key, ..
                 } = io
-                    && let Some(master) = nodes[i].get_master_mut("mymaster")
+                    && let Some(master) = node.get_master_mut("mymaster")
                 {
                     // Drive real Sentinel INFO probe parser so WaitPromotion -> ReconfSlaves advances!
                     let info = format!(
@@ -875,7 +872,7 @@ fn run_sentinel_dst_seed(seed: u64, inject_split_brain: bool) -> Result<(), (Str
                     new_port,
                     ..
                 } = io
-                    && let Some(master) = nodes[i].get_master_mut("mymaster")
+                    && let Some(master) = node.get_master_mut("mymaster")
                 {
                     let info = format!(
                         "# Replication\r\nrole:slave\r\nmaster_host:{new_ip}\r\nmaster_port:{new_port}\r\nmaster_link_status:up\r\nslave_repl_offset:1000\r\nslave_priority:100\r\n"
@@ -885,7 +882,7 @@ fn run_sentinel_dst_seed(seed: u64, inject_split_brain: bool) -> Result<(), (Str
             }
 
             // Emit peer asks for S_DOWN / failover vote requests.
-            let asks = peer_asks(&nodes[i], "mymaster", now_i);
+            let asks = peer_asks(node, "mymaster", now_i);
             for ask in asks {
                 let peer_idx = (ask.port - 26379) as usize;
                 if peer_idx < node_count {
@@ -903,10 +900,10 @@ fn run_sentinel_dst_seed(seed: u64, inject_split_brain: bool) -> Result<(), (Str
             }
 
             // Broadcast periodic Hello carrying current master config epoch via real create_hello_message.
-            if tick % 2 == 0
-                && let Some(master) = nodes[i].get_master("mymaster")
+            if tick.is_multiple_of(2)
+                && let Some(master) = node.get_master("mymaster")
             {
-                let hello = create_hello_message(&nodes[i], master);
+                let hello = create_hello_message(node, master);
                 for j in 0..node_count {
                     if j != i {
                         net.send(
@@ -1324,9 +1321,9 @@ fn build_six_node_cluster(
 
     if bootstrap_via_meet {
         // Chain MEET 0->1->2->3->4->5 so gossip MUST build full 6-node mesh!
-        for i in 0..5 {
+        for (i, node) in nodes.iter_mut().enumerate().take(5) {
             fr_store::cluster_bus_meet(
-                &mut nodes[i].as_view(),
+                &mut node.as_view(),
                 "127.0.0.1".to_string(),
                 7000 + (i + 1) as u16,
                 17000 + (i + 1) as u16,
@@ -1335,7 +1332,7 @@ fn build_six_node_cluster(
         }
     } else {
         // Pre-connected mesh for high-speed fault-injection seeds.
-        let snapshots: Vec<(
+        type ClusterPeerSnapshot = (
             String,
             String,
             Option<String>,
@@ -1343,7 +1340,8 @@ fn build_six_node_cluster(
             u16,
             u64,
             std::collections::BTreeSet<u16>,
-        )> = nodes
+        );
+        let snapshots: Vec<ClusterPeerSnapshot> = nodes
             .iter()
             .map(|n| {
                 (
@@ -1357,12 +1355,12 @@ fn build_six_node_cluster(
                 )
             })
             .collect();
-        for i in 0..6 {
+        for (i, node) in nodes.iter_mut().enumerate().take(6) {
             for (j, (nid, sid, rep, port, bus_port, epoch, slots)) in snapshots.iter().enumerate() {
                 if i == j {
                     continue;
                 }
-                nodes[i].peers.insert(
+                node.peers.insert(
                     nid.clone(),
                     fr_store::ClusterPeer {
                         node_id: nid.clone(),
@@ -1378,7 +1376,7 @@ fn build_six_node_cluster(
                         auxiliary: BTreeMap::new(),
                     },
                 );
-                nodes[i].runtime.peer_runtime.insert(
+                node.runtime.peer_runtime.insert(
                     nid.clone(),
                     fr_store::ClusterPeerRuntime {
                         created_ms: 1_000,
@@ -1399,12 +1397,13 @@ fn run_cluster_dst_seed(
     inject_planted_split_brain: bool,
 ) -> Result<(), (String, String)> {
     let mut rng = SplitMix64::new(seed ^ 0xC105_7E4B_u64);
-    let bootstrap_via_meet = use_wire_codec_all && seed % 2 == 0;
+    let bootstrap_via_meet = use_wire_codec_all && seed.is_multiple_of(2);
     let full_slot_space = use_wire_codec_all;
     let expected_slot_count: usize = if full_slot_space { 16_384 } else { 300 };
     let mut nodes = build_six_node_cluster(bootstrap_via_meet, full_slot_space);
     let mut clock = SimClock::new(1_000, 6, &mut rng, 40);
-    let mut net: SimNet<ClusterWirePacket> = SimNet::new(if seed % 5 == 0 { 12 } else { 5 }, 60);
+    let mut net: SimNet<ClusterWirePacket> =
+        SimNet::new(if seed.is_multiple_of(5) { 12 } else { 5 }, 60);
 
     let victim_primary = (rng.next_u64() % 3) as usize;
     let victim_replica = victim_primary + 3;
@@ -1427,7 +1426,7 @@ fn run_cluster_dst_seed(
         // Fault schedule: kill victim primary, inject random asymmetric partitions, then heal & restart.
         if tick == kill_tick {
             alive[victim_primary] = false;
-            if seed % 3 == 0 {
+            if seed.is_multiple_of(3) {
                 let p_a = (rng.next_u64() % 6) as usize;
                 let p_b = (rng.next_u64() % 6) as usize;
                 if p_a != p_b {
