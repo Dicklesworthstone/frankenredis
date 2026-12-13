@@ -29137,6 +29137,25 @@ fn eval_cmd(
     if store.script_nesting_level >= 1 {
         return Err(script_noscript_command_error());
     }
+    let debug = lua_eval::debugger::begin(&argv[1])
+        .map_err(|message| CommandError::Custom(message.into()))?;
+    if let Some((session, true)) = debug {
+        let mut isolated = store
+            .isolated_script_snapshot()
+            .map_err(|message| CommandError::Custom(message.into()))?;
+        let _settings = lua_eval::debugger::JsonScope::enter();
+        return eval_body(argv, &mut isolated, now_ms, read_only_script, Some(session));
+    }
+    eval_body(argv, store, now_ms, read_only_script, debug.map(|d| d.0))
+}
+
+fn eval_body(
+    argv: &[Vec<u8>],
+    store: &mut Store,
+    now_ms: u64,
+    read_only_script: bool,
+    debugger: Option<Box<lua_eval::debugger::Session>>,
+) -> Result<RespFrame, CommandError> {
     let script = &argv[1];
     if let Err(msg) = script_shebang_invalid_error(script) {
         return Ok(RespFrame::Error(msg));
@@ -29158,7 +29177,13 @@ fn eval_cmd(
 
     // Cache the script (Redis caches on EVAL too) without re-running SHA-1 on cache hits.
     store.script_load_with_sha(&sha1_hex, script);
-    if !store.over_maxmemory_live
+    // scriptVerifyOOM uses the pre-command verdict. Recounting here with
+    // zero excluded bytes can undo a productive eviction yield. Only the
+    // uncalibrated noeviction model needs the cache charge to represent an
+    // otherwise empty server (it has no startup allocation).
+    if !store.use_calibrated_maxmemory
+        && store.maxmemory_policy == fr_store::MaxmemoryPolicy::Noeviction
+        && !store.over_maxmemory_live
         && store.maxmemory_bytes_live != 0
         && !store.expiry_deletion_paused()
         && store
@@ -29200,7 +29225,9 @@ fn eval_cmd(
     let previous_db_index = store.dispatch_client_ctx.db_index;
     let previous_cluster = begin_script_cluster_context(store, keys, allow_cross_slot);
     store.script_nesting_level += 1;
-    let result = match lua_eval::eval_compiled_script(compiled, keys, args, store, now_ms) {
+    let result = match lua_eval::eval_compiled_script_inner(
+        compiled, keys, args, store, now_ms, false, debugger,
+    ) {
         Ok(frame) => Ok(frame),
         Err(e) => Ok(eval_script_error_reply(script, e, store.lua_error_line)),
     };
@@ -29234,6 +29261,11 @@ fn evalsha_cmd(
         return Err(script_noscript_command_error());
     }
     let sha1 = &argv[1];
+    if sha1.len() == 40 && lua_eval::debugger::reject_digest() {
+        return Err(CommandError::Custom(
+            "ERR Please use EVAL instead of EVALSHA for debugging".into(),
+        ));
+    }
     let (_numkeys, keys, args) = parse_eval_args(argv)?;
 
     // Stack-normalize canonical 40-byte ASCII SHAs without heap allocation.
@@ -29836,6 +29868,11 @@ fn script_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandE
         if store.script_nesting_level >= 1 {
             return Err(script_noscript_command_error());
         }
+        if lua_eval::debugger::pending_replies() {
+            return Err(CommandError::Custom(
+                "ERR SCRIPT DEBUG must be called outside a pipeline".into(),
+            ));
+        }
         let mode = std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
         if !mode.eq_ignore_ascii_case("YES")
             && !mode.eq_ignore_ascii_case("SYNC")
@@ -29848,8 +29885,7 @@ fn script_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandE
                 "ERR Use SCRIPT DEBUG YES/SYNC/NO".to_string(),
             ));
         }
-        // FrankenRedis does not currently implement a step-by-step Lua debugger.
-        // We accept the command for parity, but debugging mode won't actually trigger.
+        // The socket owner arms its connection only after this check succeeds.
         Ok(RespFrame::SimpleString("OK".to_string()))
     } else if sub.eq_ignore_ascii_case("KILL") {
         if argv.len() != 2 {
@@ -47577,6 +47613,35 @@ mod tests {
             }
             other => panic!("expected the inner refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn eval_respects_the_runtime_admission_sample_after_caching() {
+        let mut store = Store::new();
+        store.use_calibrated_maxmemory = true;
+        store.stat_used_memory_startup = 800_000;
+        store.maxmemory_bytes_live = 1;
+        store.maxmemory_policy = fr_store::MaxmemoryPolicy::VolatileLru;
+        let script = vec![
+            b"EVAL".to_vec(),
+            b"return redis.call('SET', KEYS[1], 'v')".to_vec(),
+            b"1".to_vec(),
+            b"admitted".to_vec(),
+        ];
+        assert!(store.classify_maxmemory_pressure(1, 0).bytes_to_free > 0);
+        assert_eq!(
+            dispatch_argv(&script, &mut store, 1).unwrap(),
+            RespFrame::SimpleString("OK".into())
+        );
+        assert!(store.exists_no_touch(b"admitted", 1));
+        store.over_maxmemory_live = true;
+        let mut denied = script;
+        denied[3] = b"denied".to_vec();
+        assert!(matches!(
+            dispatch_argv(&denied, &mut store, 2).unwrap(),
+            RespFrame::Error(err) if err.starts_with("OOM ")
+        ));
+        assert!(!store.exists_no_touch(b"denied", 2));
     }
 
     #[test]

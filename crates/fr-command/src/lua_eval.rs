@@ -10,6 +10,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 
+pub mod debugger;
+
 /// (CrimsonHawk) Fast, DoS-resistant hasher for the Lua interpreter's HOT maps —
 /// table string-fields and the globals env, hashed on every field/global access.
 /// The std default `RandomState` (SipHash) was ~9.5% of a redis.call-heavy EVAL
@@ -3964,6 +3966,7 @@ enum LuaAbortReason {
     Killed,
     TimedOut,
     MemoryExceeded,
+    Debugger,
 }
 
 const LUA_BASELINE_MEMORY_BYTES: usize = 32 * 1024;
@@ -3971,6 +3974,7 @@ const DEFAULT_LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct LuaState<'a> {
     pub store: &'a mut Store,
+    debugger: Option<Box<debugger::Session>>,
     pub now_ms: u64,
     globals: LuaGlobals,
     /// (frankenredis-j02x9) Set to true at the start of execute(); once
@@ -6363,6 +6367,13 @@ impl<'a> LuaState<'a> {
         if self.is_uncatchable_abort() {
             return true;
         }
+        // Continue and a disconnected client both leave the command loop.
+        // Keep the session deadline in force while the script runs freely.
+        if self.debugger.as_ref().is_some_and(|dbg| dbg.expired()) {
+            let _ =
+                self.abort_with_reason(LuaAbortReason::Debugger, "timeout during Lua debugging");
+            return true;
+        }
         if self.iterations > self.iteration_limit {
             let _ = self.abort_with_reason(
                 LuaAbortReason::TimedOut,
@@ -6516,6 +6527,7 @@ impl<'a> LuaState<'a> {
             now_ms,
             globals,
             globals_locked: false,
+            debugger: None,
             registered_functions: Vec::new(),
             registered_callbacks: Vec::new(),
             resp_version: 2,
@@ -6910,6 +6922,12 @@ impl<'a> LuaState<'a> {
             self.iterations += 1;
             if self.iterations >= self.next_check_at && self.script_must_stop() {
                 outcome = Err(self.stop_error.clone());
+                break;
+            }
+            if self.debugger.is_some()
+                && let Err(error) = self.debug_statement(env)
+            {
+                outcome = Err(error);
                 break;
             }
             match self.exec_stmt(stmt, env, varargs) {
@@ -7679,8 +7697,9 @@ impl<'a> LuaState<'a> {
                 .ok_or("user_script:1: 'for' step must be a number")?,
             None => 1.0,
         };
-        if let Some(result) =
-            self.execute_numeric_for_add_assign_fast_path(name.as_ref(), e, st, body, s, env)
+        if self.debugger.is_none()
+            && let Some(result) =
+                self.execute_numeric_for_add_assign_fast_path(name.as_ref(), e, st, body, s, env)
         {
             return result;
         }
@@ -12362,7 +12381,10 @@ impl<'a> LuaState<'a> {
                 Ok(Vec::new())
             }
             "redis.breakpoint" => {
-                // Redis returns false when the Lua debugger is inactive.
+                if let Some(debugger) = &mut self.debugger {
+                    debugger.break_next = true;
+                    return Ok(vec![LuaValue::Bool(true)]);
+                }
                 Ok(vec![LuaValue::Bool(false)])
             }
             "redis.setresp" => {
@@ -12465,6 +12487,9 @@ impl<'a> LuaState<'a> {
                 ))])
             }
             "redis.debug" => {
+                if let Some(debugger) = &mut self.debugger {
+                    debugger.log_values(self.current_line, args);
+                }
                 // Redis emits debugger console output only when the Lua debugger is active.
                 // Outside that mode the call is a no-op.
                 //
@@ -15891,6 +15916,9 @@ impl<'a> LuaState<'a> {
         };
         self.store.dispatch_client_ctx.resp_protocol_version = saved_resp_version;
         self.store.dispatch_client_ctx.in_script = saved_in_script;
+        if let Some(debugger) = &mut self.debugger {
+            debugger.log_call(argv, &command_result);
+        }
         // The expired RESTORE ... REPLACE branch removes the old key and must
         // propagate that deletion, even if a later statement fails. Consume its
         // per-command side channel here so another RESTORE cannot inherit it.
@@ -21045,7 +21073,7 @@ pub fn eval_script_cloned_globals_for_bench(
     now_ms: u64,
 ) -> Result<RespFrame, String> {
     let compiled = compile_lua_chunk_cached(script)?;
-    eval_compiled_script_inner(compiled, keys, argv, store, now_ms, true)
+    eval_compiled_script_inner(compiled, keys, argv, store, now_ms, true, None)
 }
 
 pub(crate) fn eval_compiled_script(
@@ -21055,16 +21083,17 @@ pub(crate) fn eval_compiled_script(
     store: &mut Store,
     now_ms: u64,
 ) -> Result<RespFrame, String> {
-    eval_compiled_script_inner(compiled, keys, argv, store, now_ms, false)
+    eval_compiled_script_inner(compiled, keys, argv, store, now_ms, false, None)
 }
 
-fn eval_compiled_script_inner(
+pub(crate) fn eval_compiled_script_inner(
     compiled: Rc<CompiledChunk>,
     keys: &[Vec<u8>],
     argv: &[Vec<u8>],
     store: &mut Store,
     now_ms: u64,
     clone_globals_template: bool,
+    debugger: Option<Box<debugger::Session>>,
 ) -> Result<RespFrame, String> {
     store.clear_script_propagation_state();
     store.script_propagation_mode = SCRIPT_PROPAGATE_ALL;
@@ -21080,6 +21109,7 @@ fn eval_compiled_script_inner(
     } else {
         LuaState::new(store, now_ms)
     };
+    state.debugger = debugger;
 
     // (frankenredis-ekwyb) A script sees the key it was GIVEN, on every database.
     //
