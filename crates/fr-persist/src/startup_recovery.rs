@@ -8,11 +8,12 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{self, File, Metadata},
+    fs::{self, Metadata},
     io,
     path::{Path, PathBuf},
 };
 
+use fr_config::SensitiveFile::Persistence;
 pub use fr_fec::{InPlaceRecoveryProof, sha256_hex as artifact_sha256_hex};
 
 use crate::{AofManifestFileType, PersistError, decode_aof_for_recovery, decode_rdb_prefix};
@@ -105,7 +106,7 @@ pub fn recover_aof_manifest_if_present_for_startup(
 
     // Parse only after any authenticated manifest repair. Never use references
     // from damaged primary bytes or infer a generation from orphan sidecars.
-    let bytes = fs::read(manifest_path).map_err(|error| {
+    let bytes = Persistence.read(manifest_path).map_err(|error| {
         with_completed_recoveries(
             format!(
                 "read startup AOF manifest {}: {error}",
@@ -228,7 +229,8 @@ fn preflight_artifact(
         // disabled record. It cannot be used to judge a growing incremental.
         return Ok((true, None));
     }
-    let primary = File::open(path)
+    let primary = Persistence
+        .open(path)
         .map_err(|error| format!("open startup primary {}: {error}", path.display()))?;
     let opened = primary
         .metadata()
@@ -302,7 +304,8 @@ fn ensure_primary_unchanged(
 }
 
 fn validate_candidate(path: &Path, kind: ArtifactKind) -> Result<(), String> {
-    let bytes = fs::read(path)
+    let bytes = Persistence
+        .read(path)
         .map_err(|error| format!("read staged startup recovery {}: {error}", path.display()))?;
     let validation = match kind {
         ArtifactKind::Rdb => decode_rdb_prefix(&bytes).and_then(|decoded| {

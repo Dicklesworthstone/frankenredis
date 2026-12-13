@@ -7,7 +7,8 @@ autobenches = false
 [features]
 bench-reference = []
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [[bench]]
 name = "config_plain_tokens"

@@ -2,6 +2,157 @@
 
 use std::fmt;
 
+/// Advisory checks on the file descriptor used for I/O. Paths and contents
+/// never enter the diagnostic or its rate limiter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SensitiveFile {
+    Config,
+    Sentinel,
+    Acl,
+    Persistence,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AccessWarning {
+    UnexpectedOwner,
+    GroupWrite,
+    OtherWrite,
+    UnexpectedGroupRead,
+    OtherRead,
+    MetadataUnavailable,
+}
+
+impl SensitiveFile {
+    /// Only call at open or publication, never for individual AOF appends.
+    pub fn inspect(self, file: &std::fs::File) {
+        #[cfg(unix)]
+        match file.metadata() {
+            Ok(metadata) => self.inspect_metadata(&metadata),
+            Err(_) => self.warn(AccessWarning::MetadataUnavailable),
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static NOTIFIED: AtomicBool = AtomicBool::new(false);
+            let _ = file;
+            if !NOTIFIED.swap(true, Ordering::Relaxed) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning file_access class=all reason=unsupported review platform file ACLs"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn inspect_metadata(self, metadata: &std::fs::Metadata) {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.is_file() {
+            check_access(
+                metadata.mode(),
+                metadata.uid(),
+                metadata.gid(),
+                rustix::process::geteuid().as_raw(),
+                rustix::process::getegid().as_raw(),
+                |reason| self.warn(reason),
+            );
+        }
+    }
+
+    pub fn open(self, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let file = std::fs::File::open(path)?;
+        self.inspect(&file);
+        Ok(file)
+    }
+
+    pub fn read(self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut file = self.open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[cfg(unix)]
+    fn warn(self, reason: AccessWarning) {
+        use std::io::Write;
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicU64;
+        use std::time::Instant;
+
+        // A fixed number of slots regardless of file count. No lock is held
+        // across a fork, a diagnostic write or a configuration reload.
+        const CLASSES: usize = SensitiveFile::Persistence as usize + 1;
+        const REASONS: usize = AccessWarning::MetadataUnavailable as usize + 1;
+        static NEXT: [[AtomicU64; REASONS]; CLASSES] =
+            [const { [const { AtomicU64::new(0) }; REASONS] }; CLASSES];
+        static START: OnceLock<Instant> = OnceLock::new();
+        let now = START.get_or_init(Instant::now).elapsed().as_secs();
+        if !claim_warning(&NEXT[self as usize][reason as usize], now) {
+            return;
+        }
+        let class = match self {
+            Self::Config => "config",
+            Self::Sentinel => "sentinel",
+            Self::Acl => "acl",
+            Self::Persistence => "persistence",
+        };
+        let (code, advice) = match reason {
+            AccessWarning::UnexpectedOwner => {
+                ("unexpected_owner", "verify service or root ownership")
+            }
+            AccessWarning::GroupWrite => ("group_write", "restrict group writes"),
+            AccessWarning::OtherWrite => ("other_write", "restrict public writes"),
+            AccessWarning::UnexpectedGroupRead => {
+                ("unexpected_group_read", "verify the service group")
+            }
+            AccessWarning::OtherRead => ("other_read", "restrict public reads"),
+            AccessWarning::MetadataUnavailable => ("metadata_unavailable", "check access manually"),
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning file_access class={class} reason={code} {advice}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn claim_warning(next: &std::sync::atomic::AtomicU64, now: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    next.fetch_update(Relaxed, Relaxed, |deadline| {
+        (now >= deadline).then_some(now.saturating_add(60))
+    })
+    .is_ok()
+}
+
+#[cfg(unix)]
+fn check_access(
+    mode: u32,
+    owner: u32,
+    group: u32,
+    service: u32,
+    service_group: u32,
+    mut warn: impl FnMut(AccessWarning),
+) {
+    if owner != service && owner != 0 {
+        warn(AccessWarning::UnexpectedOwner);
+    }
+    if mode & 0o020 != 0 {
+        warn(AccessWarning::GroupWrite);
+    }
+    if mode & 0o002 != 0 {
+        warn(AccessWarning::OtherWrite);
+    }
+    if mode & 0o040 != 0 && group != service_group {
+        warn(AccessWarning::UnexpectedGroupRead);
+    }
+    if mode & 0o004 != 0 {
+        warn(AccessWarning::OtherRead);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Strict,
@@ -1331,6 +1482,51 @@ mod tests {
         split_config_line_args_bytes, tls_bool_token, tls_directive_policy,
         validate_bind_transition_atomicity, validate_tls_config, validate_tls_directive_value,
     };
+
+    #[test]
+    #[cfg(unix)]
+    fn sensitive_file_checks_distinguish_intended_groups_and_owners() {
+        use super::AccessWarning::{
+            GroupWrite, OtherRead, OtherWrite, UnexpectedGroupRead, UnexpectedOwner,
+        };
+        let warnings = |mode, uid, gid| {
+            let mut observed = Vec::new();
+            super::check_access(mode, uid, gid, 1001, 2001, |reason| observed.push(reason));
+            observed
+        };
+        assert!(warnings(0o600, 1001, 5000).is_empty());
+        assert!(warnings(0o640, 1001, 2001).is_empty());
+        assert!(warnings(0o640, 0, 2001).is_empty());
+        assert_eq!(warnings(0o600, 1002, 2001), [UnexpectedOwner]);
+        assert_eq!(warnings(0o640, 1001, 2002), [UnexpectedGroupRead]);
+        assert_eq!(warnings(0o660, 1001, 2001), [GroupWrite]);
+        assert_eq!(warnings(0o604, 1001, 2001), [OtherRead]);
+        assert_eq!(warnings(0o602, 1001, 2001), [OtherWrite]);
+        assert_eq!(
+            warnings(0o100666, 5000, 6000),
+            [
+                UnexpectedOwner,
+                GroupWrite,
+                OtherWrite,
+                UnexpectedGroupRead,
+                OtherRead
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn warning_windows_are_independent_and_reopen_at_the_deadline() {
+        use std::sync::atomic::AtomicU64;
+        let first = AtomicU64::new(0);
+        let second = AtomicU64::new(0);
+        assert!(super::claim_warning(&first, 0));
+        assert!(!super::claim_warning(&first, 0));
+        assert!(super::claim_warning(&second, 0));
+        assert!(!super::claim_warning(&first, 59));
+        assert!(super::claim_warning(&first, 60));
+        assert!(!super::claim_warning(&first, 61));
+    }
 
     #[test]
     fn default_policy_is_strict() {

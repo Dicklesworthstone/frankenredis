@@ -19,6 +19,7 @@ upstream-stream-rdb = []
 perf-ab-quicklist-node-capacity = []
 
 [dependencies]
+fr-config = { version = "0.3.0", path = "../fr-config" }
 fr-fec = { version = "0.3.0", path = "../fr-fec" }
 fr-protocol = { version = "0.3.0", path = "../fr-protocol" }
 fr-simd = { version = "0.3.0", path = "../fr-simd" }

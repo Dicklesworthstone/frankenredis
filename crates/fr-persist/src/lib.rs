@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use fr_config::SensitiveFile::Persistence;
 use fr_protocol::{RespFrame, RespParseError};
 
 pub mod listpack;
@@ -159,6 +160,7 @@ impl AofAppendSession {
             .read(true)
             .append(true)
             .open(path)?;
+        Persistence.inspect(&file);
         let session = Self {
             path: path.to_path_buf(),
             file,
@@ -246,6 +248,7 @@ impl AofTailTruncation {
             .read(true)
             .write(true)
             .open(&self.path)?;
+        Persistence.inspect(&file);
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() != self.original_length {
             return Err(PersistError::Io(std::io::Error::new(
@@ -541,7 +544,7 @@ pub fn parse_aof_manifest(input: &str) -> Result<AofManifest, PersistError> {
 /// Sidecars are best-effort writes and may describe a superseded generation;
 /// their hash binds their own source bytes, not the current primary's identity.
 pub fn read_aof_manifest_file(path: &Path) -> Result<AofManifest, PersistError> {
-    match std::fs::read(path) {
+    match Persistence.read(path) {
         Ok(bytes) => {
             let contents = std::str::from_utf8(&bytes).map_err(|_| PersistError::InvalidFrame)?;
             parse_aof_manifest(contents)
@@ -592,7 +595,7 @@ pub fn read_aof_manifest_dir_with_truncation(
     let mut entries = manifest.replay_entries().peekable();
     while let Some(entry) = entries.next() {
         let entry_path = dir.join(&entry.file_name);
-        let data = std::fs::read(&entry_path)?;
+        let data = Persistence.read(&entry_path)?;
         if data.is_empty() {
             continue;
         }
@@ -746,12 +749,13 @@ impl AofRewriteGeneration {
     ) -> Result<AofRewriteSizes, PersistError> {
         self.validate_manifest_lease()?;
         let base_path = self.base_path(rdb_preamble);
-        let base_file = std::fs::File::open(&base_path)?;
+        let base_file = Persistence.open(&base_path)?;
         let base_metadata = base_file.metadata()?;
         let incremental = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
             .open(self.incremental_path())?;
+        Persistence.inspect(&incremental);
         let incremental_metadata = incremental.metadata()?;
         if !base_metadata.is_file() || !incremental_metadata.is_file() {
             return Err(PersistError::Io(std::io::Error::new(
@@ -887,6 +891,7 @@ pub fn rotate_aof_incremental_with_sidecar(
             .open(dir.join(&file_name))
         {
             Ok(file) => {
+                Persistence.inspect(&file);
                 file.sync_all()?;
                 if read_aof_manifest_file(&manifest_path)? != previous_manifest {
                     return Err(PersistError::Io(std::io::Error::new(
@@ -2048,7 +2053,7 @@ pub fn read_aof_file_for_replay(
     path: &Path,
     allow_truncated: bool,
 ) -> Result<(AofReplayStream, Option<AofTailTruncation>), PersistError> {
-    let input = match std::fs::read(path) {
+    let input = match Persistence.read(path) {
         Ok(input) => input,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(PersistError::Io(error)),
@@ -2154,7 +2159,7 @@ pub fn write_aof_file(path: &Path, records: &[AofRecord]) -> Result<(), PersistE
 ///
 /// Returns an empty vector if the file does not exist.
 pub fn read_aof_file(path: &Path) -> Result<Vec<AofRecord>, PersistError> {
-    match std::fs::read(path) {
+    match Persistence.read(path) {
         Ok(data) => {
             if data.is_empty() {
                 return Ok(Vec::new());
@@ -9176,7 +9181,8 @@ pub fn recover_rdb_file_in_place_verified(
     now_unix_ms: u64,
 ) -> Result<fr_fec::InPlaceRecoveryProof, String> {
     fr_fec::recover_sidecar_in_place_with_validation(path, None, now_unix_ms, |candidate| {
-        let data = std::fs::read(candidate)
+        let data = Persistence
+            .read(candidate)
             .map_err(|err| format!("read staged RDB {}: {err}", candidate.display()))?;
         decode_rdb(&data).map(|_| ()).map_err(|err| {
             format!(
@@ -9214,7 +9220,8 @@ pub fn recover_aof_artifact_in_place_verified(
     }
     let allow_rdb_preamble = !name.ends_with(".incr.aof");
     fr_fec::recover_sidecar_in_place_with_validation(path, None, now_unix_ms, |candidate| {
-        let data = std::fs::read(candidate)
+        let data = Persistence
+            .read(candidate)
             .map_err(|err| format!("read staged AOF {}: {err}", candidate.display()))?;
         let validation = if manifest {
             std::str::from_utf8(&data)
@@ -9346,6 +9353,7 @@ fn write_file_atomically_with(
 
     let (tmp_path, mut file) = create_atomic_write_temp(path, &NEXT_TEMP_ID)?;
     write_and_sync(&mut file)?;
+    Persistence.inspect(&file);
     drop(file);
     // The lock lives on a stable sibling, not the replaceable primary inode.
     // Recovery and sidecar writers take the same lock, so none can authenticate
@@ -9437,7 +9445,7 @@ pub fn read_rdb_file(
 pub fn read_rdb_file_with_functions(
     path: &Path,
 ) -> Result<(Vec<RdbEntry>, BTreeMap<String, String>, Vec<Vec<u8>>), PersistError> {
-    match std::fs::read(path) {
+    match Persistence.read(path) {
         Ok(data) => {
             let decoded = decode_rdb_prefix(&data)?;
             if decoded.consumed != data.len() {

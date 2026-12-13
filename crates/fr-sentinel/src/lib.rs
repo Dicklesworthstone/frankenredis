@@ -906,8 +906,11 @@ fn rewrite_sentinel_config_with_sync(
         Err(err) if err.kind() == ErrorKind::NotFound => path.to_path_buf(),
         Err(err) => return Err(err),
     };
-    let (original, permissions) = match std::fs::read_to_string(&path) {
-        Ok(content) => (content, Some(std::fs::metadata(&path)?.permissions())),
+    let (original, permissions) = match fr_config::SensitiveFile::Sentinel.open(&path) {
+        Ok(file) => {
+            let permissions = file.metadata()?.permissions();
+            (std::io::read_to_string(file)?, Some(permissions))
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => (String::new(), None),
         Err(err) => return Err(err),
     };
@@ -960,6 +963,7 @@ fn rewrite_sentinel_config_with_sync(
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
+        fr_config::SensitiveFile::Sentinel.inspect(&file);
         file.write_all(content.as_bytes())?;
         sync_file(&file)?;
         std::fs::rename(&temporary_path, &path)?;

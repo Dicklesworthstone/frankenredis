@@ -442,6 +442,9 @@ dependencies = [
 [[package]]
 name = "fr-config"
 version = "0.3.0"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "fr-conformance"
@@ -484,6 +487,7 @@ name = "fr-persist"
 version = "0.3.0"
 dependencies = [
  "criterion",
+ "fr-config",
  "fr-fec",
  "fr-protocol",
  "fr-simd",
@@ -526,6 +530,7 @@ dependencies = [
 name = "fr-sentinel"
 version = "0.3.0"
 dependencies = [
+ "fr-config",
  "fr-protocol",
  "proptest",
 ]
