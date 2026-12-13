@@ -30,6 +30,17 @@ def main() -> None:
     control = full.receipt(raw, units, 0, None, False, full.suite_argv(upstream, 29181),
                            mode, binary, full.sha256_file(binary), "", False)
     failures = []
+    for label, bad in [
+        ("error with exit zero", b"[err]: failure\n" + raw),
+        ("exception with exit zero", b"[exception]: harness\n" + raw),
+        ("missing footer", raw.split(b"\\o/")[0]),
+    ]:
+        if full.parse_report(bad.decode(), units, 0, None)["suite_passed"]:
+            failures.append(label)
+    if full.parse_report(raw.decode(), units, 0, 0)["suite_passed"]:
+        failures.append("server exited early with zero")
+    if full.parse_report(raw.decode(), units, 0, None, timed_out=True)["suite_passed"]:
+        failures.append("timeout")
 
     def run(name, report, log, reason):
         result = subprocess.run(

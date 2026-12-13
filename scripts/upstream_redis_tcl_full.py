@@ -140,12 +140,20 @@ def list_units(upstream: Path) -> list[str]:
     return units
 
 
-def resp_ping(port: int) -> bool:
+def responds_as(port: int, pid: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5) as sock:
-            sock.sendall(b"*1\r\n$4\r\nPING\r\n")
-            sock.settimeout(0.5)
-            return sock.recv(64).startswith(b"+PONG")
+            sock.sendall(b"*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n")
+            with sock.makefile("rb") as stream:
+                if stream.readline(64) != b"+PONG\r\n":
+                    return False
+                size = stream.readline(64)
+                if not size.startswith(b"$") or not 0 < int(size[1:]) <= 1048576:
+                    return False
+                info = stream.read(int(size[1:]))
+                if f"process_id:{pid}".encode() not in info.splitlines():
+                    raise RuntimeError(f"server on port {port} is not the launched process {pid}")
+                return stream.read(2) == b"\r\n"
     except OSError:
         return False
 
@@ -161,12 +169,15 @@ def assert_port_unoccupied(port: int) -> None:
     )
 
 
-def wait_ready(proc: subprocess.Popen[bytes], port: int) -> None:
+def wait_ready(proc: subprocess.Popen[bytes], port: int, digest: str) -> None:
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(f"FrankenRedis exited before listening (rc={proc.returncode})")
-        if resp_ping(port):
+        if responds_as(port, proc.pid):
+            executable = Path(f"/proc/{proc.pid}/exe") if sys.platform.startswith("linux") else Path(proc.args[0])
+            if sha256_file(executable) != digest:
+                raise RuntimeError("running FrankenRedis SHA-256 differs from the selected binary")
             return
         time.sleep(0.1)
     raise RuntimeError(f"FrankenRedis did not become ready on port {port}")
@@ -411,7 +422,7 @@ def main() -> int:
                         stderr=subprocess.DEVNULL,
                     )
                     try:
-                        wait_ready(proc, args.port)
+                        wait_ready(proc, args.port, fr_sha256)
                         chunk, rc, timeout = run_suite(base_cmd + ["--single", unit], upstream, per_unit_timeout)
                         timed_out |= timeout
                         combined_chunks.append(chunk)
@@ -438,7 +449,7 @@ def main() -> int:
                     stderr=subprocess.DEVNULL,
                 )
                 try:
-                    wait_ready(proc, args.port)
+                    wait_ready(proc, args.port, fr_sha256)
                     combined, suite_rc, timed_out = run_suite(base_cmd, upstream, args.timeout)
                     early_exit = proc.poll()
                 finally:
