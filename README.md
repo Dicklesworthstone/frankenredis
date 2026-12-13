@@ -1920,6 +1920,16 @@ Use `state` and `reasons` together. A fresh complete observation with no detecte
 
 For stored rows, require the expected schema and `sampled_ms <= now_ms < expires_ms` before displaying a state. The module's `state_at(sample, now_ms)` performs this check. Expire the display even if the poller stops. The default lifetime is 15 seconds. Each poll shares a two-second deadline across connection, authentication and reads. Each bulk reply is capped at 256 KiB. Use a numeric address to avoid resolver waits. Watch mode sleeps at least one second between polls. Consecutive unknown results double the delay up to 60 seconds or the configured interval, whichever is greater. The next valid observation restores the original interval.
 
+#### Testing collection through a restart
+
+```bash
+python3 -B scripts/test_fr_status.py --bin ./target/release-perf/frankenredis
+```
+
+This test starts isolated loopback servers. A separate administrative connection seeds the data and changes permissions. A monitor on the test primary checks which commands the observer actually sends. The test samples replication offsets on either side of a poll so that progress between reads does not look like a measurement error. It stops a replica, rejoins it, then stops the primary and waits for both the replica and Sentinel to report the loss.
+
+One watch process spans the primary restart. Its first three failed samples request delays of 1, 2 and 4 seconds. The first successful sample restores the one-second interval. The test also checks an unassigned cluster node and the same node after it owns all 16,384 slots. Each JSON line on standard output contains a redacted sample, independent reference fields where available, SHA-256 digests and the expected state at expiry. Standard error carries test progress. These checks cover observation and reconnection. They do not prove Sentinel election safety or data durability.
+
 ### `SLOWLOG` and `LATENCY`
 
 `SLOWLOG GET [n]` returns the last `slowlog-max-len` commands whose execution exceeded `slowlog-log-slower-than` microseconds, each with a unique id, a client name/address, and the full argv. `LATENCY HISTORY <event>` and `LATENCY DOCTOR` work the same way they do upstream and are wired through real timing instrumentation around the dispatch path.
