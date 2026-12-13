@@ -42408,8 +42408,8 @@ fn process_argv_frame(
     // (gdb profiling: ~58% of on-CPU samples in the allocator). When a
     // pause IS active, behavior is identical: `is_command_paused`
     // already re-checks `is_client_paused` internally.
-    // (frankenredis) Upstream server.c::processCommand defers EVERY non-replica
-    // command while PAUSE_ACTION_CLIENT_ALL is active — there is no exemption for
+    // Upstream server.c::processCommand defers admitted non-replica commands
+    // while PAUSE_ACTION_CLIENT_ALL is active — there is no exemption for
     // CLIENT UNPAUSE, so a PAUSE ALL can only be lifted by its own deadline, not
     // by an UNPAUSE that arrives during the window (verified live: redis ignores
     // an in-pause UNPAUSE and releases at the original deadline). Under PAUSE
@@ -42418,8 +42418,7 @@ fn process_argv_frame(
     //
     // (frankenredis-pausereplica-sitf1) The `!is_replica` conjunct is upstream's
     // `!(c->flags & CLIENT_SLAVE)` at server.c:4138, whose comment is simply "Replicas are
-    // never paused." The rule was already stated in the comment above -- "defers EVERY
-    // non-replica command" -- and not written as a condition.
+    // never paused."
     //
     // It matters because a replica's periodic REPLCONF ACK is processed through THIS function:
     // the reply-suppression branch and the replication follow-up below are downstream of this
@@ -42435,6 +42434,7 @@ fn process_argv_frame(
     // command classification, not a guarantee, and upstream puts the exemption on the client.
     if runtime.is_client_paused(ts)
         && !runtime.is_replica(runtime.client_id())
+        && runtime.can_postpone_client_command(argv)
         && runtime.is_command_paused(argv, ts)
     {
         // Don't process the command — leave it in the read buffer.
@@ -42448,6 +42448,9 @@ fn process_argv_frame(
     // frankenredis-08d0x)
     let asking_before_command = runtime.client_session().is_cluster_asking();
     let response = execute_with_busy_script_barrier(runtime, argv, ts, ts_us);
+    if runtime.has_pending_pubsub() {
+        runtime.encode_eviction_pushes_before_reply(&mut conn.write_buf);
+    }
     let legacy_sync_accepted = argv
         .first()
         .is_some_and(|command| command.eq_ignore_ascii_case(b"SYNC"))

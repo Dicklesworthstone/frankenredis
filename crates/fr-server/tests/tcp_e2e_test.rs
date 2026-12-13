@@ -7025,6 +7025,74 @@ fn tcp_client_pause_does_not_defer_replica_replconf_ack_like_legacy_redis_sitf1(
     }
 }
 
+fn exercise_pause_write_admission(spawn: impl FnOnce(u16) -> ManagedChild) {
+    let port = reserve_port();
+    let _server = spawn(port);
+    let mut admin = BufferedTcpClient::connect(port);
+    let mut writer = BufferedTcpClient::connect(port);
+    let mut reader = BufferedTcpClient::connect(port);
+    let ok = RespFrame::SimpleString("OK".into());
+    assert_eq!(
+        admin.send_command(&[
+            b"ACL",
+            b"SETUSER",
+            b"viewer",
+            b"on",
+            b">testing",
+            b"~*",
+            b"+get"
+        ]),
+        ok
+    );
+    assert_eq!(reader.send_command(&[b"AUTH", b"viewer", b"testing"]), ok);
+    let blocked = |admin: &mut BufferedTcpClient| {
+        parse_info_u64(
+            &admin.send_command(&[b"INFO", b"clients"]),
+            "blocked_clients",
+        )
+    };
+    // Outlast the read deadline so natural expiry cannot satisfy an assertion.
+    assert_eq!(
+        admin.send_command(&[b"CLIENT", b"PAUSE", b"60000", b"WRITE"]),
+        ok
+    );
+    assert_eq!(
+        writer.send_command(&[b"SET", b"FOO"]),
+        RespFrame::Error("ERR wrong number of arguments for 'set' command".into())
+    );
+    assert_eq!(
+        reader.send_command(&[b"INCR", b"FOO"]),
+        RespFrame::Error("NOPERM User viewer has no permissions to run the 'incr' command".into())
+    );
+    assert_eq!(blocked(&mut admin), 0);
+
+    writer.write_all(&encode_command(&[b"INCR", b"FOO"]));
+    wait_until(
+        Duration::from_secs(5),
+        || blocked(&mut admin) == 1,
+        "valid INCR never entered the pause queue",
+    );
+    assert_blocked_wakeup_has_no_reply(&mut writer, Duration::from_millis(50));
+    assert_eq!(
+        reader.send_command(&[b"GET", b"FOO"]),
+        RespFrame::BulkString(None)
+    );
+    assert_eq!(admin.send_command(&[b"CLIENT", b"UNPAUSE"]), ok);
+    assert_eq!(writer.read_response(), RespFrame::Integer(1));
+    assert_eq!(
+        writer.send_command(&[b"GET", b"FOO"]),
+        RespFrame::BulkString(Some(b"1".to_vec()))
+    );
+    assert_eq!(blocked(&mut admin), 0);
+    send_shutdown_nosave(port);
+}
+
+#[test]
+fn tcp_pause_write_rejects_bad_arity_and_denied_commands_before_queueing() {
+    exercise_pause_write_admission(spawn_legacy_redis);
+    exercise_pause_write_admission(|port| spawn_frankenredis(port, None));
+}
+
 fn blocked_wakeup_client_id(client: &mut BufferedTcpClient) -> i64 {
     match client.send_command(&[b"CLIENT", b"ID"]) {
         RespFrame::Integer(id) => id,
@@ -9540,6 +9608,88 @@ fn tcp_pubsub_basic_cross_client_delivery_matches_legacy_redis_reference() {
 }
 
 #[test]
+fn tcp_tracking_eviction_precedes_getbit_without_an_info_refresh() {
+    let port = reserve_port();
+    let _server = spawn_frankenredis(port, None);
+    let mut client = BufferedTcpClient::connect(port);
+    client.write_all(&encode_command(&[b"HELLO", b"3"]));
+    assert!(client.read_resp3_response_bytes().starts_with(b"%"));
+    let ok = RespFrame::SimpleString("OK".to_owned());
+    assert_eq!(client.send_command(&[b"CLIENT", b"TRACKING", b"ON"]), ok);
+    let info = |client: &mut BufferedTcpClient| {
+        client.write_all(&encode_command(&[b"INFO"]));
+        let bytes = client.read_resp3_response_bytes();
+        let config = ParserConfig {
+            allow_resp3: true,
+            ..ParserConfig::default()
+        };
+        parse_frame_with_config(&bytes, &config)
+            .expect("RESP3 INFO")
+            .frame
+    };
+    let before = info(&mut client);
+    let limit = parse_info_u64(&before, "used_memory")
+        - parse_info_u64(&before, "mem_not_counted_for_evict")
+        + 102_400;
+    assert_eq!(
+        client.send_command(&[
+            b"CONFIG",
+            b"SET",
+            b"maxmemory",
+            limit.to_string().as_bytes()
+        ]),
+        ok
+    );
+    assert_eq!(
+        client.send_command(&[b"CONFIG", b"SET", b"maxmemory-policy", b"volatile-random"]),
+        ok
+    );
+    assert_eq!(
+        client.send_command(&[b"SETEX", b"volatile-key", b"10000", b"x"]),
+        ok
+    );
+    assert_eq!(
+        client.send_command(&[b"GET", b"volatile-key"]),
+        RespFrame::BulkString(Some(b"x".to_vec()))
+    );
+    assert_eq!(
+        client.send_command(&[b"SETBIT", b"big-key", b"1600000", b"0"]),
+        RespFrame::Integer(0)
+    );
+    // Keep the decisive read and its barrier together. An INFO in between
+    // would refresh the live heap and mask a missed admission decision.
+    let mut pipeline = encode_command(&[b"GETBIT", b"big-key", b"0"]);
+    pipeline.extend(encode_command(&[b"EXISTS", b"volatile-key"]));
+    pipeline.extend(encode_command(&[b"PING"]));
+    client.write_all(&pipeline);
+    assert_eq!(
+        client.read_resp3_response_bytes(),
+        b">2\r\n$10\r\ninvalidate\r\n*1\r\n$12\r\nvolatile-key\r\n"
+    );
+    assert_eq!(client.read_resp3_response_bytes(), b":0\r\n");
+    assert_eq!(client.read_resp3_response_bytes(), b":0\r\n");
+    assert_eq!(client.read_resp3_response_bytes(), b"+PONG\r\n");
+    let after = info(&mut client);
+    assert_eq!(
+        parse_info_u64(&after, "evicted_keys"),
+        parse_info_u64(&before, "evicted_keys") + 1
+    );
+    assert_eq!(
+        parse_info_u64(&after, "expired_keys"),
+        parse_info_u64(&before, "expired_keys")
+    );
+    assert!(matches!(
+        client.send_command(&[b"SET", b"another", b"x"]),
+        RespFrame::Error(message) if message.starts_with("OOM ")
+    ));
+    assert_eq!(
+        client.send_command(&[b"CONFIG", b"SET", b"maxmemory", b"0"]),
+        ok
+    );
+    send_shutdown_nosave(port);
+}
+
+#[test]
 fn tcp_resp3_tracking_invalidation_redirect_uses_push_wire_frame() {
     let port = reserve_port();
     let _server = spawn_frankenredis(port, None);
@@ -11090,6 +11240,53 @@ fn idle_client_disconnected_after_timeout() {
     );
 
     send_shutdown_nosave(port);
+}
+
+#[test]
+fn tcp_config_rewrite_preserves_explicit_fec_settings_across_restart() {
+    let path = unique_temp_dir("frankenredis-fec-rewrite").join("redis.conf");
+    std::fs::write(&path, "timeout 0\n").unwrap();
+    let bulk = |s: &str| RespFrame::BulkString(Some(s.as_bytes().to_vec()));
+    for (enabled, size, change) in [
+        ("no", "4194304", Some(("yes", "64kb"))),
+        ("yes", "65536", Some(("no", "4mb"))),
+        ("no", "4194304", None),
+    ] {
+        let port = reserve_port();
+        let _server = spawn_frankenredis_with_config(port, path.to_str().unwrap());
+        let mut client = BufferedTcpClient::connect(port);
+        assert_eq!(
+            client.send_command(&[b"CONFIG", b"GET", b"*fec*"]),
+            RespFrame::Array(Some(vec![]))
+        );
+        assert_eq!(
+            client.send_command(&[b"CONFIG", b"GET", b"rdb-fec", b"aof-fec-segment-bytes"]),
+            RespFrame::Array(Some(vec![
+                bulk("rdb-fec"),
+                bulk(enabled),
+                bulk("aof-fec-segment-bytes"),
+                bulk(size),
+            ]))
+        );
+        if let Some((new_state, new_size)) = change {
+            assert_eq!(
+                client.send_command(&[
+                    b"CONFIG",
+                    b"SET",
+                    b"rdb-fec",
+                    new_state.as_bytes(),
+                    b"aof-fec-segment-bytes",
+                    new_size.as_bytes(),
+                ]),
+                RespFrame::SimpleString("OK".into())
+            );
+            assert_eq!(
+                client.send_command(&[b"CONFIG", b"REWRITE"]),
+                RespFrame::SimpleString("OK".into())
+            );
+        }
+        send_shutdown_nosave(port);
+    }
 }
 
 #[test]

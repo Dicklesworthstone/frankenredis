@@ -1695,6 +1695,117 @@ fn aof_fast_buf_preserves_fifo_order_with_aof_records_and_reload() {
     );
 }
 
+fn aof_fast_buf_preserves_order_when_active_expire_reaps_same_key() {
+    let dir = expiry_aof_path("fast_buf_active_expire_race").with_extension("dir");
+    std::fs::create_dir_all(&dir).expect("create AOF dir");
+    let path = dir.join("appendonly.aof");
+    let mut rt = Runtime::default_strict();
+    rt.set_aof_path(path.clone());
+    rt.enable_aof_fast_buf();
+
+    // Bootstrap AOF generation and establish `SELECT 0` in the active incremental file.
+    assert_eq!(
+        rt.execute_frame(command(&[b"SET", b"seed", b"1"]), 1000),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    rt.flush_aof_to_disk(1000);
+    assert_eq!(
+        rt.execute_frame(command(&[b"SET", b"k_race", b"ephemeral", b"PX", b"50"]), 1000),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    rt.flush_aof_to_disk(1000);
+
+    // At t=1500, `k_race` is expired. `execute_plain_set_borrowed_with_aof_fast_buf`
+    // runs an active-expire Fast cycle first (emitting `DEL k_race` into `aof_records`),
+    // then writes `SET k_race reborn`. The SET MUST land strictly AFTER `DEL k_race`
+    // on disk — never before it via `aof_fast_buf`.
+    let wire = b"*3\r\n$3\r\nSET\r\n$6\r\nk_race\r\n$6\r\nreborn\r\n";
+    assert_eq!(
+        rt.execute_plain_set_borrowed_with_aof_fast_buf(b"k_race", b"reborn", wire, 1500),
+        Some(())
+    );
+    rt.flush_aof_to_disk(1500);
+
+    let mut reloaded = load_fresh_runtime(&path);
+    assert_eq!(
+        reloaded.execute_frame(command(&[b"GET", b"k_race"]), 2000),
+        RespFrame::BulkString(Some(b"reborn".to_vec())),
+        "SET after active-expire of same key must not be inverted behind DEL on AOF replay"
+    );
+}
+
+fn aof_fast_buf_preserves_replication_offset_and_info_buffer_len() {
+    let dir = expiry_aof_path("fast_buf_repl_offset").with_extension("dir");
+    std::fs::create_dir_all(&dir).expect("create AOF dir");
+    let path = dir.join("appendonly.aof");
+    let mut rt = Runtime::default_strict();
+    rt.set_aof_path(path);
+    rt.enable_aof_fast_buf();
+
+    assert_eq!(
+        rt.execute_frame(command(&[b"SET", b"seed", b"1"]), 1000),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    rt.flush_aof_to_disk(1000);
+    assert_eq!(
+        rt.execute_frame(command(&[b"SET", b"seed2", b"2"]), 1000),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    rt.flush_aof_to_disk(1000);
+
+    let wire = b"*3\r\n$3\r\nSET\r\n$3\r\nf:1\r\n$4\r\nval1\r\n";
+    assert_eq!(
+        rt.execute_plain_set_borrowed_with_aof_fast_buf(b"f:1", b"val1", wire, 1001),
+        Some(())
+    );
+
+    // `INFO persistence` must reflect the staged `aof_fast_buf` bytes before flush.
+    let RespFrame::BulkString(Some(info_before)) =
+        rt.execute_frame(command(&[b"INFO", b"persistence"]), 1001)
+    else {
+        panic!("expected INFO persistence bulk reply");
+    };
+    let info_before_str = String::from_utf8_lossy(&info_before);
+    let expected_buf_line = format!("aof_buffer_length:{}\r\n", wire.len());
+    assert!(
+        info_before_str.contains(&expected_buf_line),
+        "expected {expected_buf_line:?} in INFO persistence, got:\n{info_before_str}"
+    );
+
+    // Replication offset invariant must stay exact after fast_buf writes.
+    assert_eq!(
+        rt.aof_base_offset() + rt.encoded_aof_stream().len() as u64,
+        rt.replication_primary_offset().0
+    );
+
+    rt.flush_aof_to_disk(1002);
+    let RespFrame::BulkString(Some(info_after)) =
+        rt.execute_frame(command(&[b"INFO", b"persistence"]), 1002)
+    else {
+        panic!("expected INFO persistence bulk reply");
+    };
+    assert!(String::from_utf8_lossy(&info_after).contains("aof_buffer_length:0\r\n"));
+
+    // Simulate a replica connecting via PSYNC after fast_buf traffic and verify
+    // subsequent replication stream offsets remain exact for partial resync.
+    let psync_reply = rt.execute_frame(command(&[b"PSYNC", b"?", b"-1"]), 1003);
+    assert!(
+        matches!(psync_reply, RespFrame::SimpleString(ref s) if s.starts_with("FULLRESYNC ")),
+        "expected FULLRESYNC reply, got {psync_reply:?}"
+    );
+    let offset_before_incr = rt.replication_primary_offset().0;
+    assert_eq!(
+        rt.execute_frame(command(&[b"INCR", b"post_repl"]), 1004),
+        RespFrame::Integer(1)
+    );
+    let delta = rt.encoded_aof_stream_from_offset(offset_before_incr);
+    let delta_str = String::from_utf8_lossy(&delta);
+    assert!(
+        delta_str.contains("INCR") && delta_str.contains("post_repl"),
+        "expected post-PSYNC INCR in replication stream from offset {offset_before_incr}, got: {delta_str:?}"
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let list_only = args.iter().any(|a| a == "--list");
@@ -1830,6 +1941,14 @@ fn main() {
         (
             "aof_fast_buf_preserves_fifo_order_with_aof_records_and_reload",
             aof_fast_buf_preserves_fifo_order_with_aof_records_and_reload,
+        ),
+        (
+            "aof_fast_buf_preserves_order_when_active_expire_reaps_same_key",
+            aof_fast_buf_preserves_order_when_active_expire_reaps_same_key,
+        ),
+        (
+            "aof_fast_buf_preserves_replication_offset_and_info_buffer_len",
+            aof_fast_buf_preserves_replication_offset_and_info_buffer_len,
         ),
     ];
 

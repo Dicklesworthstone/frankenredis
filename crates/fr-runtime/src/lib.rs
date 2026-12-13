@@ -2295,8 +2295,6 @@ const CONFIG_STATIC_PARAMS: &[(&str, &str)] = &[
     ("stop-writes-on-bgsave-error", "yes"),
     ("rdbcompression", "yes"),
     ("rdbchecksum", "yes"),
-    ("rdb-fec", "no"),
-    ("aof-fec-segment-bytes", "4194304"),
     ("dbfilename", "dump.rdb"),
     ("rdb-del-sync-files", "no"),
     ("dir", "."),
@@ -2523,6 +2521,9 @@ const CONFIG_STATIC_HIDDEN_PARAMS: &[(&str, &str)] = &[
     // (frankenredis-rc-threat-ledger-persist) fr-only: the hardened-mode
     // threat-event ledger file; hidden so `CONFIG GET *` stays 7.2.4-exact.
     ("threat-ledger-file", ""),
+    // Private durability controls. Exact lookups use the live server values.
+    ("rdb-fec", "no"),
+    ("aof-fec-segment-bytes", "4194304"),
     ("aof-disable-auto-gc", "no"),
     ("rdb-key-save-delay", "0"),
     ("key-load-delay", "0"),
@@ -2567,8 +2568,6 @@ fn config_static_param_is_dynamic(name: &str) -> bool {
             "list-max-ziplist-size",
             "appendonly",
             "stop-writes-on-bgsave-error",
-            "rdb-fec",
-            "aof-fec-segment-bytes",
             "appendfilename",
             "appenddirname",
             "dbfilename",
@@ -6007,6 +6006,7 @@ impl ServerState {
             self.replication_ack_state.local_fsync_offset = ReplOffset(0);
             self.aof_fsync_pending = true;
             self.aof_incr_file = None;
+            self.aof_fast_buf.clear();
             // A configured replacement must not append to an older dataset's
             // generation. Startup loading can establish its own generation.
             self.aof_base_pending = self.aof_current_seq != 0;
@@ -8148,6 +8148,9 @@ pub struct Runtime {
     /// Only the explicit EXEC encoder consumes this state; borrowed command
     /// encoders never consult it, and every subsequent EXEC replaces it.
     exec_reply_protocols: Option<Vec<bool>>,
+    /// Active client's outbox boundary immediately after pre-command eviction.
+    /// Remember the protocol too, since HELLO can change it during dispatch.
+    eviction_push_prefix: Option<(u64, i64, usize)>,
     /// (frankenredis-7grsy) Chained command-timing clock. Holds the monotonic
     /// `Instant` at which the previous timed fast-path command finished, paired
     /// with the `stat_total_commands_processed` value at that moment. A timed
@@ -8717,6 +8720,7 @@ impl Runtime {
             dispatch_acl_snapshot_user: None,
             dispatch_acl_snapshot_generation: 0,
             exec_reply_protocols: None,
+            eviction_push_prefix: None,
             last_command_end: None,
             recycled_large_buf: None,
         }
@@ -11266,6 +11270,7 @@ impl Runtime {
                     self.server.aof_base_pending = true;
                 }
                 self.server.aof_incr_file = None;
+                self.server.aof_fast_buf.clear();
                 // Track the base offset where the local AOF buffer starts.
                 // New records will be indexed from 0, but they correspond to
                 // absolute offset starting at this value.
@@ -12105,19 +12110,14 @@ impl Runtime {
         const PER_CLIENT_STRUCT_BYTES: usize = 432;
         let mut normal_total: usize = 0;
         let mut replica_total: usize = 0;
-        let replica_client_ids: HashSet<u64> = self
-            .server
-            .replication_runtime_state
-            .replicas
-            .keys()
-            .copied()
-            .collect();
+        let replicas = &self.server.replication_runtime_state.replicas;
+        let has_replicas = !replicas.is_empty();
         for (id, session) in &self.server.client_sessions {
             let mem = PER_CLIENT_STRUCT_BYTES
                 .saturating_add(session.qbuf_bytes)
                 .saturating_add(session.qbuf_free_bytes)
                 .saturating_add(session.output_buffer_bytes);
-            if replica_client_ids.contains(id) {
+            if has_replicas && replicas.contains_key(id) {
                 replica_total = replica_total.saturating_add(mem);
             } else {
                 normal_total = normal_total.saturating_add(mem);
@@ -12692,6 +12692,28 @@ impl Runtime {
         self.server.store.has_pending_pubsub()
             || !self.server.pubsub_outbox.is_empty()
             || !self.server.tracking_bcast_pending.is_empty()
+    }
+
+    /// Flush only the messages already queued when admission completed.
+    /// In particular a write in the same command still invalidates its own
+    /// tracked keys *after* the reply. Redirected clients keep their outboxes.
+    pub fn encode_eviction_pushes_before_reply(&mut self, out: &mut Vec<u8>) {
+        let Some((id, protocol, count)) = self.eviction_push_prefix.take() else {
+            return;
+        };
+        if id != self.session.client_id || self.server.pending_client_kills.contains(&id) {
+            return;
+        }
+        let Some(messages) = self.server.pubsub_outbox.get_mut(&id) else {
+            return;
+        };
+        let end = count.min(messages.len());
+        for msg in messages.drain(..end) {
+            fr_command::encode_pubsub_message_for_protocol_into(msg, protocol, out);
+        }
+        if messages.is_empty() {
+            self.server.pubsub_outbox.remove(&id);
+        }
     }
 
     pub fn drain_pending_pubsub(&mut self) -> Vec<fr_store::PubSubMessage> {
@@ -15301,17 +15323,45 @@ impl Runtime {
         );
 
         let lazy_evicted = self.server.store.take_lazy_expired_propagation();
-        if lazy_evicted.is_empty() {
+        // `run_active_expire_cycle` above may have expired keys and appended `DEL`
+        // (and possibly `SELECT <db>`) into `aof_records`. Only stage into
+        // `aof_fast_buf` when nothing was queued ahead of this SET; otherwise
+        // capture into `aof_records` so this SET flushes strictly AFTER those DELs.
+        if lazy_evicted.is_empty()
+            && self.server.aof_disk_flushed_records == self.server.aof_records.len()
+            && self.server.aof_selected_db == 0
+        {
+            // `!backlog_active && replicas.is_empty() && aof_disk_flushed_records == aof_records.len()`
+            // holds here, so any prior `aof_records` prefix is already durable on disk
+            // and no replica can PSYNC against it. Clear that prefix once and advance
+            // `aof_base_offset` + backlog window in lockstep with `primary_offset` so
+            // `aof_base_offset + sum(repl_records) == primary_offset` stays exact if a
+            // replica later connects.
+            if !self.server.aof_records.is_empty() {
+                self.server.aof_records.clear();
+                self.server.aof_record_targets.clear();
+                self.server.aof_record_timestamps_sec.clear();
+                self.server.replication_wire_overrides.clear();
+                self.server.aof_only_record_count = 0;
+                self.server.aof_disk_flushed_records = 0;
+            }
             self.server.aof_fast_buf.extend_from_slice(b"*3\r\n$3\r\nSET\r\n");
             self.server.aof_fast_buf.extend_from_slice(&raw_wire[13..]);
-            self.server.replication_ack_state.primary_offset.0 = self
+            let next_offset = self
                 .server
                 .replication_ack_state
                 .primary_offset
                 .0
                 .saturating_add(u64::try_from(raw_wire.len()).unwrap_or(u64::MAX));
+            self.server.replication_ack_state.primary_offset = ReplOffset(next_offset);
+            self.server.aof_base_offset = next_offset;
+            self.server.replication_runtime_state.backlog.start_offset =
+                ReplOffset(next_offset.saturating_add(1));
+            self.server.replication_runtime_state.backlog.end_offset = ReplOffset(next_offset);
         } else {
-            self.server.propagate_expired_key_deletions(&lazy_evicted);
+            if !lazy_evicted.is_empty() {
+                self.server.propagate_expired_key_deletions(&lazy_evicted);
+            }
             self.server.capture_record_in_db(
                 Some(0),
                 &[b"SET".to_vec(), key.to_vec(), value.to_vec()],
@@ -52140,6 +52190,7 @@ impl Runtime {
         unix_time_us: Option<u64>,
         blocked_outcome: Option<&mut BlockedCommandOutcome>,
     ) -> RespFrame {
+        self.eviction_push_prefix = None;
         self.server.aof_current_clock_sec = now_ms / 1_000;
         if !self.server.serving_blocked_client {
             self.server.store.stat_total_commands_processed += 1;
@@ -53128,20 +53179,11 @@ impl Runtime {
         // CMD_NO_AUTH. This bypasses authentication, not ordinary command
         // admission: in particular, RESP2 subscribers cannot use AUTH or
         // HELLO, and AUTH must be queued inside MULTI.
-        let cmd_no_auth = matches!(
-            special_command,
-            Some(RuntimeSpecialCommand::Auth)
-                | Some(RuntimeSpecialCommand::Hello)
-                | Some(RuntimeSpecialCommand::Quit)
-                | Some(RuntimeSpecialCommand::Reset)
-        );
-
         // The AOF loader bypasses processCommand and the primary link is
         // already authenticated by replicationCreateMasterClient. Neither
         // source may inherit the ordinary client's local AUTH requirement.
         if self.execution_source == ExecutionSource::Client
-            && !cmd_no_auth
-            && self.session.requires_auth(&self.server.auth_state)
+            && self.needs_command_auth(special_command)
         {
             let reply = RespFrame::Error(NOAUTH_ERROR.to_string());
             self.apply_existing_client_reply_suppression_to_undispatched_reply();
@@ -54869,7 +54911,39 @@ impl Runtime {
         self.server.refresh_expiry_deletion_pause(now_ms)
     }
 
-    /// Check if a specific command should be blocked by CLIENT PAUSE.
+    fn needs_command_auth(&self, command: Option<RuntimeSpecialCommand>) -> bool {
+        !matches!(
+            command,
+            Some(
+                RuntimeSpecialCommand::Auth
+                    | RuntimeSpecialCommand::Hello
+                    | RuntimeSpecialCommand::Quit
+                    | RuntimeSpecialCommand::Reset
+            )
+        ) && self.session.requires_auth(&self.server.auth_state)
+    }
+
+    /// Redis checks lookup, arity and permissions before postponing a new
+    /// request. Leave the actual rejection to dispatch so transaction state,
+    /// ACL logs, reply suppression and rejected_calls are updated once.
+    /// Already parked key waiters have a separate admission and retry path.
+    #[must_use]
+    pub fn can_postpone_client_command(&self, argv: &[Vec<u8>]) -> bool {
+        let Some(cmd) = argv.first() else {
+            return false;
+        };
+        let meta = fr_command::resolve_command_meta(argv);
+        meta.arity_ok
+            && meta.canonical.is_some_and(|name| {
+                fr_command::command_table_row_is_visible(name, &self.server.store)
+            })
+            && !self.needs_command_auth(classify_runtime_special_command(cmd))
+            && self
+                .acl_permission_error(argv, Some(meta.parent_arity_ok))
+                .is_none()
+    }
+
+    /// Check whether the active pause covers this command's effective flags.
     pub fn is_command_paused(&mut self, argv: &[Vec<u8>], now_ms: u64) -> bool {
         if !self.is_client_paused(now_ms) {
             return false;
@@ -55019,6 +55093,19 @@ impl Runtime {
         );
         self.server
             .propagate_maxmemory_deletions_with_active(&deletions, Some(&self.session));
+        // Redis server.c::processCommand flushes pending invalidations
+        // immediately after performEvictions, before even an OOM reply.
+        // Leave BCAST batching and messages from the command itself alone.
+        if !deletions.is_empty()
+            && let Some(messages) = self.server.pubsub_outbox.get(&self.session.client_id)
+            && !messages.is_empty()
+        {
+            self.eviction_push_prefix = Some((
+                self.session.client_id,
+                self.session.resp_protocol_version,
+                messages.len(),
+            ));
+        }
         self.server.last_eviction_loop = Some(loop_result);
         self.server.store.over_maxmemory_live = loop_result.status != EvictionLoopStatus::Ok;
         loop_result
@@ -57993,9 +58080,15 @@ impl Runtime {
             Err(err) => return Err(err),
         };
 
-        // First, get all current values via CONFIG GET *
-        let current_config =
-            self.handle_config_get(&[b"CONFIG".to_vec(), b"GET".to_vec(), b"*".to_vec()]);
+        // The wildcard intentionally excludes private controls. Fetch them
+        // explicitly so REWRITE preserves opt-ins and removes reset values.
+        let current_config = self.handle_config_get(&[
+            b"CONFIG".to_vec(),
+            b"GET".to_vec(),
+            b"*".to_vec(),
+            b"rdb-fec".to_vec(),
+            b"aof-fec-segment-bytes".to_vec(),
+        ]);
         // (frankenredis-5h86s) handle_config_get returns RespFrame::Map
         // under RESP3 (i40x2-family) and Array under RESP2. The
         // rewriter must accept both shapes — the prior version
@@ -58816,27 +58909,6 @@ impl Runtime {
                 },
             )));
         }
-        if Self::config_pattern_matches_known(pattern, is_literal, "rdb-fec") {
-            entries.push(RespFrame::BulkString(Some(b"rdb-fec".to_vec())));
-            entries.push(RespFrame::BulkString(Some(
-                if self.server.rdb_fec_enabled {
-                    b"yes".to_vec()
-                } else {
-                    b"no".to_vec()
-                },
-            )));
-        }
-        if Self::config_pattern_matches_known(pattern, is_literal, "aof-fec-segment-bytes") {
-            entries.push(RespFrame::BulkString(Some(
-                b"aof-fec-segment-bytes".to_vec(),
-            )));
-            entries.push(RespFrame::BulkString(Some(
-                self.server
-                    .aof_fec_segment_bytes
-                    .to_string()
-                    .into_bytes(),
-            )));
-        }
         if Self::config_pattern_matches_known(pattern, is_literal, "appendfilename") {
             entries.push(RespFrame::BulkString(Some(b"appendfilename".to_vec())));
             let filename = self
@@ -59002,17 +59074,23 @@ impl Runtime {
         // but are skipped by glob/wildcard sweeps, mirroring upstream
         // config.c::configGetCommand line 998 — `if (config->flags &
         // HIDDEN_CONFIG) continue;` skips them when iterating the table.
-        let pattern_is_literal = !pattern.chars().any(|c| matches!(c, '*' | '?' | '['));
-        if pattern_is_literal {
+        if is_literal {
             for &(name, default_value) in CONFIG_STATIC_HIDDEN_PARAMS {
                 if pattern.eq_ignore_ascii_case(name) {
                     entries.push(RespFrame::BulkString(Some(name.as_bytes().to_vec())));
-                    let value = self
-                        .server
-                        .config_overrides
-                        .get(name)
-                        .map(|v| v.as_bytes().to_vec())
-                        .unwrap_or_else(|| default_value.as_bytes().to_vec());
+                    let value = match name {
+                        "rdb-fec" if self.server.rdb_fec_enabled => b"yes".to_vec(),
+                        "rdb-fec" => b"no".to_vec(),
+                        "aof-fec-segment-bytes" => {
+                            self.server.aof_fec_segment_bytes.to_string().into_bytes()
+                        }
+                        _ => self
+                            .server
+                            .config_overrides
+                            .get(name)
+                            .map_or_else(|| default_value.as_bytes(), String::as_bytes)
+                            .to_vec(),
+                    };
                     entries.push(RespFrame::BulkString(Some(value)));
                 }
             }
@@ -61608,6 +61686,7 @@ impl Runtime {
                 self.server.replication_ack_state.local_fsync_offset = ReplOffset(0);
                 self.server.aof_fsync_pending = false;
                 self.server.aof_incr_file = None;
+                self.server.aof_fast_buf.clear();
             }
             self.server.store.set_aof_enabled(appendonly);
         }
@@ -63582,6 +63661,9 @@ impl Runtime {
                 self.server.aof_fsync_pending = true;
             }
             self.server.aof_fast_buf.clear();
+            if self.server.aof_fast_buf.capacity() > 1024 * 1024 {
+                self.server.aof_fast_buf.shrink_to(64 * 1024);
+            }
             self.server.aof_disk_flushed_records = self.server.aof_records.len();
             self.server.store.record_aof_write_status(true);
         }
@@ -63752,6 +63834,7 @@ impl Runtime {
         self.server.aof_current_seq = generation.sequence;
         self.server.aof_last_incr_size = 0;
         self.server.aof_incr_file = None;
+        self.server.aof_fast_buf.clear();
         self.server.aof_selected_db = usize::MAX;
         self.server.aof_cur_timestamp_sec = 0;
         self.server.aof_base_pending = false;
@@ -65319,16 +65402,17 @@ eventloop_cmd_per_cycle_max:{}\r\n\r\n",
     /// encoded length of that unflushed tail. It is normally 0 for exactly that reason; it
     /// is non-zero only between a write and the next flush.
     fn pending_aof_buffer_bytes(&self) -> usize {
+        let fast_bytes = self.server.aof_fast_buf.len();
         let flushed = self.server.aof_disk_flushed_records;
         let records = &self.server.aof_records;
         if flushed >= records.len() {
-            return 0;
+            return fast_bytes;
         }
         records[flushed..]
             .iter()
             .zip(&self.server.aof_record_targets[flushed..])
             .filter(|(_, targets)| targets.contains(PropagationTargets::AOF))
-            .fold(0usize, |total, (record, _)| {
+            .fold(fast_bytes, |total, (record, _)| {
                 total.saturating_add(record.encoded_resp_len())
             })
     }
@@ -85861,6 +85945,69 @@ mod tests {
     }
 
     #[test]
+    fn eviction_pushes_precede_replies_and_do_not_steal_command_invalidations() {
+        for refuse in [false, true] {
+            let mut rt = Runtime::default_strict();
+            rt.enable_calibrated_memory(800_000);
+            rt.server.replication_runtime_state.ensure_replica(42);
+            let ok = RespFrame::SimpleString("OK".to_owned());
+            rt.execute_frame(command(&[b"HELLO", b"3"]), 0);
+            assert_eq!(
+                rt.execute_frame(command(&[b"CLIENT", b"TRACKING", b"ON"]), 1),
+                ok
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"SETEX", b"victim", b"60", b"x"]), 2),
+                ok
+            );
+            assert_eq!(rt.execute_frame(command(&[b"SET", b"other", b"x"]), 2), ok);
+            for key in [b"victim".as_slice(), b"other"] {
+                assert_eq!(
+                    rt.execute_frame(command(&[b"GET", key]), 3),
+                    RespFrame::BulkString(Some(b"x".to_vec()))
+                );
+            }
+            rt.server.store.maxmemory_policy = MaxmemoryPolicy::VolatileRandom;
+            let limit = rt.server.store.actual_memory_usage_bytes_exact() + 102_400;
+            rt.configure_maxmemory_enforcement(limit, 0, 16, 4);
+            assert_eq!(
+                rt.execute_frame(command(&[b"SETBIT", b"big", b"1600000", b"0"]), 4),
+                RespFrame::Integer(0)
+            );
+            let offset = rt.replication_primary_offset().0;
+            let reply = if refuse {
+                rt.execute_frame(command(&[b"SET", b"other", b"y"]), 5)
+            } else {
+                rt.execute_frame(command(&[b"DEL", b"other"]), 5)
+            };
+            let mut prefix = Vec::new();
+            rt.encode_eviction_pushes_before_reply(&mut prefix);
+            rt.encode_eviction_pushes_before_reply(&mut prefix);
+            assert_eq!(prefix, b">2\r\n$10\r\ninvalidate\r\n*1\r\n$6\r\nvictim\r\n");
+            assert_eq!(rt.server.store.stat_evicted_keys, 1);
+            assert_eq!(rt.server.store.stat_expired_keys, 0);
+            let mut expected = propagation_records(&[&[b"DEL", b"victim"]]);
+            if refuse {
+                assert!(matches!(reply, RespFrame::Error(e) if e.starts_with("OOM ")));
+                assert!(rt.drain_pending_pubsub().is_empty());
+            } else {
+                assert_eq!(reply, RespFrame::Integer(1));
+                expected.extend(propagation_records(&[&[b"DEL", b"other"]]));
+                assert_eq!(
+                    rt.drain_pending_pubsub(),
+                    [fr_store::PubSubMessage::Invalidate {
+                        keys: vec![b"other".to_vec()]
+                    }]
+                );
+            }
+            assert_eq!(
+                rt.encoded_aof_stream_from_offset(offset),
+                fr_persist::encode_aof_stream(&expected)
+            );
+        }
+    }
+
+    #[test]
     fn maxmemory_pass_propagates_expiry_and_eviction_in_logical_db_order() {
         for lazy_expire in [false, true] {
             let (mut rt, path) = propagation_test_runtime("maxmemory_deletions");
@@ -92552,6 +92699,31 @@ mod tests {
             rt.drain_pending_client_unblocks(),
             vec![(9, ClientUnblockMode::Timeout)]
         );
+    }
+
+    #[test]
+    fn client_pause_defers_only_admissible_commands() {
+        let mut rt = Runtime::default_strict();
+        for mode in [b"WRITE".as_slice(), b"ALL"] {
+            assert_eq!(
+                rt.execute_frame(command(&[b"CLIENT", b"PAUSE", b"100", mode]), 1),
+                RespFrame::SimpleString("OK".into())
+            );
+            let eligible = |args: &[&[u8]]| {
+                let argv: Vec<_> = args.iter().map(|arg| arg.to_vec()).collect();
+                rt.can_postpone_client_command(&argv)
+            };
+            assert!(!eligible(&[]));
+            assert!(!eligible(&[b"not_a_command"]));
+            assert!(!eligible(&[b"SET", b"k"]));
+            assert!(!eligible(&[b"INCR", b"k", b"extra"]));
+            assert!(!eligible(&[b"CONFIG", b"GET"]));
+            assert!(!eligible(&[b"CONFIG", b"bogus"]));
+            assert!(eligible(&[b"SET", b"k", b"value"]));
+            assert!(eligible(&[b"CLIENT", b"UNPAUSE"]));
+            // Handler-level syntax is checked after the pause, unlike arity.
+            assert!(eligible(&[b"SET", b"k", b"value", b"bad-option"]));
+        }
     }
 
     #[test]
@@ -101625,6 +101797,81 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
+    fn config_fec_requires_exact_names_and_keeps_live_values_on_rewrite() {
+        let mut rt = Runtime::default_strict();
+        let path = unique_temp_path("fr_runtime_fec_visibility", "conf");
+        rt.set_config_file_path(Some(path.clone()));
+        for (now, enabled, size, bytes) in
+            [(1, "yes", "64kb", "65536"), (2, "no", "4mb", "4194304")]
+        {
+            if now == 2 {
+                assert!(matches!(
+                    rt.execute_frame(command(&[b"HELLO", b"3"]), now),
+                    RespFrame::Map(Some(_))
+                ));
+            }
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[
+                        b"CONFIG",
+                        b"SET",
+                        b"rdb-fec",
+                        enabled.as_bytes(),
+                        b"aof-fec-segment-bytes",
+                        size.as_bytes(),
+                    ]),
+                    now,
+                ),
+                RespFrame::SimpleString("OK".into())
+            );
+            let reply = rt.execute_frame(
+                command(&[
+                    b"CONFIG",
+                    b"GET",
+                    b"*fec*",
+                    b"rdb-fe?",
+                    b"[r]db-fec",
+                    br"rdb\-fec",
+                    b"RDB-FEC",
+                    b"rdb-fec",
+                    b"aof-fec-segment-bytes",
+                ]),
+                now,
+            );
+            let bulk = |s: &str| RespFrame::BulkString(Some(s.as_bytes().to_vec()));
+            let pairs = vec![
+                (bulk("RDB-FEC"), bulk(enabled)),
+                (bulk("aof-fec-segment-bytes"), bulk(bytes)),
+            ];
+            let expected = if now == 1 {
+                RespFrame::Array(Some(pairs.into_iter().flat_map(|(k, v)| [k, v]).collect()))
+            } else {
+                RespFrame::Map(Some(pairs))
+            };
+            assert_eq!(reply, expected);
+            assert_eq!(
+                rt.execute_frame(command(&[b"CONFIG", b"REWRITE"]), now),
+                RespFrame::SimpleString("OK".into())
+            );
+            let file = std::fs::read(&path).unwrap();
+            let config = fr_config::parse_redis_config_bytes(&file).unwrap();
+            for (key, value) in [("rdb-fec", enabled), ("aof-fec-segment-bytes", bytes)] {
+                let values: Vec<_> = config
+                    .directives
+                    .iter()
+                    .filter(|d| d.name == key.as_bytes())
+                    .map(|d| d.args.clone())
+                    .collect();
+                if now == 1 {
+                    assert_eq!(values, vec![vec![value.as_bytes().to_vec()]]);
+                } else {
+                    assert!(values.is_empty(), "reset {key} persisted in rewrite");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn config_get_and_set_rdb_fec() {
         let mut rt = Runtime::default_strict();
         assert!(!rt.rdb_fec_enabled());
@@ -104501,6 +104748,9 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             })
             .collect();
         for hidden in [
+            "rdb-fec",
+            "aof-fec-segment-bytes",
+            "threat-ledger-file",
             "use-exit-on-panic",
             "aof-disable-auto-gc",
             "rdb-key-save-delay",
