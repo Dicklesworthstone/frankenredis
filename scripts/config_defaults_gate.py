@@ -1,29 +1,36 @@
 #!/usr/bin/env python3
-"""config_defaults_gate.py — CONFIG defaults parity vs vendored redis 7.2.4.
+"""config_defaults_gate.py — CONFIG defaults, visibility, validation & persistence gate.
 
 A config-less redis and a freshly-started frankenredis both expose their
 COMPILED-IN defaults, so `CONFIG GET *` should agree on (a) the full set of
 parameter names and (b) every default value except parameters whose value is
 legitimately host/runtime specific (paths, bind/port, cpulists, run-id, ...).
 
-This gate launches its own clean fr instance (so prior CONFIG SETs from other
-probes can't pollute it) and diffs it against a config-less redis oracle. Every
-non-host-specific default drift or missing/extra parameter is a hard failure.
+In addition to compiled-in defaults parity against live Redis 7.2.4, this gate
+verifies:
+  - RESP2 array (`*`) and RESP3 map (`%`) wire shapes, request ordering,
+    case-insensitive duplicate elimination, unknown keys, and overlapping
+    wildcard + exact selectors (`*`, `*fec*`, `?`, `[...]`, escaped, mixed-case).
+  - Exact visibility of private FrankenRedis controls (`rdb-fec`,
+    `aof-fec-segment-bytes`, `threat-ledger-file`) while keeping them hidden
+    from every wildcard pattern in both `strict` and `hardened` modes.
+  - Boundary and invalid segment sizes, failed multi-key `CONFIG SET` atomicity,
+    read-only boot options (`port`, `databases`), and ACL `-NOPERM` rejection.
+  - `CONFIG SET` -> `CONFIG GET` -> `CONFIG REWRITE` -> fresh restart across
+    `strict` and `hardened` modes, plus a real `SAVE` check guarding RaptorQ
+    sidecar generation (`dump.rdb.envelope.json` + `dump.rdb.symbols`) against
+    accidental disablement.
 
-Former allowlist entries both landed and are re-verified byte-exact, so every
-non-host-specific parameter is checked directly:
-  - always-show-logo            frankenredis-zbpg6 (fixed: fr now 'no') CLOSED
-  - client-output-buffer-limit  frankenredis-8sb0l (fixed: per-class spec) CLOSED
-
-Both servers are launched fresh by the gate (config-less) so a stray CONFIG SET
-from another probe can never pollute the comparison.
-
-Usage: config_defaults_gate.py [--bin PATH] [--redis-bin PATH]
-Exit 0 if defaults match (modulo host-specific fields), else 1.
+Usage: config_defaults_gate.py [--bin PATH] [--redis-bin PATH] [--report PATH]
+Exit 0 if all checks pass, else 1.
 """
+from contextlib import ExitStack
+import json
+from pathlib import Path
 import sys
+import tempfile
 
-from _live_pair import Connection, live_pair
+from _live_pair import Connection, binaries, start
 
 
 class Conn(Connection):
@@ -45,33 +52,58 @@ class Conn(Connection):
             raise ConnectionError("closed during CONFIG reply")
         self.b += data
 
-    def parse(self):
+    def parse_typed(self):
         l = self._line()
         t, r = l[:1], l[1:]
         if t == b"$":
             n = int(r)
-            return None if n < 0 else self._rn(n).decode("latin1")
+            return ("$", None if n < 0 else self._rn(n).decode("latin1"))
         if t == b":":
-            return int(r)
+            return (":", int(r))
         if t == b"+":
-            return r.decode()
+            return ("+", r.decode())
         if t == b"-":
-            return "ERR:" + r.decode()
+            return ("-", r.decode())
         if t == b"*":
             n = int(r)
-            return None if n < 0 else [self.parse() for _ in range(n)]
+            return ("*", None if n < 0 else [self.parse() for _ in range(n)])
         if t == b"%":
             # Keep ordered pairs to catch duplicates before converting to dict.
-            return [(self.parse(), self.parse()) for _ in range(int(r))]
+            return ("%", [(self.parse(), self.parse()) for _ in range(int(r))])
         raise ValueError(l)
 
-    def cmd(self, *a):
+    def parse(self):
+        tag, val = self.parse_typed()
+        if tag == "-":
+            return "ERR:" + val
+        return val
+
+    def cmd_typed(self, *a):
         out = b"*%d\r\n" % len(a)
         for x in a:
             x = x if isinstance(x, bytes) else str(x).encode()
             out += b"$%d\r\n%s\r\n" % (len(x), x)
         self.s.sendall(out)
-        return self.parse()
+        return self.parse_typed()
+
+    def cmd(self, *a):
+        tag, val = self.cmd_typed(*a)
+        if tag == "-":
+            return "ERR:" + val
+        return val
+
+    def hello(self, protocol):
+        tag, val = self.cmd_typed("HELLO", protocol)
+        if protocol == 2:
+            if tag != "*" or not isinstance(val, list):
+                raise ValueError(f"HELLO 2 did not return array: {(tag, val)!r}")
+            mapping = dict(zip(val[::2], val[1::2], strict=True))
+        else:
+            if tag != "%" or not isinstance(val, list):
+                raise ValueError(f"HELLO 3 did not return map: {(tag, val)!r}")
+            mapping = dict(val)
+        if mapping.get("proto") != protocol:
+            raise ValueError(f"HELLO {protocol} negotiated wrong proto: {mapping!r}")
 
     def config_all(self):
         pairs = self.config_pairs(2, "*")
@@ -80,42 +112,242 @@ class Conn(Connection):
         return dict(pairs)
 
     def config_pairs(self, protocol, *patterns):
-        result = self.cmd("CONFIG", "GET", *patterns)
-        if not isinstance(result, list):
-            raise ValueError(f"unexpected CONFIG GET reply: {result!r}")
+        tag, result = self.cmd_typed("CONFIG", "GET", *patterns)
+        expected_tag = "*" if protocol == 2 else "%"
+        if tag != expected_tag or not isinstance(result, list):
+            raise ValueError(
+                f"RESP{protocol} CONFIG GET {patterns!r} expected tag {expected_tag!r}, "
+                f"got {(tag, result)!r}"
+            )
         if protocol == 2:
             result = list(zip(result[::2], result[1::2], strict=True))
         if any(not isinstance(pair, tuple) for pair in result):
-            raise ValueError("expected RESP3 map")
+            raise ValueError("expected RESP3 map pairs")
         if len({key.lower() for key, _ in result}) != len(result):
-            raise ValueError(f"duplicate CONFIG GET key for {patterns!r}")
+            raise ValueError(f"duplicate CONFIG GET key for {patterns!r}: {result!r}")
         return result
 
 
-def check_private_settings(candidate, oracle, failures):
+def record_event(events, *, stage, mode, resp, selector, passed, diff=None):
+    row = {
+        "stage": stage,
+        "mode": mode,
+        "resp": resp,
+        "selector": selector,
+        "passed": bool(passed),
+    }
+    if diff is not None:
+        row["diff"] = diff
+    events.append(row)
+
+
+def check_private_settings(candidate, oracle, failures, events, *, port, mode="strict"):
     for protocol in (2, 3):
-        if protocol == 3:
-            for connection in (candidate, oracle):
-                if dict(connection.cmd("HELLO", 3)).get("proto") != 3:
-                    raise ValueError("HELLO did not negotiate RESP3")
+        candidate.hello(protocol)
+        oracle.hello(protocol)
+
+        # Boundary valid values for aof-fec-segment-bytes.
+        for raw_val, norm_val in (("0", "0"), ("64kb", "65536"), ("16mb", "16777216"), ("4194304", "4194304")):
+            reply = candidate.cmd("CONFIG", "SET", "aof-fec-segment-bytes", raw_val)
+            got = candidate.config_pairs(protocol, "aof-fec-segment-bytes")
+            ok = reply == "OK" and got == [("aof-fec-segment-bytes", norm_val)]
+            record_event(events, stage="boundary_segment_size", mode=mode, resp=protocol,
+                         selector=f"aof-fec-segment-bytes={raw_val}", passed=ok,
+                         diff=None if ok else {"reply": reply, "got": got, "expected": norm_val})
+            if not ok:
+                failures.append(f"RESP{protocol} boundary aof-fec-segment-bytes={raw_val}: reply={reply!r} got={got!r}")
+
         for enabled, size, expected in (("yes", "64kb", "65536"), ("no", "4194304", "4194304")):
             if candidate.cmd("CONFIG", "SET", "rdb-fec", enabled,
                              "aof-fec-segment-bytes", size) != "OK":
-                failures.append(f"RESP{protocol} rejected FEC settings")
-            for pattern in ("*fec*", "rdb-fe?", "[r]db-fec", r"rdb\-fec", "aof-fec-*"):
-                if candidate.config_pairs(protocol, pattern) != oracle.config_pairs(protocol, pattern):
-                    failures.append(f"RESP{protocol} wildcard divergence for {pattern!r} after SET {enabled}")
-            mixed = candidate.config_pairs(protocol, "*fec*", "RDB-FEC", "rdb-fec",
-                                           "aof-fec-segment-bytes")
-            if dict(mixed) != {"RDB-FEC": enabled, "aof-fec-segment-bytes": expected}:
-                failures.append(f"RESP{protocol} overlapping selectors returned {mixed!r}")
-            invalid = candidate.cmd("CONFIG", "SET", "rdb-fec", "no" if enabled == "yes" else "yes",
-                                    "aof-fec-segment-bytes", "-1")
-            if not isinstance(invalid, str) or not invalid.startswith("ERR:"):
-                failures.append(f"RESP{protocol} invalid FEC size accepted")
-            after = candidate.config_pairs(protocol, "rdb-fec", "aof-fec-segment-bytes")
-            if dict(after) != {"rdb-fec": enabled, "aof-fec-segment-bytes": expected}:
-                failures.append(f"RESP{protocol} invalid SET changed FEC state: {after!r}")
+                failures.append(f"RESP{protocol} rejected FEC settings ({enabled}, {size})")
+            for pattern in ("*fec*", "rdb-fe?", "[r]db-fec", r"rdb\-fec", "aof-fec-*",
+                            "*threat*", "threat-ledger-*", "no-such-config-key-*"):
+                c_pairs = candidate.config_pairs(protocol, pattern)
+                o_pairs = oracle.config_pairs(protocol, pattern)
+                ok = c_pairs == o_pairs
+                record_event(events, stage="wildcard_visibility", mode=mode, resp=protocol,
+                             selector=pattern, passed=ok,
+                             diff=None if ok else {"oracle": o_pairs, "candidate": c_pairs})
+                if not ok:
+                    failures.append(
+                        f"RESP{protocol} wildcard divergence for {pattern!r} after SET {enabled}: "
+                        f"oracle={o_pairs!r} fr={c_pairs!r}"
+                    )
+
+            # Overlapping wildcard + repeated mixed-case exact + unknown selector:
+            # verify request ordering, duplicate elimination, normalized map membership, and wire type.
+            mixed = candidate.config_pairs(
+                protocol, "*fec*", "RDB-FEC", "rdb-fec", "aof-fec-segment-bytes", "no-such-config-key"
+            )
+            expected_mixed = [("RDB-FEC", enabled), ("aof-fec-segment-bytes", expected)]
+            ok_mixed = mixed == expected_mixed and dict(mixed) == dict(expected_mixed)
+            record_event(events, stage="overlapping_selectors", mode=mode, resp=protocol,
+                         selector="*fec*,RDB-FEC,rdb-fec,aof-fec-segment-bytes,no-such-config-key",
+                         passed=ok_mixed,
+                         diff=None if ok_mixed else {"expected": expected_mixed, "actual": mixed})
+            if not ok_mixed:
+                failures.append(
+                    f"RESP{protocol} overlapping selectors expected {expected_mixed!r}, got {mixed!r}"
+                )
+
+            # Exact lookup for threat-ledger-file remains accessible.
+            tl = candidate.config_pairs(protocol, "threat-ledger-file")
+            expected_tl = [("threat-ledger-file", "" if mode == "strict" else "threat-ledger.jsonl")]
+            ok_tl = tl == expected_tl
+            record_event(events, stage="private_exact_get", mode=mode, resp=protocol,
+                         selector="threat-ledger-file", passed=ok_tl,
+                         diff=None if ok_tl else {"expected": expected_tl, "actual": tl})
+            if not ok_tl:
+                failures.append(f"RESP{protocol} threat-ledger-file expected {expected_tl!r}, got {tl!r}")
+
+            # Invalid value + multi-key failed SET atomicity.
+            flipped = "no" if enabled == "yes" else "yes"
+            for bad_label, bad_args in (
+                ("negative_segment", ("rdb-fec", flipped, "aof-fec-segment-bytes", "-1")),
+                ("nonnumeric_segment", ("rdb-fec", flipped, "aof-fec-segment-bytes", "notanumber")),
+                ("invalid_bool", ("aof-fec-segment-bytes", "131072", "rdb-fec", "maybe")),
+                ("readonly_port", ("rdb-fec", flipped, "port", "1")),
+                ("readonly_databases", ("rdb-fec", flipped, "databases", "32")),
+            ):
+                invalid = candidate.cmd("CONFIG", "SET", *bad_args)
+                after = candidate.config_pairs(protocol, "rdb-fec", "aof-fec-segment-bytes")
+                ok_atom = (
+                    isinstance(invalid, str)
+                    and invalid.startswith("ERR:")
+                    and dict(after) == {"rdb-fec": enabled, "aof-fec-segment-bytes": expected}
+                )
+                record_event(events, stage="set_atomicity_and_readonly", mode=mode, resp=protocol,
+                             selector=bad_label, passed=ok_atom,
+                             diff=None if ok_atom else {"reply": invalid, "after": after})
+                if not ok_atom:
+                    failures.append(
+                        f"RESP{protocol} {bad_label} failed atomicity/rejection: reply={invalid!r} after={after!r}"
+                    )
+
+        # ACL rejection check on a separate connection (credentials redacted from reports).
+        assert candidate.cmd("ACL", "SETUSER", "cfg_denied", "on", ">redacted-test-pw", "-@all", "+ping") == "OK"
+        with Conn.connect(port, 3, read_timeout=4) as denied:
+            denied.hello(protocol)
+            assert denied.cmd("AUTH", "cfg_denied", "redacted-test-pw") == "OK"
+            g_err = denied.cmd("CONFIG", "GET", "rdb-fec")
+            s_err = denied.cmd("CONFIG", "SET", "rdb-fec", "yes")
+            ok_acl = (
+                isinstance(g_err, str) and g_err.startswith("ERR:NOPERM")
+                and isinstance(s_err, str) and s_err.startswith("ERR:NOPERM")
+            )
+            record_event(events, stage="acl_rejection", mode=mode, resp=protocol,
+                         selector="CONFIG GET/SET rdb-fec (ACL denied)", passed=ok_acl,
+                         diff=None if ok_acl else {"get": g_err, "set": s_err})
+            if not ok_acl:
+                failures.append(f"RESP{protocol} ACL denial failed: get={g_err!r} set={s_err!r}")
+        assert candidate.cmd("ACL", "DELUSER", "cfg_denied") == 1
+
+
+def check_mode_rewrite_restart(candidate_info, failures, events):
+    binary, digest = candidate_info
+    for mode, protocol in (("strict", 2), ("hardened", 3)):
+        with tempfile.TemporaryDirectory(prefix=f"fr-cfg-{mode}-") as tmp:
+            work = Path(tmp)
+            conf = work / "fr.conf"
+            conf.write_text(f"dir {work}\nsave \"\"\nappendonly no\n", encoding="utf-8")
+            try:
+                _run_mode_rewrite_restart_cycle(binary, digest, mode, protocol, work, conf, failures, events)
+            except Exception as exc:
+                redacted = str(exc).replace(str(work), "<tmpdir>")
+                if "/fr-candidate-" in redacted:
+                    redacted = redacted.split(", see ")[0] + ", see <candidate-log>"
+                msg = f"{mode} RESP{protocol} rewrite/restart failed: {redacted}"
+                record_event(events, stage="rewrite_restart_exception", mode=mode, resp=protocol,
+                             selector="isolated_config_restart", passed=False, diff={"error": redacted})
+                failures.append(msg)
+
+
+def _run_mode_rewrite_restart_cycle(binary, digest, mode, protocol, work, conf, failures, events):
+    # Boot 1: verify defaults, opt into FEC settings, rewrite config.
+    with ExitStack() as stack:
+        _, port = start(
+            stack, "candidate", binary, digest, False, None, True,
+            data_dir=work, config=str(conf), extra_args=("--mode", mode),
+        )
+        with Conn.connect(port, 3, read_timeout=4) as c:
+            c.hello(protocol)
+            tl = c.config_pairs(protocol, "threat-ledger-file")
+            expected_tl = "" if mode == "strict" else "threat-ledger.jsonl"
+            ok_tl = tl == [("threat-ledger-file", expected_tl)]
+            record_event(events, stage="mode_default_private", mode=mode, resp=protocol,
+                         selector="threat-ledger-file", passed=ok_tl,
+                         diff=None if ok_tl else {"expected": expected_tl, "actual": tl})
+            if not ok_tl:
+                failures.append(f"{mode} RESP{protocol} threat-ledger-file={tl!r} != {expected_tl!r}")
+            if c.config_pairs(protocol, "*threat*") != []:
+                failures.append(f"{mode} RESP{protocol} *threat* leaked private parameter")
+            if c.cmd("CONFIG", "SET", "rdb-fec", "yes", "aof-fec-segment-bytes", "65536") != "OK":
+                failures.append(f"{mode} RESP{protocol} CONFIG SET FEC failed")
+            if c.cmd("CONFIG", "REWRITE") != "OK":
+                failures.append(f"{mode} RESP{protocol} CONFIG REWRITE (opt-in) failed")
+
+    # Boot 2: verify nondefault FEC values persist, wildcards stay clean, and SAVE emits real sidecars.
+    with ExitStack() as stack:
+        _, port = start(
+            stack, "candidate", binary, digest, False, None, True,
+            data_dir=work, config=str(conf), extra_args=("--mode", mode),
+        )
+        with Conn.connect(port, 3, read_timeout=4) as c:
+            c.hello(protocol)
+            got = c.config_pairs(protocol, "rdb-fec", "aof-fec-segment-bytes")
+            wc = c.config_pairs(protocol, "*fec*")
+            ok_boot2 = got == [("rdb-fec", "yes"), ("aof-fec-segment-bytes", "65536")] and wc == []
+            record_event(events, stage="rewrite_restart_opt_in", mode=mode, resp=protocol,
+                         selector="rdb-fec,aof-fec-segment-bytes,*fec*", passed=ok_boot2,
+                         diff=None if ok_boot2 else {"got": got, "wc": wc})
+            if not ok_boot2:
+                failures.append(f"{mode} RESP{protocol} post-restart FEC mismatch: got={got!r} wc={wc!r}")
+
+            # Guard real RaptorQ recovery artifact emission against accidental disablement.
+            assert c.cmd("SET", "fec:guard:k", "fec:guard:v") == "OK"
+            assert c.cmd("SAVE") == "OK"
+            rdb = work / "dump.rdb"
+            env_file = work / "dump.rdb.envelope.json"
+            sym_file = work / "dump.rdb.symbols"
+            ok_fec = (
+                rdb.is_file() and rdb.stat().st_size > 0
+                and env_file.is_file() and env_file.stat().st_size > 0
+                and sym_file.is_file() and sym_file.stat().st_size > 0
+            )
+            record_event(events, stage="recovery_sidecar_guard", mode=mode, resp=protocol,
+                         selector="SAVE rdb-fec=yes sidecars", passed=ok_fec,
+                         diff=None if ok_fec else {
+                             "rdb": rdb.is_file(), "envelope": env_file.is_file(), "symbols": sym_file.is_file(),
+                         })
+            if not ok_fec:
+                failures.append(f"{mode} RESP{protocol} SAVE with rdb-fec=yes did not emit sidecars")
+
+            # Reset to defaults and rewrite.
+            if c.cmd("CONFIG", "SET", "rdb-fec", "no", "aof-fec-segment-bytes", "4194304") != "OK":
+                failures.append(f"{mode} RESP{protocol} CONFIG SET FEC reset failed")
+            if c.cmd("CONFIG", "REWRITE") != "OK":
+                failures.append(f"{mode} RESP{protocol} CONFIG REWRITE (reset) failed")
+
+    # Boot 3: verify reset values restored and default private directives omitted from config.
+    conf_text = conf.read_text(encoding="utf-8")
+    with ExitStack() as stack:
+        _, port = start(
+            stack, "candidate", binary, digest, False, None, True,
+            data_dir=work, config=str(conf), extra_args=("--mode", mode),
+        )
+        with Conn.connect(port, 3, read_timeout=4) as c:
+            c.hello(protocol)
+            got3 = c.config_pairs(protocol, "rdb-fec", "aof-fec-segment-bytes")
+            omitted = ("rdb-fec" not in conf_text) and ("aof-fec-segment-bytes" not in conf_text)
+            ok_boot3 = got3 == [("rdb-fec", "no"), ("aof-fec-segment-bytes", "4194304")] and omitted
+            record_event(events, stage="rewrite_restart_reset", mode=mode, resp=protocol,
+                         selector="rdb-fec,aof-fec-segment-bytes (reset)", passed=ok_boot3,
+                         diff=None if ok_boot3 else {"got": got3, "omitted": omitted})
+            if not ok_boot3:
+                failures.append(
+                    f"{mode} RESP{protocol} post-reset restart mismatch: got={got3!r} omitted={omitted}"
+                )
 
 
 # Values that legitimately differ by host/runtime/build environment.
@@ -146,36 +378,103 @@ HOST_SPECIFIC = {
 FR_ONLY = {"active-expire-enabled"}
 
 
+def parse_report_arg(argv):
+    report_path = None
+    remaining = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--report" and i + 1 < len(argv):
+            report_path = Path(argv[i + 1])
+            i += 2
+        elif argv[i].startswith("--report="):
+            report_path = Path(argv[i].split("=", 1)[1])
+            i += 1
+        else:
+            remaining.append(argv[i])
+            i += 1
+    return report_path, remaining
+
+
 def main():
+    report_path, passthrough = parse_report_arg(sys.argv[1:])
+    try:
+        candidate, oracle = binaries(passthrough)
+    except ValueError as exc:
+        sys.exit(f"ERROR: {exc}")
+
     failures = []
-    with (
-        live_pair(defaults=True) as (fp, rp),
-        Conn.connect(rp, 3, read_timeout=4) as rc,
-        Conn.connect(fp, 3, read_timeout=4) as c,
-    ):
-        oracle = rc.config_all()
-        fr = c.config_all()
+    events = []
+    matched_count = 0
 
-        only_oracle = sorted(set(oracle) - set(fr))
-        only_fr = sorted(set(fr) - set(oracle) - FR_ONLY)
-        for p in only_oracle:
-            failures.append(f"missing parameter: {p}")
-        for p in only_fr:
-            failures.append(f"extra parameter: {p}")
+    with ExitStack() as stack:
+        fp_proc, fp = start(stack, "candidate", *candidate, False, None, True)
+        rp_proc, rp = start(stack, "oracle", *oracle, False, None, True)
+        with (
+            Conn.connect(rp, 3, read_timeout=4) as rc,
+            Conn.connect(fp, 3, read_timeout=4) as c,
+        ):
+            oracle_cfg = rc.config_all()
+            fr_cfg = c.config_all()
 
-        for k in sorted(set(oracle) & set(fr)):
-            if k in HOST_SPECIFIC or oracle[k] == fr[k]:
-                continue
-            failures.append(f"{k}: redis={oracle[k]!r} fr={fr[k]!r}")
-        check_private_settings(c, rc, failures)
+            only_oracle = sorted(set(oracle_cfg) - set(fr_cfg))
+            only_fr = sorted(set(fr_cfg) - set(oracle_cfg) - FR_ONLY)
+            matched_count = len(set(oracle_cfg) & set(fr_cfg))
+            record_event(events, stage="defaults_keyset", mode="strict", resp=2, selector="*",
+                         passed=(not only_oracle and not only_fr),
+                         diff=None if (not only_oracle and not only_fr) else {
+                             "only_oracle": only_oracle, "only_fr": only_fr,
+                         })
+            for p in only_oracle:
+                failures.append(f"missing parameter: {p}")
+            for p in only_fr:
+                failures.append(f"extra parameter: {p}")
+
+            value_diffs = {}
+            for k in sorted(set(oracle_cfg) & set(fr_cfg)):
+                if k in HOST_SPECIFIC or oracle_cfg[k] == fr_cfg[k]:
+                    continue
+                value_diffs[k] = {"redis": oracle_cfg[k], "fr": fr_cfg[k]}
+                failures.append(f"{k}: redis={oracle_cfg[k]!r} fr={fr_cfg[k]!r}")
+            record_event(events, stage="defaults_values", mode="strict", resp=2, selector="*",
+                         passed=not value_diffs, diff=value_diffs or None)
+
+            check_private_settings(c, rc, failures, events, port=fp, mode="strict")
+        for role, proc in (("candidate", fp_proc), ("oracle", rp_proc)):
+            if proc.poll() is not None:
+                failures.append(f"{role} exited early ({proc.returncode})")
+
+    check_mode_rewrite_restart(candidate, failures, events)
+
+    exit_code = 1 if failures else 0
+    if report_path is not None:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": "fr_config_defaults_gate/v2",
+            "candidate_sha256": candidate[1],
+            "oracle_sha256": oracle[1],
+            "matched_default_count": matched_count,
+            "check_count": len(events),
+            "failure_count": len(failures),
+            "exit_code": exit_code,
+            "replay_argv": [
+                "python3", "scripts/config_defaults_gate.py",
+                "--bin", "<candidate-bin>",
+                "--redis-bin", "<redis-7.2.4-bin>",
+                "--fr-sha256", candidate[1],
+                "--redis-sha256", oracle[1],
+            ],
+            "events": events,
+            "failures": failures,
+        }
+        report_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     if failures:
         print("FAIL: CONFIG default divergences:")
         for f in failures:
             print(f"  - {f}")
         sys.exit(1)
-    print(f"OK: {len(set(oracle) & set(fr))} CONFIG parameters match redis 7.2.4 "
-          "compiled defaults (host-specific excluded)")
+    print(f"OK: {matched_count} CONFIG parameters match redis 7.2.4 "
+          f"compiled defaults (host-specific excluded; {len(events)} checks passed)")
 
 
 if __name__ == "__main__":
