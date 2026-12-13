@@ -14,6 +14,7 @@
 #   bash scripts/dsr_quality_gates.sh [--mode quick|pre-release] [--skip-build]
 #   bash scripts/dsr_quality_gates.sh --verify-tcl-only BINARY REPORT LOG
 #   bash scripts/dsr_quality_gates.sh --verify-live-only BINARY REDIS
+#   bash scripts/dsr_quality_gates.sh --verify-p0-gates-only BINARY REDIS
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,9 +31,54 @@ verify_live_pairs() {
     python3 -B scripts/_live_pair.py --bin "$fr" --redis-bin "$rd" "$@"
 }
 
+verify_p0_gates() {
+    local fr="$1" rd="$2" out_dir="$3" gate_bin="${4:-}"
+    mkdir -p "$out_dir"
+    python3 -B scripts/config_defaults_gate.py \
+        --bin "$fr" --redis-bin "$rd" \
+        --report "$out_dir/config_defaults.json" 2>&1 | tee "$out_dir/config_defaults.log"
+    python3 -B scripts/function_fcall_gate.py \
+        --bin "$fr" --redis-bin "$rd" \
+        --log-jsonl "$out_dir/function_fcall.jsonl" 2>&1 | tee "$out_dir/function_fcall.log"
+    python3 -B scripts/geo_boundary_gate.py \
+        --bin "$fr" --redis-bin "$rd" \
+        --log-jsonl "$out_dir/geo_boundary.jsonl" 2>&1 | tee "$out_dir/geo_boundary.log"
+    python3 -B scripts/frame_rejection_audit_gate.py \
+        --bin "$fr" --redis-bin "$rd" \
+        --log-jsonl "$out_dir/frame_rejection_audit.jsonl" 2>&1 | tee "$out_dir/frame_rejection_audit.log"
+    python3 -B scripts/client_pause_lifecycle_gate.py \
+        --bin "$fr" --redis-bin "$rd" \
+        --log-jsonl "$out_dir/client_pause_lifecycle.jsonl" 2>&1 | tee "$out_dir/client_pause_lifecycle.log"
+    python3 -B scripts/lazyfree_lifecycle_gate.py \
+        --bin "$fr" --redis-bin "$rd" \
+        --log-jsonl "$out_dir/lazyfree_lifecycle.jsonl" 2>&1 | tee "$out_dir/lazyfree_lifecycle.log"
+    python3 -B scripts/dump_restore_differ.py --field-ttl \
+        --bin "$fr" --redis-bin "$rd" 2>&1 | tee "$out_dir/dump_restore_field_ttl.log"
+    if [[ -n "$gate_bin" && -x "$gate_bin" ]]; then
+        python3 -B scripts/phase2c_traceability_gate.py \
+            --gate-bin "$gate_bin" --bin "$fr" --redis-bin "$rd" \
+            --log-jsonl "$out_dir/phase2c_traceability.jsonl" 2>&1 | tee "$out_dir/phase2c_traceability.log"
+    fi
+}
+
 if [[ "${1:-}" == "--verify-live-only" ]]; then
     [[ $# -eq 3 ]] || { echo "expected BINARY REDIS" >&2; exit 2; }
     verify_live_pairs "$2" "$3"
+    exit 0
+fi
+
+if [[ "${1:-}" == "--verify-p0-gates-only" ]]; then
+    [[ $# -eq 3 ]] || { echo "expected BINARY REDIS" >&2; exit 2; }
+    out_dir="$(mktemp -d "${TMPDIR:-/tmp}/fr-p0-gates.XXXXXXXX")"
+    echo "P0/P1 gate logs in $out_dir"
+    gate_bin=""
+    for cand in "$ROOT/target/release-perf/phase2c_schema_gate" "$ROOT/target/release/phase2c_schema_gate" "$ROOT/target/debug/phase2c_schema_gate"; do
+        if [[ -x "$cand" ]]; then
+            gate_bin="$cand"
+            break
+        fi
+    done
+    verify_p0_gates "$2" "$3" "$out_dir" "$gate_bin"
     exit 0
 fi
 
@@ -103,6 +149,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     run_rch_cargo build -j 1 --profile release-perf -p fr-server --bin frankenredis
     run_rch_cargo build -j 1 --profile release-perf -p fr-bench --bin fr-bench
     run_rch_cargo build -j 1 --profile release-perf -p fr-fec --bin fr-fec
+    run_rch_cargo build -j 1 --profile release-perf -p fr-conformance --bin phase2c_schema_gate
 fi
 
 FR_BIN="$ROOT/target/release-perf/frankenredis"
@@ -133,6 +180,19 @@ TMPDIR="$RUN_DIR" python3 -B scripts/tracking_invalidation_lifecycle_gate.py --e
 # that the acknowledged write reaches the new primary after promotion.
 python3 -B scripts/sentinel_differ.py --topology \
     --bin "$FR_BIN" --redis-bin "$REDIS_BIN" 2>&1 | tee "$RUN_DIR/sentinel.log"
+
+GATE_BIN=""
+for cand in "$ROOT/target/release-perf/phase2c_schema_gate" "$ROOT/target/release/phase2c_schema_gate" "$ROOT/target/debug/phase2c_schema_gate"; do
+    if [[ -x "$cand" ]]; then
+        GATE_BIN="$cand"
+        break
+    fi
+done
+if [[ -z "$GATE_BIN" ]]; then
+    echo "FAIL: phase2c_schema_gate binary missing; build -p fr-conformance --bin phase2c_schema_gate" >&2
+    exit 1
+fi
+verify_p0_gates "$FR_BIN" "$REDIS_BIN" "$RUN_DIR/p0_gates" "$GATE_BIN"
 
 python3 scripts/rc2_whole_system_qualification.py \
     --fr "$FR_BIN" \
