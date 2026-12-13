@@ -144,6 +144,43 @@ flags preserve files. This is diagnostic evidence only.
   work separately before attributing the difference. Never manufacture a
   latency sample, slow the server, or silently excuse the assertion.
 
+### What blocks the long-chain set test
+
+The paired single-test logs for `frankenredis-rc3-7xfds.1` both end with
+`[exception]: Executing test client: key "pid" not known in dictionary.`
+The upstream `--host` option sets `::external`. In `tests/support/server.tcl`,
+the branch at line 463 returns before managed startup records the PID at
+line 615. The other PID assignment at line 773 belongs to managed restart.
+`tests/test_helper.tcl:188` reads the local dictionary directly. An INFO
+reply cannot fill this field. The pinned external path offers no supported
+PID argument. The release owner needs an upstream-supported way to run
+this case with real child ownership. Keep the release blocked and preserve
+the default inventory, the source pin and the original skip decisions.
+
+Two independent checks show what else needs attention after that exception.
+On fresh loopback servers with DEBUG enabled and automatic saves and AOF
+disabled, select DB 9, set `set-max-listpack-entries` to 0, insert 1,024
+distinct strings into one set and add seven string keys. Repeat on fresh
+servers with `rdb-key-save-delay` set to 0 and 100000 microseconds. Check
+the setting by exact name, then observe BGSAVE through INFO persistence,
+the server's own child list and the RDB file until the child exits.
+
+| Executable | Delay read back | First observed completion | DEBUG HTSTATS-KEY myset full |
+|---|---:|---:|---|
+| Redis `e837dbb2` | 0 | 22 ms | 1,024 elements and chain statistics |
+| Redis `e837dbb2` | 100000 | 830 ms | 1,024 elements and chain statistics |
+| FrankenRedis `77178c6c` | 0 | 11 ms | No stats available |
+| FrankenRedis `77178c6c` | 100000 | 11 ms | No stats available |
+
+These are functional observations at roughly 10 ms polling intervals.
+All four saves spawned a real child and produced an RDB. Redis calls
+`debugDelay` per key in `src/rdb.c:1161`. The local binary accepted the
+setting but finished before even one requested delay. Also,
+`fr-command` returns a constant string for this debug query. It cannot
+expose the `rehashing target` transition required by
+`tests/unit/type/set.tcl:1005`. Verify actual rehash state and snapshot
+behavior independently before attributing a later failure to the harness.
+
 ### Released behavior and the rest of the upstream suite
 
 The archive and SHA256SUMS both verified with Minisign against the repository
