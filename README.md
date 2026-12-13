@@ -1883,6 +1883,43 @@ FrankenRedis emits the same observability surface Redis operators are used to, p
 | `latencystats` | per-event latency-monitor entries |
 | `keyspace` | per-database `keys=N,expires=N,avg_ttl=N` |
 
+### Read-only status for operators
+
+[`scripts/fr_status.py`](scripts/fr_status.py) turns one server's replies into a JSON line for a terminal, a supervisor or a dashboard. It runs outside the server, uses the Python standard library and the adjacent `_respread.py` module, and opens no listening socket. Run it from the checkout with Python 3.10 or later. For a local trial, start the server in a separate terminal with `./target/release-perf/frankenredis --bind 127.0.0.1 --port 6380`.
+
+```bash
+python3 -B scripts/fr_status.py --port 6380
+python3 -B scripts/fr_status.py --port 6380 --expect-replicas 1 --watch 2 --count 5
+```
+
+The second command treats a primary with no connected replica as degraded. Without a declared minimum, a healthy standalone primary and a primary that has lost its only replica can look identical. Check the replica itself for `primary_link_down`. Check Sentinel separately for its view of the primary. A Sentinel down report alone tells you neither that a quorum voted nor which writes reached a promoted replica.
+
+Use an ACL account with `-@all +info` and no key or channel grants. Add `+cluster|info` on a cluster node. `--user` reads the password from `FR_STATUS_PASSWORD`. Without `--user`, the client skips authentication and ignores that environment variable. Use loopback or a trusted local tunnel. The connection carries plaintext, including the authentication exchange.
+
+```bash
+# Supply FR_STATUS_PASSWORD through the process environment.
+python3 -B scripts/fr_status.py --host 127.0.0.1 --port 6380 --user observer \
+  --timeout 2 --max-age 15 --watch 5
+```
+
+Each poll opens a fresh connection, optionally authenticates and requests selected `INFO` sections in one command. A cluster node also receives `CLUSTER INFO`. The client never enumerates keys or retrieves logs. It selects typed fields and omits process identifiers, node addresses, monitored names, credentials, paths and raw errors. The ACL grant itself covers other `INFO` sections too. Protect the account accordingly.
+
+| Field in `fr_status_v1` | Source and interpretation |
+|---|---|
+| `sampled_ms`, `expires_ms`, `duration_ms` | Client Unix milliseconds at poll start and expiry, plus elapsed time on the monotonic clock. |
+| `advertised_version`, `mode`, `role` | Redis protocol compatibility version from the 7.2 series and the reported topology. Identify the actual build separately. |
+| `metrics.used_bytes`, `rss_bytes`, `max_bytes`, `memory_used_pct` | Reported memory and resident bytes. The percentage is `100 × used_memory / maxmemory` when both are positive. A zero limit disables this comparison. The percentage is a pressure indicator, not an eviction prediction. |
+| `evicted_keys_total`, `commands_per_s`, `get_p99_us`, `set_p99_us` | Current server counters, instantaneous rate and server histogram percentiles in microseconds. A restart or statistics reset can lower a counter. The client never subtracts across samples. |
+| `offset_bytes`, `backlog_bytes`, `backlog_capacity_bytes` | The node's replication offset, retained history length and configured capacity in bytes. Compare offsets only within one replication history. |
+| `max_ack_age_s`, `primary_io_age_s` | Largest reported time since an online replica acknowledged the primary, and seconds since upstream I/O on a replica. Neither measures end-to-end write delay. |
+| `monitored_primaries`, `primaries_down`, `tilt`, `queued_scripts` | Local Sentinel counts and tilt flag. Both subjective and objective down reports contribute to the down count. |
+| `cluster_state`, `assigned_slots` | The contacted node's view of cluster health and assigned slots. |
+| `ledger_write_failures`, `recovery_outcome` | Unavailable from these replies. Check the embedded runtime counter and the recovery proof separately. A successful background save cannot establish that a repair succeeded. |
+
+Use `state` and `reasons` together. A fresh complete observation with no detected fault is `healthy` (exit 0). A reported problem such as a failed save, memory at its configured limit, a broken replication link, a syncing replica, Sentinel tilt or failed cluster is `degraded` (exit 1). Denied access, a timeout, lost contact, unsupported versions or missing required measurements produce `unknown` (exit 2). The last sample determines the exit code. Optional or inapplicable measurements can be null or absent. Never substitute zero for them.
+
+For stored rows, require the expected schema and `sampled_ms <= now_ms < expires_ms` before displaying a state. The module's `state_at(sample, now_ms)` performs this check. Expire the display even if the poller stops. The default lifetime is 15 seconds. Each poll shares a two-second deadline across connection, authentication and reads. Each bulk reply is capped at 256 KiB. Use a numeric address to avoid resolver waits. Watch mode sleeps at least one second between polls. Consecutive unknown results double the delay up to 60 seconds or the configured interval, whichever is greater. The next valid observation restores the original interval.
+
 ### `SLOWLOG` and `LATENCY`
 
 `SLOWLOG GET [n]` returns the last `slowlog-max-len` commands whose execution exceeded `slowlog-log-slower-than` microseconds, each with a unique id, a client name/address, and the full argv. `LATENCY HISTORY <event>` and `LATENCY DOCTOR` work the same way they do upstream and are wired through real timing instrumentation around the dispatch path.
@@ -2221,7 +2258,7 @@ Honest list of what FrankenRedis does *not* do today. The roadmap below tracks c
 2. **Benchmark saturation.** `fr-bench` already supports concurrent clients. Demonstrate spare client capacity at pipeline depth 1 with a live Redis control before drawing a server throughput conclusion.
 3. **Sentinel.** Repeat quorum elections with split votes and recover peer state from fresh processes.
 4. **Recovery.** Verify legacy and current sidecars across interrupted writes, repair, active-tail replay and a second restart.
-5. **Operator dashboard adapter** for the deployment story. (An Asupersync runtime adapter was evaluated and rejected in `docs/planning/UPGRADE_LOG.md`, and the dead `fr-runtime::ecosystem` stub traits were removed.)
+5. **Operator visibility.** The [read-only dashboard adapter](#read-only-status-for-operators) consumes existing wire telemetry. Recovery outcomes and ledger write failures still need an operator-facing source. The [runtime adapter evaluation](docs/planning/UPGRADE_LOG.md) explains why Asupersync and the `fr-runtime::ecosystem` traits are outside the server design.
 
 Wire-level TLS is not on this list on purpose: it was decided as a scope exclusion (bead `xzdbc`, closed WONTFIX on 2026-05-25) and stays delegated to the operational layer, as the Limitations section says.
 
