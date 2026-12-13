@@ -12,10 +12,23 @@
 #
 # Usage:
 #   bash scripts/dsr_quality_gates.sh [--mode quick|pre-release] [--skip-build]
+#   bash scripts/dsr_quality_gates.sh --verify-tcl-only BINARY REPORT LOG
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 1
+
+verify_tcl_receipt() {
+    python3 -B scripts/upstream_redis_tcl_full.py --verify-receipt \
+        --fr "$1" --report "$2" --log "$3"
+}
+
+# Diagnostic entry to the same reader. Never prints a pre-release verdict.
+if [[ "${1:-}" == "--verify-tcl-only" ]]; then
+    [[ $# -eq 4 ]] || { echo "expected BINARY REPORT LOG" >&2; exit 2; }
+    verify_tcl_receipt "$2" "$3" "$4"
+    exit 0
+fi
 
 MODE="quick"
 SKIP_BUILD=0
@@ -104,43 +117,12 @@ if [[ ! -f "$TCL_REPORT" || ! -f "$TCL_LOG" ]]; then
     exit 1
 fi
 
-python3 - "$TCL_REPORT" "$FR_BIN" <<'PY'
-import hashlib, json, sys
-
-report_path, fr_bin = sys.argv[1], sys.argv[2]
-with open(report_path, encoding="utf-8") as fh:
-    r = json.load(fh)
-
-expected_rev = "d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7"
-rev = r.get("upstream_commit") or r.get("redis_commit")
-anti_vac = bool(r.get("anti_vacuity_ok"))
-completed = r.get("completed_unit_count")
-expected = r.get("expected_unit_count")
-passed = bool(r.get("suite_passed"))
-fr_sha_actual = hashlib.sha256(open(fr_bin, "rb").read()).hexdigest()
-fr_sha_report = r.get("fr_binary_sha256")
-
-errors = []
-if rev != expected_rev:
-    errors.append(f"upstream revision mismatch: got {rev!r}, expected {expected_rev!r}")
-if not anti_vac:
-    errors.append("anti_vacuity_ok is not true")
-if not isinstance(completed, int) or completed != expected or completed != 89:
-    errors.append(f"unit coverage incomplete: completed={completed!r} expected={expected!r} (need 89/89)")
-if not passed:
-    errors.append("suite_passed is not true")
-if fr_sha_report and fr_sha_report != fr_sha_actual:
-    errors.append(f"stale receipt: report fr_binary_sha256={fr_sha_report} != current {fr_sha_actual}")
-
-if errors:
-    for err in errors:
-        print(f"FAIL: upstream Tcl receipt gate: {err}", file=sys.stderr)
-    sys.exit(1)
-
-print(
-    f"PASS: upstream Redis 7.2.4 Tcl receipt verified "
-    f"({completed}/{expected} units, commit {rev[:12]}, anti_vacuity_ok=true)."
-)
-PY
+verify_tcl_receipt "$FR_BIN" "$TCL_REPORT" "$TCL_LOG"
+for path in artifacts/upstream_redis_tcl_full/{report.json,runtest.log}; do
+    if [[ "$(git hash-object --no-filters "$path")" != "$(git rev-parse "HEAD:$path")" ]]; then
+        echo "FAIL: verified Tcl evidence must be committed together before release ($path)." >&2
+        exit 1
+    fi
+done
 
 echo "PASS: all dsr pre-release quality gates succeeded."

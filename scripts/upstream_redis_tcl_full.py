@@ -19,8 +19,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -37,8 +39,11 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 OK_RE = re.compile(r"^\[ok\]: (.+?) \(\d+ ms\)$")
 SKIP_RE = re.compile(r"^\[skip\]: (.+)$")
 IGNORE_RE = re.compile(r"^\[ignore\]: (.+)$")
-ERR_RE = re.compile(r"^\[err\]: (.+)$")
-DONE_RE = re.compile(r"^\[\d+/\d+ done\]: (.+?) \(\d+ seconds\)$")
+ERR_RE = re.compile(r"^\[err\]:\s*(.*)$", re.IGNORECASE)
+HARNESS_RE = re.compile(r"^(\[(?:exception|timeout)\].*|!!! WARNING The following tests failed:.*)$", re.IGNORECASE)
+DONE_RE = re.compile(r"^\[(\d+)/(\d+) done\]: (.+?) \(\d+ seconds\)$")
+SUCCESS = r"\o/ All tests passed without errors!"
+UNIT_COUNT = 89
 
 
 def run_checked(cmd: list[str], cwd: Path | None = None, timeout: int = 60) -> str:
@@ -85,7 +90,7 @@ def verify_upstream(upstream: Path) -> str:
             raise RuntimeError(
                 f"wrong Redis source revision: expected {REDIS_724_COMMIT}, got {head or '<empty>'}"
             )
-        return "git_commit"
+        # HEAD does not identify local edits to a tracked Tcl assertion.
     version_text = version_h.read_text(encoding="utf-8", errors="replace")
     if 'REDIS_VERSION "7.2.4"' not in version_text:
         raise RuntimeError(f"wrong Redis version in {version_h}: expected 7.2.4")
@@ -95,7 +100,7 @@ def verify_upstream(upstream: Path) -> str:
             f"wrong Redis 7.2.4 content-tree SHA-256 ({file_count} files): "
             f"expected {REDIS_724_TREE_SHA256}, got {digest}"
         )
-    return "content_tree_sha256"
+    return "git_commit" if (upstream / ".git").exists() else "content_tree_sha256"
 
 
 def run_self_test(upstream: Path) -> int:
@@ -127,8 +132,8 @@ def run_self_test(upstream: Path) -> int:
 def list_units(upstream: Path) -> list[str]:
     raw = run_checked([str(upstream / "runtest"), "--list-tests"], cwd=upstream)
     units = [line.strip() for line in raw.splitlines() if line.strip()]
-    if not units:
-        raise RuntimeError("upstream runtest --list-tests returned no units")
+    if len(units) != UNIT_COUNT:
+        raise RuntimeError(f"expected {UNIT_COUNT} default units from Redis 7.2.4, got {len(units)}")
     if len(units) != len(set(units)):
         dupes = sorted({unit for unit in units if units.count(unit) > 1})
         raise RuntimeError(f"upstream unit list contains duplicates: {dupes}")
@@ -180,27 +185,47 @@ def matches(lines: list[str], regex: re.Pattern[str]) -> list[str]:
     return out
 
 
-def parse_report(output: str, expected_units: list[str], exit_code: int, server_exit_code: int | None) -> dict[str, object]:
+def parse_report(output: str, expected_units: list[str], exit_code: int, server_exit_code: int | None,
+                 *, timed_out: bool = False, isolated: bool = False) -> dict[str, object]:
     lines = clean_lines(output)
     passed = matches(lines, OK_RE)
     skipped = matches(lines, SKIP_RE)
     ignored = matches(lines, IGNORE_RE)
     errors = matches(lines, ERR_RE)
-    completed = matches(lines, DONE_RE)
+    failures = matches(lines, HARNESS_RE)
+    records = [match.groups() for line in lines if (match := DONE_RE.match(line))]
+    completed = [unit for _, _, unit in records]
+    numbering_ok = all(
+        (n, total) == (("1", "1") if isolated else (str(i), str(len(expected_units))))
+        for i, (n, total, _) in enumerate(records, 1)
+    )
+    markers = [i for i, line in enumerate(lines) if line == SUCCESS]
+    end_ok = len(markers) == (len(expected_units) if isolated else 1) and bool(markers)
+    if end_ok:
+        end_ok = all(not line or line == "Cleanup: may take some time... OK"
+                     for line in lines[markers[-1] + 1:])
     completed_set = set(completed)
     expected_set = set(expected_units)
     duplicate_units = sorted(unit for unit in completed_set if completed.count(unit) != 1)
     missing_units = sorted(expected_set - completed_set)
     unexpected_units = sorted(completed_set - expected_set)
     all_units_exactly_once = not duplicate_units and not missing_units and not unexpected_units and len(completed) == len(expected_units)
-    anti_vacuity_ok = all_units_exactly_once and len(passed) > 0
-    suite_passed = exit_code == 0 and anti_vacuity_ok and server_exit_code is None
+    anti_vacuity_ok = all_units_exactly_once and numbering_ok and len(passed) > 0
+    suite_passed = (
+        type(exit_code) is int and exit_code == 0 and server_exit_code is None
+        and anti_vacuity_ok and not timed_out and not errors and not failures and end_ok
+    )
     return {
-        "schema_version": "fr_upstream_redis_tcl_full/v1",
+        "schema_version": "fr_upstream_redis_tcl_full/v2",
         "redis_version": "7.2.4",
         "redis_commit": REDIS_724_COMMIT,
         "suite_exit_code": exit_code,
         "frankenredis_early_exit_code": server_exit_code,
+        "timed_out": timed_out,
+        "harness_failures": failures,
+        "success_footer": end_ok,
+        "unit_numbering_ok": numbering_ok,
+        "expected_units": expected_units,
         "expected_unit_count": len(expected_units),
         "completed_unit_count": len(completed),
         "passed_assertion_count": len(passed),
@@ -220,6 +245,98 @@ def parse_report(output: str, expected_units: list[str], exit_code: int, server_
     }
 
 
+def suite_argv(upstream: Path, port: int) -> list[str]:
+    return [
+        str(upstream / "runtest"), "--host", "127.0.0.1", "--port", str(port),
+        "--clients", "1", "--ignore-encoding", "--ignore-digest", "--no-latency",
+    ]
+
+
+def receipt(raw: bytes, units: list[str], rc: int, early_exit: int | None, timed_out: bool,
+            argv: list[str], mode: str, binary: Path, digest: str, tags: str, isolated: bool) -> dict:
+    report = parse_report(raw.decode("utf-8", errors="replace"), units, rc, early_exit,
+                          timed_out=timed_out, isolated=isolated)
+    report.update(
+        redis_tree_sha256=REDIS_724_TREE_SHA256,
+        upstream_verification_mode=mode,
+        frankenredis_binary=str(binary),
+        frankenredis_binary_sha256=digest,
+        log_sha256=hashlib.sha256(raw).hexdigest(),
+        suite_argv=argv,
+        tags=tags,
+        isolation_triage_mode=isolated,
+        enforce=True,
+        release_qualifying=report["suite_passed"] and not isolated and not tags,
+    )
+    return report
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON field {key}")
+        obj[key] = value
+    return obj
+
+
+def verify_receipt(report: dict, raw: bytes, units: list[str], binary: Path, upstream: Path) -> None:
+    """Reconstruct the only acceptable release result from independent inputs."""
+    if not isinstance(report, dict):
+        raise ValueError("report must be a JSON object")
+    argv = report.get("suite_argv")
+    if not isinstance(argv, list) or len(argv) < 5 or not all(isinstance(s, str) for s in argv):
+        raise ValueError("missing or invalid suite_argv")
+    port = int(argv[4])
+    if not 1 <= port <= 65535 or not Path(argv[0]).is_absolute() or Path(argv[0]).name != "runtest":
+        raise ValueError("invalid suite_argv port or runner")
+    # Accept a receipt copied from the build host. Only paths may relocate.
+    expected_argv = suite_argv(upstream, port)
+    expected_argv[0] = argv[0]
+    recorded_binary = report.get("frankenredis_binary")
+    if not isinstance(recorded_binary, str) or not Path(recorded_binary).is_absolute():
+        raise ValueError("missing or invalid frankenredis_binary")
+    mode = report.get("upstream_verification_mode")
+    if mode not in ("git_commit", "content_tree_sha256"):
+        raise ValueError("invalid upstream_verification_mode")
+    expected = receipt(raw, units, 0, None, False, expected_argv, mode, Path(recorded_binary),
+                       sha256_file(binary), "", False)
+    errors = []
+    for key, value in expected.items():
+        # JSON spelling distinguishes true from 1, false from 0, and 89 from 89.0.
+        if key not in report or json.dumps(report[key]) != json.dumps(value):
+            errors.append(f"{key} missing or inconsistent with the log, candidate or default run")
+    extra = sorted(report.keys() - expected.keys())
+    if extra:
+        errors.append(f"unexpected fields {extra}")
+    if not expected["release_qualifying"]:
+        errors.append(
+            f"log failed: units={expected['completed_unit_count']}/{len(units)} "
+            f"missing={expected['missing_units']} duplicate={expected['duplicate_units']} "
+            f"unexpected={expected['unexpected_units']} pass={expected['passed_assertion_count']} "
+            f"errors={expected['error_count']} harness={expected['harness_failures']} "
+            f"success_footer={expected['success_footer']} numbering={expected['unit_numbering_ok']}"
+        )
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
+def run_suite(argv: list[str], upstream: Path, timeout: int) -> tuple[bytes, int, bool]:
+    # Preserve the byte stream and its ordering, even on a parent-side timeout.
+    with subprocess.Popen(argv, cwd=upstream, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=True) as proc:
+        try:
+            raw, _ = proc.communicate(timeout=timeout)
+            return raw, proc.returncode, False
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raw, _ = proc.communicate()
+            return raw, proc.returncode, True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", type=Path, default=Path("legacy_redis_code/redis"))
@@ -228,6 +345,9 @@ def main() -> int:
     parser.add_argument("--report", type=Path)
     parser.add_argument("--log", type=Path)
     parser.add_argument("--timeout", type=int, default=7200)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--verify-receipt", action="store_true",
+                        help="validate a saved report and raw log against the default suite and --fr")
     parser.add_argument(
         "--tags",
         default="",
@@ -239,7 +359,7 @@ def main() -> int:
         action="store_true",
         help="triage mode: run each unit in its own fresh FrankenRedis instance to enumerate all failing units in one sweep (non-release-qualifying)",
     )
-    parser.add_argument(
+    action.add_argument(
         "--self-test",
         action="store_true",
         help="verify hermetic upstream integrity checks (including planted-negative tamper detection)",
@@ -257,26 +377,28 @@ def main() -> int:
         if not args.fr.is_file():
             raise RuntimeError(f"FrankenRedis binary not found: {args.fr}")
         fr_resolved = args.fr.resolve()
+        if not os.access(fr_resolved, os.X_OK):
+            raise RuntimeError(f"FrankenRedis binary is not executable: {fr_resolved}")
+        if args.verify_receipt:
+            if not args.report or not args.log or args.tags or args.unit_isolate:
+                raise ValueError("--verify-receipt requires --report and --log and no filters")
+            report = json.loads(args.report.read_bytes(), object_pairs_hook=unique_fields)
+            verify_receipt(report, args.log.read_bytes(), expected_units, fr_resolved, upstream)
+            print(f"PASS: verified {UNIT_COUNT}/{UNIT_COUNT} upstream Tcl units, log and candidate SHA-256")
+            return 0
         fr_sha256 = sha256_file(fr_resolved)
         assert_port_unoccupied(args.port)
 
         print(f"Redis 7.2.4 default upstream units: {len(expected_units)} (verified via {verification_mode})")
         print("Running the complete upstream suite in external-server mode; upstream external:skip tags remain authoritative.")
-        base_cmd = [
-            str(upstream / "runtest"),
-            "--host", "127.0.0.1",
-            "--port", str(args.port),
-            "--clients", "1",
-            "--ignore-encoding",
-            "--ignore-digest",
-            "--no-latency",
-        ]
+        base_cmd = suite_argv(upstream, args.port)
+        timed_out = False
         if args.tags:
             base_cmd += ["--tags", args.tags]
             print(f"runtest --tags {args.tags!r}: tests excluded by these tags are not run or counted.")
 
         if args.unit_isolate:
-            combined_chunks: list[str] = []
+            combined_chunks: list[bytes] = []
             unit_exit_codes: dict[str, int] = {}
             any_early_exit: int | None = None
             per_unit_timeout = max(60, args.timeout // max(1, len(expected_units)))
@@ -290,16 +412,10 @@ def main() -> int:
                     )
                     try:
                         wait_ready(proc, args.port)
-                        res = subprocess.run(
-                            base_cmd + ["--single", unit],
-                            cwd=upstream,
-                            text=True,
-                            capture_output=True,
-                            timeout=per_unit_timeout,
-                        )
-                        chunk = res.stdout + ("\n" + res.stderr if res.stderr else "")
+                        chunk, rc, timeout = run_suite(base_cmd + ["--single", unit], upstream, per_unit_timeout)
+                        timed_out |= timeout
                         combined_chunks.append(chunk)
-                        unit_exit_codes[unit] = res.returncode
+                        unit_exit_codes[unit] = rc
                         if proc.poll() is not None and any_early_exit is None:
                             any_early_exit = proc.poll()
                     finally:
@@ -310,7 +426,7 @@ def main() -> int:
                             except subprocess.TimeoutExpired:
                                 proc.kill()
                                 proc.wait(timeout=5)
-            combined = "\n".join(combined_chunks)
+            combined = b"\n".join(combined_chunks)
             suite_rc = 0 if all(rc == 0 for rc in unit_exit_codes.values()) else 1
             early_exit = any_early_exit
         else:
@@ -323,9 +439,7 @@ def main() -> int:
                 )
                 try:
                     wait_ready(proc, args.port)
-                    result = subprocess.run(base_cmd, cwd=upstream, text=True, capture_output=True, timeout=args.timeout)
-                    combined = result.stdout + ("\n" + result.stderr if result.stderr else "")
-                    suite_rc = result.returncode
+                    combined, suite_rc, timed_out = run_suite(base_cmd, upstream, args.timeout)
                     early_exit = proc.poll()
                 finally:
                     if proc.poll() is None:
@@ -336,16 +450,16 @@ def main() -> int:
                             proc.kill()
                             proc.wait(timeout=5)
 
-        report = parse_report(combined, expected_units, suite_rc, early_exit)
-        report["redis_tree_sha256"] = REDIS_724_TREE_SHA256
-        report["upstream_verification_mode"] = verification_mode
-        report["frankenredis_binary"] = str(fr_resolved)
-        report["frankenredis_binary_sha256"] = fr_sha256
-        report["isolation_triage_mode"] = bool(args.unit_isolate)
-        report["release_qualifying"] = not bool(args.unit_isolate) and not bool(args.tags)
+        report = receipt(combined, expected_units, suite_rc, early_exit, timed_out, base_cmd,
+                         verification_mode, fr_resolved, fr_sha256, args.tags, args.unit_isolate)
+        if args.unit_isolate:
+            report["unit_exit_codes"] = unit_exit_codes
         if args.log:
             args.log.parent.mkdir(parents=True, exist_ok=True)
-            args.log.write_text(combined, encoding="utf-8", errors="replace")
+            args.log.write_bytes(combined)
+        if report["release_qualifying"]:
+            verify_upstream(upstream)
+            verify_receipt(report, combined, expected_units, fr_resolved, upstream)
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -365,11 +479,13 @@ def main() -> int:
             print(f"unexpected units: {report['unexpected_units']}", file=sys.stderr)
         if early_exit is not None:
             print(f"FrankenRedis exited during the suite with rc={early_exit}", file=sys.stderr)
+        if timed_out:
+            raise RuntimeError("upstream suite timed out, partial output retained")
         return 0 if report["suite_passed"] else 1
     except subprocess.TimeoutExpired as exc:
         print(f"HARNESS FAILURE: upstream suite timed out after {exc.timeout}s", file=sys.stderr)
         return 2
-    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(f"HARNESS FAILURE: {exc}", file=sys.stderr)
         return 2
 

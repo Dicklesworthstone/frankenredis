@@ -55,19 +55,21 @@ python3 scripts/upstream_redis_tcl_full.py \
   --log /tmp/upstream-redis-tcl-full.log
 ```
 
-`.github/workflows/upstream-redis-7.2.4-full.yml` executes the complete lane on relevant
-pushes to `main`, nightly, and on demand. The workflow checks out the exact Redis 7.2.4
-release commit, builds its test helper binaries (`redis-cli`, `redis-benchmark`, etc.), runs
-every default upstream test unit in external mode, publishes a GitHub step summary, and
-uploads the complete evidence bundle. Until the initial incompatibility set has been closed
-or explicitly baselined, automatic runs are observational rather than branch-blocking;
-`workflow_dispatch` exposes an `enforce=true` switch that makes the full upstream verdict a
-hard failure immediately.
+Release qualification runs through `/dsr` with the exact release candidate on a Tcl host.
+The reader checks the pinned test sources, obtains all 89 default units again, hashes the
+executable and raw log, and recomputes the verdict. It rejects a truncated log, errors,
+exceptions, timeouts, an early server exit, tagged or isolated runs, and earlier reports
+without complete provenance. The two verified files must be committed together under
+`artifacts/upstream_redis_tcl_full/` as `report.json` and `runtest.log` before release.
+To check a saved pair independently, use the same executable that generated it.
 
-Accordingly, do not claim that the complete upstream suite is green unless a recorded full
-run says so. The important distinction is now explicit: the repository **runs the complete
-upstream external-mode suite**, while the smaller 72-test lane is the current always-blocking
-upstream gate.
+```sh
+bash scripts/dsr_quality_gates.sh --verify-tcl-only target/debug/frankenredis \
+  /tmp/upstream-redis-tcl-full.json /tmp/upstream-redis-tcl-full.log
+```
+
+This command checks only the Tcl evidence. The curated lane and the full default
+suite have separate verdicts. Both remain required for release.
 
 ## Consolidated differential parity runner
 
