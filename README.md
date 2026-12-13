@@ -11,7 +11,30 @@
   <img alt="Unsafe fenced (12/16 forbid)" src="https://img.shields.io/badge/unsafe-12%2F16%20forbid%20%7C%204%20audited-blue">
 </p>
 
-> **FrankenRedis is a memory-safe, clean-room Rust reimplementation of Redis 7.2.4 with strict drop-in protocol parity, a first-class strict/hardened compatibility split, a Sentinel state machine, a 5,076-case bespoke differential conformance corpus, pinned live Redis 7.2.4 oracle gates, and direct execution of Redis 7.2.4's own unmodified Tcl test suite against FrankenRedis.**
+> **FrankenRedis is a Rust server targeting Redis 7.2.4.** It speaks RESP2 and RESP3 and supports persistence, replication, Cluster and Sentinel. It is pre-1.0. Test your client, data files and failover procedure on copies before switching traffic.
+
+### Which build was tested?
+
+The [December 12 comparison](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) records the inputs and results. The source on `main`, the tag and the two executables below have different evidence. Use `sha256sum` to identify a binary. The version string alone cannot distinguish the two 0.3.0 builds.
+
+| Target | Observed behavior or evidence |
+|---|---|
+| Redis 7.2.4, commit `d2c8a4b9`, executable `e837dbb2` | Reference for commands and files. The external set test also stops here because its Tcl server dictionary lacks a PID. |
+| Tagged source `v0.3.0` at `9ab8fc6c7` | Source snapshot. Rebuilding the tag produces a separate test candidate. |
+| Signed Linux x86-64 v0.3.0 download, executable `f6082e1a` | Accepted a nonzero TLS setting while still serving plaintext. Its ACL ordering and broken tracking redirects differ from Redis. A Sentinel monitor in a startup file was absent after boot. |
+| Previously built local server `77178c6c` | Passed 72 selected Tcl assertions. The default sequence stopped at 13 of 89 units. Separate tests found errors in tracked eviction, GEO ordering and quoted function imports. |
+| [Committed full report](artifacts/upstream_redis_tcl_full/report.json) and [raw log](artifacts/upstream_redis_tcl_full/runtest.log) | A different run completed 10 of 89 units with two errors. **Release qualification is still open.** |
+
+The [live gates](scripts/README.md) require executable files and a pinned Redis tree. The local binaries and `legacy_redis_code/redis` used for these observations are outside the tracked sources. A fresh clone alone cannot reproduce those runs.
+
+The [release comparison](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md#which-differences-affect-a-user-of-the-release) also found differences between the two executable hashes.
+
+| Probe | Signed `f6082e1a` | Local `77178c6c` |
+|---|---|---|
+| Four focused scripting assertions | Passed one, with failures in SORT, random numbers and EVAL errors | Passed all four |
+| Tracking | Failed a broken redirect | Reached eviction, then failed pressure and reply ordering cases |
+| Deferred free | Failed FLUSHDB ASYNC as well as other cases | Failed set memory and stream counter checks |
+| Extra wildcard CONFIG names over Redis | `rdb-fec` | `rdb-fec` and `aof-fec-segment-bytes` |
 
 ---
 
@@ -21,25 +44,25 @@
 
 Redis is the de facto in-memory data store, but the canonical implementation is ~250k lines of C. That has real consequences:
 
-- **Memory-unsafety risk surface.** Buffer overruns, use-after-free, signed-overflow UB, and parser quirks have produced real Redis CVEs over the years. A Rust reimplementation eliminates the entire category at compile time.
+- **Memory safety.** Rust restricts unsafe operations to explicit boundaries. Review those boundaries and their callers when evaluating a deployment.
 - **No first-class strict-vs-hardened compatibility split.** Stock Redis has one behavior. There is no way to say "be byte-exact with upstream" in one mode and "fail closed on anything ambiguous, log the decision, never bounded-defend silently" in the other.
 - **Audit and replay opacity.** Stock Redis does not emit a structured, deterministic ledger of every threat-event, recovery, or policy override; reconstructing what happened after an incident is detective work.
 - **No reusable internal model.** You cannot embed Redis's command engine, replication state machine, or RDB codec into a Rust project without bringing the whole server.
 
 ### The solution
 
-FrankenRedis ships a Rust workspace whose crates each own one job (`fr-protocol`, `fr-command`, `fr-store`, `fr-persist`, `fr-fec`, `fr-repl`, `fr-sentinel`, `fr-runtime`, …) and a `frankenredis` binary that speaks RESP2/3 on the wire. Twelve of its sixteen crates enforce `#![forbid(unsafe_code)]`, with the remaining audited `unsafe` sites fenced into `fr-simd`, `fr-uring` (feature-gated), `fr-command`, and `fr-runtime`. Every command goes through a strict-vs-hardened policy gate. Every divergence from vendored Redis 7.2.4 is either closed by a code change or filed as a tracked parity bead, with evidence from bespoke differential fixtures, live Redis-oracle probes, interoperability gates, and Redis's own upstream Tcl tests.
+The `frankenredis` binary combines 16 workspace crates. Twelve forbid unsafe code. Four contain reviewed low-level operations for SIMD, optional io_uring, collation and process management. The default strict mode targets Redis behavior. Hardened mode adds defensive limits. Both have known compatibility gaps.
 
 ### Why use FrankenRedis?
 
 | You want… | FrankenRedis gives you |
 |---|---|
-| **A memory-safe Redis** | `#![forbid(unsafe_code)]` in 12 of 16 crates (parser, data engine, persistence, FEC sidecar, replication, sentinel, event loop, config, expire, server, conformance, bench). The `unsafe` that remains (73 production sites) is fenced into four audited crates: `fr-simd` (46 sites: CPU-feature-gated SIMD kernels for BITCOUNT/BITPOS/BITOP/HyperLogLog/CRC64), `fr-uring` (5 sites: io_uring submission boundary, compiled only with the `io-uring-writes` feature), `fr-command` (11 sites: `libc` locale handle for `SORT ALPHA` and Lua collation), and `fr-runtime` (11 sites: Unix signals, single-thread-guarded `fork`, `kill`, `waitpid`, `_exit` for BGSAVE/BGREWRITEAOF children) |
-| **Drop-in protocol parity with Redis 7.2.4** | Every one of Redis 7.2.4's 242 top-level commands (241 visible outside sentinel mode) and 150 subcommands is recognized and implemented, a 5,076-case bespoke differential corpus (44 suite JSON files), pinned Redis 7.2.4 live-oracle gates, and Redis 7.2.4's own unmodified Tcl tests executed against FrankenRedis. The Redis 7.4 hash-field TTL commands (`HEXPIRE`/`HTTL`/`HPERSIST`) exist in the tree but are deliberately not exposed, for 7.2.4 parity |
+| **Rust safety boundaries** | 12 of 16 crates forbid unsafe code. Four have low-level code for SIMD, io_uring, locale handling and Unix process control. |
+| **Redis 7.2.4 compatibility** | The command inventory covers 242 top-level names and 150 subcommands. The ordinary server reports 241 via `COMMAND COUNT`. Some diagnostics have limited behavior. Three later hash-field TTL commands require a startup opt-in. |
 | **Upstream fidelity evidence, not just home-grown tests** | A fast hard gate runs 72 selected upstream Redis 7.2.4 Tcl assertions; a dedicated full-suite runner (`scripts/upstream_redis_tcl_full.py`, invoked via `/dsr`) runs every default unit returned by Redis 7.2.4 `runtest --list-tests` in external-server mode, preserving upstream's own `external:skip` annotations and emitting machine-readable evidence |
-| **A compatibility/security policy split** | `Mode::Strict` (byte-exact replies, no defensive repairs) vs `Mode::Hardened` (preserves contract, adds fail-closed guards for malformed/adversarial input) |
+| **Two operating modes** | Strict aims for upstream replies. Hardened applies extra policy checks. Test the specific checks and ledger events your deployment requires. |
 | **A Sentinel state machine** | The `fr-sentinel` crate implements `__sentinel__:hello` discovery, quorum-based S_DOWN/O_DOWN, epoch leader election, and a 7-state failover machine, matching the conceptual model of Redis Sentinel. Driven live by `frankenredis --sentinel`: the peer vote exchange, leader election, promotion and follower convergence are exercised end to end by the fr-server TCP tests, including a three-sentinel quorum-2 failover. |
-| **Live differential parity testing** | The `fr-conformance` harness runs fixtures against FrankenRedis and a pinned Redis 7.2.4 oracle and diffs replies byte-for-byte across 44 suite fixture files covering every command domain |
+| **Differential tests** | The 44 suite files contain 5,076 cases. The live parity matrix selects 4,926 cases from 41 files. Check each run's report for the cases that actually executed. |
 | **Reproducible benchmarks and a regression gate** | `fr-bench` + checked-in baseline JSON under `baselines/` + `scripts/benchmark_gate.sh` with tunable p99/throughput thresholds |
 | **A clean architectural model to read or embed** | 16 small focused crates with explicit boundaries; the data engine, RESP codec, RDB codec, RaptorQ sidecar codec, replication FSM, and Lua evaluator are each usable independently |
 
@@ -72,7 +95,7 @@ OK
 id=3 addr=127.0.0.1:51294 laddr=127.0.0.1:6379 fd=12 name= age=42 idle=0 flags=N db=0 sub=0 psub=0 ssub=0 multi=-1 …
 ```
 
-Wire up replication and persistence with the same flags Redis uses:
+Use the FrankenRedis file flags to enable persistence on both peers.
 
 ```bash
 # Primary on 6379, replica on 6380, both AOF-enabled
@@ -89,13 +112,13 @@ The replica issues `PSYNC` / `FULLRESYNC` against the primary, streams the RDB s
 
 | Area | State | Detail |
 |---|---|---|
-| **Commands** | **All 242 Redis 7.2.4 top-level commands and 150 subcommands recognized.** Cluster mode supports live binary Cluster Bus gossip (`CLUSTER MEET`, `CLUSTER LINKS`, live `CLUSTER INFO` counters), `PFAIL`→majority `FAIL` failure detection (`CLUSTER COUNT-FAILURE-REPORTS`), quorum automatic replica failover, manual `CLUSTER FAILOVER [FORCE\|TAKEOVER]`, 60-second `CLUSTER FORGET` bans, cross-node `PUBLISH`/`SPUBLISH`, replica reads, durable slot administration, `MOVED`/`ASK` routing, and live slot migration. `SCRIPT DEBUG` and 16 diagnostic/crash `DEBUG` subcommands retain documented stub/unsupported-build behavior (`DEBUG PAUSE-CRON` and `DEBUG LOG` are wired live), and every subcommand advertised by `DEBUG HELP` resolves without `unknown subcommand` (`MALLCTL`/`MALLCTL-STR` report mimalloc, `RESTART`/`CRASH-AND-RECOVER` report unsupported in this build). The Redis 7.4 hash-field TTL commands are compiled but not exposed. | All command families: strings, hashes, lists, sets, sorted sets, streams, geo, hyperloglog, bitmap, pub/sub, scripting (EVAL/FCALL), server, cluster, connection, ACL, transactions, debug, function, memory, slowlog, latency, monitor. |
+| **Commands** | 242 top-level names including Sentinel, 150 subcommands. | `SCRIPT DEBUG` can acknowledge a mode change without opening the interactive Lua debugger. `DEBUG HTSTATS-KEY` can return a fixed “No stats available” response. Native Redis C modules and the module ABI are unsupported. |
 | **Wire protocol** | RESP2 native; RESP3 inbound parsing with downconversion. | `fr-protocol` enforces upstream `max_bulk_len = 512 MiB`, `max_array_len = 1M`, `max_recursion_depth = 128`, CRLF-injection sanitization on error/string bodies. RESP3 `Map`/`Set` emitted on the reply side when the client negotiates `protocol_version=3` (`HELLO 3`) for `CONFIG GET`, `HGETALL`, `XINFO STREAM/GROUPS/CONSUMERS`. |
-| **Persistence** | AOF + RDB v11, both round-trip-tested. | Manifest-based multi-part AOF with `everysec`/`always`/`no` fsync; AOF replay with bounded tail-repair policies. RDB v11 with LZF compression on strings >20 B, CRC64 footer, standalone listpack decoder for upstream macro-node entries, and decoder coverage for upstream compact type tags `RDB_TYPE_SET_INTSET` (11), `RDB_TYPE_HASH_LISTPACK` (16), `RDB_TYPE_ZSET_LISTPACK` (17), `RDB_TYPE_LIST_QUICKLIST_2` (18), `RDB_TYPE_STREAM_LISTPACKS_2` (19), `RDB_TYPE_SET_LISTPACK` (20), and `RDB_TYPE_STREAM_LISTPACKS_3` (21). `FUNCTION DUMP`/`RESTORE` wrapped in an upstream version + CRC64 envelope so functions round-trip through vendored servers. |
+| **Persistence** | Multi-part AOF and RDB up to version 11. | Test snapshots, incremental tails and function libraries separately. Some values use private types. A successful checksum alone cannot establish compatibility. |
 | **Replication** | TCP end-to-end, both directions. | `--replicaof` and `REPLICAOF`/`SLAVEOF` from clients; `AUTH`/`REPLCONF`/`PSYNC` handshake (including `REPLCONF rdb-only` and `REPLCONF rdb-filter-only functions` for `redis-cli --rdb`/`--functions-rdb`); `FULLRESYNC` snapshot stream; `CONTINUE` backlog replay; `REPLCONF ACK` offset accounting; replica-of-replica chaining; `min-replicas-to-write` / `min-replicas-max-lag` write admission; reconnect with backoff. Integration tests prove legacy → FrankenRedis, password-protected legacy → FrankenRedis, and FrankenRedis → replica → downstream replica. |
-| **Sentinel** | `--sentinel` mode with monitoring, quorum voting and automatic failover. | `__sentinel__:hello` pub/sub discovery, PING/INFO probing of the master and every discovered replica (with outbound `auth-pass`/`auth-user` and `sentinel-user`/`sentinel-pass` authentication), subjective-down → objective-down, TILT mode gating across acting-half consensus/failover, `# Sentinel` `INFO` section reporting, and the 7-state failover machine (`SelectSlave` → `SendSlaveofNoone` → `WaitPromotion` → `ReconfSlaves` → `UpdateConfig`) driven from the server loop: `SENTINEL FAILOVER` and automatic failover after O_DOWN promote the best replica with `SLAVEOF NO ONE`, point the other replicas at it, and demote a former master when it returns. Sentinels ask each other `SENTINEL IS-MASTER-DOWN-BY-ADDR` over persistent non-blocking links, so a quorum above 1 reaches O_DOWN on peer answers, exactly one leader wins the epoch (upstream's join-the-leader tie-break), and the followers adopt the promoted replica from the leader's hello; a three-sentinel quorum-2 TCP test kills the primary and requires one failover with one agreed config epoch. Full `SENTINEL` command surface, `sentinel.conf` directive loading (`sentinel monitor`, `down-after-milliseconds`, `parallel-syncs`, `failover-timeout`, `auth-pass`, `auth-user`, `announce-ip`, `announce-port`), and `SENTINEL FLUSHCONFIG` rewrite persistence. Instance warning events, including startup monitoring and replica promotion, enqueue configured notification scripts. Notification and client-reconfiguration jobs use a bounded runner with retries; further NOTICE-level Pub/Sub observations and three-Sentinel failure qualification remain open. |
-| **Lua scripting** | Custom Lua 5.1 evaluator (no FFI, no embedded VM). | EVAL/EVALSHA/EVAL_RO/EVALSHA_RO + FCALL/FCALL_RO + FUNCTION LOAD/DUMP/RESTORE/STATS/DELETE; `redis.call`/`pcall`/`status_reply`/`error_reply`/`sha1hex`/`log`/`replicate_commands`/`set_repl`/`setresp`/`acl_check_cmd`/`breakpoint`/`debug` plus `redis.REPL_*` and `redis.LOG_*` constants; full pattern matcher (`%b` balanced, `%f[set]` frontier, `%1`–`%9` back-references); script-relevant metamethods (`__index`/`__newindex`/`__call`/`__concat`/`__add` family/`__eq`/`__lt`/`__le`/`__tostring`/`__unm`/`__metatable`; `newproxy` userdata supports `__len`, while ordinary table `#` retains Lua 5.1 raw length; `__mode`/`__gc` not exposed); LuaJIT-compatible `bit` library; `cjson.encode`/`decode` with upstream `%.14g` formatting and `decode_invalid_numbers` support; `cmsgpack`, `struct`, `setfenv`/`getfenv`, `newproxy`; KEYS/ARGV; closures with lexical-scope upvalue capture; coroutines. |
-| **ACL** | Full lifecycle. | `SETUSER`/`GETUSER`/`DELUSER`/`LIST`/`USERS`/`WHOAMI`/`CAT`/`GENPASS`/`LOG`/`SAVE`/`LOAD`/`DRYRUN`/`HELP`; per-command `+cmd`/`-cmd`, per-category `+@cat`/`-@cat`, `allcommands`/`nocommands`/`allkeys`/`allchannels`/`reset`, key pattern `~pattern`, channel pattern `&pattern`; deny-first precedence enforced at dispatch. |
+| **Sentinel** | `--sentinel` enables peer monitoring, voting and failover. | Verify monitor discovery and quorum after startup. See [Sentinel](#sentinel) for differences between the tested builds. |
+| **Lua scripting** | Rust evaluator for Lua 5.1 scripts and functions. | Includes EVAL, FCALL, closures, coroutines, bit, cjson and cmsgpack. Test imports with the original library source. Quoted library metadata can fail, and the interactive Lua debugger is absent. |
+| **ACL** | User, command, key and channel permissions. | Rules update the allowed commands in declaration order. Check the effective result with `ACL DRYRUN` on your exact binary. |
 | **Pub/Sub** | Cross-client delivery. | SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/PUBLISH/PUBSUB plus shard variants SSUBSCRIBE/SUNSUBSCRIBE/SPUBLISH; subscription-mode command restriction; deterministic unsubscribe-all ordering. Keyspace notifications via `CONFIG SET notify-keyspace-events`. |
 | **Blocking ops** | Real socket-level blocking. | BLPOP/BRPOP/BLMOVE/BLMPOP/BRPOPLPUSH/BZPOPMIN/BZPOPMAX/BZMPOP/XREAD BLOCK/XREADGROUP BLOCK/WAIT/WAITAOF/CLIENT PAUSE with deadline tracking and session swap-out in the mio loop. |
 | **Conformance** | Bespoke differential + upstream Redis tests. | 5,076 fixture cases across 44 suite fixture files (plus manifest/exemption metadata); a pinned Redis 7.2.4 live-oracle parity matrix; a 72-assertion upstream Tcl hard gate; and a dedicated full-suite runner (`scripts/upstream_redis_tcl_full.py`, executed via `/dsr`) that runs every default Redis 7.2.4 `runtest` unit against FrankenRedis in external-server mode and records pass/skip/ignore/error counts plus exact unit completion. |
@@ -105,7 +128,7 @@ The replica issues `PSYNC` / `FULLRESYNC` against the primary, streams the RDB s
 ---
 
 ## Performance
-Measured against vendored Redis 7.2.4 running side-by-side in the same invocation, on the same host.
+The tables below describe historical workloads. Check the linked run, build profile, host, client count and pipeline depth before using a number for sizing. A comparison needs a live Redis 7.2.4 control in the same invocation.
 Vendored `redis-benchmark` drives both engines, so neither side gets a home-field client. Each server
 is pinned to its own verified-idle core with the client on a third, arm order alternates every round,
 the statistic is the median of per-round ratios, and a second FrankenRedis process is measured in the
@@ -123,21 +146,9 @@ Harness: `scripts/syscall_decomposition.sh`.
 | SET                  | 1  | 0.989 | **0.634** | **0.967** | 0.986 |
 | `SET key val EX 100` | 1  | 0.986 | **0.614** | **0.969** | 0.989 |
 
-At `pipeline=16` FrankenRedis leads Redis 7.2.4 on every workload measured. Across both depths it
-executes **1.3-2.8x fewer user-mode instructions per operation** and uses less CPU per operation on
-all eight measurements.
+In this historical sample, the depth-16 rows favored FrankenRedis. At depth 1 the client used 100.1% of one core and the server used 83.1%. The similar throughput near 74–75k ops/s cannot establish maximum server capacity. Repeat with multiple clients and confirm spare load-generator capacity before making a saturation claim.
 
-Two things to know about reading the unpipelined rows:
-
-- **The `ops/s` column is a client ceiling, not a server limit.** All arms sit at ~74-75k ops/s
-  because a single-core `redis-benchmark` saturates there while the server still has headroom
-  (measured: client 100.1% of a core, server 83.1%). `CPU ns/op` is the client-independent statement.
-- **At `pipeline=1` roughly 90% of server cycles are kernel** on this host - loopback TCP plus its
-  `auditd`/`nftables`/`conntrack` configuration - and both engines pay ~28,000 kernel instructions
-  per operation, within 1% of each other. A userland win therefore moves unpipelined `ops/s` very
-  little.
-
-Current stream-dispatch measurements use the same live-incumbent contract:
+Historical stream-dispatch results follow.
 
 | Workload | ops/s FR ÷ Redis 7.2.4 | bootstrap 95% median CI | A/A null median |
 |---|---:|---:|---:|
@@ -191,10 +202,10 @@ Strict command semantics, tail-aware scheduling, and recoverable persistence pip
 
 | Mode | Posture | When to use |
 |---|---|---|
-| **Strict** | Maximizes observable compatibility with vendored Redis. No behavior-altering repairs. If the input is ambiguous, reproduce the upstream behavior, including upstream quirks. | Production drop-in replacement, anywhere a downstream client depends on byte-exact replies. |
-| **Hardened** | Preserves the API contract but adds bounded defensive recovery for malformed inputs and hostile edge cases. Threat events are recorded; the decision (`FailClosed`, `BoundedDefense`, `RejectNonAllowlisted`) is logged with an input digest. | Internet-facing deployments, multi-tenant gateways, anywhere you'd rather reject than guess. |
+| **Strict** | Aims to match the observable replies and side effects of Redis 7.2.4. | Differential tests and client compatibility rehearsals. |
+| **Hardened** | Adds policy checks and bounded recovery on selected paths. Recorded events include an input digest and a decision. A TCP parser error can bypass this path. | Isolated deployments that also enforce transport protection, access controls and resource limits. |
 
-The mode is enforced at the `Runtime::execute_frame` boundary, not as a sprinkling of `if` statements. Adding a new command means filing it under one of the eight threat classes in `fr-config::ThreatClass` (ParserAbuse, VersionSkew, ResourceExhaustion, …) and declaring the decision action for each class.
+`Runtime::execute_frame` applies runtime policy. The TCP server also parses and validates requests before dispatch, so test failures on both paths.
 
 ### 3. Differential conformance against the real oracle
 
@@ -206,11 +217,11 @@ A repeating "probe sweep" workflow uses adversarial command sequences to find ne
 
 ### 4. Memory safety as a structural property, not a slogan
 
-`#![forbid(unsafe_code)]` is set in 12 of 16 crates (the parser, data engine, persistence, replication, sentinel, event loop, config, expire, server, conformance, bench, fec). The other four hold all 73 production `unsafe` sites in the workspace, each fenced with a stated reason: `fr-simd` (46 sites) is the SIMD kernel crate, where every `unsafe fn` is a `#[target_feature]` kernel for BITCOUNT, BITPOS, BITOP, HyperLogLog merging and the RDB CRC64, called only after `is_x86_feature_detected!` and shadowed by a scalar reference implementation; `fr-uring` (5 sites) is the io_uring submission boundary, compiled only with the `io-uring-writes` feature and off by default; `fr-command` (11 sites, `#![deny(unsafe_code)]`) holds a `libc` locale handle so `SORT ALPHA` and Lua string collation match glibc; and `fr-runtime` (11 sites, `#![deny(unsafe_code)]`) wraps Unix signal handling, single-thread-guarded `libc::fork`, `kill`, `waitpid`, and `_exit` for `BGSAVE` and `BGREWRITEAOF` child processes. Everything else stays in safe Rust, and the custom Lua evaluator is written in safe Rust against a `LuaValue` enum with no embedded C VM.
+Twelve crates set `#![forbid(unsafe_code)]`. The documentation scanner counts matching lines in all tracked source modules, including inline tests. The four crates with matches are `fr-simd` (CPU-specific kernels), `fr-uring` (optional Linux I/O), `fr-command` (locale handling) and `fr-runtime` (Unix process and signal handling).
 
 ### 5. Audit-first, repair-second
 
-When the hardened mode detects something unusual (an oversized bulk, an unknown RESP3 type, a malformed AOF tail), it emits a deterministic threat-event ledger entry with a SHA256 input digest, a class, a decision, and a timestamp. That ledger is what the operator sees in postmortem, not just "the server kept running."
+The runtime records selected policy decisions with a SHA-256 digest, class and timestamp. The hardened TCP probe recorded unauthenticated requests but missed three malformed frames on fresh sockets. See the [reproduction](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) before relying on the ledger for incident review.
 
 ### 6. Profile-guided optimization with isomorphism proofs
 
@@ -314,7 +325,7 @@ Trace of a single `SET hello world` from the moment its bytes hit the socket unt
 │   - Preflight policy:                                                        │
 │       · Strict/Hardened mode gate (fr-config::RuntimePolicy).                │
 │       · ACL: is_command_allowed_for_argv(argv) — walks the user's            │
-│         rule list with deny-first precedence + key-pattern checks.           │
+│         ordered command rules plus key and channel pattern checks.          │
 │       · Subscription mode restriction (only SUBSCRIBE-family allowed).       │
 │       · Transaction state: queue if in MULTI, dispatch if not.               │
 │       · Maxmemory pressure (skip on reads; eviction tick on writes).         │
@@ -415,7 +426,9 @@ enum Value {                     // compile-time asserted == 24 bytes
 
 **Keyspace `SCAN` uses Redis-style reverse-binary cursors.** FrankenRedis's keyspace `KeyspaceDict` (`crates/fr-store/src/keyspace_dict.rs`) uses incremental two-table rehashing with reverse-binary cursor traversal (`SCAN` survives table growth/shrink without missing keys), while `HSCAN`/`SSCAN`/`ZSCAN` short-circuit small-encoding values (returning all entries with cursor `0`) just like upstream does.
 
-**Hash field TTL** uses `hash_field_expires: BTreeMap<(key, field), expires_at_ms>` plus per-key reap counters, with RDB round-trips through `RDB_TYPE_HASH_WITH_TTLS` (tag 100). The Redis 7.4 `HEXPIRE`, `HTTL`, and `HPERSIST` commands ship behind a boot-only opt-in: start with `--enable-hash-field-ttl yes` (or the `enable-hash-field-ttl` config directive) to register them on the wire. The default is `no`, which preserves Redis 7.2.4 parity — the three answer unknown-command and are absent from `COMMAND`/`ACL CAT` introspection, pinned by tests in both postures. The storage keeps per-field TTLs so that a 7.4-produced RDB round-trips either way, and elapsed fields are reaped on read.
+**Hash field TTL** is an extension. Start with `--enable-hash-field-ttl yes` to expose `HEXPIRE`, `HTTL` and `HPERSIST`. The default is `no`. Millisecond variants such as `HPTTL` remain unavailable. Both tested FrankenRedis executables preserved a field deadline through SAVE and restart. Turning the flag off hid HTTL while HGET still read the live value. **DUMP followed by RESTORE and a separate MIGRATE COPY both lost the deadline on both builds** (`HTTL` changed from 3600 to -1). Avoid per-key migration of expiring fields on those builds. Preserve the source snapshot and check deadlines after a cold restore.
+
+`fr-persist` accepts RDB versions through 11. Its hash-with-deadlines type 100 is private to FrankenRedis. The command opt-in gives no assurance that Redis 7.4 files load here or that Redis can read extended files. Test an export on the receiving engine before cutover.
 
 **LFU is the logarithmic counter from upstream** with `LFU_INIT_VAL = 5` (newly-created objects start at 5 so they aren't immediate eviction candidates) and `lfu-log-factor = 10` controlling counter growth speed; decay is applied via `lfu_last_touch_min` so the counter doesn't grow without bound during long-running cache sessions.
 
@@ -465,7 +478,7 @@ The evaluator is exercised by:
 
 ### Event loop discipline: DLRC in practice (`fr-eventloop`)
 
-**What is live and what is a model.** Being precise here matters because an earlier version of this section described the model as if it ran. The `frankenredis` binary's event loop (`crates/fr-server/src/main.rs`) is a hand-written mio poll/dispatch loop. From `fr-eventloop` it executes three things on the hot path: `validate_read_path` on every client read (query-buffer limit), `validate_accept_path` on every accept (`maxclients`), and the active-expire cycle planner (`plan_active_expire_cycle`, through `fr-runtime`). The phase model below, `TickBudget`, `run_tick`, the bootstrap validators, the barrier-order and pending-write validators and the TLS accept rate limiter are a planning and validator library with their own tests; the loop calls `plan_tick(0, 0, …)` only to obtain a poll timeout, because feeding it the real accept and command counts was measured to add a per-iteration cost the server could not afford (bead `zw36c`). Whether to make the loop execute the budgeted plan or to retire the model is an open decision (bead `rc-eventloop-dlrc-claim`).
+**What the server runs.** The [mio loop](crates/fr-server/src/main.rs) validates accepts and reads and calls the active-expiration planner through the runtime. It passes the deferred listener and token counts to `plan_tick` for the poll timeout. The phase diagram below describes the separate `fr-eventloop::run_tick` model.
 
 The model reads as follows. Each tick goes through five named phases in fixed order:
 
@@ -481,13 +494,13 @@ pub enum EventLoopPhase {
 pub const EVENT_LOOP_PHASE_ORDER: [EventLoopPhase; 5] = [/* the five above */];
 ```
 
-A `TickBudget` carries `max_accepts` and `max_commands` per tick so that, in the model, neither a thundering-herd accept storm nor a single hyperactive client can starve the rest of the loop; the phase-trace replay validators check a recorded trace against that model. In the shipping server those budgets are not enforced and no phase trace is recorded; fairness comes from mio's readiness batching and the per-connection read/write buffer limits instead.
+The model has a `TickBudget` and trace validators. The TCP loop caps each accept call at 1,000 and processes up to 4,096 frames per connection when alone or 128 under contention. These are local dispatch limits. They provide no bound on the duration of a command or the whole tick.
 
 Blocking commands (BLPOP/BRPOP/BLMOVE/BLMPOP/BZPOPMIN/BZPOPMAX/BZMPOP/XREAD BLOCK/XREADGROUP BLOCK/WAIT/WAITAOF/CLIENT PAUSE) plug into this discipline via the `BlockedState { op, deadline_ms }` field on each `ClientConnection`. When the source key gets data (or the deadline arrives in `TimeDispatch`), the command is re-dispatched with the fresh state. Nothing actually blocks an OS thread; the whole server stays inside its single mio loop.
 
 ### Threat-event ledger format
 
-Every time the hardened-mode policy engine sees something unusual, the runtime calls `Runtime::record_threat_event(...)` with the inputs needed to materialize a deterministic ledger row. The recorded row carries (at minimum):
+When `Runtime::record_threat_event` runs, it builds an in-memory record with the following fields.
 
 ```
 ThreatEvent
@@ -575,13 +588,13 @@ Type tags currently understood:
 | 19 | `RDB_TYPE_STREAM_LISTPACKS_2` | Stream — upstream 6.2+ |
 | 20 | `RDB_TYPE_SET_LISTPACK`     | Set in listpack form |
 | 21 | `RDB_TYPE_STREAM_LISTPACKS_3` | Stream — upstream 7.4+ |
-| 100| `RDB_TYPE_HASH_WITH_TTLS`   | Hash with per-field TTLs (Redis 7.4 / fr) |
+| 100| `RDB_TYPE_HASH_WITH_TTLS`   | Private FrankenRedis hash with absolute field deadlines |
 
 **LZF compression.** Strings >20 B are LZF-compressed using a pure-Rust port of Marc Lehmann's algorithm. The wire format is the exact compressed-byte layout vendored emits, verified by round-trip fuzzing through both servers (`fuzz_rdb_encode_round_trip` and the live RDB corpus harvester).
 
 **CRC64 footer.** The hash is computed over every byte of the file from the `"REDIS"` magic through the EOF opcode, using the same `CRC64_REDIS_POLY` polynomial vendored uses. A trailing mismatched CRC fails closed in both strict and hardened mode (it's `PersistenceTampering`).
 
-**FUNCTION DUMP envelope.** `FUNCTION DUMP <lib>` returns a payload that begins with the RDB version, contains the function body as an RDB-string-encoded blob, and ends with a CRC64 footer. That is the same envelope vendored uses, so `FUNCTION RESTORE` works across both servers in either direction.
+**Function exports.** `FUNCTION DUMP` exports the libraries as FUNCTION2 records followed by a version and CRC64. Use `FUNCTION RESTORE` in an isolated target, check `FUNCTION LIST WITHCODE` and invoke a representative function. Keep the source libraries for rollback. The local binary failed to load a quoted library name that Redis accepted.
 
 ### Replication: offset arithmetic, FSM, and the backlog window
 
@@ -865,10 +878,8 @@ Every fixture in `fr-conformance` is some variation of this: argv in, expected r
 
 ### Prerequisites
 
-- **Rust nightly** (the workspace uses Rust 2024 edition; the pin lives in `rust-toolchain.toml`).
-- **A C toolchain** if you want to also build the vendored Redis under `legacy_redis_code/redis/` for differential testing.
-- **Tcl 8.5+** if you want to run Redis 7.2.4's upstream Tcl tests directly against FrankenRedis.
-- **`redis-server`** on your `PATH` if you want to run ad-hoc live differential gates without the pinned vendored copy.
+- Use the Rust toolchain in `rust-toolchain.toml`, Cargo and a configured remote compilation helper (`rch`) for this workspace. Check disk health with `sbh` before building.
+- The `fr-command` build needs the Redis command JSON files even when running without Redis. To run differential tests, also build the pinned Redis tree with a C toolchain. The upstream Tcl runners need Tcl 8.5 or later.
 
 ### From source
 
@@ -876,8 +887,17 @@ Every fixture in `fr-conformance` is some variation of this: argv in, expected r
 git clone https://github.com/Dicklesworthstone/frankenredis
 cd frankenredis
 
-# Single binary, default release profile (plain cargo defaults; see below)
-cargo build --release -p fr-server
+# Stop here if the disk preflight fails.
+sbh check --need 20G || exit 1
+
+# Fresh checkout only. Leave an existing Redis tree intact and verify it
+# separately with the pinned Tcl runner before using it as an oracle.
+if [ ! -e legacy_redis_code/redis ]; then
+    git clone --depth 1 --branch 7.2.4 https://github.com/redis/redis.git legacy_redis_code/redis || exit 1
+    test "$(git -C legacy_redis_code/redis rev-parse HEAD)" = d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7 || exit 1
+fi
+test -f legacy_redis_code/redis/src/commands/get.json || exit 1
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build -j 2 --release -p fr-server
 
 ./target/release/frankenredis --help
 ```
@@ -891,27 +911,20 @@ dedicated `[profile.release-perf]` profile the workspace root defines
 ### Build the bench harness
 
 ```bash
-cargo build --release -p fr-bench
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build -j 2 --release -p fr-bench
 ./target/release/fr-bench --help
 ```
 
 ### Build the conformance harness
 
 ```bash
-cargo build --release -p fr-conformance --bin live_oracle_diff
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo build -j 2 --release -p fr-conformance --bins
 ./target/release/live_oracle_diff --help
 ```
 
 ### Workspace check / lint / test
 
-```bash
-cargo fmt --check
-cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test  --workspace
-```
-
-If you have `rch` (remote compilation helper) installed, all of the above can be offloaded transparently; see `AGENTS.md` for the multi-agent build conventions.
+Use the [validation commands](#validation-commands). A remote refusal, including an unsupported `cargo fmt` invocation, leaves that check outstanding. Keep local fallback disabled. For a clean overlay include `legacy_redis_code/redis/src/commands` explicitly as described in [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -920,6 +933,7 @@ If you have `rch` (remote compilation helper) installed, all of the above can be
 ### Standalone server
 
 ```bash
+mkdir -p ./data
 ./target/release/frankenredis \
   --bind 127.0.0.1 \
   --port 6379 \
@@ -938,7 +952,7 @@ If you have `rch` (remote compilation helper) installed, all of the above can be
 ./target/release/frankenredis --port 6380 --aof r.aof --rdb r.rdb \
   --replicaof 127.0.0.1 6379 &
 
-# Sentinel (no keyspace; monitors the primary, promotes the replica on failure)
+# An empty Sentinel starts without monitors. Add one for this local demo.
 ./target/release/frankenredis --port 26379 --sentinel &
 redis-cli -p 26379 SENTINEL MONITOR mymaster 127.0.0.1 6379 1
 redis-cli -p 26379 SENTINEL SET mymaster down-after-milliseconds 5000
@@ -1084,7 +1098,7 @@ frankenredis [options]
 
 ## Command surface
 
-All 241 Redis 7.2 base commands are implemented and exposed. The Redis 7.4 `HEXPIRE`/`HTTL`/`HPERSIST` family additionally ships behind the boot-only `--enable-hash-field-ttl yes` opt-in (default `no` keeps 7.2.4 parity: unknown-command replies, and the three are absent from `COMMAND COUNT`/`INFO`/`LIST`/`DOCS` and `ACL CAT`). Counts below are approximate command-name groupings.
+The default server reports 241 via `COMMAND COUNT`. Counts below group command names. The boot-only `--enable-hash-field-ttl yes` option adds field expiration commands such as `HEXPIRE`, `HTTL` and `HPERSIST`. The default is `no`.
 
 | Family | Count | Highlights |
 |---|---|---|
@@ -1115,7 +1129,7 @@ All 241 Redis 7.2 base commands are implemented and exposed. The Redis 7.4 `HEXP
 
 ### AOF
 
-- Format: RESP-encoded command stream (compatible with stock Redis AOF readers for the implemented command set).
+- The incremental log uses RESP commands. Recovery also depends on the base, manifest, selected database and enabled command set.
 - Manifest-based multi-part layout: base RDB preamble + history files + incremental AOF files tracked in a manifest.
 - `appendfsync everysec` / `always` / `no` (defaults to `everysec`).
 - Replay policy: `AofReplayTailRepairPolicy::{Disabled, BoundedFinalSegment { max_tail_bytes }, HardenedNonAllowlisted}` selects how aggressively the server is allowed to recover from a torn tail; `BoundedFinalSegment` carries a `max_tail_bytes` cap so a malicious tail can't trigger unbounded repair.
@@ -1130,11 +1144,19 @@ All 241 Redis 7.2 base commands are implemented and exposed. The Redis 7.4 `HEXP
 - CRC64 footer using the Redis polynomial.
 - Encoder selects a compact upstream type tag per value shape (listpack/intset/hashtable/skiplist/quicklist).
 - Decoder handles upstream type tags 11/16/17/18/19/20/21 including the two stream encodings.
-- `FUNCTION DUMP` payloads are wrapped in an upstream version + CRC64 envelope so they round-trip through vendored servers.
+- Check the RDB version and object types before importing. A field deadline uses a private object type. A function library can parse differently even with a valid checksum.
 
-RaptorQ persistence sidecars are opt-in (`rdb-fec yes`; default `no`) and default to the RFC 6330 `raptorq 2.x` codec (`codec_id: "raptorq-2.x-rfc6330"`) while retaining dual-codec read compatibility for historical `raptorq-1.8.1` sidecars (`docs/RAPTORQ_2X_MIGRATION.md`). They protect RDB snapshots, AOF manifests, AOF bases, and checkpoint-segmented sealed incremental AOF files (`aof-fec-segment-bytes`, default 4 MiB, plus rewrite-bridge and graceful-shutdown sealing), written best-effort after primary commits and bound to HMAC-authenticated `.generation.json` records. `crates/fr-persist/src/startup_recovery.rs` runs authenticated generation-bound startup preflight verification and atomic in-place repair with forensic `.corrupt.*` backups and Committed v2 JSON receipts for protected primaries, while keeping unsealed active incremental tails fail-closed without silent rollback (tracks [issue #1](https://github.com/Dicklesworthstone/frankenredis/issues/1)).
+### Recovery with sidecars
 
-Use the server binary for format-validated offline persistence repair:
+Set `rdb-fec yes` in the configuration file to request sidecars. The default is `no`. Writes use RaptorQ 2.x and readers also handle legacy 1.8.1 sidecars. After committing a primary the server attempts to protect snapshots, manifests, bases and **sealed** incremental segments. Check for the files and a committed generation. An active tail can contain newer acknowledged writes outside the last checkpoint.
+
+1. Stop writers and preserve a copy of the complete persistence directory, including the active tail, generation records, envelopes and symbols. Preserve the authentication key separately with restricted access. Test on a second copy.
+2. Check the [startup recovery implementation](crates/fr-persist/src/startup_recovery.rs). SHA-256 ties decoded bytes to the recorded hash. HMAC authenticates the generation with a trusted key. A checksum alone cannot authenticate a replacement. Startup may repair eligible committed files in place and save a `.corrupt.*` copy.
+3. For an offline repair, use `frankenredis --repair-rdb <PATH>` or `frankenredis --repair-aof <PATH>` on a working copy. Verify the receipt, decoded state, last expected writes and restart before cutover. If authentication, symbol coverage or tail replay fails, keep the originals and return to the last verified full backup. Reconcile the missing interval before serving writes.
+
+The [upgrade trial](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md#decisions-under-failure-and-uncertainty) loaded an intact legacy set without authenticated generation records. Corrupting that copy caused startup to fail. A current complete generation relocated successfully and recovered one damaged block, with a matching forensic backup and committed receipt. A missing key blocked startup even for an intact primary with generation metadata. Transfer the full set over a protected channel and deliver the key separately. Never strip metadata to force startup.
+
+Example offline commands on independent working copies follow.
 
 ```bash
 frankenredis --repair-rdb /data/dump.rdb
@@ -1259,7 +1281,9 @@ redis-cli -p 7000 CLUSTER SETSLOT 5061 NODE bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 Successful transitions save the local migration markers automatically. They can resume after a restart alongside data recovered from the configured RDB/AOF persistence. Final ownership clears the relevant markers, redirects blocked clients on the old owner, and unsubscribes its shard-channel subscribers with `SUNSUBSCRIBE` notifications. `CLUSTER SETSLOT <slot> STABLE` clears local transition state without moving keys or changing ownership; reconcile any keys already transferred before using it to abandon a handoff.
 
-In live server mode, `fr-server` binds a non-blocking single-threaded `mio` Cluster Bus listener on `port + 10000` (or `cluster-port`) driven by the pure `#![forbid(unsafe_code)]` `fr_store::cluster_bus_fsm` state machine and Redis 7.2.4 binary framing (`fr_protocol::cluster_bus`). Live `CLUSTER MEET` builds the full mesh transitively via gossip, `PING`/`PONG`/`UPDATE` synchronize epochs and slot bitmaps, `PFAIL`→majority `FAIL` triggers quorum replica elections and automatic former-primary demotion on rejoin, `CLUSTER FAILOVER [FORCE|TAKEOVER]` executes manual failovers, `CLUSTER FORGET` enforces a 60-second gossip banlist, and `CLUSTER LINKS`/`CLUSTER INFO`/`CLUSTER COUNT-FAILURE-REPORTS` report live bus state. Both the live 6-node TCP E2E suite and a 10,000-seed deterministic simulation suite verify split-brain freedom, epoch monotonicity, and convergence.
+The live mio Cluster Bus listens on `port + 10000` or `cluster-port`. Keep that port private. `CLUSTER MEET` starts gossip. Peers exchange epochs and slot bitmaps, evaluate quorum failures and elect replicas. To change a replica's primary, issue `CLUSTER REPLICATE <node-id>` on that replica, then verify the assignment on all peers. Save the original node ID for rollback. Automatic replica migration is still missing.
+
+The [six-node TCP tests](crates/fr-server/tests/tcp_e2e_test.rs) exercise live processes. Of the 10,000 [simulation seeds](crates/fr-conformance/tests/dst_simulation.rs), 100 use full wire transport and 16,384 slots. The remainder use reduced topologies with 300 slots. A simulated restart retains state. Test an actual restart and final-slot movement before resharding.
 
 ---
 
@@ -1295,24 +1319,15 @@ The `fr-sentinel` crate is a clean-room reimplementation of Redis Sentinel, mode
 | 7-state failover machine, slave selection by priority → repl_offset → runid | `failover.rs` |
 | `SENTINEL` command surface (MYID/MASTERS/MASTER/REPLICAS/SENTINELS/MONITOR/REMOVE/SET/RESET/GET-MASTER-ADDR-BY-NAME/CKQUORUM/FLUSHCONFIG/FAILOVER/PENDING-SCRIPTS/INFO-CACHE/DEBUG/HELP) | `commands.rs` |
 
-The Sentinel parser surfaces are covered by their own fuzz target (`fuzz_sentinel_parsers`) and golden-artifact tests.
+Start each peer with its own writable `sentinel.conf` and `--sentinel --config sentinel.conf`. Without configured monitors, `SENTINEL MASTERS` returns an empty list. For a three-peer test use `sentinel monitor mymaster 127.0.0.1 6379 2` with distinct local peer ports. Save each config before changes.
+
+Check `SENTINEL GET-MASTER-ADDR-BY-NAME mymaster` on every peer. The local binary loaded the monitor. The signed release reported no such primary, even when the primary was running. A runtime `SENTINEL MONITOR` worked on both builds. Verify `SENTINEL CKQUORUM mymaster` after peer discovery and again after restart. A prior local three-peer quorum-two failover passed. Split votes and cold restarts from disk need separate verification.
 
 ---
 
 ## ACL
 
-Full lifecycle:
-
-```bash
-redis-cli ACL SETUSER alice on \
-    '>s3cret' \
-    '~cache:*' '~session:*' '-@all' '+@read' '+@string' '+set' '-del'
-redis-cli ACL WHOAMI
-redis-cli ACL LIST
-redis-cli ACL DRYRUN alice GET cache:foo
-redis-cli ACL LOG RESET
-redis-cli ACL SAVE
-```
+Use an isolated instance for the example below. Inspect existing users with `ACL USERS`. Back up the configured ACL file before using `ACL SAVE`, which replaces its contents.
 
 | Feature | State |
 |---|---|
@@ -1321,39 +1336,26 @@ redis-cli ACL SAVE
 | `allcommands` / `nocommands` / `allkeys` / `allchannels` / `reset` | ✓ |
 | Key patterns `~pattern` | ✓ |
 | Channel patterns `&pattern` | ✓ |
-| Deny-first precedence at dispatch (`explicit deny > explicit allow > category deny > category allow`) | ✓ |
+| Ordered command and category changes | Check your build with the example below |
 | ACL log with negative-count clamp | ✓ |
 | `ACL SAVE` / `ACL LOAD` against an ACL file | ✓ |
 | `%R` / `%W` / `%RW` key selectors (Redis 7.0 feature) | ✓ (enforced at dispatch alongside `~pattern`) |
 
-### ACL precedence: a worked example
+### How ACL rule order affects GET
 
-The deny-first precedence rule means each command/key check walks the user's rule list **in declaration order**, with explicit entries beating category entries and the last matching rule winning within each tier. The full priority is:
+On a disposable server with no existing `guide` user, keep the test account disabled and inspect its permissions with `ACL DRYRUN`.
 
-```
-explicit deny  >  explicit allow  >  category deny  >  category allow  >  base policy
-```
-
-To make this concrete, consider:
-
-```
-ACL SETUSER alice on '>s3cret' \
-    '~cache:*' '~session:*' \
-    '-@all' '+@read' '+@string' '+set' '-del'
+```bash
+redis-cli ACL SETUSER guide reset off '~cache:*' '-@all' '-get' '+@read'
+redis-cli ACL DRYRUN guide GET cache:foo
+redis-cli ACL SETUSER guide '-get'
+redis-cli ACL DRYRUN guide GET cache:foo
+redis-cli ACL SETUSER guide '+get'
+redis-cli ACL DRYRUN guide GET outside
+redis-cli ACL DELUSER guide
 ```
 
-Now trace each request:
-
-| Command attempt | Walk | Verdict |
-|---|---|---|
-| `GET cache:foo`     | `~cache:*` matches key. `+@read` allows GET (category allow). No later explicit/category deny touches GET. | **allowed** |
-| `SET cache:foo bar` | Key matches. `+set` is an explicit allow (beats `-@all` category deny). | **allowed** |
-| `DEL cache:foo`     | Key matches. `-del` is an explicit deny, top of the precedence stack. | **denied** |
-| `SET foo bar`       | Key `foo` is **not in** `~cache:*`/`~session:*`, so it fails the key-pattern test before ACL even looks at commands. | **denied (NOKEY)** |
-| `HGETALL session:42`| Key matches. HGETALL is in `@read`. `+@read` allows. | **allowed** |
-| `FLUSHDB`           | FLUSHDB is in `@admin`/`@dangerous`. `-@all` denied at category level; no explicit allow. | **denied** |
-
-`ACL DRYRUN alice <command>` runs exactly this walk without executing the command and replies with the same OK/error you'd actually get, which makes it ideal for staging permission changes. `ACL CAT <category>` lists what's in each category so you can see why `+@read` covers `HGETALL` but not `HSET`.
+In Redis 7.2.4 and local binary `77178c6c`, the first check returns OK because the later read category grants GET again. The second denies GET. The third denies access to the key outside `cache:*`. The signed v0.3.0 binary denied the first request too. Test each user with both allowed and denied examples on the exact build you plan to deploy.
 
 ---
 
@@ -1363,16 +1365,16 @@ FrankenRedis deliberately uses multiple independent fidelity layers. The 5,076-c
 
 ```bash
 # Run the in-process conformance suite (FrankenRedis runtime vs declared expectations)
-cargo test -p fr-conformance -- --nocapture
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 -p fr-conformance -- --nocapture
 
 # Run a single fixture in `command` mode against a live vendored Redis 7.2.4
 # on host:port. The binary takes positional <mode> <fixture> [host] [port]
 # plus optional --log-root / --json-out / --run-id / --case flags.
-cargo run -p fr-conformance --bin live_oracle_diff -- \
+./target/release/live_oracle_diff \
     command crates/fr-conformance/fixtures/core_zset.json 127.0.0.1 6390
 
 # Orchestrate the broader Redis-vs-FrankenRedis parity matrix.
-cargo run -p fr-conformance --bin live_oracle_orchestrator -- --matrix parity
+./target/release/live_oracle_orchestrator --matrix parity --host 127.0.0.1 --port 6390
 ```
 
 ### Redis 7.2.4's own upstream Tcl tests
@@ -1426,7 +1428,7 @@ The main conformance workflow pins the oracle to Redis 7.2.4 and runs the broad 
 
 ## Fuzzing
 
-33 `cargo-fuzz` targets live under `fuzz/`. They are run continuously and seed corpora are checked in.
+The workspace tracks 33 `cargo-fuzz` targets under `fuzz/` and seed files in 31 corpus directories. These counts describe the inputs available. Check the execution log for the target, revision, run count and failures.
 
 | Target group | Targets |
 |---|---|
@@ -1440,10 +1442,10 @@ The main conformance workflow pins the oracle to Redis 7.2.4 and runs the broad 
 | Sentinel | `fuzz_sentinel_parsers` |
 | Misc | `fuzz_client_reply`, `fuzz_glob_match`, `fuzz_config_file`, `fuzz_tls_config`, `fuzz_acl_rules` |
 
+On a configured worker with cargo-fuzz installed, request a bounded campaign from the workspace. Check the worker result before recording any coverage.
+
 ```bash
-cargo install cargo-fuzz
-cd fuzz
-cargo +nightly fuzz run fuzz_resp_parser
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo fuzz run fuzz_resp_parser -- -runs=1000
 ```
 
 ---
@@ -1488,13 +1490,15 @@ FrankenRedis emits the same observability surface Redis operators are used to, p
 
 ### Threat-event ledger
 
-In hardened mode, every `ThreatEvent` (see Implementation deep-dives → Threat-event ledger format) is appended to a JSON-lines file, `threat-ledger.jsonl` in the working directory by default (next to `dump.rdb`). The path is the fr-only config key `threat-ledger-file`, settable at startup (`--threat-ledger-file /var/log/frankenredis/threats.jsonl`) or at runtime with `CONFIG SET`; an empty value turns the file off. The key answers an exact-name `CONFIG GET` but stays out of `CONFIG GET *` so the visible key set remains byte-exact with Redis 7.2.4. Each row is a `fr_threat_ledger_v1` object carrying the timestamp, packet id, mode, severity, threat class, decision action, subsystem, action, reason code and reason, the SHA-256 digests of input, output and store state, the replay command and artifact references; payload bytes are never written, only digests (the redaction rule of `docs/planning/TEST_LOG_SCHEMA_V1.md`). The server appends once per event-loop iteration, keeps at most 10,000 events in memory, and counts (rather than silently drops) rows it could not write. Strict mode records the same events in memory and writes a file only when `threat-ledger-file` is set.
+Hardened mode defaults to `threat-ledger.jsonl` in the working directory. Strict mode needs an explicit path for disk output. Set `--threat-ledger-file /path/to/ledger.jsonl` or `CONFIG SET threat-ledger-file <path>`. An empty value disables the writer. Check the exact name with `CONFIG GET threat-ledger-file`.
+
+The writer batches recorded events in the loop. Rows use `fr_threat_ledger_v1` with timestamps, reason codes, actions and digests. The in-memory history is bounded, writes can fail and some paths produce no row. Use a protected writable directory and verify a known event after startup. For example, on a private password-protected test instance, an unauthenticated command produced an `auth.noauth_gate_violation` row. A malformed TCP frame produced an error with no corresponding row.
 
 ---
 
 ## Embedding `fr-*` crates in your own project
 
-The workspace is structured so the most useful internals can be lifted into other Rust projects without depending on the full server. Common patterns:
+The examples use a sibling checkout named `frankenredis`. Put each Rust snippet inside `fn main() -> Result<(), Box<dyn std::error::Error>>` and finish with `Ok(())`. Use the workspace toolchain and the Redis command inputs described under [installation](#from-source). The snippets have been checked against the source signatures. A remote compile and run is still outstanding.
 
 ### Parse and emit RESP without running a server
 
@@ -1512,6 +1516,7 @@ let cfg = ParserConfig {
     max_array_len: 1_000_000,
     max_recursion_depth: 32,
     allow_resp3: true,                // opt-in; default is false (fail-closed)
+    pre_auth: None,
 };
 
 let ParseResult { frame, consumed } =
@@ -1557,7 +1562,7 @@ store
     )
     .unwrap();
 let asc = store.zrange(b"leaderboard", 0, -1, now_ms).unwrap();
-// asc == ["alice", "bob"];  use zrevrange for descending.
+assert_eq!(asc, vec![b"alice".to_vec(), b"bob".to_vec()]);
 ```
 
 Most `Store` mutators take a trailing `now_ms: u64` because expiry, LFU decay, and `OBJECT IDLETIME` all consult it. Pass a real wall-clock time in milliseconds, or a deterministic value if you're driving from a test harness.
@@ -1573,21 +1578,21 @@ fr-persist = { path = "../frankenredis/crates/fr-persist" }
 use fr_persist::{decode_rdb, decode_aof_stream};
 
 let bytes = std::fs::read("dump.rdb")?;
-let (entries, aux) = decode_rdb(&bytes)?;
+let (entries, aux) = decode_rdb(&bytes).expect("supported RDB snapshot");
 println!("snapshot taken by redis-ver = {:?}", aux.get("redis-ver"));
 for entry in entries {
     println!("db={} key={:?} expire_ms={:?}",
              entry.db, entry.key, entry.expire_ms);
 }
 
-let aof_bytes = std::fs::read("appendonly.aof")?;
-let records = decode_aof_stream(&aof_bytes)?;
+let aof_bytes = std::fs::read("example.incr.aof")?;
+let records = decode_aof_stream(&aof_bytes).expect("complete RESP command stream");
 for rec in records {
-    println!("AOF: {:?}", rec.argv);
+    println!("argument count = {}", rec.argv.len());
 }
 ```
 
-Both decoders accept vendored Redis 7.2.4 files unmodified. Handy for forensic tooling, migrations, or building an offline RDB inspector.
+Use a copy of a supported RDB and a separate RESP-only incremental segment. A manifest and an RDB preamble need their own readers. Decoding a single segment does not reconstruct the full database.
 
 ### Drive the runtime without owning a socket
 
@@ -1618,7 +1623,7 @@ assert!(reply.ends_with(b"+OK\r\n"));
 
 ### Build a custom benchmark harness
 
-`fr-bench` is fully scriptable and `cargo install --path crates/fr-bench` will drop a `fr-bench` binary in your `~/.cargo/bin`. Workloads are normalized to a `frankenredis_baseline/v1` JSON schema you can diff against any vendored or upstream baseline.
+Build `fr-bench` with the [bench harness command](#build-the-bench-harness). Keep the workload, client count, pipeline depth, host and builds with each result so you can compare equivalent runs.
 
 ---
 
@@ -1697,9 +1702,9 @@ FrankenRedis defends against five concrete attacker postures. The full matrix is
 | **Hostile inline command** | Unbalanced quotes, embedded newlines, malformed numeric arguments | Inline parser returns a RESP error for unbalanced quotes; numeric arguments are parsed with strict integer / float parsers that reject whitespace padding and underflow |
 | **Persistence tampering** | RDB CRC64 mismatch, AOF tail with mid-record CRLF, LZF payload claiming impossible decompressed size | RDB CRC mismatch fires `PersistenceTampering` → `FailClosed`; AOF tail repair policy is operator-chosen (`Disabled`/`BoundedFinalSegment`/`HardenedNonAllowlisted`); LZF decoder bounds-checks the claimed length before allocating |
 | **Replication order attack** | Out-of-order replication offsets from a forged primary; replica that lies about its run-id; backlog payload with a stitched-in command stream | Offset arithmetic is saturating; FSM rejects PSYNC continuations whose `(repl_id, offset)` doesn't match the local backlog window; `min-replicas-to-write` write admission denies writes when fewer than N replicas have ACK'd within `min-replicas-max-lag` |
-| **Auth/ACL confusion** | Privilege escalation via `ACL SETUSER` modifier ordering, deprecated `+@all` after explicit `-cmd`, password reset via `resetpass` ordering | Deny-first precedence at dispatch; explicit-allow after `+@all` preserves the explicit; `resetpass` no longer enables passwordless login on accident; ACL log records every rejected attempt |
+| **Auth/ACL confusion** | A later category grant can restore a command denied earlier. | Review rule order, run positive and negative `ACL DRYRUN` cases and verify with the actual client. The signed release differs from the local binary. |
 
-In strict mode, the default decision for every threat class is `FailClosed` with severity `S0`; the server never silently bounded-defends. In hardened mode, the operator can allowlist a small set of categories (`BoundedParserDiagnostics`, `BoundedReplayRepair`, `ResourceClamp`, `MetadataSanitization`) where bounded defense is preferable to a hard fail. Every defended event is recorded in the threat-event ledger so the operator sees what happened.
+Strict mode defaults to `FailClosed` in the policy engine. Hardened mode can allow bounded decisions in selected categories. Check observed behavior per entry point, including whether the ledger writer recorded each event.
 
 ### What FrankenRedis does NOT defend against
 
@@ -1733,10 +1738,11 @@ In strict mode, the default decision for every threat class is `FailClosed` with
 
 Honest list of what FrankenRedis does *not* do today. The roadmap below tracks closure.
 
-- **Cluster automatic replica migration remains opt-in / explicit.** Live binary Cluster Bus gossip (`CLUSTER MEET`), failure detection (`PFAIL`→majority `FAIL`), quorum automatic failover, manual `CLUSTER FAILOVER [FORCE|TAKEOVER]`, 60-second `CLUSTER FORGET` bans, cross-node `PUBLISH`/`SPUBLISH`, `MOVED`/`ASK` routing, and live slot migration are implemented and verified across a 6-node TCP E2E suite and 10,000-seed DST. Automatic replica migration across shards (`cluster-allow-replica-migration`) still requires explicit `CLUSTER REPLICATE`.
-- **Wire-level TLS delegated to operational layer.** The server's listener accepts plaintext only. In both strict and hardened modes, `tls-port 0` is supported; `CONFIG SET tls-port` with a nonzero port returns an explicit error directing operators to external TLS termination. An effective nonzero `tls-port` from `--tls-port` or `redis.conf` aborts startup before any plaintext listener opens. Normal file/CLI precedence applies, so an explicit `--tls-port 0` can disable a TLS port inherited from a configuration file. Use `stunnel`, `spiped`, or a TLS reverse proxy/load balancer for encrypted connections.
-- **Hash-field TTL commands (Redis 7.4) ship behind a boot-only opt-in, off by default.** The `HEXPIRE`, `HTTL`, and `HPERSIST` executors in `fr-command` are registered but gated at dispatch by `--enable-hash-field-ttl yes` / the `enable-hash-field-ttl` config directive (bead `rc-hash-ttl-contract-lhgr6`, owner decision 2026-09-05). With the default `no`, FrankenRedis matches 7.2.4 exactly: unknown-command replies, and the family is invisible to `COMMAND`/`ACL CAT` introspection. The flag is deliberately not `CONFIG SET`-able so the static introspection surfaces cannot flap at runtime. Per-field TTL storage round-trips through RDB either way so a 7.4-produced file loads.
-- **Maxmemory eviction uses a persistent `EVPOOL_SIZE = 16` sorted candidate pool.** `sampled_eviction_candidate_keys` randomly samples up to `sample_limit` keys (default 5, matching upstream's `maxmemory-samples`), merges their idle scores into a 16-entry sorted eviction pool (`populate_eviction_pool`), and pops the highest-idle LRU/LFU/TTL candidate while retaining runner-up candidates across eviction rounds.
+- **Cluster.** Live bus gossip and quorum elections are implemented. Automatic replica migration still requires operator intervention. Use `CLUSTER REPLICATE` and check every peer.
+- **TLS.** The server accepts plaintext. Bind to loopback or a private backend and terminate TLS in a proxy. Restrict backend access to the proxy, validate the certificate and hostname from the client, and verify that clients cannot reach the cleartext port directly. Local binary `77178c6c` rejected a nonzero `tls-port` on startup and at runtime. CLI `--tls-port 0` overrode the file setting. Signed v0.3.0 accepted nonzero settings while continuing to serve plaintext. Never infer encryption from a successful configuration command.
+- **Hash-field expiry.** Keep `--enable-hash-field-ttl yes` consistent across restarts and peers using the extension. The local and signed builds kept the deadline across SAVE and reload. With the flag off, HGET still read the value and HTTL returned an unknown-command error. In both builds a DUMP/RESTORE copy changed a 3,600-second TTL to permanent. Avoid object transfers of these hashes, including migration, until the target passes a deadline check. Keep an untouched backup with the original build and flags. Redis 7.4 file interchange is unverified.
+- **Maxmemory and tracking.** The [eviction gate](scripts/README.md) found missed evictions after sparse writes and a late invalidation on the local binary. Test headroom, OOM replies and push order before relying on client-side caches.
+- **Native modules.** The Redis C module ABI and interactive Lua debugger are unsupported. Inventory module-owned data before migration.
 - **RaptorQ persistence sidecars are opt-in (`rdb-fec yes`; default `no`) and protect committed snapshots + sealed incremental AOF checkpoints.** `fr-fec` ships dual-codec RFC 6330 `raptorq-2.x-rfc6330` encoding with legacy `raptorq-1.8.1` read compatibility, HMAC-authenticated `.generation.json` binding, startup preflight repair with forensic `.corrupt.*` backups and Committed v2 receipts, and rolling sealed incremental AOF protection (`aof-fec-segment-bytes`). Unsealed active incremental AOF tails fail closed on crash corruption rather than silently rolling back live appends.
 - **The complete upstream Redis Tcl lane is evidence, not a blanket claim that every Redis test category is green.** The full external-mode workflow publishes its actual pass/skip/ignore/error counts. Separate upstream cluster, Sentinel, and module-API runners require topology/ABI-specific treatment and are not folded into the external-server count.
 - **Pre-1.0 release status.** Workspace version is `0.3.0`; tagged releases are published on GitHub, and `main` remains pre-1.0.
@@ -1745,10 +1751,10 @@ Honest list of what FrankenRedis does *not* do today. The roadmap below tracks c
 
 ## Roadmap
 
-1. ~~Complete cluster coordination~~ **Shipped**: pure `ClusterBusFsm` + Redis 7.2.4 binary cluster bus (`fr-protocol::cluster_bus`) wired into single-threaded `mio` `fr-server` (`CLUSTER MEET`, gossip mesh convergence, `PFAIL`/majority `FAIL`, quorum automatic failover, former-primary rejoin demotion, manual `CLUSTER FAILOVER [FORCE|TAKEOVER]`, 60-second `CLUSTER FORGET` ban, cross-node `PUBLISH`/`SPUBLISH`, live `CLUSTER LINKS`/`INFO`/`COUNT-FAILURE-REPORTS`), verified by 10,000-seed Cluster DST + 6-node live TCP E2E (epic `ri7xn`, closed).
-2. **A benchmark client that is not the bottleneck.** A single-core `redis-benchmark` saturates at ~75k ops/s while the server still has headroom, so `pipeline=1` `ops/s` cannot currently show a server-side win. This is a prerequisite for any further unpipelined claim.
-3. ~~Multi-sentinel consensus~~ **Shipped 2026-09-03**: `is-master-down-by-addr` vote exchange and epoch leader election across peer sentinels work, quorum above one can fail over, and a three-sentinel quorum-2 automatic failover is covered by an end-to-end TCP test (bead `rc-sentinel-peer-votes`, closed).
-4. ~~Automatic RaptorQ persistence recovery~~ **Shipped**: dual-codec `raptorq 2.0.2` (`raptorq-2.x-rfc6330`) + legacy `1.8.1` read compatibility, HMAC-authenticated `.generation.json` startup preflight recovery for RDB/manifest/AOF base, and checkpoint-segmented rolling FEC for sealed incremental AOF segments (`aof-fec-segment-bytes`), verified by cross-codec + live TCP base/incremental corruption-recovery drills (epic `q3l7y`, closing [issue #1](https://github.com/Dicklesworthstone/frankenredis/issues/1)).
+1. **Cluster.** Verify final-slot moves, replica migration and cold restarts under partitions.
+2. **Benchmark saturation.** `fr-bench` already supports concurrent clients. Demonstrate spare client capacity at pipeline depth 1 with a live Redis control before drawing a server throughput conclusion.
+3. **Sentinel.** Repeat quorum elections with split votes and recover peer state from fresh processes.
+4. **Recovery.** Verify legacy and current sidecars across interrupted writes, repair, active-tail replay and a second restart.
 5. **Operator dashboard adapter** for the deployment story. (An Asupersync runtime adapter was evaluated and rejected in `docs/planning/UPGRADE_LOG.md`, and the dead `fr-runtime::ecosystem` stub traits were removed.)
 
 Wire-level TLS is not on this list on purpose: it was decided as a scope exclusion (bead `xzdbc`, closed WONTFIX on 2026-05-25) and stays delegated to the operational layer, as the Limitations section says.
@@ -1767,15 +1773,7 @@ Patterns we've found work for extending FrankenRedis without breaking parity.
 4. **Wire the AOF capture in `fr-runtime`.** If the command mutates state, add the argv to the AOF-records list before returning. If it's read-only, don't.
 5. **Add fixtures in `crates/fr-conformance/fixtures/core_<family>.json`.** Each case has an `argv`, a `now_ms`, and an `ExpectedFrame`. Run the case against vendored Redis to capture the expected reply; never hand-write expectations.
 6. **Add a fuzz target** if the new command has a non-trivial parser surface (`fuzz/fuzz_targets/fuzz_<family>.rs`).
-7. **Run the validation suite:**
-
-```bash
-cargo fmt --check
-cargo check  --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test   --workspace
-cargo test -p fr-conformance -- --nocapture
-```
+7. **Run the [validation commands](#validation-commands)** and the live gate for the affected behavior.
 
 ### Adding a conformance fixture from observed vendored replies
 
@@ -1792,7 +1790,7 @@ The discipline for new fixtures is "never invent expectations, observe them." Th
    with `{hex40}` / `{int}` placeholders when the reply contains
    run-id-ish substrings).
 4. Add the case to the appropriate `core_<family>.json` and re-run
-   `cargo test -p fr-conformance` plus a `live_oracle_diff` against the
+   the remote conformance tests plus a local `live_oracle_diff` against the
    same fixture to confirm the new case passes on both runtimes.
 
 The repeating "probe sweep" workflow (described below) is the automated
@@ -1832,14 +1830,14 @@ The CHANGELOG's Phase 11 section is largely the output of this workflow. The met
 | What's the actual memory pressure? | `INFO memory` and `MEMORY STATS` |
 | Force a synchronous save? | `SAVE` (blocks the loop) or `BGSAVE` (forks a child) |
 | Reload the AOF without restarting? | `DEBUG LOADAOF` (requires `enable-debug-command yes`) |
-| Run a single fixture case against both runtimes | `cargo run -p fr-conformance --bin live_oracle_diff -- --case <case_name> command <fixture.json> 127.0.0.1 6390` |
-| Re-verify a probe-sweep hunch | `cargo run -p fr-conformance --bin adversarial_triage -- --manifest <path>` (see `--help`) |
+| Run a single fixture case against both runtimes | `./target/release/live_oracle_diff --case <case_name> command <fixture.json> 127.0.0.1 6390` |
+| Recheck a probe | `./target/release/adversarial_triage --manifest <path>` (see `--help`) |
 
 ### Verification & Release Qualification (`/dsr` + fail-closed `rch`)
 
 FrankenRedis does **not** use GitHub Actions for CI or releases (GitHub Actions is intentionally disabled). All compilation, verification, quality checks, cross-platform builds, signing, and releases run via fail-closed `rch` (`RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo ...`) and **`/dsr`** (`dsr quality`, `dsr build`, `dsr release`, `dsr fallback`):
 
-- **Fast conformance & truth gates:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 scripts/doc_truth_gate.py`, the live-oracle `parity` matrix (`live_oracle_orchestrator --matrix parity`), and the 72-assertion upstream Tcl hard gate (`scripts/upstream_redis_tcl_fidelity.py`).
+- **Fast checks** include the [remote workspace tests](#validation-commands), `python3 scripts/doc_truth_gate.py`, the live-oracle parity matrix and `scripts/upstream_redis_tcl_fidelity.py`. The latter runs 72 selected assertions.
 - **Complete upstream Tcl qualification (`scripts/upstream_redis_tcl_full.py`):** verifies the exact Redis 7.2.4 source (commit SHA or non-git content-tree SHA-256), builds Redis's test-support binaries, builds FrankenRedis, and runs every default unit from Redis's own `runtest --list-tests` against FrankenRedis in external-server mode. **Release candidates must run this complete lane via `/dsr` and commit `artifacts/upstream_redis_tcl_full/report.json` and `runtest.log` in-tree; see `AGENTS.md`.**
 
 The bespoke differential corpus and the upstream Tcl lane answer different questions and neither number should be inflated into the other: the bespoke differential corpus measures FrankenRedis's explicit parity model, while the upstream Tcl lane asks Redis's own tests directly.
@@ -1852,35 +1850,21 @@ A few patterns we've found useful for running FrankenRedis in real scenarios.
 
 ### Migrating from vendored Redis
 
-FrankenRedis reads vendored Redis 7.2.4 RDB files unmodified, so the simplest migration is:
+Rehearse on a copy of a Redis 7.2.4 snapshot. Wait for a **new successful** background save on the source. Check the completion timestamp, `rdb_last_bgsave_status` and `rdb_bgsave_in_progress`. Copy the snapshot to a fresh directory, verify its digest and keep the original untouched. Writes after that snapshot are outside this migration.
 
 ```bash
-# 1. On the legacy host, take a fresh snapshot.
-redis-cli BGSAVE
-# wait for rdb_bgsave_in_progress=0 in INFO persistence
+# Terminal A, on an isolated host with the copy in ./staging
+./target/release/frankenredis --bind 127.0.0.1 --port 6391 --rdb ./staging/dump.rdb
 
-# 2. Copy dump.rdb to the new host.
-scp /var/lib/redis/dump.rdb new-host:/var/lib/frankenredis/dump.rdb
-
-# 3. Start FrankenRedis with --rdb only. RDB auto-load on startup runs
-#    only when --aof is NOT passed (matching Redis: AOF takes precedence
-#    over RDB at boot if both are configured, so passing --aof against an
-#    empty AOF file would start the server empty).
-./target/release/frankenredis --port 6379 \
-    --rdb /var/lib/frankenredis/dump.rdb
-
-# 4. If you want AOF durability going forward, enable it after startup
-#    so the in-memory state from the RDB gets persisted into the new AOF
-#    via the implicit BGREWRITEAOF that CONFIG SET triggers.
-#
-#    Note: `dir` is a PROTECTED config in Redis 7.x, so it can only be
-#    set at startup via a config file (or by first enabling
-#    enable-protected-configs). The clean path is to start with
-#    --config redis.conf where redis.conf contains `dir /var/lib/...`.
-redis-cli -p 6379 CONFIG SET appendonly yes
+# Terminal B
+redis-cli -p 6391 INFO persistence
+redis-cli -p 6391 INFO keyspace
+redis-cli -p 6391 DBSIZE
 ```
 
-For zero-downtime cutover, run FrankenRedis as a **replica** of the legacy primary first, let it fully catch up (`INFO replication` → `master_link_status:up`, `master_last_io_seconds_ago:0`), then issue `REPLICAOF NO ONE` on the FrankenRedis side and repoint your clients. Both directions have been integration-tested.
+Omit `--aof` for the first load. An empty AOF can take precedence over the snapshot. Both tested binaries loaded a version-11 Redis snapshot with strings, a hash, databases 0 and 2, and an absolute key deadline. A second boot retained the values and exact deadline. Shutdown can rewrite the working copy. Compare all databases, deadlines, stream groups and functions in your own data before enabling writes. If you enable append-only persistence, verify that a base and manifest exist and survive another restart.
+
+For replication cutover, keep the old primary authoritative while the replica syncs. Fence writes, compare replication offsets and verify application state before promotion. A healthy link alone cannot show that the last write arrived. If verification fails before opening writes, route back to the original primary. Once the new primary accepts writes, reconcile divergence before rolling back.
 
 ### Running alongside vendored Redis for differential validation
 
@@ -1891,8 +1875,8 @@ The conformance harness is the supported way to run differential checks locally:
 legacy_redis_code/redis/src/redis-server --port 6390 --save "" --appendonly no
 
 # Then in another: run a single fixture against both runtimes and diff replies.
-# Positional args after `--`: <mode> <fixture> [host] [port].
-cargo run -p fr-conformance --bin live_oracle_diff -- \
+# Arguments are <mode> <fixture> [host] [port].
+./target/release/live_oracle_diff \
     command crates/fr-conformance/fixtures/core_strings.json 127.0.0.1 6390
 ```
 
@@ -1917,10 +1901,9 @@ The combination of AOF (`appendfsync everysec`) and periodic RDB (`save 3600 1`)
 
 | You're running… | Use |
 |---|---|
-| Drop-in replacement for an internal Redis where clients expect byte-exact replies | `--mode strict` |
-| Internet-exposed service or one accepting input from untrusted producers | `--mode hardened` and keep the ledger |
-| Conformance / differential testing | `--mode strict` (never hardened, or your diff against vendored is meaningless) |
-| Side-by-side staging during migration | `--mode strict` so you can confirm byte-exact parity, then switch to hardened in production |
+| Comparing existing client traffic with Redis 7.2.4 | `--mode strict` plus a live control |
+| Private service behind an authenticated gateway | Evaluate `--mode hardened` and verify the ledger path |
+| Testing a migration | Rehearse with the intended production mode and the exact binary |
 
 ---
 
@@ -1928,23 +1911,29 @@ The combination of AOF (`appendfsync everysec`) and periodic RDB (`save 3600 1`)
 
 ### Is FrankenRedis production-ready?
 
-No. The workspace is pre-1.0 (`0.3.0`). The implemented surface is exercised by a 5,076-case bespoke differential corpus, pinned live Redis 7.2.4 oracle gates, Redis 7.2.4's own upstream Tcl tests, and 33 fuzz targets, but the complete upstream external-mode report must still be read as evidence rather than a blanket compatibility certificate. Cluster sharding currently requires static primary/replica configuration and has no gossip or automatic failover, wire TLS is delegated to the operational layer, and separate upstream cluster/Sentinel/module-API test runners require their own topology/ABI-specific treatment.
+No. The project is pre-1.0. The complete external Tcl run is still blocked. Cluster has live gossip and quorum failover, while replica migration requires an explicit command. Sentinel, Cluster and native module tests each have separate requirements. See [which build was tested](#which-build-was-tested).
 
 ### Does it speak the regular Redis protocol?
 
-Yes. RESP2 is native. RESP3 inbound parsing is supported, and RESP3 `Map`/`Set` replies are emitted for the appropriate commands when the client negotiates `HELLO 3`. Any client that talks to Redis 7.2.4 talks to FrankenRedis.
+Start with RESP2 or negotiate RESP3 with `HELLO 3`. Verify reply types, pipelining, client tracking, redirects and reconnects with the specific client and version you use.
 
 ### Will my Lua script work?
 
-If it works on Redis 7.2.4, very likely yes. The custom Lua 5.1 evaluator implements `redis.call`/`pcall`/`status_reply`/`error_reply`/`sha1hex`/`log`/`replicate_commands`/`set_repl`/`setresp`/`acl_check_cmd`/`breakpoint`/`debug`, the full pattern matcher including `%b`/`%f`/`%1`–`%9` back-references, the script-relevant metamethod family (`__index`/`__newindex`/`__call`/`__concat`/`__add` family/`__eq`/`__lt`/`__le`/`__tostring`/`__unm`/`__metatable`), the LuaJIT-compatible `bit` library, `cjson.encode`/`decode` with upstream `%.14g` formatting and `decode_invalid_numbers`, `cmsgpack`, `struct`, `setfenv`/`getfenv`, `newproxy`, closures with upvalue capture, and coroutines. Known remaining omissions are the rarely-used `__mode`/`__len`/`__gc` metamethods and yields inside nested expression/callback frames.
+Test your scripts with representative inputs. The following outer coroutine yielded 7 then returned 9 on Redis 7.2.4 and both tested FrankenRedis binaries.
+
+```bash
+redis-cli EVAL 'local f = coroutine.wrap(function() coroutine.yield(7) return 9 end); return {f(), f()}' 0
+```
+
+Nested yields, callbacks and some metamethods have limits. `SCRIPT DEBUG` can acknowledge a request without opening an interactive debugger.
 
 ### Can I replicate from / to vendored Redis?
 
-Yes, both directions. The integration tests prove vendored `redis-server` → FrankenRedis replica (with and without `AUTH`) and FrankenRedis → FrankenRedis replica → downstream replica chaining.
+Integration tests cover Redis as primary with a FrankenRedis replica and FrankenRedis replica chaining. Test the exact direction, credentials, backlog rollover and snapshot format before changing roles.
 
 ### How does the strict/hardened mode actually differ?
 
-Strict mode reproduces upstream behavior byte-for-byte, including upstream quirks (e.g. the `XADD LIMIT 0` wording oddity, the `CLUSTER FAILOVER` gate ordering, the exact `WRONGTYPE` phrasing). Hardened mode preserves the API contract (the same reply *shape*) but adds fail-closed guards: oversized bulks, malformed AOF tails, unknown RESP3 types, and hostile inline strings all get rejected and threat-logged instead of silently bounded-defended.
+Strict mode aims to match Redis 7.2.4. Hardened mode adds checks on selected paths. Both modes need transport isolation. Verify rejection and logging independently for each input you care about.
 
 ### Why is the binary called `frankenredis` and not `frankenredis-server`?
 
@@ -1956,11 +1945,11 @@ A workspace decision in `crates/fr-server/Cargo.toml`: the crate is `fr-server`,
 
 ### Is there a Sentinel binary?
 
-Yes: `frankenredis --sentinel --port 26379` (optionally `--config sentinel.conf`). It parses `sentinel.conf` directives (`sentinel monitor`, `down-after-milliseconds`, `failover-timeout`, `parallel-syncs`, `auth-pass`, `auth-user`, `current-epoch`, `myid`, `known-replica`, `known-sentinel`) at startup, rewrites the configuration file on disk via `SENTINEL FLUSHCONFIG`, monitors masters and replicas, and performs failovers on its own. It exchanges `is-master-down-by-addr` votes and elects epoch leaders with peer sentinels, so quorum above 1 works, including a three-sentinel quorum-2 automatic failover covered by a TCP integration test (bead `rc-sentinel-peer-votes`).
+Use `frankenredis --sentinel --port 26379 --config sentinel.conf`. Provide a monitor directive or add one with `SENTINEL MONITOR`. See [Sentinel](#sentinel) for quorum and restart checks.
 
 ### How is performance trending?
 
-Measured against vendored Redis 7.2.4 running side-by-side in the same invocation, with `redis-benchmark` driving both engines on verified-idle cores, arm order alternated per round, median of per-round ratios, and an A/A null control in the same invocation (nulls 0.979–0.999): **`pipeline=16` throughput leads Redis — 1.46× on TTL-bearing SET, 1.33× on SET, 1.26× on INCR, 1.03× on GET** — with **1.3–2.8× fewer user-mode instructions per operation on every workload measured**, and less CPU per operation on all eight. Unpipelined throughput is within ~1.5%, pinned by a client ceiling rather than by the server. The current `XADD MAXLEN ~` rows are **1.668×** without `LIMIT` and **1.733×** with `LIMIT 100`. Each optimization round produces an `ISOMORPHISM_PROOF_*.md` artifact next to before/after flamegraphs under `artifacts/optimization/` so nothing changes observable behavior to gain a few microseconds.
+See the [historical comparisons](#performance). A pipeline-depth-16 result does not predict unpipelined performance. Confirm client headroom, latency distributions and the exact builds before extrapolating.
 
 ### Where does the parity bar come from?
 
@@ -2017,7 +2006,8 @@ frankenredis/
 The set of commands a contributor runs before sending a PR. All Cargo invocations MUST use fail-closed `rch` with `CARGO_TARGET_DIR` unset (`-j 2` on `cargo`), and releases/CI run strictly through **`/dsr`** (never GitHub Actions — see `AGENTS.md`).
 
 ```bash
-# Formatting + lints + workspace check (fail-closed rch)
+sbh check --need 20G || exit 1
+# Formatting, lints and workspace check
 RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo fmt --check
 RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo check -j 2 --workspace --all-targets
 RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo clippy -j 2 --workspace --all-targets -- -D warnings
@@ -2091,33 +2081,23 @@ Pointers to the literature and to related projects whose decisions FrankenRedis 
 
 ## Repository statistics
 
-Numbers behind the "clean-room reimplementation" claim:
+Source counts below use tracked files at `36e0f4607`. They include inline tests and exclude separate integration tests, examples, benches, generated build outputs and vendored Redis.
 
 | What | Count |
 |---|---|
 | Crates in the workspace | 16 |
-| Rust source files under `crates/*/src` | 44 |
-| Rust source lines under `crates/*/src` (inline unit tests included) | ~424,000 |
-| Lines in `fr-command/src/lib.rs` (largest single file — dispatch + 231 command arms; tests start near line 32,300) | ~87,500 |
-| Lines in `fr-command/src/lua_eval.rs` (custom Lua 5.1 evaluator) | ~31,600 |
-| Lines in `fr-runtime/src/lib.rs` (Runtime orchestrator; tests start near line 52,400) | ~88,300 |
-| Lines in `fr-store/src/lib.rs` (data engine) | ~84,100 |
-| Lines in `fr-server/src/main.rs` (mio TCP server) | ~57,800 |
-| Lines in `fr-conformance/src/lib.rs` (test harness) | ~13,800 |
-| Lines in `fr-persist/src/lib.rs` (AOF + RDB) | ~12,900 |
-| Lines in `fr-protocol/src/lib.rs` (RESP codec) | ~6,300 |
-| Commits on `main` (2026-09-03) | ~8,400 |
-| Active development days | 171 |
+| Rust files under `crates/*/src` including subdirectories | 51 |
+| Lines in those tracked Rust files | 538,850 |
 | Conformance fixture cases | 5,076 |
 | Conformance fixture suite files | 44 |
 | Upstream Redis Tcl fast hard gate | 72 selected assertions |
-| Complete upstream Redis Tcl lane | every default Redis 7.2.4 `runtest --list-tests` unit, external mode |
+| Complete upstream Redis Tcl lane | 89 expected units, incomplete in the committed report |
 | `cargo-fuzz` targets | 33 |
-| Redis 7.2.4 base commands implemented | 241 |
-| Distinct command-name dispatch arms in `fr-command` | 231 |
+| Default server `COMMAND COUNT` in the three tested binaries | 241 |
 | RDB version emitted | 11 |
-| Live beads | 59 as of 2026-09-03 (tracked live via `jq -r '.status' .beads/issues.jsonl \| sort \| uniq -c`) |
 | `unsafe` sites across all 16 crates | 73: `fr-simd` 46 (SIMD kernels), `fr-command` 11 (libc locale for `SORT ALPHA` + Lua collation), `fr-uring` 5 (io_uring, feature-gated), `fr-runtime` 11 (Unix signals, guarded `fork`, `kill`, `waitpid`, `_exit`) |
+
+The scanner counts matching lines under `src`, including inline tests. The counts measure source occurrences only.
 | Tagged releases | Pre-1.0 (`v0.3.0` tagged on GitHub) |
 
 ---
@@ -2134,7 +2114,7 @@ Numbers behind the "clean-room reimplementation" claim:
 | **DUMP / RESTORE** | Single-key serialization commands. `DUMP` returns the RDB-encoded value + CRC64; `RESTORE` injects it into another instance. The on-wire format is byte-compatible with vendored Redis 7.2.4. |
 | **embstr** | "Embedded string": a Redis encoding for strings ≤44 bytes where the SDS header lives in the same allocation as the object header. FrankenRedis reports this via `OBJECT ENCODING`. |
 | **FCALL / FCALL_RO** | Function call. Invokes a function loaded by `FUNCTION LOAD`. The read-only variant rejects writes. |
-| **FrankenRedis modes** | `Mode::Strict` (byte-exact upstream parity) or `Mode::Hardened` (preserves contract, adds fail-closed guards). Set via `--mode`. |
+| **FrankenRedis modes** | `--mode strict` targets upstream behavior. `--mode hardened` adds policy checks on selected paths. |
 | **FULLRESYNC** | The PSYNC response that triggers a full snapshot stream from primary to replica when partial resync isn't possible. |
 | **HdrHistogram** | "High dynamic range histogram": a fixed-memory data structure with bounded relative precision used to record latency distributions. |
 | **intset** | Redis encoding for sets containing only integers. Stored as a sorted array of fixed-width integers. |
