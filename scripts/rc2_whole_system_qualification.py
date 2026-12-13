@@ -416,8 +416,14 @@ def check_persistence_overlap(samples: list[dict[str, Any]]) -> dict[str, int]:
         if not counts[command]:
             raise AssertionError(f"{command}: no complete GET/WAIT and P128 window while busy")
         for s in rows:
-            if not (s["requested_ns"] <= s["first_burst_ns"] <= s["get_start_ns"] <= s["get_end_ns"]
-                    <= s["second_burst_ns"] <= s["wait_start_ns"] <= s["wait_end_ns"] <= s["drained_ns"]):
+            if (s["key"] != f"dlrc:overlap:{command}:{s['cycle']}" or s["pipeline"] != PIPELINE_DEPTH
+                    or s["status"] != "ok" or s["jobs_after"] != s["jobs_before"] + 1
+                    or s["busy_before"] not in (0, 1) or s["busy_after"] not in (0, 1)
+                    or not 0 <= s["get_value"] <= PIPELINE_DEPTH or s["midpoint"] != PIPELINE_DEPTH + 1
+                    or s["interactive_ack"] != 1 or s["flood_ack"] != 1 or s["replica_value"] != FINAL_COUNTER):
+                raise AssertionError(f"{command}: incomplete persistence or acknowledgement evidence")
+            if not (0 < s["requested_ns"] < s["first_burst_ns"] < s["get_start_ns"] < s["get_end_ns"]
+                    < s["second_burst_ns"] < s["wait_start_ns"] < s["wait_end_ns"] < s["drained_ns"]):
                 raise AssertionError(f"{s['key']}: disordered persistence window")
             if s["get_end_ns"] - s["get_start_ns"] > 50_000_000:
                 raise AssertionError(f"{s['key']}: GET exceeded 50 ms")

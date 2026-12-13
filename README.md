@@ -2170,6 +2170,36 @@ Mean and median latency can hide a slow tail. Workers accumulate counts in bound
 
 With multiple `--trials`, the standard report sorts trials by throughput and selects the middle trial (the upper middle for an even count). Its latency distribution and byte totals come from that same trial. The throughput samples and bootstrap interval are separate fields. Check `client_cpu_pct` when available and record the client thread count. A load generator running out of CPU can make two servers appear to have the same limit.
 
+### Reading a live comparison
+
+The [SLO runner](scripts/rc2_slo_and_rebaseline.py) starts its own strict-mode server and a Redis 7.2.4 oracle. It checks the running executables, verifies the server PID on the connection used for each database reset, and checks that the database is empty. The receipt includes the benchmark executable's own digest. Each run writes a fresh file. Use `--json-out` to name it explicitly.
+
+```bash
+# Inspect command mix, expiration, AOF and replication without the 18-cell matrix.
+python3 -B scripts/rc2_slo_and_rebaseline.py --skip-matrix
+
+# Collect a paired matrix on a quiet Linux host.
+python3 -B scripts/rc2_slo_and_rebaseline.py --paired --trials 5 --seed 724
+```
+
+The first command is useful when a specific budget looks suspect. For example, a no-TTL p95 of 624 µs and a TTL p95 of 792 µs imply `100 × (792 − 624) / 624 = 26.92%` overhead. That exceeds the 8% budget even if the competitor took longer. The AOF comparison likewise uses the server's own no-AOF measurement. The command mix keeps depths 1 and 16 separate. The 150,000 ops/s check uses depth 16. The 1.5 ms p95 limit applies at both depths.
+
+Each cell in the paired matrix fixes a workload and pipeline depth. After one warm-up per engine the runner shuffles three adjacent pairs. Two compare an engine with itself using separate invocations. The third compares the two engines. It repeats the six invocations in reverse order, so an engine that ran first also runs last. Five blocks cost **62 invocations per cell**, including the warm-ups. Each measured invocation runs a single trial. The order and samples are retained even when a control fails.
+
+The runner resamples whole mirrored blocks 20,000 times and computes median log ratios, then converts the results back to ratios. A control median outside `[0.98, 1.02]` invalidates the comparison. The uncertainty band around 1 extends twice as far as the most distant endpoint of either control's 95% interval. If the comparison interval touches the band, the direction is undecidable. The intervals describe individual cells. A geometric mean across cells carries no simultaneous confidence guarantee. See the [benchmark methodology](docs/BENCH_METHODOLOGY.md) for the controls and profiling requirements.
+
+**A successful diagnostic exit means the report was written.** Check `budgets`, `out_of_band_cells` and both CPU snapshots before interpreting a number. The server CPU percentage spans the benchmark subprocess, including startup. `peak_rss_kib` comes from Linux `VmHWM` and covers that server's lifetime. The memory comparison uses the sample after the depth-16 command mix, before the TTL and matrix workloads. A missing historical reference leaves the memory and p99 comparisons unmeasured.
+
+For budget enforcement, supply the approved executable digests, a qualifying historical paired report and a whole-system receipt for the same server and oracle. Use separate files for input and output.
+
+```bash
+python3 -B scripts/rc2_slo_and_rebaseline.py --enforce \
+  --fr-sha256 "$FR_SHA256" --redis-sha256 "$REDIS_SHA256" --bench-sha256 "$BENCH_SHA256" \
+  --reference "$PAIRED_REFERENCE" --qualification "$WHOLE_SYSTEM_REPORT"
+```
+
+Enforcement checks Stage 3 overlap, both control medians in every cell, the original CPU set and a 20% per-CPU quietness ceiling at both ends. The reference must match the worker, CPU affinity, thread and trial counts, mode, load generator and oracle. Peak memory and the median of the per-trial p99 values for each workload may increase by at most 10%. Invalid inputs or failed limits produce a nonzero exit. These checks cover performance budgets. The historical regression gate below and full release qualification have their own results.
+
 ### The regression gate
 
 `./scripts/benchmark_gate.sh` runs fresh `fr-bench` captures, compares them to the checked-in baselines, and exits non-zero if any workload regresses past the configured thresholds:

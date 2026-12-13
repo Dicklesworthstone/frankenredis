@@ -14,6 +14,7 @@ import tempfile
 import time
 
 import _live_pair as pair
+import rc2_slo_and_rebaseline as slo
 
 
 def must_reject(message, fn, *args):
@@ -47,6 +48,59 @@ def check_reader():
         must_reject(reason, pair.verify_output, output, 1, first, second)
 
 
+def check_slo_measurements():
+    # Keep a small, immutable numerical excerpt of the noisy December 12 run.
+    def regression(name, before, after):
+        return {"fr": {"slo_report": {"slo_mode": name + "-regression",
+                                     "baseline_p95_us": before, "treatment_p95_us": after}}}
+
+    mix = {f"p{depth}_fr": {"pipeline": depth, "workload": "slo:command-mix",
+                           "latency_us": {"p95": p95}, "ops_per_sec": ops}
+           for depth, p95, ops in ((1, 919, 74031), (16, 1418, 742958))}
+    report = {
+        "slos": {"slo3_command_mix": mix, "slo4_ttl_regression": regression("ttl", 624, 792),
+                 "slo5_aof_regression": regression("aof", 679, 813),
+                 "slo6_repl_lag": {"fr": {"slo_report": {"slo_mode": "repl-lag", "treatment_p95_us": 1570}}},
+                 "matrix_summary": {"geomean_fr_over_redis": 1.3697}},
+        "matrix_cells": {"set@p1": {"fr_aa_null_median": 0.99, "redis_aa_null_median": 1.0433}},
+    }
+    lines = slo.budgets(report)
+    if ([key for key, line in lines.items() if line["state"] == "failed"] != ["ttl_p95_us", "aof_p95_us"]
+            or slo.invalid_controls(report) != ["set@p1"] or lines["peak_rss_kib"]["state"] != "unmeasured"):
+        raise AssertionError("noisy measurements cannot establish budget compliance")
+    must_reject("missing paired matrix", slo.validate_matrix, report)
+    for metric in (0, -1, float("inf"), float("nan"), True, None):
+        must_reject("invalid denominator", slo.positive, metric)
+    for label, key, boundary in (("ttl", "slo4_ttl_regression", 108), ("aof", "slo5_aof_regression", 112)):
+        for delta, state in ((0, "measured"), (1, "failed")):
+            report["slos"][key] = regression(label, 100, boundary + delta)
+            if slo.budgets(report)[label + "_p95_us"]["state"] != state:
+                raise AssertionError(f"wrong {label} regression boundary")
+    mix["p1_fr"]["pipeline"] = 16
+    must_reject("command-mix workload mismatch", slo.budgets, report)
+
+    sample = {"affinity": [0, 1], "cpu_busy_pct": {"cpu0": 20, "cpu1": 10}, "cpu_count": 2}
+    host = {"host_quiescence_before": sample, "host_quiescence_after": sample}
+    if not slo.quiet(host):
+        raise AssertionError("20% CPU is within the limit")
+    sample["cpu_busy_pct"]["cpu0"] = 20.001
+    if slo.quiet(host):
+        raise AssertionError("a single busy CPU must invalidate the entire run")
+    for order in slo.block_order(724, 5):
+        if len(set(order[:6])) != 6 or order[:6] != order[6:][::-1]:
+            raise AssertionError("unbalanced engine or control order")
+    for fr, rd, speed, direction in (
+        (100, 100, 100, "undecidable"), (102, 98, 103, "undecidable"),
+        (100, 100, 125, "higher"), (100, 100, 80, "lower"),
+        (103, 100, 125, "invalid"), (100, 97, 125, "invalid"),
+    ):
+        row = {label: {"ops_per_sec": rate} for label, rate in (
+            ("fr_a", fr), ("fr_b", 100), ("redis_a", rd), ("redis_b", 100), ("fr", speed), ("redis", 100))}
+        result = slo.paired_intervals([row] * 10, 724)
+        if result["pointwise_direction"] != direction:
+            raise AssertionError(f"unexpected control/interval decision {result!r}")
+
+
 def read_report(path):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -56,6 +110,7 @@ def read_report(path):
 
 def main():
     check_reader()
+    check_slo_measurements()
     (fr, fhash), (rd, rhash) = pair.binaries()
     work = Path(tempfile.mkdtemp(prefix="test-live-pair-"))
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=pair.ROOT,
@@ -138,6 +193,7 @@ def main():
             other, _ = pair.start(stack, "candidate", fr, fhash, False, None, False)
         client = stack.enter_context(contextlib.closing(pair.RespClient(port)))
         pair.require_ok(client, "SET", "marker", "unchanged")
+        must_reject("PID mismatch", lambda: slo.verify_child(other, port, reset=True))
         child = [sys.executable, "-B", "scripts/_live_pair.py", "--benchmark-child"]
         endpoint = ["127.0.0.1", port]
         run("wrong_child", child + ["reset", *endpoint, other.pid, fr], 2, "PID mismatch")
@@ -151,8 +207,20 @@ def main():
             f"reset verified child pid={server.pid}")
         if client.cmd("DBSIZE") != (":", 0):
             raise AssertionError("verified benchmark reset had no effect")
+        pair.require_ok(client, "SET", "marker", "owned")
+        slo.verify_child(server, port, reset=True)
+        if client.cmd("GET", "marker") != ("$", None):
+            raise AssertionError("SLO runner failed to reset its verified child")
 
     absent = work / "absent"
+    driver = [sys.executable, "-B", "scripts/rc2_slo_and_rebaseline.py"]
+    run("slo_no_reference", driver + ["--enforce"], 2, "require --reference")
+    run("slo_stale", driver + ["--enforce", "--fr", fr, "--redis", rd, "--fr-sha256", rhash,
+                               "--redis-sha256", fhash, "--bench-sha256", rhash,
+                               "--reference", reference, "--qualification", reference], 2, "candidate SHA-256 mismatch")
+    run("slo_no_matrix", driver + ["--enforce", "--skip-matrix"], 2, "full matrix")
+    run("slo_old_output", driver + ["--json-out", reference], 2, "report already exists")
+    run("slo_short", driver + ["--paired", "--trials", "4"], 2, "at least five blocks")
     for name in pair.GATES:
         gate = [sys.executable, "-B", f"scripts/{name}_gate.py"]
         run(name + "_no_fr", gate + ["--bin", absent, "--redis-bin", rd], 2, "candidate missing")
