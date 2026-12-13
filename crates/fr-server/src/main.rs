@@ -45426,7 +45426,18 @@ fn wait_should_block(argv: &[Vec<u8>], response: &RespFrame) -> bool {
 
 fn blocked_timeout_response(op: &BlockingOp, runtime: &mut Runtime, _now_ms: u64) -> RespFrame {
     match op {
-        BlockingOp::BLmove { .. } => RespFrame::BulkString(None),
+        // Redis 7.2.4 blocked.c:replyToBlockedClientTimedOut uses a null
+        // array for all blocked lists, including BLMOVE and BRPOPLPUSH.
+        // Inside EXEC the move never blocks and still returns a null bulk.
+        BlockingOp::BLpop { .. }
+        | BlockingOp::BRpop { .. }
+        | BlockingOp::BLmove { .. }
+        | BlockingOp::BLmpop { .. }
+        | BlockingOp::BZpopMax { .. }
+        | BlockingOp::BZpopMin { .. }
+        | BlockingOp::BZmpop { .. }
+        | BlockingOp::BXread { .. }
+        | BlockingOp::BXreadgroup { .. } => RespFrame::Array(None),
         BlockingOp::Waitaof {
             argv,
             required_offset,
@@ -45438,7 +45449,6 @@ fn blocked_timeout_response(op: &BlockingOp, runtime: &mut Runtime, _now_ms: u64
         BlockingOp::Shutdown { .. } => {
             RespFrame::Error("ERR Errors trying to SHUTDOWN. Check logs.".to_string())
         }
-        _ => RespFrame::Array(None),
     }
 }
 

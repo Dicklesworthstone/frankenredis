@@ -7482,6 +7482,90 @@ fn pause_after_expiring_ready_write(admin: &mut BufferedTcpClient, write: &[&[u8
     );
 }
 
+fn exercise_blocked_move_replies(spawn: impl FnOnce(u16) -> ManagedChild) {
+    let port = reserve_port();
+    let _server = spawn(port);
+    let mut admin = BufferedTcpClient::connect(port);
+    for resp3 in [false, true] {
+        let mut client = BufferedTcpClient::connect(port);
+        let id = blocked_wakeup_client_id(&mut client);
+        if resp3 {
+            client.write_all(&encode_command(&[b"HELLO", b"3"]));
+            assert!(client.read_resp3_response_bytes().starts_with(b"%"));
+        }
+        let timeout: &[u8] = if resp3 { b"_\r\n" } else { b"*-1\r\n" };
+        let moves: [&[&[u8]]; 2] = [
+            &[b"BLMOVE", b"src", b"dst", b"LEFT", b"RIGHT"],
+            &[b"BRPOPLPUSH", b"src", b"dst"],
+        ];
+        for prefix in moves {
+            let mut args = prefix.to_vec();
+            args.push(b"0.05");
+            let mut pipeline = encode_command(&args);
+            pipeline.extend(encode_command(&[b"PING"]));
+            client.write_all(&pipeline);
+            assert_eq!(client.read_resp3_response_bytes(), timeout);
+            assert_eq!(
+                client.read_response(),
+                RespFrame::SimpleString("PONG".into())
+            );
+
+            *args.last_mut().unwrap() = b"0";
+            for mode in [None, Some(b"TIMEOUT".as_slice()), Some(b"ERROR".as_slice())] {
+                client.write_all(&encode_command(&args));
+                wait_for_blocked_wakeup_client(&mut admin, id);
+                let id_arg = id.to_string();
+                let mut unblock = vec![b"CLIENT".as_slice(), b"UNBLOCK", id_arg.as_bytes()];
+                unblock.extend(mode);
+                assert_eq!(admin.send_command(&unblock), RespFrame::Integer(1));
+                let expected = if mode == Some(b"ERROR".as_slice()) {
+                    b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n".as_slice()
+                } else {
+                    timeout
+                };
+                assert_eq!(client.read_resp3_response_bytes(), expected);
+                assert_eq!(admin.send_command(&unblock), RespFrame::Integer(0));
+            }
+
+            // Same arguments, but EXEC never registers a waiter.
+            let mut transaction = encode_command(&[b"MULTI"]);
+            transaction.extend(encode_command(&args));
+            transaction.extend(encode_command(&[b"EXEC"]));
+            client.write_all(&transaction);
+            assert_eq!(client.read_response(), RespFrame::SimpleString("OK".into()));
+            assert_eq!(
+                client.read_response(),
+                RespFrame::SimpleString("QUEUED".into())
+            );
+            let exec: &[u8] = if resp3 {
+                b"*1\r\n_\r\n"
+            } else {
+                b"*1\r\n$-1\r\n"
+            };
+            assert_eq!(client.read_resp3_response_bytes(), exec);
+
+            client.write_all(&encode_command(&args));
+            wait_for_blocked_wakeup_client(&mut admin, id);
+            assert_eq!(
+                admin.send_command(&[b"RPUSH", b"src", b"v"]),
+                RespFrame::Integer(1)
+            );
+            assert_eq!(client.read_resp3_response_bytes(), b"$1\r\nv\r\n");
+            assert_eq!(
+                admin.send_command(&[b"LPOP", b"dst"]),
+                RespFrame::BulkString(Some(b"v".to_vec()))
+            );
+            assert_eq!(admin.send_command(&[b"DBSIZE"]), RespFrame::Integer(0));
+        }
+    }
+}
+
+#[test]
+fn tcp_blocked_move_timeout_differs_from_nonblocking_exec() {
+    exercise_blocked_move_replies(spawn_legacy_redis);
+    exercise_blocked_move_replies(|port| spawn_frankenredis(port, None));
+}
+
 fn exercise_blocked_wakeup_pause_fifo(spawn: impl FnOnce(u16) -> ManagedChild) {
     let port = reserve_port();
     let _server = spawn(port);
