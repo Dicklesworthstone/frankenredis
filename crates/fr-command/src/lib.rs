@@ -5361,7 +5361,7 @@ fn delete_keys(
     if argv.len() < 2 {
         return Err(CommandError::WrongArity(command_name));
     }
-    let removed = store.del(&argv[1..], now_ms);
+    let removed = store.delete_user_keys(&argv[1..], now_ms, command_name == "UNLINK");
     let removed = i64::try_from(removed).unwrap_or(i64::MAX);
     Ok(RespFrame::Integer(removed))
 }
@@ -5758,7 +5758,10 @@ fn flushdb(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandErro
     // fr-runtime/src/lib.rs:10203 already uses flush_database; this
     // mirrors that behavior on the dispatch_argv path.
     // (frankenredis-rdz52)
-    store.flush_database(store.dispatch_client_ctx.db_index);
+    store.flush_user_databases(
+        Some(store.dispatch_client_ctx.db_index),
+        argv.get(1).map(Vec::as_slice),
+    );
     Ok(RespFrame::SimpleString("OK".to_string()))
 }
 
@@ -5766,10 +5769,7 @@ fn flushall(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandErr
     if argv.len() > 2 || (argv.len() == 2 && !is_flush_mode_arg(&argv[1])) {
         return Err(CommandError::SyntaxError);
     }
-    // FLUSHALL clears every database. Store::flushdb() is the all-DBs
-    // primitive (entries.clear()); the misleading name is a pre-existing
-    // wart, not a bug at this call site. (frankenredis-rdz52)
-    store.flushdb();
+    store.flush_user_databases(None, argv.get(1).map(Vec::as_slice));
     Ok(RespFrame::SimpleString("OK".to_string()))
 }
 
@@ -19735,8 +19735,9 @@ fn info(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, C
         info.push_str("mem_aof_buffer:0\r\n");
         info.push_str("mem_allocator:rust-alloc\r\n");
         info.push_str("active_defrag_running:0\r\n");
-        info.push_str("lazyfree_pending_objects:0\r\n");
-        info.push_str("lazyfreed_objects:0\r\n");
+        let (pending, completed) = store.lazyfree_counts();
+        let _ = write!(info, "lazyfree_pending_objects:{pending}\r\n");
+        let _ = write!(info, "lazyfreed_objects:{completed}\r\n");
         info.push_str("\r\n");
     }
 
@@ -39951,6 +39952,32 @@ mod tests {
         let dbsize_after =
             dispatch_argv(&[b"DBSIZE".to_vec()], &mut store, 150).expect("dbsize after");
         assert_eq!(dbsize_after, RespFrame::Integer(1));
+    }
+
+    #[test]
+    fn lazyfree_flush_modes_preserve_other_databases_and_count_keys() {
+        let mut store = Store::new();
+        store.lazyfree_lazy_user_flush = true;
+        for db in [0, 2] {
+            for name in [b"a", b"b"] {
+                store.set(fr_store::encode_db_key(db, name), vec![42], Some(500), 0);
+            }
+        }
+        dispatch_argv(&[b"FLUSHDB".to_vec()], &mut store, 1).unwrap();
+        assert_eq!(store.dbsize_in_db(0), 0);
+        assert_eq!(store.dbsize_in_db(2), 2);
+        let (pending, completed) = store.lazyfree_counts();
+        assert_eq!(pending + completed, 2);
+        dispatch_argv(&[b"FLUSHALL".to_vec(), b"SYNC".to_vec()], &mut store, 2).unwrap();
+        assert!(store.is_empty());
+        let (pending, completed) = store.lazyfree_counts();
+        assert_eq!(pending + completed, 2);
+        store.lazyfree_lazy_user_flush = false;
+        store.set(b"fresh".to_vec(), vec![1], None, 3);
+        dispatch_argv(&[b"FLUSHDB".to_vec(), b"async".to_vec()], &mut store, 4).unwrap();
+        let (pending, completed) = store.lazyfree_counts();
+        assert_eq!(pending + completed, 3);
+        assert!(store.is_empty());
     }
 
     #[test]

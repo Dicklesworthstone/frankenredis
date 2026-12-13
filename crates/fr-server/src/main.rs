@@ -1025,6 +1025,7 @@ enum DirectBulkProgress {
     Pending {
         bytes_read: usize,
     },
+    ProtocolError(&'static str),
     Closed,
 }
 
@@ -9187,10 +9188,11 @@ fn parse_complete_bulk_at(
 ) -> Option<(&[u8], usize)> {
     let (len, payload_start) = parse_bulk_header_at(input, cursor, max_bulk_len)?;
     let payload_end = payload_start.checked_add(len)?;
-    if input.get(payload_end..payload_end + 2)? != b"\r\n" {
+    let after = payload_end.checked_add(2)?;
+    if input.get(payload_end..after)? != b"\r\n" {
         return None;
     }
-    Some((input.get(payload_start..payload_end)?, payload_end + 2))
+    Some((input.get(payload_start..payload_end)?, after))
 }
 
 const DIRECT_ZERO_FILL_STEP: usize = 64 * 1024;
@@ -9462,8 +9464,9 @@ impl DirectBulkAccumulator {
                                 active.trailer_len += trailer_take;
                                 rem -= trailer_take;
                                 if active.trailer_len == 2 && active.trailer != *b"\r\n" {
-                                    eprintln!("warn: client protocol error: invalid bulk trailer");
-                                    return DirectBulkProgress::Closed;
+                                    return DirectBulkProgress::ProtocolError(
+                                        "invalid bulk trailer",
+                                    );
                                 }
                                 if rem > 0 {
                                     self.tail_buf.extend_from_slice(&scratch[..rem]);
@@ -9509,8 +9512,9 @@ impl DirectBulkAccumulator {
                             active.trailer_len += n;
                             if active.trailer_len == 2 {
                                 if active.trailer != *b"\r\n" {
-                                    eprintln!("warn: client protocol error: invalid bulk trailer");
-                                    return DirectBulkProgress::Closed;
+                                    return DirectBulkProgress::ProtocolError(
+                                        "invalid bulk trailer",
+                                    );
                                 }
                             } else {
                                 continue;
@@ -9565,14 +9569,16 @@ impl DirectBulkAccumulator {
                 if let Some((bulk_len, payload_start)) =
                     parse_bulk_header_at(&self.tail_buf, cursor, parser_config.max_bulk_len)
                 {
+                    let Some(payload_end) = payload_start.checked_add(bulk_len) else {
+                        return DirectBulkProgress::ProtocolError("invalid bulk length");
+                    };
+                    // A valid complete argument was consumed above. Check small
+                    // trailing arguments too, or a bad terminator waits forever
+                    // for bytes that have already arrived.
+                    if self.tail_buf.len().saturating_sub(payload_end) >= 2 {
+                        return DirectBulkProgress::ProtocolError("invalid bulk trailer");
+                    }
                     if bulk_len >= DIRECT_OWNED_SET_MIN_VALUE {
-                        let Some(payload_end) = payload_start.checked_add(bulk_len) else {
-                            return DirectBulkProgress::Closed;
-                        };
-                        if self.tail_buf.len() >= payload_end + 2 {
-                            // Invalid trailer on a complete bulk.
-                            return DirectBulkProgress::Closed;
-                        }
                         let payload_available = self
                             .tail_buf
                             .len()
@@ -9588,7 +9594,7 @@ impl DirectBulkAccumulator {
                         if trailer_len > 0 {
                             let prefix = &self.tail_buf[payload_end..payload_end + trailer_len];
                             if prefix != &b"\r\n"[..trailer_len] {
-                                return DirectBulkProgress::Closed;
+                                return DirectBulkProgress::ProtocolError("invalid bulk trailer");
                             }
                             trailer[..trailer_len].copy_from_slice(prefix);
                         }
@@ -9610,17 +9616,16 @@ impl DirectBulkAccumulator {
                 }
                 // Check for obviously malformed bulk header (non-'$' prefix or > max_bulk_len).
                 if self.tail_buf[cursor] != b'$' {
-                    eprintln!("warn: client protocol error: expected bulk prefix in trailing args");
-                    return DirectBulkProgress::Closed;
+                    return DirectBulkProgress::ProtocolError("expected bulk marker");
                 }
-                if let Some((declared_len, cr_idx)) =
-                    parse_resp_len_at(&self.tail_buf, cursor + 1)
-                    && cr_idx + 2 <= self.tail_buf.len()
-                    && (declared_len > parser_config.max_bulk_len
-                        || &self.tail_buf[cr_idx..cr_idx + 2] != b"\r\n")
-                {
-                    eprintln!("warn: client protocol error: trailing bulk length exceeds limit");
-                    return DirectBulkProgress::Closed;
+                // A complete header that failed parse_bulk_header_at is
+                // malformed or over the configured length. A partial length
+                // still needs another read.
+                let header = &self.tail_buf[cursor + 1..];
+                // At most the decimal digits of usize::MAX and a pending CR.
+                const MAX_PARTIAL_LENGTH: usize = usize::MAX.ilog10() as usize + 2;
+                if header.len() > MAX_PARTIAL_LENGTH || header.contains(&b'\n') {
+                    return DirectBulkProgress::ProtocolError("invalid bulk length");
                 }
                 break;
             }
@@ -9732,7 +9737,10 @@ fn continue_direct_bulk_read(
                 read_any: bytes_read > 0,
             }
         }
-        DirectBulkProgress::Closed => {
+        DirectBulkProgress::Closed | DirectBulkProgress::ProtocolError(_) => {
+            if let DirectBulkProgress::ProtocolError(reason) = progress {
+                runtime.record_streamed_protocol_error(reason, now_ms());
+            }
             conn.direct_bulk_read = None;
             conn.closing = true;
             closing_tokens.insert(token);
@@ -9815,8 +9823,9 @@ fn continue_large_plain_set_read(
                                     if state.trailer == *b"\r\n" {
                                         LargeSetReadProgress::Complete { read_any }
                                     } else {
-                                        eprintln!(
-                                            "warn: client protocol error: invalid bulk trailer"
+                                        runtime.record_streamed_protocol_error(
+                                            "invalid bulk trailer",
+                                            now_ms(),
                                         );
                                         LargeSetReadProgress::Closed
                                     }
@@ -9863,7 +9872,10 @@ fn continue_large_plain_set_read(
                                 if state.trailer == *b"\r\n" {
                                     LargeSetReadProgress::Complete { read_any }
                                 } else {
-                                    eprintln!("warn: client protocol error: invalid bulk trailer");
+                                    runtime.record_streamed_protocol_error(
+                                        "invalid bulk trailer",
+                                        now_ms(),
+                                    );
                                     LargeSetReadProgress::Closed
                                 }
                             } else {
@@ -9891,7 +9903,7 @@ fn continue_large_plain_set_read(
             } else if state.trailer == *b"\r\n" {
                 LargeSetReadProgress::Complete { read_any }
             } else {
-                eprintln!("warn: client protocol error: invalid bulk trailer");
+                runtime.record_streamed_protocol_error("invalid bulk trailer", now_ms());
                 LargeSetReadProgress::Closed
             }
         };
@@ -11320,10 +11332,16 @@ fn process_buffered_frames(
                     }
                 }
                 Err(err) => {
-                    if handle_parse_error(err, conn, closing_tokens, token) {
-                        break;
-                    }
-                    continue;
+                    handle_parse_error(
+                        err,
+                        conn,
+                        closing_tokens,
+                        token,
+                        runtime,
+                        consumed_total,
+                        ts,
+                    );
+                    break;
                 }
             }
         }
@@ -19725,10 +19743,16 @@ fn process_buffered_frames(
                     }
                 }
                 Err(err) => {
-                    if handle_parse_error(err, conn, closing_tokens, token) {
-                        break;
-                    }
-                    continue;
+                    handle_parse_error(
+                        err,
+                        conn,
+                        closing_tokens,
+                        token,
+                        runtime,
+                        consumed_total,
+                        ts,
+                    );
+                    break;
                 }
             }
         }
@@ -19821,7 +19845,15 @@ fn process_buffered_frames(
                 break;
             }
             Err(err) => {
-                let _ = handle_parse_error(err, conn, closing_tokens, token);
+                handle_parse_error(
+                    err,
+                    conn,
+                    closing_tokens,
+                    token,
+                    runtime,
+                    consumed_total,
+                    ts,
+                );
                 break;
             }
         }
@@ -42856,9 +42888,12 @@ fn handle_parse_error(
     conn: &mut ClientConnection,
     closing_tokens: &mut TokenSet,
     token: Token,
-) -> bool {
-    if err == RespParseError::Incomplete {
-        return true;
+    runtime: &mut Runtime,
+    consumed: usize,
+    ts: u64,
+) {
+    if err == RespParseError::Incomplete || conn.closing {
+        return;
     }
     // Protocol error — send the specific message and disconnect,
     // matching upstream networking.c (e.g. "invalid multibulk
@@ -42866,10 +42901,10 @@ fn handle_parse_error(
     // generic "invalid frame" for every parse failure.
     // (frankenredis-w7xy8)
     let err_reply = RespFrame::Error(format!("ERR Protocol error: {err}"));
+    runtime.record_client_protocol_error(&err, &conn.read_buf[consumed..], &err_reply, ts);
     err_reply.encode_into(&mut conn.write_buf);
     conn.closing = true;
     closing_tokens.insert(token);
-    true
 }
 
 #[cfg(test)]
@@ -53504,6 +53539,84 @@ mod tests {
     }
 
     #[test]
+    fn streamed_value_rejects_malformed_trailing_arguments_before_eof() {
+        let cfg = ParserConfig::default();
+        let mut initial = b"*4\r\n$3\r\nSET\r\n$1\r\nk\r\n$32768\r\n".to_vec();
+        initial.resize(initial.len() + 32768, b'x');
+        for (mut tail, reason) in [
+            (b"\r\n$2\r\nNXxx".as_slice(), "invalid bulk trailer"),
+            (b"\r\n$bad\r\n", "invalid bulk length"),
+            (b"\r\n!2\r\n", "expected bulk marker"),
+        ] {
+            let mut acc = crate::parse_direct_bulk_start(&initial, &cfg).unwrap();
+            let progress = acc.drive_from_reader(&mut tail, &mut [0; 128], &cfg, 1024 * 1024);
+            assert!(matches!(
+                progress,
+                crate::DirectBulkProgress::ProtocolError(message) if message == reason
+            ));
+        }
+    }
+
+    #[test]
+    fn tcp_parser_rejections_reach_ledger_on_direct_reads_without_counting_eof() {
+        use std::io::Write as _;
+
+        for (command, trailer) in [
+            ("SET", b"xx".as_slice()),
+            ("HSET", b"xx"),
+            ("SET", b""),
+            ("HSET", b""),
+        ] {
+            let mut runtime = Runtime::default_strict();
+            let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut writer, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let mut conn = crate::ClientConnection::new(
+                mio::net::TcpStream::from_std(stream),
+                runtime.new_session(),
+                1000,
+            );
+            let header: &[u8] = if command == "SET" {
+                b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$32768\r\n"
+            } else {
+                b"*4\r\n$4\r\nHSET\r\n$1\r\nk\r\n$1\r\nf\r\n$32768\r\n"
+            };
+            conn.read_buf.extend_from_slice(header);
+            conn.read_buf.resize(header.len() + 32768, b'x');
+            let config = runtime.parser_config();
+            if command == "SET" {
+                assert!(crate::try_start_large_plain_set_read(&mut conn, config));
+            } else {
+                assert!(crate::try_start_direct_bulk_accumulator(&mut conn, config));
+            }
+            writer.write_all(trailer).unwrap();
+            writer.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut closing = crate::TokenSet::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !conn.closing {
+                assert!(std::time::Instant::now() < deadline);
+                let drive = if command == "SET" {
+                    crate::continue_large_plain_set_read
+                } else {
+                    crate::continue_direct_bulk_read
+                };
+                drive(&mut conn, &mut runtime, &mut closing, mio::Token(1));
+            }
+            assert!(conn.write_buf.is_empty());
+            assert_eq!(
+                runtime.evidence().events().len(),
+                usize::from(!trailer.is_empty())
+            );
+            if let Some(row) = runtime.evidence().events().first() {
+                assert_eq!(row.reason_code, "protocol_parse_failure");
+                assert_eq!(row.input_digest, "unavailable:streamed");
+                assert_eq!(row.output_digest, "no-reply");
+            }
+        }
+    }
+
+    #[test]
     fn direct_bulk_accumulator_64x4kb_fragmented_stream_has_zero_re_zero_fill_and_preserves_pipeline_j6rnr() {
         struct ChunkedReader<'a> {
             data: &'a [u8],
@@ -53559,6 +53672,7 @@ mod tests {
                 crate::DirectBulkProgress::Pending { bytes_read } => {
                     total_bytes += bytes_read;
                 }
+                crate::DirectBulkProgress::ProtocolError(reason) => panic!("{reason}"),
                 crate::DirectBulkProgress::Closed => panic!("unexpected close on valid 4KB stream"),
             }
         };
@@ -53609,7 +53723,10 @@ mod tests {
                     ..
                 } => break (argv, trailing_bytes, telemetry),
                 crate::DirectBulkProgress::Pending { .. } => {}
-                crate::DirectBulkProgress::Closed => panic!("unexpected close on warm recycled stream"),
+                crate::DirectBulkProgress::ProtocolError(reason) => panic!("{reason}"),
+                crate::DirectBulkProgress::Closed => {
+                    panic!("unexpected close on warm recycled stream")
+                }
             }
         };
         assert_eq!(warm_argv[2], payload);
@@ -68520,6 +68637,7 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_peer, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
         let mut conn = crate::ClientConnection::new(
             mio::net::TcpStream::from_std(stream),
             runtime.new_session(),

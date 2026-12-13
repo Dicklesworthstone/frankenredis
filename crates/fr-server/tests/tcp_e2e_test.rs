@@ -11022,6 +11022,89 @@ fn fr_sentinel_manual_failover_promotes_the_replica_and_demotes_the_old_primary(
     send_shutdown_nosave(sentinel_port);
 }
 
+#[test]
+fn tcp_parser_rejections_reach_ledger() {
+    let port = reserve_port();
+    let dir = unique_temp_dir("fr-parser-rejection");
+    let path = dir.join("events.jsonl");
+    let _server = spawn_frankenredis_hardened_with_ledger(port, path.to_str().unwrap());
+    let mut control = connect_client(port);
+    assert_eq!(
+        send_command(
+            &mut control,
+            &[b"CONFIG", b"SET", b"requirepass", b"test-only-731"]
+        ),
+        RespFrame::SimpleString("OK".into())
+    );
+    let mut denied = connect_client(port);
+    let noauth = RespFrame::Error("NOAUTH Authentication required.".into());
+    assert_eq!(send_command(&mut denied, &[b"GET", b"denied"]), noauth);
+    let mut good = connect_client(port);
+    good.write_all(b"*1\r\n$4\r\nPI").unwrap();
+    good.write_all(b"NG\r\n").unwrap();
+    assert_eq!(read_response(&mut good), noauth);
+    assert_eq!(
+        send_command(&mut good, &[b"AUTH", b"test-only-731"]),
+        RespFrame::SimpleString("OK".into())
+    );
+    let mut partial = connect_client(port);
+    partial.write_all(b"*1\r\n$20\r\nunfinished").unwrap();
+    drop(partial);
+    for (index, bad) in [
+        b"*1\r\n!private_marker_731\r\n".as_slice(),
+        b"*1\r\n$bad\r\n",
+        b"*bad\r\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut client = connect_client(port);
+        assert_eq!(
+            send_command(&mut client, &[b"AUTH", b"test-only-731"]),
+            RespFrame::SimpleString("OK".into())
+        );
+        let mut pipeline = encode_command(&[b"PING"]);
+        pipeline.extend_from_slice(bad);
+        pipeline.extend_from_slice(&encode_command(&[b"SET", b"never", b"private_marker_731"]));
+        client.write_all(&pipeline).unwrap();
+        let mut replies = Vec::new();
+        client
+            .read_to_end(&mut replies)
+            .expect("protocol error closes socket");
+        assert!(
+            replies.starts_with(b"+PONG\r\n-ERR Protocol error:"),
+            "case {index}: {replies:?}"
+        );
+        assert_eq!(replies.iter().filter(|&&b| b == b'\n').count(), 2);
+    }
+    assert_eq!(send_command(&mut denied, &[b"GET", b"denied"]), noauth);
+    assert_eq!(
+        send_command(&mut good, &[b"EXISTS", b"never"]),
+        RespFrame::Integer(0)
+    );
+    wait_until(
+        Duration::from_secs(5),
+        || {
+            std::fs::read_to_string(&path)
+                .is_ok_and(|s| s.matches("auth.noauth_gate_violation").count() >= 3)
+        },
+        "authorization controls on either side of the three rejections",
+    );
+    let ledger = std::fs::read_to_string(&path).unwrap();
+    assert!(!ledger.contains("private_marker_731"));
+    assert!(!ledger.contains("test-only-731"));
+    let rejected: Vec<_> = ledger
+        .lines()
+        .filter(|l| l.contains("protocol_parse_failure"))
+        .collect();
+    assert_eq!(rejected.len(), 3);
+    for line in rejected {
+        assert!(line.contains("\"input_digest\":\"prefix:"));
+        assert!(line.contains("\"confidence\":null"));
+        assert!(line.contains("tcp_parser_rejections_reach_ledger"));
+    }
+}
+
 /// (frankenredis-rc-threat-ledger-persist) A hardened server appends every
 /// recorded threat event to its JSON-lines ledger file. Before this landed the
 /// ledger was an in-memory Vec that fr-server never wrote anywhere, so an

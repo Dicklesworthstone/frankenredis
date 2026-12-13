@@ -8,8 +8,9 @@ mod packed_set;
 // reverse-binary cursor SCAN + O(1) random sampling. WIRED as `Store::entries`
 // (frankenredis-uhthd step 2); it serves SCAN and RANDOMKEY itself, which is what
 // let `ordered_keys` and `random_key_slots` be deleted.
-mod keyspace_dict;
 pub mod cluster_bus_fsm;
+mod keyspace_dict;
+mod lazyfree;
 pub use cluster_bus_fsm::{
     ClusterBusAction, ClusterBusNode, ClusterBusRuntimeState, ClusterBusStats, ClusterBusView,
     ClusterFailoverMode, ClusterLinkSnapshot, ClusterPeerRuntime, cluster_bus_broadcast_pong,
@@ -9652,6 +9653,9 @@ pub struct Store {
     // RSS gap against Redis 7.2.4 lived. Serving both from the main table deletes
     // them outright.
     entries: KeyDict<Entry>,
+    lazy_free: Option<Box<lazyfree::LazyFree>>,
+    pub lazyfree_lazy_user_del: bool,
+    pub lazyfree_lazy_user_flush: bool,
     /// Allocated only when WATCH is used. Logical names remain stable across
     /// SWAPDB's physical-slot indirection; dropped watches leave no tombstones.
     key_lifecycle_watches: Option<Arc<KeyLifecycleRegistry>>,
@@ -10640,6 +10644,9 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             entries: KeyDict::new(),
+            lazy_free: None,
+            lazyfree_lazy_user_del: false,
+            lazyfree_lazy_user_flush: false,
             key_lifecycle_watches: None,
             keyspace_generation: 0,
             zscan_cache: Vec::new(),
@@ -12371,6 +12378,9 @@ impl Store {
     }
 
     pub fn reset_info_stats(&mut self) {
+        if let Some(queue) = &self.lazy_free {
+            queue.reset_completed();
+        }
         // Upstream config.c::configResetStatCommand calls resetServerStats +
         // resetCommandTableStats + resetErrorTableStats only; it does not
         // touch the slowlog list or its id counter (server.c::resetServerStats
@@ -15153,7 +15163,74 @@ impl Store {
     }
 
     pub fn del(&mut self, keys: &[Vec<u8>], now_ms: u64) -> u64 {
-        self.del_inner(keys, now_ms)
+        // Internal removals are independent of the user-facing DEL policy.
+        self.del_inner(keys, now_ms, false)
+    }
+
+    /// Both the owned command dispatcher and borrowed TCP fast path use this
+    /// entry point. The caller retains the original verb for propagation.
+    pub fn delete_user_keys<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        now_ms: u64,
+        unlink: bool,
+    ) -> u64 {
+        self.del_inner(keys, now_ms, unlink || self.lazyfree_lazy_user_del)
+    }
+
+    /// Snapshot both INFO counters under the same lock as completion and RESETSTAT.
+    #[must_use]
+    pub fn lazyfree_counts(&self) -> (usize, usize) {
+        self.lazy_free.as_ref().map_or((0, 0), |queue| {
+            let stats = queue.snapshot();
+            (stats.pending, stats.completed)
+        })
+    }
+
+    pub fn retire_idle_lazyfree_worker(&mut self) {
+        if let Some(queue) = &mut self.lazy_free {
+            queue.retire_if_idle();
+        }
+    }
+
+    fn defer_drop<T: Send + 'static>(&mut self, value: T, count: usize, bytes: usize) {
+        self.lazy_free
+            .get_or_insert_with(Box::default)
+            .defer(value, count, bytes);
+    }
+
+    /// Redis lazyfree.c uses a strict threshold of 64 allocations. A packed
+    /// set with hundreds of elements still has one allocation. Use the same
+    /// sticky encoding flags as OBJECT ENCODING, even after CONFIG changes.
+    fn expensive_to_free(&self, key: &[u8]) -> bool {
+        const LIMIT: usize = 64;
+        let Some(entry) = self.entries.get(key) else {
+            return false;
+        };
+        match &entry.value {
+            Value::Hash(h) => {
+                h.len() > LIMIT && entry.has_flag(ENTRY_FORCE_HASH_HASHTABLE_ENCODING)
+            }
+            Value::Set(s) => s.len() > LIMIT && entry.has_flag(ENTRY_FORCE_SET_HASHTABLE_ENCODING),
+            Value::SortedSet(z) => {
+                z.len() > LIMIT && entry.has_flag(ENTRY_FORCE_ZSET_SKIPLIST_ENCODING)
+            }
+            Value::List(l) => {
+                l.len() > LIMIT
+                    && quicklist_nodes_up_to(l, self.list_max_listpack_size, LIMIT + 1) > LIMIT
+            }
+            Value::Stream(s) => {
+                // Estimate the radix root and macro nodes without decoding a
+                // restored stream. Match Redis's first-group PEL estimate.
+                let nodes = 1 + s.len().div_ceil(self.effective_stream_node_max_entries());
+                let groups = self.stream_groups.get(key).map_or(0, |groups| {
+                    let pending = groups.values().next().map_or(0, |g| g.pending.len());
+                    groups.len().saturating_mul(1 + pending)
+                });
+                nodes.saturating_add(groups) > LIMIT
+            }
+            Value::String(_) | Value::Integer(_) => false,
+        }
     }
 
     /// (frankenredis-z2ce3) Borrowed twin of [`Store::del`], for callers that already
@@ -15170,10 +15247,10 @@ impl Store {
     /// Both entry points share ONE body via `del_inner`, so the owned and borrowed
     /// paths cannot drift in what they remove or what they record.
     pub fn del_borrowed(&mut self, keys: &[&[u8]], now_ms: u64) -> u64 {
-        self.del_inner(keys, now_ms)
+        self.del_inner(keys, now_ms, false)
     }
 
-    fn del_inner<K: AsRef<[u8]>>(&mut self, keys: &[K], now_ms: u64) -> u64 {
+    fn del_inner<K: AsRef<[u8]>>(&mut self, keys: &[K], now_ms: u64, lazy: bool) -> u64 {
         let mut removed = 0_u64;
         self.last_del_removed.clear();
         // (perf) `last_del_removed` records the keys DEL/UNLINK actually removed so the command
@@ -15203,7 +15280,24 @@ impl Store {
             {
                 self.drop_if_expired(key, now_ms);
             }
-            if self.internal_entries_remove(key).is_some() {
+            let defer = lazy && self.expensive_to_free(key);
+            // Take the PEL before the ordinary removal path discards it. A
+            // digest rebuild can wait for its next reader, just as on edits
+            // to a collection. Never hash the entire outgoing value here.
+            let groups = if defer {
+                self.digest_stale = true;
+                self.stream_groups.remove(key)
+            } else {
+                None
+            };
+            if let Some(entry) = self.internal_entries_remove(key) {
+                if defer {
+                    let bytes = entry
+                        .value
+                        .actual_heap_bytes()
+                        .saturating_add(groups.as_ref().map_or(0, |g| g.len().saturating_mul(256)));
+                    self.defer_drop((entry, groups), 1, bytes);
+                }
                 // (perf) Only stream keys ever populate `stream_groups` / `stream_last_ids`, so
                 // when both side-maps are empty (a DB with no streams — the common case) the two
                 // `remove` calls are pure wasted foldhash+probes on every deleted key. Guard on
@@ -21154,6 +21248,23 @@ impl Store {
     }
 
     pub fn flushdb(&mut self) {
+        self.flush_all_inner(false);
+    }
+
+    /// Command dispatchers validate the optional ASYNC/SYNC flag first.
+    /// An explicit SYNC must override lazyfree-lazy-user-flush.
+    pub fn flush_user_databases(&mut self, db: Option<usize>, mode: Option<&[u8]>) {
+        let lazy = mode.map_or(self.lazyfree_lazy_user_flush, |arg| {
+            arg.eq_ignore_ascii_case(b"ASYNC")
+        });
+        if let Some(db) = db {
+            self.flush_database_inner(db, lazy);
+        } else {
+            self.flush_all_inner(lazy);
+        }
+    }
+
+    fn flush_all_inner(&mut self, lazy: bool) {
         if let Some(registry) = &self.key_lifecycle_watches
             && !registry.is_empty()
         {
@@ -21164,6 +21275,31 @@ impl Store {
                     registry.note_change(&key, false);
                 }
             }
+        }
+        if lazy && !self.entries.is_empty() {
+            // Transfer the dictionaries intact. Preserve the heap charge
+            // until the worker has dropped the last owned value.
+            let count = self.entries.len();
+            let bytes = if self.cached_actual_memory_valid.get()
+                && self.cached_actual_memory_dirty.get() == self.dirty
+            {
+                self.entries
+                    .live_allocated_bytes()
+                    .saturating_add(self.cached_value_heap_bytes.get())
+                    .saturating_add(self.cached_side_heap_bytes.get())
+            } else {
+                self.refresh_actual_memory_cache()
+            };
+            let detached = (
+                std::mem::take(&mut self.entries),
+                std::mem::take(&mut self.expiry_deadlines),
+                std::mem::take(&mut self.stream_groups),
+                std::mem::take(&mut self.stream_last_ids),
+                std::mem::take(&mut self.stream_entries_added),
+                std::mem::take(&mut self.stream_max_deleted_ids),
+                std::mem::take(&mut self.hash_field_expires),
+            );
+            self.defer_drop(detached, count, bytes);
         }
         self.entries.clear();
         self.stream_groups.clear();
@@ -21275,6 +21411,10 @@ impl Store {
     }
 
     pub fn flush_database(&mut self, db: usize) -> u64 {
+        self.flush_database_inner(db, false)
+    }
+
+    fn flush_database_inner(&mut self, db: usize, lazy: bool) -> u64 {
         let cap = self.dbsize_in_db(db);
         if cap == 0 {
             self.dirty = self.dirty.saturating_add(1);
@@ -21282,7 +21422,7 @@ impl Store {
         }
         if db < self.database_count && cap == self.entries.len() {
             let removed = cap as u64;
-            self.flushdb();
+            self.flush_all_inner(lazy);
             self.dirty = self.dirty.saturating_add(removed.saturating_sub(1));
             return removed;
         }
@@ -21312,10 +21452,23 @@ impl Store {
             }
         }
         let removed = keys.len() as u64;
+        // Logical databases share a dictionary. Remove only the selected
+        // physical keys, then send all of their values as one job.
+        let mut detached = Vec::new();
+        let mut bytes = 0usize;
+        if lazy {
+            detached.reserve(keys.len());
+            self.digest_stale = true;
+        }
         for key in keys {
-            self.internal_entries_remove(&key);
-            if !self.stream_groups.is_empty() {
-                self.stream_groups.remove(key.as_slice());
+            let groups = self.stream_groups.remove(key.as_slice());
+            if let Some(entry) = self.internal_entries_remove(&key)
+                && lazy
+            {
+                bytes = bytes
+                    .saturating_add(entry.value.actual_heap_bytes())
+                    .saturating_add(groups.as_ref().map_or(0, |g| g.len().saturating_mul(256)));
+                detached.push((entry, groups));
             }
             if !self.stream_last_ids.is_empty() {
                 self.stream_last_ids.remove(key.as_slice());
@@ -21326,6 +21479,10 @@ impl Store {
             if !self.stream_max_deleted_ids.is_empty() {
                 self.stream_max_deleted_ids.remove(key.as_slice());
             }
+        }
+        if !detached.is_empty() {
+            let count = detached.len();
+            self.defer_drop(detached, count, bytes);
         }
         if self.entries.is_empty() {
             self.release_empty_keyspace_capacity();
@@ -44091,6 +44248,13 @@ impl Store {
         }
     }
 
+    /// O(1) snapshot for diagnostics. A stale incremental digest must never
+    /// trigger a full keyspace scan on a client error or the command hot path.
+    #[must_use]
+    pub fn cached_state_digest(&self) -> Option<u64> {
+        (!self.digest_stale).then_some(self.running_digest)
+    }
+
     #[must_use]
     pub fn state_digest(&mut self) -> String {
         if self.digest_stale {
@@ -44408,6 +44572,9 @@ impl Store {
             .saturating_add(self.scripts_memory_bytes())
             .saturating_add(self.functions_memory_bytes())
             .saturating_add(self.stat_clients_normal_mem_bytes);
+        if let Some(queue) = &self.lazy_free {
+            total = total.saturating_add(queue.snapshot().bytes);
+        }
         if include_replica_buffers {
             total = total.saturating_add(self.stat_clients_replica_mem_bytes);
         }
@@ -47432,7 +47599,13 @@ impl Store {
         if all_fields_expired
             || (expires_at_ms.is_some_and(|expiry| expiry <= now_ms) && !expiration_disabled())
         {
-            if replace && self.del_inner(std::slice::from_ref(&key), now_ms) > 0 {
+            if replace
+                && self.del_inner(
+                    std::slice::from_ref(&key),
+                    now_ms,
+                    self.lazyfree_lazy_server_del,
+                ) > 0
+            {
                 self.restore_discard_deletions.push(key.to_vec());
             }
             return Ok(());
@@ -48362,10 +48535,17 @@ fn encode_dump_quicklist2(
 /// `feedback_test_oracle_derived_from_source_is_tautological` is on record about.
 #[cfg(test)]
 fn quicklist_fallback_node_count(list: &ListValue, list_max_listpack_size: i64) -> usize {
+    quicklist_nodes_up_to(list, list_max_listpack_size, usize::MAX)
+}
+
+fn quicklist_nodes_up_to(list: &ListValue, list_max_listpack_size: i64, limit: usize) -> usize {
     let mut nodes = 0usize;
     let mut packed_len = 0usize;
     let mut packed_bytes = LISTPACK_FRAME_OVERHEAD;
     for item in list.iter() {
+        if nodes >= limit {
+            return limit;
+        }
         if quicklist_plain_node_required(item, list_max_listpack_size) {
             if packed_len != 0 {
                 nodes += 1;
@@ -57637,6 +57817,57 @@ mod tests {
 
         // Observable post-state matches between the two configs.
         assert_eq!(off.entries, on.entries);
+    }
+
+    #[test]
+    fn lazyfree_set_encoding_threshold_duplicates_and_reuse() {
+        let members: Vec<_> = (0..100_000).map(|i| i.to_string().into_bytes()).collect();
+        let mut store = Store::new();
+        store.sadd(b"packed", &members[..128], 0).unwrap();
+        assert_eq!(store.object_encoding_raw(b"packed"), Some("intset"));
+        assert_eq!(store.delete_user_keys(&[b"packed"], 0, true), 1);
+        assert!(store.lazy_free.is_none());
+
+        store.set_max_intset_entries = 0;
+        store.set_max_listpack_entries = 0;
+        for n in [64, 65, 100_000] {
+            store.sadd(b"key", &members[..n], 0).unwrap();
+            assert_eq!(store.object_encoding_raw(b"key"), Some("hashtable"));
+            let keys: &[&[u8]] = &[b"key", b"key", b"missing"];
+            assert_eq!(store.delete_user_keys(keys, 1, true), 1);
+            assert!(!store.exists_no_stat(b"key", 1));
+            let (pending, completed) = store.lazyfree_counts();
+            assert_eq!(pending + completed, usize::from(n > 64));
+            store.set(b"key".to_vec(), b"new".to_vec(), None, 2);
+            if let Some(queue) = &mut store.lazy_free {
+                queue.join();
+            }
+            assert_eq!(store.lazyfree_counts(), (0, usize::from(n > 64)));
+            assert_eq!(store.get(b"key", 2).unwrap(), Some(b"new".to_vec()));
+            assert_eq!(store.del_borrowed(&[b"key"], 3), 1);
+            store.reset_info_stats();
+        }
+    }
+
+    #[test]
+    fn lazyfree_stream_counts_nodes_and_removes_consumer_state() {
+        let mut store = Store::new();
+        store.stream_node_max_entries = 5;
+        for n in [1, 1000] {
+            for id in 1..=n {
+                store.xadd(b"s", (id, 0), &[(b"foo", b"bar")], id).unwrap();
+            }
+            assert!(store.xgroup_create(b"s", b"g", (0, 0), false, n).unwrap());
+            if n == 1 {
+                assert!(store.xgroup_destroy(b"s", b"g", n).unwrap());
+            }
+            assert_eq!(store.delete_user_keys(&[b"s"], n, true), 1);
+            assert!(store.stream_groups.is_empty());
+            assert!(store.stream_last_ids.is_empty());
+            assert!(store.stream_entries_added.is_empty());
+            let (pending, completed) = store.lazyfree_counts();
+            assert_eq!(pending + completed, usize::from(n == 1000));
+        }
     }
 
     // (frankenredis-z2ce3) `del` and `del_borrowed` share one body, and this test is

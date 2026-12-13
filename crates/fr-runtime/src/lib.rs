@@ -5126,6 +5126,33 @@ mod threat_ledger_tests {
     }
 
     #[test]
+    fn parser_ledger_retries_after_open_failure() {
+        let mut runtime = Runtime::default_strict();
+        let directory = std::env::temp_dir();
+        runtime.set_threat_ledger_path(Some(directory.clone()));
+        runtime.record_streamed_protocol_error("invalid bulk trailer", 1);
+        assert_eq!(runtime.flush_threat_ledger(), 0);
+        assert_eq!(runtime.threat_ledger_write_failures(), 1);
+        assert_eq!(runtime.evidence().unflushed().len(), 1);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = directory.join(format!(
+            "fr-ledger-retry-{}-{nanos}.jsonl",
+            std::process::id()
+        ));
+        runtime.set_threat_ledger_path(Some(path.clone()));
+        assert_eq!(runtime.flush_threat_ledger(), 1);
+        assert_eq!(runtime.flush_threat_ledger(), 0);
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("\"reason_code\":\"protocol_parse_failure\""));
+        assert!(runtime.evidence().unflushed().is_empty());
+    }
+
+    #[test]
     fn strict_runtime_has_no_ledger_file_by_default() {
         let runtime = Runtime::new(RuntimePolicy::default());
         assert!(runtime.threat_ledger_path().is_none());
@@ -8660,6 +8687,8 @@ fn copy_encoding_thresholds(replacement: &mut Store, original: &Store) {
     replacement.stream_node_max_entries = original.stream_node_max_entries;
     replacement.stream_node_max_bytes = original.stream_node_max_bytes;
     replacement.lazyfree_lazy_server_del = original.lazyfree_lazy_server_del;
+    replacement.lazyfree_lazy_user_del = original.lazyfree_lazy_user_del;
+    replacement.lazyfree_lazy_user_flush = original.lazyfree_lazy_user_flush;
     replacement.busy_reply_threshold_ms = original.busy_reply_threshold_ms;
 }
 
@@ -41888,11 +41917,7 @@ impl Runtime {
         let argv_len_sum = b"DEL".len() + keys.iter().map(|k| k.len()).sum::<usize>();
         let packet_id = self.plain_zremrange_write_preamble("del", argv_len_sum, now_ms);
         let st = self.chained_command_start();
-        // (frankenredis-z2ce3) `del_borrowed` shares one body with `del` and needs no
-        // owned keys, so the copy this route used to make purely to satisfy the
-        // `&[Vec<u8>]` parameter is gone; the argv now materialises inside the
-        // breach-only closure like every other multi-key write route.
-        let count = self.server.store.del_borrowed(keys, now_ms);
+        let count = self.server.store.delete_user_keys(keys, now_ms, false);
         // Drain the removed-keys buffer the generic would consume for keyspace
         // events / propagation (no-ops under the plain-mode gate) so it does not
         // leak into a later command.
@@ -41919,11 +41944,8 @@ impl Runtime {
     }
 
     /// (frankenredis-unlinkfast) Borrowed WRITE fast path for multi-key `UNLINK key
-    /// [key ...]`. Behaviorally identical to DEL in plain mode — both call store.del
-    /// (upstream UNLINK only differs by lazy-freeing, which fr doesn't model
-    /// separately, and by firing the "unlink" event vs "del", which the WRITE gate
-    /// keeps inactive). Differs from execute_plain_del_borrowed ONLY in the command
-    /// name recorded for cmdstat/argv ("unlink"), so cmdstat_unlink is correct.
+    /// [key ...]`. Detach values with the same free-effort policy as generic
+    /// UNLINK, even when the ordinary DEL command is synchronous.
     pub fn execute_plain_unlink_borrowed(
         &mut self,
         keys: &[&[u8]],
@@ -41944,9 +41966,7 @@ impl Runtime {
         let argv_len_sum = b"UNLINK".len() + keys.iter().map(|k| k.len()).sum::<usize>();
         let packet_id = self.plain_zremrange_write_preamble("unlink", argv_len_sum, now_ms);
         let st = self.chained_command_start();
-        // (frankenredis-z2ce3) See execute_plain_del_borrowed; UNLINK differs only in
-        // the name it records.
-        let count = self.server.store.del_borrowed(keys, now_ms);
+        let count = self.server.store.delete_user_keys(keys, now_ms, true);
         let _ = self.server.store.take_last_del_removed();
         let elapsed_us = self.finish_chained_command(st);
         let reply = RespFrame::Integer(i64::try_from(count).unwrap_or(i64::MAX));
@@ -53809,6 +53829,7 @@ impl Runtime {
             outcome.execution_start_offset = Some(previous_repl_offset);
         }
         let dirty_before = self.server.store.dirty;
+        let digest_before = self.server.store.cached_state_digest();
         // (frankenredis-ohsk5-genclock) Chain off the previous command's
         // end-instant instead of a fresh clock read; `finish_chained_command`
         // takes the single end read and records it for the next command. Cuts
@@ -53890,23 +53911,33 @@ impl Runtime {
         }
 
         if elapsed_us > (self.server.command_time_budget_ms * 1000) {
-            self.record_threat_event(ThreatEventInput {
-                now_ms,
-                packet_id,
-                threat_class: ThreatClass::ResourceExhaustion,
-                preferred_deviation: Some(HardenedDeviationCategory::ResourceClamp),
-                subsystem: "router",
-                action: "slow_command_detected",
-                reason_code: "command_time_budget_exceeded",
-                reason: format!(
-                    "command '{}' took {}us, exceeding budget {}ms",
-                    command_name(),
-                    elapsed_us,
-                    self.server.command_time_budget_ms
-                ),
-                input_source: ThreatInputDigestSource::Argv(argv),
-                output: &RespFrame::SimpleString("OK".to_string()), // Dummy for logging
-            });
+            let error;
+            let output = match &result {
+                Ok(frame) => frame,
+                Err(err) => {
+                    error = err.to_resp();
+                    &error
+                }
+            };
+            self.record_observed_threat(
+                ThreatEventInput {
+                    now_ms,
+                    packet_id,
+                    threat_class: ThreatClass::ResourceExhaustion,
+                    preferred_deviation: Some(HardenedDeviationCategory::ResourceClamp),
+                    subsystem: "router",
+                    action: "slow_command_detected",
+                    reason_code: "command_time_budget_exceeded",
+                    reason: format!(
+                        "command took {elapsed_us}us, exceeding budget {}ms, dirty {dirty_before} -> {dirty_after}",
+                        self.server.command_time_budget_ms
+                    ),
+                    input_source: ThreatInputDigestSource::Argv(argv),
+                    output,
+                },
+                digest_before,
+                true,
+            );
         }
 
         // Feed MONITOR clients before returning
@@ -61803,6 +61834,16 @@ impl Runtime {
         }
         self.sync_effective_server_hz();
         self.server.store.lazyfree_lazy_server_del = self.server.lazyfree_lazy_server_del_enabled();
+        self.server.store.lazyfree_lazy_user_del = self
+            .server
+            .config_overrides
+            .get("lazyfree-lazy-user-del")
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+        self.server.store.lazyfree_lazy_user_flush = self
+            .server
+            .config_overrides
+            .get("lazyfree-lazy-user-flush")
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
         if let Some(path) = next_threat_ledger_path {
             self.server.threat_ledger_path = path;
         }
@@ -62968,6 +63009,7 @@ impl Runtime {
         self.server.rdb_last_bgsave_try_sec = Some(now_ms / 1000);
         self.server.store.stat_rdb_saves = self.server.store.stat_rdb_saves.saturating_add(1);
         let snapshot_dirty = self.server.store.dirty;
+        self.server.store.retire_idle_lazyfree_worker();
         #[cfg(unix)]
         if let Err(error) = verify_single_threaded_for_fork_checked() {
             self.server.fork_guard_fallbacks = self.server.fork_guard_fallbacks.saturating_add(1);
@@ -63844,6 +63886,7 @@ impl Runtime {
             with_sidecar: self.server.rdb_fec_enabled,
             target,
         };
+        self.server.store.retire_idle_lazyfree_worker();
         if let Err(error) = verify_single_threaded_for_fork_checked() {
             self.server.fork_guard_fallbacks = self.server.fork_guard_fallbacks.saturating_add(1);
             eprintln!("warn: background AOF rewrite is synchronous: {error}");
@@ -64649,7 +64692,10 @@ impl Runtime {
         {
             return Err(CommandError::SyntaxError);
         }
-        self.server.store.flush_database(self.session.selected_db);
+        self.server.store.flush_user_databases(
+            Some(self.session.selected_db),
+            argv.get(1).map(Vec::as_slice),
+        );
         // (frankenredis-o90ga) Tell tracking clients to evict their cache.
         self.queue_client_tracking_flush_invalidation();
         Ok(RespFrame::SimpleString("OK".to_string()))
@@ -64668,7 +64714,9 @@ impl Runtime {
         {
             return Err(CommandError::SyntaxError);
         }
-        self.server.store.flushdb();
+        self.server
+            .store
+            .flush_user_databases(None, argv.get(1).map(Vec::as_slice));
         self.queue_client_tracking_flush_invalidation();
         Ok(RespFrame::SimpleString("OK".to_string()))
     }
@@ -67641,7 +67689,107 @@ replica_announced:{replica_announced}\r\n",
         None
     }
 
+    /// Only the first framing line belongs unambiguously to this request.
+    /// Do not hash the socket tail (which may contain a pipelined neighbor)
+    /// or include the offending byte in the human-readable reason.
+    pub fn record_client_protocol_error(
+        &mut self,
+        error: &RespParseError,
+        request: &[u8],
+        reply: &RespFrame,
+        now_ms: u64,
+    ) {
+        if !self.policy.emit_evidence_ledger || *error == RespParseError::Incomplete {
+            return;
+        }
+        let reason = match error {
+            RespParseError::ExpectedBulk(_) => "expected bulk marker".to_string(),
+            RespParseError::InvalidPrefix(_) => "invalid RESP prefix".to_string(),
+            RespParseError::UnsupportedResp3Type(_) => "unsupported RESP3 type".to_string(),
+            other => other.to_string(),
+        };
+        let prefix = &request[..request.len().min(64)];
+        let end = prefix
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(prefix.len(), |i| i + 1);
+        self.record_socket_rejection(now_ms, reason, Some((&prefix[..end], reply)));
+    }
+
+    /// Direct reads have already consumed the header and close without a
+    /// reply. They must not rebuild a request from the accumulated argument.
+    pub fn record_streamed_protocol_error(&mut self, reason: &'static str, now_ms: u64) {
+        if self.policy.emit_evidence_ledger {
+            self.record_socket_rejection(now_ms, reason.to_string(), None);
+        }
+    }
+
+    fn record_socket_rejection(
+        &mut self,
+        now_ms: u64,
+        reason: String,
+        buffered: Option<(&[u8], &RespFrame)>,
+    ) {
+        let (input_digest, output_digest, scenario, source) = match buffered {
+            Some((prefix, reply)) => (
+                format!("prefix:{}:{}", prefix.len(), digest_bytes(prefix)),
+                digest_bytes(&reply.to_bytes()),
+                "--test tcp_e2e_test tcp_parser_rejections_reach_ledger",
+                "crates/fr-server/tests/tcp_e2e_test.rs",
+            ),
+            None => (
+                "unavailable:streamed".into(),
+                "no-reply".into(),
+                "--bin frankenredis tcp_parser_rejections_reach_ledger_on_direct_reads_without_counting_eof",
+                "crates/fr-server/src/main.rs",
+            ),
+        };
+        let threat_class = ThreatClass::ParserAbuse;
+        let (decision_action, severity) = self.policy.decide(
+            threat_class,
+            Some(HardenedDeviationCategory::BoundedParserDiagnostics),
+        );
+        // The parser cannot mutate the store. A stale digest is unavailable,
+        // even for a rejected request. Never repair it by walking the DB here.
+        let state = observed_digest(self.server.store.cached_state_digest());
+        self.server.evidence.record(EvidenceEvent {
+            ts_utc: format_ts_utc(now_ms),
+            ts_ms: now_ms,
+            packet_id: next_packet_id(),
+            mode: self.policy.mode,
+            severity,
+            threat_class,
+            decision_action,
+            subsystem: "protocol",
+            action: "parse_failure",
+            reason_code: "protocol_parse_failure",
+            reason,
+            input_digest,
+            output_digest,
+            state_digest_before: state.clone(),
+            state_digest_after: state,
+            replay_cmd: format!("RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 -p fr-server {scenario}"),
+            artifact_refs: vec![source.into()],
+            confidence: None,
+        });
+    }
+
     fn record_threat_event(&mut self, input: ThreatEventInput<'_>) {
+        let post_dispatch = input.reason_code == "command_time_budget_exceeded";
+        let before = if post_dispatch {
+            None
+        } else {
+            self.server.store.cached_state_digest()
+        };
+        self.record_observed_threat(input, before, !post_dispatch);
+    }
+
+    fn record_observed_threat(
+        &mut self,
+        input: ThreatEventInput<'_>,
+        before: Option<u64>,
+        observed_reply: bool,
+    ) {
         if !self.policy.emit_evidence_ledger {
             return;
         }
@@ -67649,21 +67797,31 @@ replica_announced:{replica_announced}\r\n",
         let (decision_action, severity) = self
             .policy
             .decide(input.threat_class, input.preferred_deviation);
-        // Lazy-compute all digests on the cold path. The success path of
-        // execute_frame never reaches this branch, so the O(N_keys) state
-        // digest is paid only when a threat actually fires.
-        //
-        // Semantic note: `state_digest_before` and `state_digest_after` are
-        // both captured at recording time. For pre-dispatch threats
-        // (preflight gate, parse error, auth/perm denial, too-many-args,
-        // maxmemory), the store has not been mutated since command entry, so
-        // these match the prior `before/after = same snapshot` semantics. For
-        // post-dispatch threats (slow-command, EXEC inner threats), the
-        // recorded snapshot reflects post-mutation state — see
-        // ISOMORPHISM_PROOF_LAZY_DIGEST.md for the documented drift.
         let input_digest = input.input_source.digest();
-        let state_snapshot = self.server.store.state_digest();
-        let output_digest = digest_bytes(&input.output.to_bytes());
+        let output_digest = if observed_reply {
+            digest_bytes(&input.output.to_bytes())
+        } else {
+            "unavailable".into()
+        };
+        let scenario = match input.reason_code {
+            "protocol_parse_failure" => "protocol_invalid_bulk_length_error_string",
+            "auth.noauth_gate_violation" => "fr_p2c_004_u005_noauth_gate_runs_before_dispatch",
+            "auth.bruteforce_backoff_active" => {
+                "hardened_auth_backoff_throttles_bounds_memory_and_tls_port_fails_closed"
+            }
+            "command_time_budget_exceeded" => "slow_mutation_records_observed_state_and_reply",
+            "persist.disk_error_write_denied" => {
+                "misconf_denies_the_write_and_leaves_the_read_alone"
+            }
+            "compat_array_len_exceeded" => "compatibility_gate_trips_on_large_array",
+            _ => "",
+        };
+        let after = if observed_reply && input.reason_code == "command_time_budget_exceeded" {
+            // Only a completed slow command can require a cold digest rebuild.
+            self.server.store.state_digest()
+        } else {
+            observed_digest(self.server.store.cached_state_digest())
+        };
         self.server.evidence.record(EvidenceEvent {
             ts_utc: format_ts_utc(input.now_ms),
             ts_ms: input.now_ms,
@@ -67678,17 +67836,18 @@ replica_announced:{replica_announced}\r\n",
             reason: input.reason,
             input_digest,
             output_digest,
-            state_digest_before: state_snapshot.clone(),
-            state_digest_after: state_snapshot,
-            replay_cmd: format!(
-                "cargo test -p fr-runtime -- --nocapture packet_{}",
-                input.packet_id
-            ),
+            state_digest_before: observed_digest(before),
+            state_digest_after: after,
+            replay_cmd: if scenario.is_empty() {
+                String::new()
+            } else {
+                format!("RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 -p fr-runtime --lib {scenario}")
+            },
             artifact_refs: vec![
-                "SECURITY_COMPATIBILITY_THREAT_MATRIX_V1.md".to_string(),
-                "PORTING_TO_RUST_ESSENCE_EXTRACTION_LEDGER_V1.md".to_string(),
+                "docs/planning/SECURITY_COMPATIBILITY_THREAT_MATRIX_V1.md".to_string(),
+                "crates/fr-runtime/src/lib.rs".to_string(),
             ],
-            confidence: Some(1.0),
+            confidence: None,
         });
     }
 
@@ -67748,6 +67907,10 @@ fn next_packet_id() -> u64 {
 
 fn format_ts_utc(now_ms: u64) -> String {
     format!("unix_ms:{now_ms}")
+}
+
+fn observed_digest(value: Option<u64>) -> String {
+    value.map_or_else(|| "unavailable".into(), |digest| format!("{digest:016x}"))
 }
 
 fn digest_bytes(bytes: &[u8]) -> String {
@@ -78336,6 +78499,86 @@ mod tests {
             rt.execute_frame(command(&[b"DBSIZE"]), 10),
             RespFrame::Integer(0)
         );
+    }
+
+    #[test]
+    fn lazyfree_borrowed_and_owned_deletion_share_policy_and_info() {
+        let members: Vec<_> = (0..1024).map(|i| i.to_string().into_bytes()).collect();
+        let mut rt = Runtime::default_strict();
+        for (verb, configured, fast, expected) in [
+            ("DEL", false, false, 0),
+            ("DEL", true, true, 1),
+            ("UNLINK", false, true, 1),
+            ("UNLINK", false, false, 1),
+        ] {
+            let flag: &[u8] = if configured { b"yes" } else { b"no" };
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[b"CONFIG", b"SET", b"lazyfree-lazy-user-del", flag]),
+                    1
+                ),
+                RespFrame::SimpleString("OK".into())
+            );
+            rt.server.store.sadd(b"set", &members, 2).unwrap();
+            let keys: &[&[u8]] = &[b"set", b"set"];
+            let reply = if !fast {
+                rt.execute_frame(command(&[verb.as_bytes(), b"set", b"set"]), 3)
+            } else if verb == "DEL" {
+                rt.execute_plain_del_borrowed(keys, 3, None).unwrap()
+            } else {
+                rt.execute_plain_unlink_borrowed(keys, 3, None).unwrap()
+            };
+            assert_eq!(reply, RespFrame::Integer(1));
+            let stop = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while rt.server.store.lazyfree_counts().0 != 0 {
+                assert!(std::time::Instant::now() < stop, "worker did not drain");
+                std::thread::yield_now();
+            }
+            rt.server.store.retire_idle_lazyfree_worker();
+            let RespFrame::BulkString(Some(info)) =
+                rt.execute_frame(command(&[b"INFO", b"memory"]), 4)
+            else {
+                panic!("expected INFO memory");
+            };
+            let info = String::from_utf8(info).unwrap();
+            assert!(info.contains("lazyfree_pending_objects:0\r\n"));
+            assert!(info.contains(&format!("lazyfreed_objects:{expected}\r\n")));
+            rt.execute_frame(command(&[b"CONFIG", b"RESETSTAT"]), 5);
+            assert_eq!(rt.server.store.lazyfree_counts(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn lazyfree_unlink_invalidates_watch_and_replays_original_verb() {
+        let mut rt = Runtime::default_strict();
+        rt.server.replication_runtime_state.ensure_replica(42);
+        let mut args = vec![b"SADD".to_vec(), b"set".to_vec()];
+        args.extend((0..1024).map(|i| i.to_string().into_bytes()));
+        let borrowed: Vec<_> = args.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            rt.execute_frame(command(&borrowed), 0),
+            RespFrame::Integer(1024)
+        );
+        rt.execute_frame(command(&[b"WATCH", b"set"]), 1);
+        assert_eq!(
+            rt.execute_frame(command(&[b"UNLINK", b"set"]), 2),
+            RespFrame::Integer(1)
+        );
+        rt.execute_frame(command(&[b"MULTI"]), 3);
+        rt.execute_frame(command(&[b"SET", b"set", b"new"]), 4);
+        assert_eq!(
+            rt.execute_frame(command(&[b"EXEC"]), 5),
+            RespFrame::Array(None)
+        );
+        let records = decode_aof_stream(&rt.encoded_aof_stream()).unwrap();
+        assert_eq!(
+            records.last().unwrap().argv,
+            vec![b"UNLINK".to_vec(), b"set".to_vec()]
+        );
+        let mut target = Runtime::default_strict();
+        let replies = target.replay_aof_records(&records, 100);
+        assert_eq!(replies.last(), Some(&RespFrame::Integer(1)));
+        assert!(!target.server.store.exists_no_stat(b"set", 101));
     }
 
     #[test]
@@ -99394,6 +99637,71 @@ redis.register_function{function_name='readfn', callback=function() return 2 end
             no_args,
             RespFrame::Error("ERR unknown command 'NOPE', with args beginning with: ".to_string())
         );
+    }
+
+    #[test]
+    fn slow_mutation_records_observed_state_and_reply() {
+        let mut rt = Runtime::default_strict();
+        rt.server.command_time_budget_ms = 0;
+        let before = rt.server.store.state_digest();
+        let reply = rt.execute_frame(command(&[b"SETRANGE", b"key", b"1048575", b"x"]), 1);
+        assert_eq!(reply, RespFrame::Integer(1048576));
+        let after = rt.server.store.state_digest();
+        assert_ne!(before, after);
+        let event = rt.evidence().events().last().expect("timed write");
+        assert_eq!(event.reason_code, "command_time_budget_exceeded");
+        assert_eq!(event.output_digest, digest_bytes(&reply.to_bytes()));
+        assert_eq!(event.state_digest_before, before);
+        assert_eq!(event.state_digest_after, after);
+        assert!(event.confidence.is_none());
+    }
+
+    #[test]
+    fn socket_parser_evidence_is_bounded_and_excludes_neighbor_requests() {
+        use fr_protocol::RespParseError;
+
+        let mut rt = Runtime::default_strict();
+        let reply = RespFrame::Error("ERR Protocol error: invalid bulk length".into());
+        rt.record_client_protocol_error(&RespParseError::Incomplete, b"*1\r", &reply, 0);
+        assert!(rt.evidence().events().is_empty());
+        let before = rt.server.store.state_digest();
+        for line in [b"*1\r\n$x\r\nFIRST".as_slice(), b"*1\r\n$x\r\nSECOND"] {
+            rt.record_client_protocol_error(&RespParseError::InvalidBulkLength, line, &reply, 1);
+        }
+        let expected = format!("prefix:4:{}", digest_bytes(b"*1\r\n"));
+        assert_eq!(rt.evidence().events().len(), 2);
+        for event in rt.evidence().events() {
+            assert_eq!(event.input_digest, expected);
+            assert_eq!(event.state_digest_before, before);
+            assert_eq!(event.state_digest_after, before);
+            assert_eq!(event.output_digest, digest_bytes(&reply.to_bytes()));
+            assert!(
+                event
+                    .replay_cmd
+                    .contains("tcp_parser_rejections_reach_ledger")
+            );
+            assert!(!event.to_json_line().contains("FIRST"));
+            assert!(!event.to_json_line().contains("SECOND"));
+        }
+        rt.record_client_protocol_error(&RespParseError::LineTooLong, &[b'x'; 8192], &reply, 2);
+        let event = rt.evidence().events().last().unwrap();
+        assert_eq!(
+            event.input_digest,
+            format!("prefix:64:{}", digest_bytes(&[b'x'; 64]))
+        );
+        rt.record_streamed_protocol_error("invalid bulk trailer", 3);
+        let event = rt.evidence().events().last().unwrap();
+        assert_eq!(event.input_digest, "unavailable:streamed");
+        assert_eq!(event.output_digest, "no-reply");
+        assert!(event.replay_cmd.contains("--bin frankenredis"));
+        assert!(
+            event
+                .replay_cmd
+                .contains("on_direct_reads_without_counting_eof")
+        );
+        assert_eq!(rt.flush_threat_ledger(), 0);
+        assert_eq!(rt.evidence().unflushed().len(), 4);
+        assert_eq!(rt.server.store.state_digest(), before);
     }
 
     #[test]
