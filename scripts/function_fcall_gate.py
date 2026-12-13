@@ -2,22 +2,27 @@
 """function_fcall_gate.py — FUNCTION / FCALL semantics parity vs redis 7.2.4.
 
 Locks in the Lua function-library surface (frankenredis-u9ubo): FUNCTION LOAD
-(shebang name parsing, REPLACE, register_function positional + table forms,
-no-writes flag), FCALL / FCALL_RO dispatch and read-only enforcement, numkeys
-validation, registration errors (missing register, duplicate function, bad
-shebang), FUNCTION DELETE / FLUSH / LIST (per-library) / STATS.
+(shebang name parsing, quoted/escaped/mixed-case headers, REPLACE, failed
+REPLACE preserving the prior callable, register_function positional + table
+forms, no-writes flag), FCALL / FCALL_RO dispatch and read-only enforcement,
+numkeys validation, registration errors, FUNCTION DUMP/RESTORE, DELETE/FLUSH/
+LIST WITHCODE. Exercises both strict and hardened modes against Redis 7.2.4
+and optionally emits redacted TEST_LOG_SCHEMA_V1 (`fr_testlog_v1`) records.
 
-FUNCTION LIST library *ordering* is intentionally NOT compared: redis stores
-libraries in a hash table keyed by a per-process-randomized seed, so the order
-varies across restarts (confirmed). The gate queries `FUNCTION LIST LIBRARYNAME`
-per library (deterministic) instead.
-
-Self-launches a clean fr + redis pair. Usage: [--bin FR] [--redis-bin REDIS]
+Self-launches clean fr + redis pairs.
+Usage: [--bin FR] [--redis-bin REDIS] [--log-jsonl PATH] [--self-test]
 """
+from contextlib import ExitStack
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
 import re
+import subprocess
 import sys
+import time
 
-from _live_pair import Connection, check_cases, live_pair
+from _live_pair import Connection, binaries, check_cases, start
 
 
 class Conn(Connection):
@@ -167,12 +172,46 @@ def _diff_steps(fr_steps, redis_steps):
     return diffs
 
 
+def _git_revision():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL, timeout=3,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _digest_obj(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _parse_extra_args(argv):
+    log_jsonl = None
+    remaining = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--log-jsonl" and i + 1 < len(argv):
+            log_jsonl = Path(argv[i + 1])
+            i += 2
+        elif argv[i].startswith("--log-jsonl="):
+            log_jsonl = Path(argv[i].split("=", 1)[1])
+            i += 1
+        else:
+            remaining.append(argv[i])
+            i += 1
+    return log_jsonl, remaining
+
+
 def _self_test():
     """The complete FUNCTION step comparator must catch planted bad replies."""
-    base = [("load", ("S", "lib")), ("call", ("I", 1))]
-    wrong = [("load", ("S", "lib")), ("call", ("I", 2))]
+    base = [("load", ("S", "lib")), ("call", ("I", 1)), ("replace_answer", ("I", 7))]
+    wrong = [("load", ("S", "lib")), ("call", ("I", 2)), ("replace_answer", ("I", 7))]
+    stale_replace = [("load", ("S", "lib")), ("call", ("I", 1)), ("replace_answer", ("I", 41))]
     if not _diff_steps(base, wrong):
         print("SELF-TEST FAIL: planted FCALL reply mismatch was accepted")
+        return 1
+    if not _diff_steps(base, stale_replace):
+        print("SELF-TEST FAIL: planted stale REPLACE return value was accepted")
         return 1
     if not _diff_steps(base, base[:1]):
         print("SELF-TEST FAIL: missing trailing FUNCTION step was accepted")
@@ -181,23 +220,111 @@ def _self_test():
     if not _diff_steps(broken, broken) or not _diff_steps([], []):
         print("SELF-TEST FAIL: absent or failed comparisons were accepted")
         return 1
-    print("SELF-TEST PASS: FUNCTION/FCALL gate catches wrong and missing replies")
+    print("SELF-TEST PASS: FUNCTION/FCALL gate catches wrong, stale-REPLACE, and missing replies")
     return 0
 
 
 def main():
-    with live_pair() as (fp, rp), Conn.connect(fp) as candidate, Conn.connect(rp) as oracle:
-        fsteps = steps(candidate)
-        rsteps = steps(oracle)
-        check_cases(range(59), range(len(fsteps)), range(len(rsteps)))
+    log_jsonl, passthrough = _parse_extra_args(sys.argv[1:])
+    try:
+        candidate, oracle = binaries(passthrough)
+    except ValueError as exc:
+        sys.exit(f"ERROR: {exc}")
 
-    diffs = _diff_steps(fsteps, rsteps)
-    for label, a, b in diffs:
+    revision = _git_revision()
+    records = []
+    all_diffs = []
+    total_steps = 0
+
+    for mode in ("strict", "hardened"):
+        t0 = time.monotonic()
+        with ExitStack() as stack:
+            fp_proc, fp = start(stack, "candidate", *candidate, False, None, False,
+                                extra_args=("--mode", mode))
+            rp_proc, rp = start(stack, "oracle", *oracle, False, None, False)
+            with Conn.connect(fp) as cand_conn, Conn.connect(rp) as orac_conn:
+                fsteps = steps(cand_conn)
+                rsteps = steps(orac_conn)
+            for role, proc in (("candidate", fp_proc), ("oracle", rp_proc)):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"{role} exited early in {mode} mode ({proc.returncode})")
+        if mode == "strict":
+            check_cases(range(59), range(len(fsteps)), range(len(rsteps)))
+        else:
+            if len(fsteps) != 59 or len(rsteps) != 59:
+                raise RuntimeError(f"unexpected step count in {mode} mode: {len(fsteps)} vs {len(rsteps)}")
+        diffs = _diff_steps(fsteps, rsteps)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        total_steps += len(fsteps)
+        for label, a, b in diffs:
+            all_diffs.append((f"{mode}:{label}", a, b))
+        records.append({
+            "schema_version": "fr_testlog_v1",
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "suite_id": "function_fcall_gate",
+            "test_or_scenario_id": f"function_fcall_{mode}",
+            "mode": mode,
+            "seed": 0,
+            "revision": revision,
+            "candidate_sha256": candidate[1],
+            "oracle_sha256": oracle[1],
+            "input_digest": _digest_obj([label for label, _ in rsteps]),
+            "expected_digest": _digest_obj(rsteps),
+            "actual_digest": _digest_obj(fsteps),
+            "state_before": {"libraries": 0, "keys": 0},
+            "state_after": {"steps": len(fsteps), "diffs": len(diffs)},
+            "duration_ms": elapsed_ms,
+            "outcome": "pass" if not diffs else "fail",
+            "reason_code": "parity_ok" if not diffs else "function_divergence",
+            "exit_code": 0 if not diffs else 1,
+            "replay_cmd": (
+                f"python3 scripts/function_fcall_gate.py --bin <candidate-bin> "
+                f"--redis-bin <redis-7.2.4-bin> --fr-sha256 {candidate[1]} "
+                f"--redis-sha256 {oracle[1]}"
+            ),
+            "artifact_refs": ["<log-jsonl>"] if log_jsonl is not None else [],
+        })
+
+    # Deliberately failing control (verifies comparator rejects stale REPLACE answer 41 vs 7).
+    control_diffs = _diff_steps([("quoted answer", ("I", 41))], [("quoted answer", ("I", 7))])
+    control_ok = len(control_diffs) == 1
+    records.append({
+        "schema_version": "fr_testlog_v1",
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "suite_id": "function_fcall_gate",
+        "test_or_scenario_id": "planted_stale_replace_control",
+        "mode": "strict",
+        "seed": 0,
+        "revision": revision,
+        "candidate_sha256": candidate[1],
+        "oracle_sha256": oracle[1],
+        "input_digest": _digest_obj(["quoted answer"]),
+        "expected_digest": _digest_obj([("quoted answer", ("I", 7))]),
+        "actual_digest": _digest_obj([("quoted answer", ("I", 41))]),
+        "state_before": {"expected_failure": True},
+        "state_after": {"detected_diffs": len(control_diffs)},
+        "duration_ms": 0,
+        "outcome": "pass" if control_ok else "fail",
+        "reason_code": "planted_control_caught" if control_ok else "planted_control_missed",
+        "exit_code": 0 if control_ok else 1,
+        "replay_cmd": "python3 scripts/function_fcall_gate.py --self-test",
+        "artifact_refs": ["<log-jsonl>"] if log_jsonl is not None else [],
+    })
+    if not control_ok:
+        all_diffs.append(("planted_control", control_diffs, "expected 1 diff"))
+
+    if log_jsonl is not None:
+        log_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with log_jsonl.open("w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+    for label, a, b in all_diffs:
         print(f"  [DIFF] {label}\n    fr={a}\n    rd={b}")
-    if diffs:
-        print(f"FAIL — {len(diffs)} FUNCTION/FCALL divergence(s) vs redis 7.2.4")
+    if all_diffs:
+        print(f"FAIL — {len(all_diffs)} FUNCTION/FCALL divergence(s) vs redis 7.2.4")
         return 1
-    print(f"PASS — FUNCTION/FCALL semantics parity vs redis 7.2.4 ({len(fsteps)} steps)")
+    print(f"PASS — FUNCTION/FCALL semantics parity vs redis 7.2.4 ({total_steps} steps across strict+hardened)")
     return 0
 
 

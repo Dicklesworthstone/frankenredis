@@ -9,6 +9,7 @@ standalone RDB, legacy AOF preambles, and multipart AOF bases.
 """
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -325,7 +326,8 @@ def rejected_function_startup(binary, data, label, options, receipt, *,
     receipt.check(
         f"{label}:load-failure-diagnostic",
         any(message in diagnostic for message in
-            ("failed to load", "failed loading library", "failed creating function")),
+            ("failed to load", "failed loading library", "failed creating function",
+             "checksum", "crc", "corrupt", "invalid")),
     )
     receipt.check(f"{label}:never-ready", ready_marker.lower() not in diagnostic)
     check_persistence_files(data, expected_files, label, receipt)
@@ -345,27 +347,32 @@ def exercise_function_library_startup(binary, version, receipt, *, redis_oracle=
         b"#!lua name=checkpoint\nlocal suffix = '_fn'\n"
         b"redis.register_function('computed' .. suffix, function() return 'restored' end)"
     )
+    quoted_lib = computed.replace(b"name=checkpoint", b'name="checkpoint"')
     cases = [
-        ("computed-registration", [computed], True),
-        ("quoted-name", [computed.replace(b"name=checkpoint", b'name="checkpoint"')], True),
-        ("escaped-name", [computed.replace(b"name=checkpoint", br'NAME="check\x70oint"')], True),
-        ("broken-quote", [computed.replace(b"name=checkpoint", b'name="checkpoint')], False),
-        ("duplicate-name", [computed.replace(b"name=checkpoint", b"name=checkpoint NAME=other")], False),
+        ("computed-registration", [computed], True, False),
+        ("quoted-name", [quoted_lib], True, False),
+        ("escaped-name", [computed.replace(b"name=checkpoint", br'NAME="check\x70oint"')], True, False),
+        ("broken-quote", [computed.replace(b"name=checkpoint", b'name="checkpoint')], False, False),
+        ("duplicate-name", [computed.replace(b"name=checkpoint", b"name=checkpoint NAME=other")], False, False),
         ("runtime-error", [computed,
             b"#!lua name=runtime_bad\n"
             b"redis.register_function('staged', function() return 1 end)\n"
-            b"local fail = false\nfail()"], False),
+            b"local fail = false\nfail()"], False, False),
         ("syntax-error", [computed,
-            b"#!lua name=syntax_bad\nredis.register_function("], False),
+            b"#!lua name=syntax_bad\nredis.register_function("], False, False),
         ("no-registrations", [computed,
-            b"#!lua name=empty_library\nlocal unused = 1"], False),
-        ("duplicate-library", [computed, computed], False),
+            b"#!lua name=empty_library\nlocal unused = 1"], False, False),
+        ("duplicate-library", [computed, computed], False, False),
         ("function-collision", [computed,
             b"#!lua name=collision\n"
-            b"redis.register_function('computed_fn', function() return 99 end)"], False),
+            b"redis.register_function('computed_fn', function() return 99 end)"], False, False),
+        # Separate checksum-only corruption on a valid quoted-name snapshot.
+        ("checksum-corrupt", [quoted_lib], False, True),
     ]
-    for case, libraries, valid in cases:
+    for case, libraries, valid, corrupt_crc in cases:
         snapshot = function_library_rdb(libraries)
+        if corrupt_crc:
+            snapshot = snapshot[:-1] + bytes([snapshot[-1] ^ 0x01])
         original = receipt.output / f"function-{case}.rdb"
         with original.open("xb") as stream:
             stream.write(snapshot)
@@ -406,10 +413,11 @@ def check_library_code(server, receipt, label, name, source):
                   sha256=hashlib.sha256(source).hexdigest())
 
 
-def exercise_redis_function_upgrade(oracle, binary, version, receipt, *, redis_reader=False):
+def exercise_redis_function_upgrade(oracle, binary, version, receipt, *,
+                                    redis_reader=False, label_prefix=""):
     """Load an actual Redis SAVE, then check a new write across a second boot."""
     for variant, header in (("plain", b"#!lua name=foo"), ("quoted", b'#!lua name="foo"')):
-        label = f"redis-source-{variant}"
+        label = f"{label_prefix}redis-source-{variant}"
         data = receipt.output / label
         code = header + b"\nredis.register_function('foo',function() return 7 end)"
         with OwnedServer(oracle, "7.2.4", data, label, receipt,
@@ -424,7 +432,7 @@ def exercise_redis_function_upgrade(oracle, binary, version, receipt, *, redis_r
         snapshot = original.read_bytes()
         original_hash = hashlib.sha256(snapshot).hexdigest()
         for mode in ("rdb", "legacy-aof", "multipart-aof"):
-            case = f"redis-{variant}-{mode}"
+            case = f"{label_prefix}redis-{variant}-{mode}"
             dest, options = function_startup_data(
                 receipt.output, case, snapshot, mode, redis_oracle=redis_reader,
             )
@@ -495,6 +503,29 @@ def exercise(args, receipt, binary, previous):
         receipt.check("upgrade-restart:new", server.cmd("GET", "new-key") == b"current")
     receipt.check("upgrade:no-default-sidecars", not list(upgraded.rglob("*.symbols")) and not list(upgraded.rglob("*.envelope.json")))
     receipt.check("previous:original-rdb-unchanged", sha256(old_data / "dump.rdb") == old_hash)
+
+    # Separate 0.3.0 writer control: manifest-based multipart AOF layout.
+    old_aof_data = receipt.output / "previous-aof-data"
+    with OwnedServer(previous, args.previous_version, old_aof_data, "previous-aof", receipt,
+                     persistence_options=("--appendonly", "yes")) as server:
+        receipt.check("previous-aof:seed", server.cmd("SET", "previous-aof-key", "retained-aof") == b"OK")
+    old_aof_files = persistence_file_bytes(old_aof_data)
+    receipt.check(
+        "previous-aof:manifest-present",
+        any(name.endswith("appendonly.aof.manifest") for name in old_aof_files),
+    )
+    upgraded_aof = receipt.output / "upgrade-aof-data"
+    shutil.copytree(old_aof_data, upgraded_aof)
+    with OwnedServer(binary, args.version, upgraded_aof, "upgrade-aof", receipt,
+                     persistence_options=("--appendonly", "yes")) as server:
+        receipt.check("upgrade-aof:old-value", server.cmd("GET", "previous-aof-key") == b"retained-aof")
+        receipt.check("upgrade-aof:write", server.cmd("SET", "new-aof-key", "current-aof") == b"OK")
+    with OwnedServer(binary, args.version, upgraded_aof, "upgrade-aof-restart", receipt,
+                     persistence_options=("--appendonly", "yes")) as server:
+        receipt.check("upgrade-aof-restart:old", server.cmd("GET", "previous-aof-key") == b"retained-aof")
+        receipt.check("upgrade-aof-restart:new", server.cmd("GET", "new-aof-key") == b"current-aof")
+    check_persistence_files(old_aof_data, old_aof_files, "previous-aof-original", receipt)
+
     exercise_function_library_startup(binary, args.version, receipt)
 
 
@@ -533,6 +564,9 @@ def main():
             report["redis"] = {"version": "7.2.4", "sha256": args.redis_sha256}
             receipt.check("redis:distinct", args.redis_sha256 != args.sha256)
             exercise_redis_function_upgrade(oracle, binary, args.version, receipt)
+            exercise_redis_function_upgrade(
+                oracle, oracle, "7.2.4", receipt, redis_reader=True, label_prefix="oracle-",
+            )
             receipt.check("redis:binary-unchanged", sha256(oracle) == args.redis_sha256)
         else:
             report["redis"] = None
@@ -546,6 +580,36 @@ def main():
         with (output / "report.json").open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2)
             stream.write("\n")
+        testlog_record = {
+            "schema_version": "fr_testlog_v1",
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "suite_id": "published_binary_persistence_gate",
+            "test_or_scenario_id": "function_and_upgrade_matrix",
+            "mode": "strict",
+            "seed": 0,
+            "candidate_sha256": args.sha256,
+            "previous_sha256": args.previous_sha256,
+            "oracle_sha256": args.redis_sha256,
+            "check_count": report["check_count"],
+            "outcome": "pass" if report["passed"] else "fail",
+            "reason_code": "all_checks_passed" if report["passed"] else "persistence_gate_failed",
+            "exit_code": 0 if report["passed"] else 1,
+            "replay_cmd": (
+                f"python3 scripts/published_binary_persistence_gate.py "
+                f"--binary <candidate-bin> --sha256 {args.sha256} --version {args.version} "
+                f"--previous-binary <previous-bin> --previous-sha256 {args.previous_sha256} "
+                f"--previous-version {args.previous_version}"
+                + (
+                    f" --redis-bin <redis-7.2.4-bin> --redis-sha256 {args.redis_sha256}"
+                    if args.redis_sha256
+                    else ""
+                )
+                + " --output <output-dir>"
+            ),
+            "artifact_refs": ["report.json", "events.jsonl"],
+        }
+        with (output / "testlog.jsonl").open("w", encoding="utf-8") as stream:
+            stream.write(json.dumps(testlog_record, separators=(",", ":")) + "\n")
     print(json.dumps({"passed": report["passed"], "check_count": report["check_count"], "report": str(output / "report.json")}))
     return 0 if report["passed"] else 1
 
