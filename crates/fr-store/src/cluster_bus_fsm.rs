@@ -26,6 +26,7 @@ pub const CLUSTER_FORGET_BAN_MS: u64 = 60_000;
 const MAX_GOSSIP_PER_PACKET: usize = 3;
 /// Manual failover client-pause window on the primary (matches upstream 5s default).
 const MANUAL_FAILOVER_PAUSE_MS: u64 = 5_000;
+const REPLICA_MIGRATION_DELAY_MS: u64 = 5_000;
 
 /// Mode requested by `CLUSTER FAILOVER [FORCE|TAKEOVER]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,10 @@ pub struct ClusterPeerRuntime {
     pub created_ms: u64,
     pub pfail: bool,
     pub fail: bool,
+    /// Redis MIGRATE_TO for a newly slotted primary in a replicated cluster.
+    pub migration_target: bool,
+    /// Local observation only. A restart must observe the full delay again.
+    pub orphaned_since_ms: Option<u64>,
     /// `reporter_node_id -> reported_at_ms`
     pub fail_reports: BTreeMap<String, u64>,
 }
@@ -191,7 +196,7 @@ pub enum ClusterBusAction {
         old_primary_id: String,
         new_config_epoch: u64,
     },
-    /// Local node was superseded by a higher-epoch primary and should replicate it.
+    /// Follow a different primary after a slot takeover or replica migration.
     ReplicatePrimary {
         primary_id: String,
         ip: String,
@@ -328,6 +333,8 @@ pub struct ClusterBusView<'a> {
     pub importing_slots_from: &'a mut BTreeMap<u16, String>,
     pub node_timeout_ms: u64,
     pub replica_no_failover: bool,
+    pub allow_replica_migration: bool,
+    pub migration_barrier: u64,
     pub cluster_down: bool,
     pub runtime: &'a mut ClusterBusRuntimeState,
 }
@@ -394,6 +401,8 @@ impl ClusterBusNode {
             importing_slots_from: &mut self.importing_slots_from,
             node_timeout_ms: self.node_timeout_ms,
             replica_no_failover: self.replica_no_failover,
+            allow_replica_migration: true,
+            migration_barrier: 1,
             cluster_down: false,
             runtime: &mut self.runtime,
         }
@@ -649,6 +658,97 @@ fn emit_broadcast(view: &mut ClusterBusView<'_>, message: ClusterBusMessage) {
         .push(ClusterBusAction::Broadcast(message));
 }
 
+impl ClusterBusView<'_> {
+    /// The caller checks that the target is a known primary and that the
+    /// local node owns no slots. Do not persist a replica-of-replica chain
+    /// while the old downstreams are still learning the new topology.
+    pub fn follow_primary(&mut self, primary_id: &str) {
+        debug_assert!(self.assigned_slots.is_empty());
+        let primary = &self.peers[primary_id];
+        debug_assert!(primary.replica_of.is_none());
+        self.shard_id.clone_from(&primary.shard_id);
+        *self.replica_of = Some(primary_id.to_owned());
+        self.migrating_slots_to.clear();
+        self.importing_slots_from.clear();
+        self.runtime.election = FailoverElectionState::default();
+        self.runtime.paused_for_mf_until_ms = 0;
+        self.replication_offset = 0;
+        for peer in self.peers.values_mut() {
+            if peer.replica_of.as_deref() == Some(self.node_id) {
+                peer.replica_of = Some(primary_id.to_owned());
+                peer.shard_id.clone_from(self.shard_id);
+                peer.replication_offset = 0;
+            }
+        }
+    }
+
+    fn switch_upstream(&mut self, primary_id: &str) {
+        self.follow_primary(primary_id);
+        let primary = &self.peers[primary_id];
+        self.runtime
+            .pending_actions
+            .push(ClusterBusAction::ReplicatePrimary {
+                primary_id: primary_id.to_owned(),
+                ip: primary.ip.clone(),
+                port: primary.port,
+            });
+    }
+
+    /// A demotion heartbeat can arrive before the new owner's bitmap.
+    /// Collapse that hop before saving nodes.conf, including on observers.
+    /// An unknown endpoint or a cycle is never a valid upstream.
+    fn reconcile_replica_parents(&mut self) {
+        if let Some(next) = self
+            .replica_of
+            .as_ref()
+            .and_then(|id| self.peers.get(id))
+            .and_then(|parent| parent.replica_of.clone())
+            && next != self.node_id
+            && self
+                .peers
+                .get(&next)
+                .is_some_and(|p| p.replica_of.is_none())
+        {
+            self.switch_upstream(&next);
+        }
+        let mut updates = Vec::new();
+        for peer in self.peers.values() {
+            let Some(parent) = peer.replica_of.as_deref() else {
+                continue;
+            };
+            let resolved = if parent == self.node_id {
+                self.replica_of.as_deref().unwrap_or(parent)
+            } else {
+                self.peers
+                    .get(parent)
+                    .and_then(|p| p.replica_of.as_deref())
+                    .unwrap_or(parent)
+            };
+            let shard = if resolved == self.node_id && self.replica_of.is_none() {
+                self.shard_id.as_str()
+            } else if let Some(primary) = self.peers.get(resolved)
+                && primary.replica_of.is_none()
+            {
+                primary.shard_id.as_str()
+            } else {
+                continue;
+            };
+            if resolved != peer.node_id && (resolved != parent || peer.shard_id != shard) {
+                updates.push((peer.node_id.clone(), resolved.to_owned(), shard.to_owned()));
+            }
+        }
+        for (id, parent, shard) in updates {
+            if let Some(peer) = self.peers.get_mut(&id) {
+                if peer.replica_of.as_deref() != Some(parent.as_str()) {
+                    peer.replication_offset = 0;
+                }
+                peer.replica_of = Some(parent);
+                peer.shard_id = shard;
+            }
+        }
+    }
+}
+
 /// Apply slot ownership claimed by `claimant_id` at `claimant_epoch`.
 /// Returns `true` if local topology changed (requiring `SaveConfig`).
 fn reconcile_slots_for_primary(
@@ -658,21 +758,30 @@ fn reconcile_slots_for_primary(
     claimed_slots: &BTreeSet<u16>,
     sender_endpoint: Option<(&str, u16)>,
 ) -> bool {
-    if claimed_slots.is_empty() {
+    let Some(claimant) = view.peers.get(claimant_id) else {
+        return false;
+    };
+    if claimed_slots.is_empty() || claimant_epoch < claimant.config_epoch {
         return false;
     }
+    let first_slots = claimant.slots.is_empty();
+    let was_replica = claimant.replica_of.is_some();
     let mut changed = false;
     let mut stale_self_slots = false;
     let mut stale_peer_owners: BTreeSet<String> = BTreeSet::new();
-    let had_local_slots = !view.assigned_slots.is_empty();
+    let mut transferred = 0;
 
     let mut accepted_slots = BTreeSet::new();
     for &slot in claimed_slots {
+        // Only SETSLOT NODE can commit an in-progress import.
+        if view.importing_slots_from.contains_key(&slot) {
+            continue;
+        }
         if view.assigned_slots.contains(&slot) {
             if claimant_epoch > *view.my_config_epoch {
                 view.assigned_slots.remove(&slot);
                 view.migrating_slots_to.remove(&slot);
-                view.importing_slots_from.remove(&slot);
+                transferred += 1;
                 accepted_slots.insert(slot);
                 changed = true;
             } else {
@@ -689,6 +798,9 @@ fn reconcile_slots_for_primary(
         match existing_owner {
             Some((owner_id, owner_epoch)) => {
                 if claimant_epoch > owner_epoch {
+                    if view.replica_of.as_deref() == Some(owner_id.as_str()) {
+                        transferred += 1;
+                    }
                     if let Some(old_owner) = view.peers.get_mut(&owner_id) {
                         old_owner.slots.remove(&slot);
                     }
@@ -717,7 +829,9 @@ fn reconcile_slots_for_primary(
         // Only remove slots claimant no longer advertises when claimant's epoch is authoritative.
         if claimant_epoch >= claimant.config_epoch {
             let before_len = claimant.slots.len();
-            claimant.slots.retain(|s| claimed_slots.contains(s));
+            claimant
+                .slots
+                .retain(|s| claimed_slots.contains(s) || view.importing_slots_from.contains_key(s));
             if claimant.slots.len() != before_len {
                 changed = true;
             }
@@ -729,20 +843,30 @@ fn reconcile_slots_for_primary(
         }
     }
 
-    // If I was a primary and ALL my slots were superseded by a higher-epoch primary,
-    // demote myself to replicate the new primary (Redis former-primary rejoin semantics!).
-    if had_local_slots
-        && view.assigned_slots.is_empty()
-        && view.replica_of.is_none()
-        && let Some(winner) = view.peers.get(claimant_id).cloned()
+    if first_slots
+        && !view.peers[claimant_id].slots.is_empty()
+        && (was_replica
+            || view.replica_of.is_some()
+            || view.peers.values().any(|p| p.replica_of.is_some()))
     {
-        *view.replica_of = Some(winner.node_id.clone());
-        *view.shard_id = winner.shard_id.clone();
-        view.runtime.pending_actions.push(ClusterBusAction::ReplicatePrimary {
-            primary_id: winner.node_id,
-            ip: winner.ip,
-            port: winner.port,
-        });
+        view.runtime
+            .peer_runtime
+            .entry(claimant_id.to_owned())
+            .or_default()
+            .migration_target = true;
+    }
+
+    // Redis allows a complete failover even with migration disabled. A
+    // reshard into a primary that also owns other slots respects the opt-out.
+    let shard_empty = match view.replica_of.as_deref() {
+        Some(parent) => view.peers.get(parent).is_some_and(|p| p.slots.is_empty()),
+        None => view.assigned_slots.is_empty(),
+    };
+    if transferred > 0
+        && shard_empty
+        && (view.allow_replica_migration || transferred == claimed_slots.len())
+    {
+        view.switch_upstream(claimant_id);
         changed = true;
     }
 
@@ -1096,6 +1220,7 @@ pub fn cluster_bus_on_message(
         if msg.replica_of != peer.replica_of && msg.replica_of.is_some() {
             peer.replica_of = msg.replica_of.clone();
             peer.slots.clear();
+            view.runtime.peer_slot_bitmaps.remove(&msg.sender);
             topology_changed = true;
         }
     }
@@ -1381,7 +1506,115 @@ pub fn cluster_bus_on_message(
     }
 
     if topology_changed {
-        view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+        view.reconcile_replica_parents();
+        view.runtime
+            .pending_actions
+            .push(ClusterBusAction::SaveConfig);
+    }
+}
+
+/// Count each relationship once. A suspected replica still protects its
+/// primary from being declared orphaned, but cannot satisfy the donor's
+/// safety margin. An established FAIL removes it from both counts.
+fn migration_target(view: &mut ClusterBusView<'_>, now_ms: u64) -> Option<String> {
+    #[derive(Default)]
+    struct Replicas<'a> {
+        working: usize,
+        reachable: u64,
+        first: Option<&'a str>,
+    }
+
+    let parent = view.replica_of.as_deref()?;
+    let mut groups = BTreeMap::<&str, Replicas<'_>>::new();
+    let replicas = std::iter::once((parent, view.node_id)).chain(
+        view.peers
+            .values()
+            .filter_map(|peer| Some((peer.replica_of.as_deref()?, peer.node_id.as_str()))),
+    );
+    for (primary, replica) in replicas {
+        let group = groups.entry(primary).or_default();
+        if view.runtime.peer_is_fail(replica) {
+            continue;
+        }
+        group.working += 1;
+        if !view.runtime.peer_is_pfail(replica) {
+            group.reachable += 1;
+            group.first = Some(group.first.map_or(replica, |first| first.min(replica)));
+        }
+    }
+
+    let mut candidate: Option<&str> = None;
+    let mut largest = 0;
+    let mut primaries = 0;
+    let mut reachable = 0;
+    for peer in view.peers.values() {
+        let id = peer.node_id.as_str();
+        let Some(health) = view.runtime.peer_runtime.get(id) else {
+            continue;
+        };
+        let primary = peer.replica_of.is_none() && !peer.slots.is_empty();
+        let available = primary && !health.fail && !health.pfail;
+        primaries += usize::from(primary);
+        reachable += usize::from(available);
+        if !available {
+            continue;
+        }
+        if let Some(group) = groups.get(id)
+            && let Some(first) = group.first
+            && (group.working > largest
+                || (group.working == largest && candidate.is_none_or(|old| first < old)))
+        {
+            largest = group.working;
+            candidate = Some(first);
+        }
+    }
+    let can_donate = reachable > primaries / 2
+        && largest >= 2
+        && candidate == Some(view.node_id)
+        && groups.get(parent)?.reachable > view.migration_barrier;
+    let mut target = None;
+    for (id, health) in &mut view.runtime.peer_runtime {
+        let group = groups.get(id.as_str());
+        if can_donate
+            && !health.fail
+            && !health.pfail
+            && view
+                .peers
+                .get(id)
+                .is_some_and(|peer| peer.replica_of.is_none() && !peer.slots.is_empty())
+            && group.is_none_or(|g| g.working == 0)
+            && (health.migration_target || group.is_some())
+        {
+            let since = health.orphaned_since_ms.get_or_insert(now_ms);
+            if target.is_none() && now_ms.saturating_sub(*since) > REPLICA_MIGRATION_DELAY_MS {
+                target = Some(id.clone());
+            }
+        } else {
+            health.orphaned_since_ms = None;
+        }
+    }
+    target
+}
+
+fn migrate_orphaned_replica(view: &mut ClusterBusView<'_>, now_ms: u64) {
+    if view.replica_of.is_none() {
+        return;
+    }
+    if !view.allow_replica_migration
+        || view.cluster_down
+        || view.runtime.election.active
+        || view.runtime.election.manual_waiting_pause
+        || !view.migrating_slots_to.is_empty()
+        || !view.importing_slots_from.is_empty()
+    {
+        for health in view.runtime.peer_runtime.values_mut() {
+            health.orphaned_since_ms = None;
+        }
+        return;
+    }
+    if let Some(target) = migration_target(view, now_ms) {
+        view.switch_upstream(&target);
+        cluster_bus_broadcast_pong(view, now_ms);
     }
 }
 
@@ -1516,6 +1749,7 @@ pub fn cluster_bus_tick(view: &mut ClusterBusView<'_>, now_ms: u64) {
             }
         }
     }
+    migrate_orphaned_replica(view, now_ms);
 }
 
 /// Broadcast an immediate `PONG` carrying updated topology/slots/forgotten-nodes
@@ -1540,6 +1774,164 @@ mod tests {
 
     fn id(n: u8) -> String {
         format!("{n:040x}")
+    }
+
+    // Primary 1 never had a replica. Primary 2 has replicas 4 and 5,
+    // primary 3 has lost replica 6. Only 4 should switch to 3.
+    fn migration_node(local: u8) -> ClusterBusNode {
+        let mut node = ClusterBusNode::new(id(local), id(2), "127.0.0.1".into(), 7000, 17000);
+        node.replica_of = Some(id(2));
+        node.node_timeout_ms = 60_000;
+        node.current_epoch = 8;
+        for n in 1..=6 {
+            if n == local {
+                continue;
+            }
+            let parent = match n {
+                4 | 5 => Some(2),
+                6 => Some(3),
+                _ => None,
+            };
+            node.peers.insert(
+                id(n),
+                ClusterPeer {
+                    node_id: id(n),
+                    shard_id: id(parent.unwrap_or(n)),
+                    replica_of: parent.map(id),
+                    ip: "127.0.0.1".into(),
+                    port: 7000 + u16::from(n),
+                    bus_port: 17000 + u16::from(n),
+                    hostname: None,
+                    config_epoch: u64::from(n),
+                    replication_offset: 10,
+                    slots: if parent.is_none() {
+                        BTreeSet::from([u16::from(n)])
+                    } else {
+                        BTreeSet::new()
+                    },
+                    auxiliary: BTreeMap::new(),
+                },
+            );
+        }
+        node.runtime.peer_runtime.entry(id(6)).or_default().fail = true;
+        node
+    }
+
+    #[test]
+    fn migration_waits_for_continuous_loss_and_moves_only_the_lowest_replica() {
+        let mut node = migration_node(4);
+        cluster_bus_tick(&mut node.as_view(), 100);
+        node.runtime.peer_runtime.get_mut(&id(6)).unwrap().fail = false;
+        cluster_bus_tick(&mut node.as_view(), 5_000);
+        node.runtime.peer_runtime.get_mut(&id(6)).unwrap().fail = true;
+        cluster_bus_tick(&mut node.as_view(), 5_100);
+        cluster_bus_tick(&mut node.as_view(), 10_100);
+        assert_eq!(node.replica_of, Some(id(2)));
+        cluster_bus_tick(&mut node.as_view(), 10_101);
+        assert_eq!(node.replica_of, Some(id(3)));
+        assert_eq!(node.shard_id, id(3));
+        assert!(node.assigned_slots.is_empty());
+        assert_eq!(node.current_epoch, 8);
+        cluster_bus_tick(&mut node.as_view(), 20_000);
+        let actions = cluster_bus_drain_actions(&mut node.as_view());
+        let upstreams: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                ClusterBusAction::ReplicatePrimary { primary_id, .. } => Some(primary_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(upstreams, [id(3)]);
+        let mut other = migration_node(5);
+        for now in [100, 5_101] {
+            cluster_bus_tick(&mut other.as_view(), now);
+        }
+        assert_eq!(other.replica_of, Some(id(2)));
+    }
+
+    #[test]
+    fn migration_respects_barrier_cluster_health_and_slot_handoffs() {
+        for reason in [
+            "disabled", "barrier", "down", "timeout", "handoff", "no-slots", "election",
+        ] {
+            let mut node = migration_node(4);
+            for now in [1, 6_000] {
+                let mut view = node.as_view();
+                match reason {
+                    "disabled" => view.allow_replica_migration = false,
+                    "barrier" => view.migration_barrier = 2,
+                    "down" => view.cluster_down = true,
+                    "timeout" => view.runtime.peer_runtime.entry(id(5)).or_default().pfail = true,
+                    "handoff" => {
+                        view.importing_slots_from.insert(1, id(1));
+                    }
+                    "no-slots" => view.peers.get_mut(&id(3)).unwrap().slots.clear(),
+                    "election" => view.runtime.election.active = true,
+                    _ => unreachable!(),
+                }
+                cluster_bus_tick(&mut view, now);
+            }
+            assert_eq!(node.replica_of, Some(id(2)), "{reason}");
+        }
+    }
+
+    #[test]
+    fn higher_epoch_takeover_reparents_replicas_but_respects_disabled_resharding() {
+        for (allow, takeover, expected) in [(true, false, 3), (false, true, 3), (false, false, 2)] {
+            let mut node = migration_node(4);
+            let claims = if takeover {
+                BTreeSet::from([2])
+            } else {
+                BTreeSet::from([2, 3])
+            };
+            let mut view = node.as_view();
+            view.allow_replica_migration = allow;
+            reconcile_slots_for_primary(&mut view, &id(3), 1, &claims, None);
+            assert_eq!(*view.replica_of, Some(id(2)));
+            assert!(view.peers[&id(2)].slots.contains(&2));
+            assert!(reconcile_slots_for_primary(
+                &mut view,
+                &id(3),
+                9,
+                &claims,
+                None
+            ));
+            assert_eq!(*view.replica_of, Some(id(expected)));
+            assert_eq!(*view.shard_id, id(expected));
+            assert!(view.peers[&id(2)].slots.is_empty());
+            assert!(view.peers[&id(3)].slots.contains(&2));
+        }
+    }
+
+    #[test]
+    fn importing_is_manual_and_an_announced_demotion_collapses_the_chain() {
+        let mut node = migration_node(4);
+        node.importing_slots_from.insert(2, id(2));
+        let claims = BTreeSet::from([2, 3]);
+        reconcile_slots_for_primary(&mut node.as_view(), &id(3), 9, &claims, None);
+        assert!(node.peers[&id(2)].slots.contains(&2));
+        assert!(!node.peers[&id(3)].slots.contains(&2));
+        assert_eq!(node.importing_slots_from[&2], id(2));
+        assert_eq!(node.replica_of, Some(id(2)));
+        node.importing_slots_from.clear();
+
+        let mut former = ClusterBusNode::new(id(2), id(3), "127.0.0.1".into(), 7002, 17002);
+        former.replica_of = Some(id(3));
+        let heartbeat = build_gossip_message(
+            &mut former.as_view(),
+            ClusterBusMessageKind::Pong,
+            None,
+            20,
+            0,
+        );
+        cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", heartbeat, 20);
+        assert_eq!(node.replica_of, Some(id(3)));
+        assert_eq!(node.shard_id, id(3));
+        assert_eq!(node.peers[&id(5)].replica_of, Some(id(3)));
+        assert_eq!(node.peers[&id(5)].shard_id, id(3));
+        assert!(node.runtime.pending_actions.iter().any(|a| matches!(
+            a, ClusterBusAction::ReplicatePrimary { primary_id, .. } if primary_id == &id(3)
+        )));
     }
 
     #[test]

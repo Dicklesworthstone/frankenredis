@@ -14188,7 +14188,6 @@ fn cluster_cmd(
                     "ERR I can only replicate a master, not a replica.".to_string(),
                 ));
             }
-            let shard_id = primary.shard_id.clone();
             // Existing replicas can change primaries with a populated store;
             // the subsequent FULLRESYNC replaces it atomically. A primary may
             // not abandon keys or slots when it adopts a replica role.
@@ -14213,11 +14212,7 @@ fn cluster_cmd(
             if store.cluster_replica_of.as_deref() != Some(node_id) {
                 store.cluster_replication_offset = 0;
             }
-            store.cluster_replica_of = Some(node_id.to_string());
-            store.cluster_shard_id = shard_id;
-            store.cluster_assigned_slots.clear();
-            store.cluster_migrating_slots_to.clear();
-            store.cluster_importing_slots_from.clear();
+            store.cluster_bus_view().follow_primary(node_id);
             return Ok(RespFrame::SimpleString("OK".to_string()));
         }
         return Err(CommandError::Custom(format!("ERR Unknown node {node_id}")));
@@ -14523,25 +14518,24 @@ fn cluster_cmd(
             }
             if action.eq_ignore_ascii_case("NODE") {
                 let key_count = store.count_keys_in_slot(slot, now_ms);
-                if node_id != store.cluster_node_id && store.cluster_assigned_slots.contains(&slot)
-                {
-                    if key_count != 0 {
-                        return Err(CommandError::Custom(format!(
-                            "ERR Can't assign hashslot {slot} to a different node while I still hold keys for this hash slot."
-                        )));
-                    }
-                    if store.cluster_assigned_slots.len() == 1
-                        && store.cluster_allow_replica_migration
-                    {
-                        return Err(CommandError::Custom(
-                            "ERR Automatic cluster replica conversion is not supported yet; set cluster-allow-replica-migration to no to retain an empty primary".to_string(),
-                        ));
-                    }
+                let releasing = node_id != store.cluster_node_id
+                    && store.cluster_assigned_slots.contains(&slot);
+                if releasing && key_count != 0 {
+                    return Err(CommandError::Custom(format!(
+                        "ERR Can't assign hashslot {slot} to a different node while I still hold keys for this hash slot."
+                    )));
                 }
                 if key_count == 0 {
                     store.cluster_migrating_slots_to.remove(&slot);
                 }
                 store.cluster_reassign_slot(slot, node_id);
+                if releasing
+                    && store.cluster_assigned_slots.is_empty()
+                    && store.cluster_allow_replica_migration
+                {
+                    store.cluster_replication_offset = 0;
+                    store.cluster_bus_view().follow_primary(node_id);
+                }
                 if node_id == store.cluster_node_id
                     && store.cluster_importing_slots_from.remove(&slot).is_some()
                 {

@@ -11123,6 +11123,8 @@ impl Store {
             importing_slots_from: &mut self.cluster_importing_slots_from,
             node_timeout_ms: self.cluster_node_timeout_ms,
             replica_no_failover: self.cluster_replica_no_failover,
+            allow_replica_migration: self.cluster_allow_replica_migration,
+            migration_barrier: 1,
             cluster_down,
             runtime: &mut self.cluster_bus,
         }

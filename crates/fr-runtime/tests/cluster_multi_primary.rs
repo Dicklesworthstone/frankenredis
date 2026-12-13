@@ -546,7 +546,7 @@ fn slot_transfer_requires_an_empty_source_and_survives_restart() {
 }
 
 #[test]
-fn final_slot_transfer_requires_explicitly_retaining_an_empty_primary() {
+fn final_slot_transfer_can_explicitly_retain_an_empty_primary() {
     let directory = directory("last_slot");
     let path = directory.join("nodes.conf");
     let topology = configuration(0)
@@ -562,13 +562,16 @@ fn final_slot_transfer_requires_explicitly_retaining_an_empty_primary() {
         b"NODE",
         IDS[1].as_bytes(),
     ];
+    assert_eq!(run(&mut runtime, &[b"SET", LEFT, b"held"]), ok());
     assert_eq!(
         run(&mut runtime, &transfer),
         error(
-            "ERR Automatic cluster replica conversion is not supported yet; set cluster-allow-replica-migration to no to retain an empty primary"
+            "ERR Can't assign hashslot 5061 to a different node while I still hold keys for this hash slot."
         )
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(run(&mut runtime, &[b"GET", LEFT]), bulk(b"held"));
+    assert_eq!(run(&mut runtime, &[b"DEL", LEFT]), RespFrame::Integer(1));
     assert_eq!(
         run(&mut runtime, &[b"GET", LEFT]),
         RespFrame::BulkString(None)
@@ -581,9 +584,13 @@ fn final_slot_transfer_requires_explicitly_retaining_an_empty_primary() {
         ok()
     );
     assert_eq!(run(&mut runtime, &transfer), ok());
+    assert_eq!(runtime.replica_sync_target(), None);
+    assert_eq!(array(&run(&mut runtime, &[b"ROLE"]))[0], bulk(b"master"));
     assert_eq!(run(&mut runtime, &[b"GET", LEFT]), moved(LEFT_SLOT, 1));
     drop(runtime);
     let mut reopened = open_runtime(&directory, 0);
+    assert_eq!(reopened.replica_sync_target(), None);
+    assert_eq!(array(&run(&mut reopened, &[b"ROLE"]))[0], bulk(b"master"));
     assert_eq!(
         run(&mut reopened, &[b"CLUSTER", b"MYID"]),
         bulk(IDS[0].as_bytes())
@@ -597,6 +604,79 @@ fn final_slot_transfer_requires_explicitly_retaining_an_empty_primary() {
             "cluster_known_nodes:2",
             "cluster_slots_assigned:16384",
         ],
+    );
+}
+
+#[test]
+fn final_slot_transfer_reparents_the_entire_shard_and_survives_restart() {
+    let dir = directory("last_slot_replica");
+    let path = dir.join("nodes.conf");
+    let topology = configuration(0)
+        .replace("0-8191", "5061")
+        .replace("8192-16383", "0-5060 5062-16383")
+        .replace(
+            "vars currentEpoch",
+            &format!(
+                "{REPLICA_ID} 127.0.0.3:7302@17302,,shard-id={} slave {} 0 0 0 connected\nvars currentEpoch",
+                IDS[0], IDS[0]
+            ),
+        );
+    std::fs::write(&path, topology).unwrap();
+    let mut local = open_runtime(&dir, 0);
+    let target = IDS[1].as_bytes();
+    let transfer = [b"CLUSTER".as_slice(), b"SETSLOT", b"5061", b"NODE", target];
+    assert_eq!(
+        run(
+            &mut local,
+            &[b"CLUSTER", b"SETSLOT", b"5061", b"MIGRATING", target]
+        ),
+        ok()
+    );
+    assert_eq!(run(&mut local, &transfer), ok());
+    assert!(local.take_replica_reconfigure_request());
+    assert!(!local.take_replica_reconfigure_request());
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("[5061"));
+    for id in [IDS[0], REPLICA_ID] {
+        let line = saved.lines().find(|line| line.starts_with(id)).unwrap();
+        assert!(line.contains(&format!("shard-id={}", IDS[1])), "{line}");
+        assert_eq!(line.split_whitespace().nth(3), Some(IDS[1]));
+    }
+    let verify = |rt: &mut Runtime| {
+        assert_eq!(
+            rt.replica_sync_target(),
+            Some((IPS[1].to_owned(), PORTS[1]))
+        );
+        rt.set_replica_connection_state_at("reconnect", 2);
+        assert_eq!(rt.replica_psync_request(), Some(("?".to_owned(), -1)));
+        assert!(
+            rt.apply_replication_sync_payload("CONTINUE", &[], 3)
+                .is_err()
+        );
+        assert_eq!(array(&run(rt, &[b"ROLE"]))[0], bulk(b"slave"));
+        assert_eq!(run(rt, &[b"CLUSTER", b"MYSHARDID"]), bulk(target));
+        assert_eq!(run(rt, &[b"GET", LEFT]), moved(LEFT_SLOT, 1));
+        assert_info(rt, &["cluster_my_epoch:2", "cluster_slots_assigned:16384"]);
+    };
+    verify(&mut local);
+    drop(local);
+    let mut restarted = open_runtime(&dir, 0);
+    verify(&mut restarted);
+    let mut primary = Runtime::default_strict();
+    assert_eq!(run(&mut primary, &[b"SET", LEFT, b"fresh"]), ok());
+    restarted
+        .apply_replication_sync_payload(
+            &format!("FULLRESYNC {} 40", IDS[1]),
+            &primary.encoded_rdb_snapshot(4),
+            4,
+        )
+        .unwrap();
+    assert_eq!(run(&mut restarted, &[b"READONLY"]), ok());
+    assert_eq!(run(&mut restarted, &[b"GET", LEFT]), bulk(b"fresh"));
+    restarted.set_replica_connection_state_at("reconnect", 5);
+    assert_eq!(
+        restarted.replica_psync_request(),
+        Some((IDS[1].to_owned(), 41))
     );
 }
 
