@@ -142,6 +142,18 @@ and report actually establish that.
 
 ## Invocation conventions
 
+The DUMP gate checks value transfer in both directions for 14 ordinary
+Redis keys. Add `--field-ttl` to also test the opt-in FrankenRedis format
+on separate processes. It checks the expiration of a binary field after
+RESTORE, MIGRATE COPY, a snapshot restart and AOF replay. It also checks that a Redis
+7.2.4 peer rejects private bytes and retains the original destination.
+
+```sh
+python3 -B scripts/dump_restore_differ.py --field-ttl \
+  --bin target/release-perf/frankenredis \
+  --redis-bin legacy_redis_code/redis/src/redis-server
+```
+
 The tracking gate runs six invalidation scenarios followed by isolated
 memory-pressure tests on fresh loopback servers. The latter preserve the
 order of RESP3 pushes and replies through a PING barrier. Only the separate

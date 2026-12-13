@@ -79,15 +79,15 @@ def select_binary(role, selected, defaults):
     return path.resolve(strict=True)
 
 
-def binaries():
-    parser = argparse.ArgumentParser()
+def binaries(argv=None, *, description=None):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--bin", default=os.environ.get("FR_BIN"),
                         help="trusted FrankenRedis executable (defaults to FR_BIN)")
     parser.add_argument("--redis-bin", default=os.environ.get("REDIS_BIN"),
                         help="trusted Redis 7.2.4 executable (defaults to REDIS_BIN)")
     parser.add_argument("--fr-sha256")
     parser.add_argument("--redis-sha256")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     fr = select_binary("candidate", args.bin, (
         DEFAULT_FR, ROOT / "target/release/frankenredis", ROOT / "target/debug/frankenredis",
         Path("/data/tmp/cargo-target/release/frankenredis"),
@@ -117,7 +117,7 @@ def child(argv, work, env):
             stop_proc(proc)
 
 
-def start(stack, role, binary, digest, debug, env, defaults, *, port=None):
+def start(stack, role, binary, digest, debug, env, defaults, *, port=None, extra_args=()):
     work = Path(tempfile.mkdtemp(prefix=f"fr-{role}-"))
     flag = "--help" if role == "candidate" else "--version"
     info = subprocess.run([binary, flag], cwd=work, env=env, timeout=5,
@@ -137,6 +137,7 @@ def start(stack, role, binary, digest, debug, env, defaults, *, port=None):
         argv.extend(["--save", ""])
     if debug:
         argv.extend(["--enable-debug-command", "yes"])
+    argv.extend(extra_args)
     proc = stack.enter_context(child(argv, work, env))
     try:
         wait_port_ready(port, proc, timeout=12)
