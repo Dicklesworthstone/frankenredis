@@ -702,6 +702,12 @@ impl mio::event::Source for ClientStream {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptDebugMode {
+    Isolated,
+    Sync,
+}
+
 struct ClientConnection {
     /// (frankenredis-w1djx) Was `TcpStream`. Widened to `ClientStream` so a client can be
     /// attached to a Unix domain socket as well as a TCP one. Every use of this field goes
@@ -715,6 +721,7 @@ struct ClientConnection {
     uring_in_flight_bytes: usize,
     write_failed: bool,
     session: ClientSession,
+    script_debug: Option<ScriptDebugMode>,
     read_buf: Vec<u8>,
     last_large_query_ms: u64,
     large_set_read: Option<LargeSetReadState>,
@@ -1192,6 +1199,7 @@ impl ClientConnection {
             writer_in_flight_bytes: 0,
             uring_in_flight_bytes: 0,
             write_failed: false,
+            script_debug: None,
             session,
             read_buf: Vec::with_capacity(INITIAL_QUERY_CAPACITY),
             last_large_query_ms: now_ms,
@@ -1408,6 +1416,9 @@ impl ClientConnection {
         if self.write_pos >= self.write_buf.len() {
             self.write_buf.clear();
             self.write_pos = 0;
+            if self.write_buf.capacity() > MAX_RETAINED_QUERY_CAPACITY {
+                self.write_buf.shrink_to(16_384);
+            }
         }
         result
     }
@@ -5582,14 +5593,20 @@ fn resolve_startup_persistence(
 fn load_startup_config_with_includes(
     config_path: Option<&str>,
     cli_includes: &[String],
+    class: fr_config::SensitiveFile,
 ) -> Result<StartupConfig, String> {
     let mut directives = Vec::new();
     if let Some(path) = config_path {
-        load_startup_config_directives_recursive(std::path::Path::new(path), 0, &mut directives)?;
+        load_startup_config_directives_recursive(
+            std::path::Path::new(path),
+            0,
+            &mut directives,
+            class,
+        )?;
     }
     for pattern in cli_includes {
         for included in resolve_config_include_paths(pattern)? {
-            load_startup_config_directives_recursive(&included, 1, &mut directives)?;
+            load_startup_config_directives_recursive(&included, 1, &mut directives, class)?;
         }
     }
     startup_config_from_directives(&directives)
@@ -5601,6 +5618,7 @@ fn load_startup_config_directives_recursive(
     path: &std::path::Path,
     depth: usize,
     out: &mut Vec<fr_config::ParsedConfigDirective>,
+    class: fr_config::SensitiveFile,
 ) -> Result<(), String> {
     if depth > MAX_CONFIG_INCLUDE_DEPTH {
         return Err(format!(
@@ -5608,7 +5626,8 @@ fn load_startup_config_directives_recursive(
             path.display()
         ));
     }
-    let input = std::fs::read(path)
+    let input = class
+        .read(path)
         .map_err(|err| format!("failed to read config file '{}': {err}", path.display()))?;
     let parsed = parse_redis_config_bytes(&input)
         .map_err(|err| format!("failed to parse config file '{}': {err}", path.display()))?;
@@ -5618,7 +5637,7 @@ fn load_startup_config_directives_recursive(
             let pattern = config_arg_string(&directive, 0)?;
             let resolved = resolve_config_include_paths(&pattern)?;
             for included in resolved {
-                load_startup_config_directives_recursive(&included, depth + 1, out)?;
+                load_startup_config_directives_recursive(&included, depth + 1, out, class)?;
             }
             continue;
         }
@@ -6394,8 +6413,13 @@ fn main() -> ExitCode {
     let mut config_cluster_dir: Option<String> = None;
     let mut loaded_startup_config: Option<StartupConfig> = None;
     if config_path.is_some() || !cli_includes.is_empty() {
+        let class = if sentinel_mode {
+            fr_config::SensitiveFile::Sentinel
+        } else {
+            fr_config::SensitiveFile::Config
+        };
         let startup_config =
-            match load_startup_config_with_includes(config_path.as_deref(), &cli_includes) {
+            match load_startup_config_with_includes(config_path.as_deref(), &cli_includes, class) {
                 Ok(config) => config,
                 Err(err) => {
                     eprintln!("error: {err}");
@@ -7389,10 +7413,7 @@ fn main() -> ExitCode {
                     // Upstream primary socket readiness wakes the event loop immediately;
                     // `drive_replica_sync` drains it below in the same tick.
                 }
-                token
-                    if token.0 >= CLUSTER_BUS_TOKEN_MIN
-                        && token.0 < REPLICA_PRIMARY_TOKEN.0 =>
-                {
+                token if token.0 >= CLUSTER_BUS_TOKEN_MIN && token.0 < REPLICA_PRIMARY_TOKEN.0 => {
                     cluster_bus_io.handle_event(token, event, &mut poll, &mut runtime, ts);
                 }
                 token if token == BACKGROUND_WAKE_TOKEN => {
@@ -7535,8 +7556,8 @@ fn main() -> ExitCode {
                 let _ = runtime.run_server_cron_active_expire_cycle(ts);
                 last_slow_expire_ms = ts;
             } else {
-                let _ = runtime
-                    .run_active_expire_cycle(ts, fr_eventloop::ActiveExpireCycleKind::Fast);
+                let _ =
+                    runtime.run_active_expire_cycle(ts, fr_eventloop::ActiveExpireCycleKind::Fast);
             }
             // Evict after a maxmemory change without waiting for a write.
             runtime.run_background_eviction(ts);
@@ -8513,7 +8534,8 @@ impl ClusterBusIoState {
                         bus_port,
                         message,
                     } => {
-                        if let Ok(wire) = fr_protocol::cluster_bus::encode_cluster_bus_frame(&message)
+                        if let Ok(wire) =
+                            fr_protocol::cluster_bus::encode_cluster_bus_frame(&message)
                         {
                             self.ensure_outbound_and_enqueue(
                                 target_node_id.as_deref(),
@@ -8526,7 +8548,8 @@ impl ClusterBusIoState {
                         }
                     }
                     fr_store::ClusterBusAction::Broadcast(message) => {
-                        if let Ok(wire) = fr_protocol::cluster_bus::encode_cluster_bus_frame(&message)
+                        if let Ok(wire) =
+                            fr_protocol::cluster_bus::encode_cluster_bus_frame(&message)
                         {
                             for (peer_id, ip, bus_port) in &peers {
                                 self.ensure_outbound_and_enqueue(
@@ -8723,16 +8746,12 @@ fn accept_unix_connections(
                 // The accepted unix address is not a `std::net::SocketAddr` and carries no useful
                 // per-client information -- every client on this listener shares the one path -- so
                 // it is dropped and `session.unix_path` records the path instead.
-                if *next_handle < MAX_LISTENERS
-                    || *next_handle >= CLUSTER_BUS_TOKEN_MIN
-                {
+                if *next_handle < MAX_LISTENERS || *next_handle >= CLUSTER_BUS_TOKEN_MIN {
                     *next_handle = MAX_LISTENERS;
                 }
                 let conn_handle = Token(*next_handle);
                 *next_handle = next_handle.wrapping_add(1);
-                if *next_handle < MAX_LISTENERS
-                    || *next_handle >= CLUSTER_BUS_TOKEN_MIN
-                {
+                if *next_handle < MAX_LISTENERS || *next_handle >= CLUSTER_BUS_TOKEN_MIN {
                     *next_handle = MAX_LISTENERS;
                 }
 
@@ -8809,18 +8828,14 @@ fn accept_connections(
 
         match listener.accept() {
             Ok((mut stream, peer_addr)) => {
-                if *next_handle < MAX_LISTENERS
-                    || *next_handle >= CLUSTER_BUS_TOKEN_MIN
-                {
+                if *next_handle < MAX_LISTENERS || *next_handle >= CLUSTER_BUS_TOKEN_MIN {
                     *next_handle = MAX_LISTENERS;
                 }
                 let conn_handle = Token(*next_handle);
                 *next_handle = next_handle.wrapping_add(1);
                 // Avoid colliding with the reserved listener token range
                 // (0..MAX_LISTENERS) or internal wake/cluster-bus tokens. (frankenredis-jd75g)
-                if *next_handle < MAX_LISTENERS
-                    || *next_handle >= CLUSTER_BUS_TOKEN_MIN
-                {
+                if *next_handle < MAX_LISTENERS || *next_handle >= CLUSTER_BUS_TOKEN_MIN {
                     *next_handle = MAX_LISTENERS;
                 }
 
@@ -9297,10 +9312,7 @@ fn is_direct_bulk_write_command(cmd: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-fn parse_direct_bulk_start(
-    input: &[u8],
-    config: &ParserConfig,
-) -> Option<DirectBulkAccumulator> {
+fn parse_direct_bulk_start(input: &[u8], config: &ParserConfig) -> Option<DirectBulkAccumulator> {
     parse_direct_bulk_start_with_recycled(input, config, &mut None)
 }
 
@@ -9440,9 +9452,7 @@ impl DirectBulkAccumulator {
                                 std::io::IoSliceMut::new(
                                     &mut active.data[active.written..active.target_len],
                                 ),
-                                std::io::IoSliceMut::new(
-                                    &mut active.trailer[active.trailer_len..],
-                                ),
+                                std::io::IoSliceMut::new(&mut active.trailer[active.trailer_len..]),
                             ];
                             reader.read_vectored(&mut iovs)
                         }
@@ -9492,11 +9502,7 @@ impl DirectBulkAccumulator {
                         Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(e) => {
                             if let Err(rpe) = validate_read_path(0, 0, query_buffer_limit, true) {
-                                eprintln!(
-                                    "warn: client read error ({}): {}",
-                                    rpe.reason_code(),
-                                    e
-                                );
+                                eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
                             }
                             return DirectBulkProgress::Closed;
                         }
@@ -9533,11 +9539,7 @@ impl DirectBulkAccumulator {
                         Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(e) => {
                             if let Err(rpe) = validate_read_path(0, 0, query_buffer_limit, true) {
-                                eprintln!(
-                                    "warn: client read error ({}): {}",
-                                    rpe.reason_code(),
-                                    e
-                                );
+                                eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
                             }
                             return DirectBulkProgress::Closed;
                         }
@@ -9596,8 +9598,7 @@ impl DirectBulkAccumulator {
                             &self.tail_buf[payload_start..payload_start + payload_available],
                         );
                         let mut trailer = [0u8; 2];
-                        let trailer_len =
-                            self.tail_buf.len().saturating_sub(payload_end).min(2);
+                        let trailer_len = self.tail_buf.len().saturating_sub(payload_end).min(2);
                         if trailer_len > 0 {
                             let prefix = &self.tail_buf[payload_end..payload_end + trailer_len];
                             if prefix != &b"\r\n"[..trailer_len] {
@@ -9687,9 +9688,11 @@ impl DirectBulkAccumulator {
 }
 
 fn try_start_direct_bulk_accumulator(conn: &mut ClientConnection, config: ParserConfig) -> bool {
-    let Some(acc) =
-        parse_direct_bulk_start_with_recycled(&conn.read_buf, &config, &mut conn.reusable_large_buf)
-    else {
+    let Some(acc) = parse_direct_bulk_start_with_recycled(
+        &conn.read_buf,
+        &config,
+        &mut conn.reusable_large_buf,
+    ) else {
         return false;
     };
     conn.consume_query_prefix(conn.read_buf.len());
@@ -10440,6 +10443,7 @@ fn handle_readable(
     let buf: &mut [u8] = read_scratch;
     let mut noted_read_event = false;
     let mut saw_eof = false;
+    let mut dispatch_chunk_cap = MAX_RETAINED_QUERY_CAPACITY;
     let last_budget_exhausted = loop {
         let Some(conn) = clients.get_mut(&token) else {
             return;
@@ -10533,7 +10537,17 @@ fn handle_readable(
             && conn.large_set_read.is_none()
             && conn.direct_bulk_read.is_none()
         {
-            match conn.stream.read(&mut *buf) {
+            let first_cap = if can_dispatch_large_immediately {
+                let remaining = dispatch_chunk_cap.saturating_sub(conn.read_buf.len());
+                if remaining == 0 {
+                    more_large_stream_readable = true;
+                    break;
+                }
+                buf.len().min(remaining)
+            } else {
+                buf.len()
+            };
+            match conn.stream.read(&mut buf[..first_cap]) {
                 Ok(0) => {
                     saw_eof = true;
                     break;
@@ -10546,14 +10560,20 @@ fn handle_readable(
                         false,
                     ) {
                         Ok(_) => {
-                            conn.read_buf.extend_from_slice(&buf[..n]);
+                            extend_query_buf_bounded(&mut conn.read_buf, &buf[..n]);
                             runtime.track_net_input_bytes(n as u64);
                             read_any = true;
-                            if n < buf.len() && !peer_read_closed {
+                            if n < first_cap && !peer_read_closed {
                                 break;
                             }
-                            if n < buf.len() {
+                            if n < first_cap {
                                 continue;
+                            }
+                            if can_dispatch_large_immediately
+                                && conn.read_buf.len() >= dispatch_chunk_cap
+                            {
+                                more_large_stream_readable = true;
+                                break;
                             }
                             let parser_config = runtime.parser_config();
                             if try_start_large_plain_set_read(conn, parser_config) {
@@ -10681,7 +10701,17 @@ fn handle_readable(
             LARGE_READ_SCRATCH.with(|cell| {
                 let mut scratch = cell.borrow_mut();
                 loop {
-                    match conn.stream.read(&mut scratch[..LARGE_CHUNK]) {
+                    let read_cap = if can_dispatch_large_immediately {
+                        let remaining = dispatch_chunk_cap.saturating_sub(conn.read_buf.len());
+                        if remaining == 0 {
+                            more_large_stream_readable = true;
+                            break;
+                        }
+                        LARGE_CHUNK.min(remaining)
+                    } else {
+                        LARGE_CHUNK
+                    };
+                    match conn.stream.read(&mut scratch[..read_cap]) {
                         Ok(0) => {
                             saw_eof = true;
                             break;
@@ -10695,10 +10725,16 @@ fn handle_readable(
                                 false,
                             ) {
                                 Ok(_) => {
-                                    conn.read_buf.extend_from_slice(&scratch[..n]);
+                                    extend_query_buf_bounded(&mut conn.read_buf, &scratch[..n]);
                                     runtime.track_net_input_bytes(n as u64);
                                     read_any = true;
-                                    if n < LARGE_CHUNK && !peer_read_closed {
+                                    if n < read_cap && !peer_read_closed {
+                                        break;
+                                    }
+                                    if can_dispatch_large_immediately
+                                        && conn.read_buf.len() >= dispatch_chunk_cap
+                                    {
+                                        more_large_stream_readable = true;
                                         break;
                                     }
                                 }
@@ -10812,6 +10848,7 @@ fn handle_readable(
         let prev = runtime.swap_session(session);
 
         let write_buf_before = conn.write_buf.len();
+        let read_buf_len_before = conn.read_buf.len();
         let budget_exhausted = process_buffered_frames(
             token,
             conn,
@@ -10824,6 +10861,16 @@ fn handle_readable(
             ts,
             ts_us,
         );
+        if conn.read_buf.len() < read_buf_len_before {
+            dispatch_chunk_cap = MAX_RETAINED_QUERY_CAPACITY;
+        } else if more_large_stream_readable {
+            dispatch_chunk_cap = dispatch_chunk_cap.saturating_mul(2).min(
+                runtime
+                    .server
+                    .query_buffer_limit
+                    .max(MAX_RETAINED_QUERY_CAPACITY),
+            );
+        }
         record_deferred_buffered_token(token, conn, deferred_tokens, budget_exhausted);
         let output_delta = conn.write_buf.len().saturating_sub(write_buf_before);
         runtime.track_net_output_bytes(output_delta as u64);
@@ -10848,6 +10895,74 @@ fn handle_readable(
             && !paused_tokens.contains(&token)
         {
             continue;
+        }
+        if more_large_stream_readable && !conn.closing && !saw_eof {
+            // Edge-triggered safety: if dispatch paused/blocked/hit budget before
+            // draining the kernel socket to WouldBlock, drain remaining readable
+            // bytes now so unread input is never stranded without another edge.
+            let mut disconnect_on_limit_or_err = false;
+            LARGE_READ_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                loop {
+                    match conn.stream.read(&mut scratch[..LARGE_CHUNK]) {
+                        Ok(0) => {
+                            saw_eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            match validate_read_path(
+                                conn.read_buf.len(),
+                                n,
+                                runtime.server.query_buffer_limit,
+                                false,
+                            ) {
+                                Ok(_) => {
+                                    conn.read_buf.extend_from_slice(&scratch[..n]);
+                                    runtime.track_net_input_bytes(n as u64);
+                                    if n < LARGE_CHUNK && !peer_read_closed {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("warn: client disconnected: {}", e.reason_code());
+                                    disconnect_on_limit_or_err = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            if let Err(rpe) =
+                                validate_read_path(0, 0, runtime.server.query_buffer_limit, true)
+                            {
+                                eprintln!("warn: client read error ({}): {}", rpe.reason_code(), e);
+                            }
+                            disconnect_on_limit_or_err = true;
+                            break;
+                        }
+                    }
+                }
+            });
+            if disconnect_on_limit_or_err {
+                conn.closing = true;
+                closing_tokens.insert(token);
+                clear_disconnected_client_blocking(
+                    token,
+                    conn,
+                    runtime,
+                    blocked_tokens,
+                    blocked_wake_index,
+                    paused_tokens,
+                    deferred_tokens,
+                );
+                return;
+            }
+            conn.session.qbuf_bytes = conn.read_buf.len();
+            conn.session.qbuf_free_bytes =
+                conn.read_buf.capacity().saturating_sub(conn.read_buf.len());
+            runtime.record_client_session(&conn.session);
+            record_deferred_buffered_token(token, conn, deferred_tokens, budget_exhausted);
         }
         break budget_exhausted;
     };
@@ -11064,9 +11179,9 @@ fn process_buffered_frames(
             {
                 let key = std::mem::take(&mut argv[1]);
                 let value = std::mem::take(&mut argv[2]);
-                match runtime.execute_set_with_ttl_owned_or_return(
-                    key, value, &argv[3], &argv[4], ts,
-                ) {
+                match runtime
+                    .execute_set_with_ttl_owned_or_return(key, value, &argv[3], &argv[4], ts)
+                {
                     Ok(response) => {
                         if let Some(recycled) = runtime.take_recycled_large_buf() {
                             conn.reusable_large_buf = Some(recycled);
@@ -11189,8 +11304,8 @@ fn process_buffered_frames(
                             if !blocked_tokens.is_empty()
                                 && !runtime.server.ready_keys.is_empty()
                                 && (!conn.read_buf.is_empty()
-                                || !conn.owned_plain_sets.is_empty()
-                                || !conn.owned_direct_argvs.is_empty())
+                                    || !conn.owned_plain_sets.is_empty()
+                                    || !conn.owned_direct_argvs.is_empty())
                                 && !conn.closing
                             {
                                 budget_exhausted = true;
@@ -11311,8 +11426,8 @@ fn process_buffered_frames(
                             if !blocked_tokens.is_empty()
                                 && !runtime.server.ready_keys.is_empty()
                                 && (!conn.read_buf.is_empty()
-                                || !conn.owned_plain_sets.is_empty()
-                                || !conn.owned_direct_argvs.is_empty())
+                                    || !conn.owned_plain_sets.is_empty()
+                                    || !conn.owned_direct_argvs.is_empty())
                                 && !conn.closing
                             {
                                 budget_exhausted = true;
@@ -19722,8 +19837,8 @@ fn process_buffered_frames(
                             if !blocked_tokens.is_empty()
                                 && !runtime.server.ready_keys.is_empty()
                                 && (!conn.read_buf.is_empty()
-                                || !conn.owned_plain_sets.is_empty()
-                                || !conn.owned_direct_argvs.is_empty())
+                                    || !conn.owned_plain_sets.is_empty()
+                                    || !conn.owned_direct_argvs.is_empty())
                                 && !conn.closing
                             {
                                 budget_exhausted = true;
@@ -42528,7 +42643,20 @@ fn process_argv_frame(
     // multibulk path reuses a per-pass scratch arena. (frankenredis-8yfmt,
     // frankenredis-08d0x)
     let asking_before_command = runtime.client_session().is_cluster_asking();
-    let response = execute_with_busy_script_barrier(runtime, argv, ts, ts_us);
+    let command = argv.first().map_or(&[][..], Vec::as_slice);
+    let (response, end_debug) = if conn.script_debug.is_some()
+        || (command.eq_ignore_ascii_case(b"SCRIPT")
+            && argv
+                .get(1)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"DEBUG")))
+    {
+        dispatch_debug_command(conn, runtime, argv, ts, ts_us)
+    } else {
+        (
+            execute_with_busy_script_barrier(runtime, argv, ts, ts_us),
+            false,
+        )
+    };
     if runtime.has_pending_pubsub() {
         runtime.encode_eviction_pushes_before_reply(&mut conn.write_buf);
     }
@@ -42702,7 +42830,78 @@ fn process_argv_frame(
     drain_pending_pubsub_to_connection(runtime, conn);
     response.drop_iteratively();
 
+    if end_debug {
+        conn.closing = true;
+        closing_tokens.insert(token);
+        return ProcessArgvAction::BreakAfterConsume;
+    }
     ProcessArgvAction::Continue
+}
+
+/// One connection owns the arm. Give only its next EVAL a duplicate of
+/// the same nonblocking descriptor. No nested event loop or process fork.
+#[inline(never)]
+fn dispatch_debug_command(
+    conn: &mut ClientConnection,
+    runtime: &mut Runtime,
+    argv: &[Vec<u8>],
+    ts: u64,
+    ts_us: u64,
+) -> (RespFrame, bool) {
+    use fr_command::lua_eval::debugger::{Request, dispatch};
+
+    let command = argv.first().map_or(&[][..], Vec::as_slice);
+    let configure = command.eq_ignore_ascii_case(b"SCRIPT")
+        && argv
+            .get(1)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"DEBUG"));
+    let pending = conn.has_pending_output() || !conn.sharded_replies.is_idle();
+    let request = if configure && pending {
+        Some(Request::PendingReplies)
+    } else if let Some(mode) = conn.script_debug {
+        if command.eq_ignore_ascii_case(b"EXEC") {
+            Some(Request::Transaction)
+        } else if command.eq_ignore_ascii_case(b"EVALSHA")
+            || command.eq_ignore_ascii_case(b"EVALSHA_RO")
+        {
+            Some(Request::Digest)
+        } else if command.eq_ignore_ascii_case(b"EVAL") || command.eq_ignore_ascii_case(b"EVAL_RO")
+        {
+            let stream = match &conn.stream {
+                ClientStream::Tcp(socket) if !pending && !conn.uring_read_active => {
+                    clone_writer_stream(socket).ok()
+                }
+                _ => None,
+            };
+            Some(Request::Eval {
+                isolated: mode == ScriptDebugMode::Isolated,
+                stream,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut execute = || execute_with_busy_script_barrier(runtime, argv, ts, ts_us);
+    let (response, consumed) = match request {
+        Some(request) => dispatch(request, execute),
+        None => (execute(), false),
+    };
+    if consumed {
+        conn.script_debug = None;
+    } else if configure && matches!(&response, RespFrame::SimpleString(s) if s == "OK") {
+        conn.script_debug = match argv.get(2) {
+            Some(mode) if mode.eq_ignore_ascii_case(b"YES") => Some(ScriptDebugMode::Isolated),
+            Some(mode) if mode.eq_ignore_ascii_case(b"SYNC") => Some(ScriptDebugMode::Sync),
+            _ => None,
+        };
+    } else if command.eq_ignore_ascii_case(b"RESET")
+        && matches!(&response, RespFrame::SimpleString(s) if s == "RESET")
+    {
+        conn.script_debug = None;
+    }
+    (response, consumed)
 }
 
 // (frankenredis-iqicb) Ask before draining. This runs after EVERY command for EVERY
@@ -46700,7 +46899,7 @@ fn drain_uring_completions(
             // its bytes until here; discard them without rearming the socket.
             write_tokens.remove(&token);
             ensure_main_writable_disarmed(token, conn, poll);
-            conn.session.output_buffer_bytes = conn.pending_output_bytes();
+            sync_client_output_memory(runtime, conn);
             continue;
         }
 
@@ -46708,7 +46907,7 @@ fn drain_uring_completions(
             fr_uring::SendOutcome::Wrote(0) => {
                 conn.write_failed = true;
                 conn.closing = true;
-                conn.session.output_buffer_bytes = conn.pending_output_bytes();
+                sync_client_output_memory(runtime, conn);
                 closing_tokens.insert(token);
             }
             fr_uring::SendOutcome::Wrote(n) if n > pending => {
@@ -46721,13 +46920,16 @@ fn drain_uring_completions(
                 if conn.write_buf.is_empty() {
                     let mut reclaimed = completion.bytes;
                     reclaimed.clear();
+                    if reclaimed.capacity() > MAX_RETAINED_QUERY_CAPACITY {
+                        reclaimed.shrink_to(16_384);
+                    }
                     conn.write_buf = reclaimed;
                     conn.write_pos = 0;
-                    conn.session.output_buffer_bytes = 0;
+                    sync_client_output_memory(runtime, conn);
                     write_tokens.remove(&token);
                     ensure_main_writable_disarmed(token, conn, poll);
                 } else {
-                    conn.session.output_buffer_bytes = conn.pending_output_bytes();
+                    sync_client_output_memory(runtime, conn);
                     write_tokens.insert(token);
                     ensure_main_writable_disarmed(token, conn, poll);
                 }
@@ -46735,13 +46937,13 @@ fn drain_uring_completions(
             fr_uring::SendOutcome::Wrote(n) => {
                 conn.note_replica_output_progress(n);
                 restore_uring_unsent_bytes(conn, completion.bytes, completion.start + n);
-                conn.session.output_buffer_bytes = conn.pending_output_bytes();
+                sync_client_output_memory(runtime, conn);
                 write_tokens.insert(token);
                 ensure_main_writable_disarmed(token, conn, poll);
             }
             fr_uring::SendOutcome::WouldBlock => {
                 restore_uring_unsent_bytes(conn, completion.bytes, completion.start);
-                conn.session.output_buffer_bytes = conn.pending_output_bytes();
+                sync_client_output_memory(runtime, conn);
                 arm_main_writable(token, conn, poll, write_tokens);
             }
             fr_uring::SendOutcome::Failed(errno) => {
@@ -46751,7 +46953,7 @@ fn drain_uring_completions(
                 );
                 conn.write_failed = true;
                 conn.closing = true;
-                conn.session.output_buffer_bytes = conn.pending_output_bytes();
+                sync_client_output_memory(runtime, conn);
                 closing_tokens.insert(token);
             }
         }
@@ -46875,14 +47077,14 @@ fn drive_client_output_inner(
 
     if conn.output_in_flight() {
         ctx.write_tokens.insert(token);
-        conn.session.output_buffer_bytes = conn.pending_output_bytes();
+        sync_client_output_memory(ctx.runtime, conn);
         ensure_main_writable_disarmed(token, conn, ctx.poll);
         return;
     }
 
     if conn.write_buf.is_empty() {
         ctx.write_tokens.remove(&token);
-        conn.session.output_buffer_bytes = 0;
+        sync_client_output_memory(ctx.runtime, conn);
         ensure_main_writable_disarmed(token, conn, ctx.poll);
         return;
     }
@@ -46898,7 +47100,7 @@ fn drive_client_output_inner(
     // because the CQ path drives the retry; a WouldBlock outcome re-arms it.
     if allow_sync_fallback && uring_writes_active() {
         ctx.write_tokens.insert(token);
-        conn.session.output_buffer_bytes = conn.pending_output_bytes();
+        sync_client_output_memory(ctx.runtime, conn);
         ensure_main_writable_disarmed(token, conn, ctx.poll);
         return;
     }
@@ -46924,7 +47126,7 @@ fn drive_client_output_inner(
             Ok(true) => {
                 ctx.runtime.note_write_event();
                 ctx.write_tokens.remove(&token);
-                conn.session.output_buffer_bytes = 0;
+                sync_client_output_memory(ctx.runtime, conn);
                 ensure_main_writable_disarmed(token, conn, ctx.poll);
                 return;
             }
@@ -46935,6 +47137,7 @@ fn drive_client_output_inner(
             Err(_) => {
                 conn.write_failed = true;
                 conn.closing = true;
+                sync_client_output_memory(ctx.runtime, conn);
                 ctx.closing_tokens.insert(token);
                 return;
             }
@@ -46954,7 +47157,7 @@ fn drive_client_output_inner(
         match pool.try_enqueue(token, writer_stream, bytes, start) {
             Ok(()) => {
                 conn.writer_in_flight_bytes = pending_len;
-                conn.session.output_buffer_bytes = conn.pending_output_bytes();
+                sync_client_output_memory(ctx.runtime, conn);
                 ctx.write_tokens.insert(token);
                 ensure_main_writable_disarmed(token, conn, ctx.poll);
                 return;
@@ -46972,7 +47175,25 @@ fn drive_client_output_inner(
     // output (with no writer-pool handoff taken), so arm WRITABLE directly
     // without issuing a redundant back-to-back write syscall.
     arm_main_writable(token, conn, ctx.poll, ctx.write_tokens);
-    conn.session.output_buffer_bytes = conn.pending_output_bytes();
+    sync_client_output_memory(ctx.runtime, conn);
+}
+
+fn extend_query_buf_bounded(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let needed = buf.len().saturating_add(bytes.len());
+    if needed > buf.capacity() && needed <= MAX_RETAINED_QUERY_CAPACITY {
+        let target = needed.next_power_of_two().min(MAX_RETAINED_QUERY_CAPACITY);
+        buf.reserve_exact(target.saturating_sub(buf.len()));
+    }
+    buf.extend_from_slice(bytes);
+}
+
+fn sync_client_output_memory(runtime: &mut Runtime, conn: &mut ClientConnection) {
+    let pending = conn.pending_output_bytes();
+    let rbs = conn.write_buf.capacity().max(16_384);
+    conn.session.output_buffer_bytes = pending;
+    conn.session.reply_buffer_size = rbs;
+    conn.session.reply_buffer_peak = conn.session.reply_buffer_peak.max(rbs);
+    runtime.update_client_output_buffer_bytes(conn.session.client_id, pending, rbs);
 }
 
 fn ensure_main_writable_disarmed(token: Token, conn: &mut ClientConnection, poll: &mut Poll) {
@@ -47072,7 +47293,7 @@ fn drain_writer_completions(
             // Returned worker bytes must not become another pending write.
             write_tokens.remove(&completion.token);
             ensure_main_writable_disarmed(completion.token, conn, poll);
-            conn.session.output_buffer_bytes = conn.pending_output_bytes();
+            sync_client_output_memory(runtime, conn);
             continue;
         }
 
@@ -47082,7 +47303,7 @@ fn drain_writer_completions(
                 if conn.write_buf.is_empty() {
                     write_tokens.remove(&completion.token);
                     ensure_main_writable_disarmed(completion.token, conn, poll);
-                    conn.session.output_buffer_bytes = 0;
+                    sync_client_output_memory(runtime, conn);
                 } else {
                     drive_client_output(
                         completion.token,
@@ -47100,14 +47321,14 @@ fn drain_writer_completions(
             }
             WriterCompletionStatus::WouldBlock => {
                 prefix_writer_unsent_bytes(conn, completion.bytes);
-                conn.session.output_buffer_bytes = conn.pending_output_bytes();
+                sync_client_output_memory(runtime, conn);
                 arm_main_writable(completion.token, conn, poll, write_tokens);
             }
             WriterCompletionStatus::Failed(err) => {
                 eprintln!("warn: client write error: {err}");
                 conn.write_failed = true;
                 conn.closing = true;
-                conn.session.output_buffer_bytes = conn.pending_output_bytes();
+                sync_client_output_memory(runtime, conn);
                 closing_tokens.insert(completion.token);
             }
         }
@@ -53690,7 +53911,8 @@ mod tests {
     }
 
     #[test]
-    fn direct_bulk_accumulator_64x4kb_fragmented_stream_has_zero_re_zero_fill_and_preserves_pipeline_j6rnr() {
+    fn direct_bulk_accumulator_64x4kb_fragmented_stream_has_zero_re_zero_fill_and_preserves_pipeline_j6rnr()
+     {
         struct ChunkedReader<'a> {
             data: &'a [u8],
             pos: usize,
@@ -53699,7 +53921,10 @@ mod tests {
         impl std::io::Read for ChunkedReader<'_> {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 if self.pos >= self.data.len() {
-                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "eagain"));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "eagain",
+                    ));
                 }
                 let n = (self.data.len() - self.pos)
                     .min(self.chunk_size)
@@ -53787,8 +54012,12 @@ mod tests {
             chunk_size: 4096,
         };
         let (warm_argv, warm_tail, warm_tel) = loop {
-            match warm_acc.drive_from_reader(&mut warm_reader, &mut scratch, &cfg, 1024 * 1024 * 1024)
-            {
+            match warm_acc.drive_from_reader(
+                &mut warm_reader,
+                &mut scratch,
+                &cfg,
+                1024 * 1024 * 1024,
+            ) {
                 crate::DirectBulkProgress::Complete {
                     argv,
                     trailing_bytes,
@@ -53866,8 +54095,8 @@ mod tests {
             crate::parse_direct_bulk_start(&wire[..initial_prefix_len], &tiny_cfg).is_none(),
             "bulk exceeding max_bulk_len must stay on canonical parser error path"
         );
-        let mut limit_acc = crate::parse_direct_bulk_start(&wire[..initial_prefix_len], &cfg)
-            .expect("valid start");
+        let mut limit_acc =
+            crate::parse_direct_bulk_start(&wire[..initial_prefix_len], &cfg).expect("valid start");
         let mut limit_reader = ChunkedReader {
             data: &wire[initial_prefix_len..],
             pos: 0,
@@ -68828,6 +69057,48 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
         assert!(conn.read_buf.is_empty());
         assert_eq!(conn.session.qbuf_bytes, 0);
         assert_eq!(conn.session.qbuf_free_bytes, capacity);
+    }
+
+    #[test]
+    fn extend_query_buf_bounded_avoids_overshoot_and_try_flush_shrinks_large_reply() {
+        let mut buf = Vec::with_capacity(crate::INITIAL_QUERY_CAPACITY);
+        buf.extend_from_slice(&[b'x'; 500]);
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..3 {
+            crate::extend_query_buf_bounded(&mut buf, &chunk);
+        }
+        let rem = crate::MAX_RETAINED_QUERY_CAPACITY - buf.len();
+        crate::extend_query_buf_bounded(&mut buf, &chunk[..rem]);
+        assert_eq!(buf.len(), crate::MAX_RETAINED_QUERY_CAPACITY);
+        assert_eq!(buf.capacity(), crate::MAX_RETAINED_QUERY_CAPACITY);
+
+        let mut runtime = Runtime::default_strict();
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut conn = crate::ClientConnection::new(
+            mio::net::TcpStream::from_std(stream),
+            runtime.new_session(),
+            1000,
+        );
+        conn.write_buf = vec![b'r'; 320_011];
+        conn.session.output_buffer_bytes = conn.write_buf.len();
+        runtime.record_client_session(&conn.session);
+        conn.write_pos = conn.write_buf.len();
+        assert!(conn.try_flush().unwrap());
+        assert!(conn.write_buf.capacity() <= 32_768);
+        crate::sync_client_output_memory(&mut runtime, &mut conn);
+        assert_eq!(conn.session.output_buffer_bytes, 0);
+        let info = runtime.execute_frame(replica_handshake_frame(&[b"INFO", b"memory"]), 1001);
+        let RespFrame::BulkString(Some(body)) = info else {
+            panic!("expected INFO memory bulk string: {info:?}");
+        };
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("mem_clients_normal:432\r\n"),
+            "flushed output buffer leaked into INFO memory: {text}"
+        );
     }
 
     #[test]

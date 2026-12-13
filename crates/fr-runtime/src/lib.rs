@@ -122,8 +122,20 @@ const AUTH_BACKOFF_MAX_PEERS: usize = 4096;
 const AUTH_BACKOFF_FREE_ATTEMPTS: u32 = 5;
 const AUTH_BACKOFF_BASE_MS: u64 = 250;
 const AUTH_BACKOFF_MAX_DELAY_MS: u64 = 30_000;
+const MAXMEMORY_DENIAL: &str = "OOM command not allowed when used memory > 'maxmemory'.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Redis 7.2.4 evict.c::evictionTimeLimitUs. Convert the validated setting
+/// once at CONFIG commit, outside the per-command admission path.
+fn eviction_time_limit(tenacity: u8) -> Option<std::time::Duration> {
+    let micros = match tenacity {
+        0..=10 => 50 * u64::from(tenacity),
+        11..=99 => (500.0 * 1.15_f64.powf(f64::from(tenacity - 10))) as u64,
+        _ => return None,
+    };
+    Some(std::time::Duration::from_micros(micros))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum AuthBackoffKey {
     Ip(std::net::IpAddr),
     Client(u64),
@@ -132,42 +144,45 @@ enum AuthBackoffKey {
 #[derive(Debug, Clone, Copy, Default)]
 struct AuthBackoffEntry {
     consecutive_failures: u32,
-    blocked_until_ms: u64,
-    last_failure_ms: u64,
+    // A deadline just beyond u64::MAX must still protect the last tick.
+    blocked_until_ms: u128,
 }
 
 #[derive(Debug, Clone, Default)]
 struct AuthBackoffTracker {
     entries: HashMap<AuthBackoffKey, AuthBackoffEntry>,
+    // Exactly one record per peer, including peers in the free window.
+    // A full table can reclaim one expired slot without walking every client
+    // or choosing a victim based on randomized hash iteration order.
+    deadlines: BTreeSet<(u128, AuthBackoffKey)>,
 }
 
 impl AuthBackoffTracker {
-    fn remaining_backoff_ms(&mut self, key: AuthBackoffKey, now_ms: u64) -> Option<u64> {
+    fn remaining_backoff_ms(&self, key: AuthBackoffKey, now_ms: u64) -> Option<u64> {
         let entry = self.entries.get(&key)?;
-        if now_ms < entry.blocked_until_ms {
-            Some(entry.blocked_until_ms.saturating_sub(now_ms))
-        } else {
-            None
-        }
+        let remaining = entry.blocked_until_ms.saturating_sub(u128::from(now_ms));
+        (remaining != 0).then(|| {
+            u64::try_from(remaining)
+                .unwrap_or(u64::MAX)
+                .min(AUTH_BACKOFF_MAX_DELAY_MS)
+        })
     }
 
-    fn record_failure(&mut self, key: AuthBackoffKey, now_ms: u64) -> (u32, u64) {
-        if !self.entries.contains_key(&key) && self.entries.len() >= AUTH_BACKOFF_MAX_PEERS {
-            // Evict expired cooldown entries first; if still full, evict oldest failure.
-            self.entries
-                .retain(|_, entry| now_ms < entry.blocked_until_ms);
-            if self.entries.len() >= AUTH_BACKOFF_MAX_PEERS
-                && let Some((&oldest_key, _)) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_failure_ms)
-            {
-                self.entries.remove(&oldest_key);
+    /// None means every slot is actively cooling down. The failed login
+    /// keeps its original denial without cancelling another peer's defense.
+    fn record_failure(&mut self, key: AuthBackoffKey, now_ms: u64) -> Option<(u32, u64)> {
+        if let Some(previous) = self.entries.get(&key) {
+            self.deadlines.remove(&(previous.blocked_until_ms, key));
+        } else if self.entries.len() >= AUTH_BACKOFF_MAX_PEERS {
+            let &(deadline, victim) = self.deadlines.first()?;
+            if deadline > u128::from(now_ms) {
+                return None;
             }
+            self.deadlines.pop_first();
+            self.entries.remove(&victim);
         }
         let entry = self.entries.entry(key).or_default();
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        entry.last_failure_ms = now_ms;
         let delay_ms = if entry.consecutive_failures >= AUTH_BACKOFF_FREE_ATTEMPTS {
             let shift = (entry.consecutive_failures - AUTH_BACKOFF_FREE_ATTEMPTS).min(7);
             AUTH_BACKOFF_BASE_MS
@@ -176,12 +191,19 @@ impl AuthBackoffTracker {
         } else {
             0
         };
-        entry.blocked_until_ms = now_ms.saturating_add(delay_ms);
-        (entry.consecutive_failures, delay_ms)
+        entry.blocked_until_ms = if delay_ms == 0 {
+            0
+        } else {
+            u128::from(now_ms) + u128::from(delay_ms)
+        };
+        self.deadlines.insert((entry.blocked_until_ms, key));
+        Some((entry.consecutive_failures, delay_ms))
     }
 
     fn record_success(&mut self, key: AuthBackoffKey) {
-        self.entries.remove(&key);
+        if let Some(entry) = self.entries.remove(&key) {
+            self.deadlines.remove(&(entry.blocked_until_ms, key));
+        }
     }
 
     #[cfg(test)]
@@ -207,7 +229,9 @@ pub fn current_process_thread_count() -> Option<usize> {
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_proc_status_threads(status: &str) -> Option<usize> {
-    let mut fields = status.lines().filter_map(|line| line.strip_prefix("Threads:"));
+    let mut fields = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("Threads:"));
     let count = fields.next()?.trim().parse::<usize>().ok()?;
     (count > 0 && fields.next().is_none()).then_some(count)
 }
@@ -5295,7 +5319,7 @@ pub struct ServerState {
     maxmemory_bytes: usize,
     maxmemory_not_counted_bytes: usize,
     maxmemory_eviction_sample_limit: usize,
-    maxmemory_eviction_max_cycles: usize,
+    maxmemory_eviction_budget: fr_store::EvictionBudget,
     eviction_safety_gate: EvictionSafetyGateState,
     last_eviction_loop: Option<EvictionLoopResult>,
     active_expire_db_cursor: usize,
@@ -5623,6 +5647,9 @@ pub struct ServerState {
     /// Flag set when REPLICAOF/SLAVEOF changes should force the event loop
     /// to reset replica sync state (drop primary connection and reconnect).
     replica_reconfigure_requested: bool,
+    /// A failed first connection to a new cluster parent must not make
+    /// the previous parent's partial synchronization history eligible.
+    cluster_full_sync_required: bool,
     /// Pending CONFIG SET port change for the standalone server event loop to
     /// rebind the listening socket to. (frankenredis-zyx9q)
     pending_port_change: Option<u16>,
@@ -5699,14 +5726,12 @@ impl Default for ServerState {
             // --maxmemory-policy allkeys-lru`: redis evicted 143,334 keys and never
             // errored; fr evicted 450 and then answered `-OOM`.
             //
-            // Selection is O(1) now (`KeyDict::random_sample`), so the budget can
-            // express what upstream actually does -- free until under the limit --
-            // while still bounding the work one command may do, which is what keeps
-            // a single-threaded event loop responsive. Upstream bounds the same loop
-            // by TIME via `maxmemory-eviction-tenacity`; a cycle cap is the same
-            // idea with a cheaper check, and the loop still exits early the moment
-            // pressure clears or no candidate can be found.
-            maxmemory_eviction_max_cycles: 16_384,
+            // A timer yield admits the write and schedules continuation.
+            // The independent work cap still applies at tenacity 100.
+            maxmemory_eviction_budget: fr_store::EvictionBudget {
+                max_cycles: 16_384,
+                time_limit: eviction_time_limit(10),
+            },
             eviction_safety_gate: EvictionSafetyGateState::default(),
             last_eviction_loop: None,
             active_expire_db_cursor: 0,
@@ -5812,6 +5837,7 @@ impl Default for ServerState {
             pending_client_kills: Vec::new(),
             pending_client_memory_evictions: HashSet::new(),
             replica_reconfigure_requested: false,
+            cluster_full_sync_required: false,
             pending_port_change: None,
             listener_rebind_enabled: false,
             bind_addrs: Vec::new(),
@@ -6813,7 +6839,7 @@ impl ServerState {
         self.store.maxmemory_bytes_live = maxmemory_bytes;
         self.maxmemory_not_counted_bytes = not_counted_bytes;
         self.maxmemory_eviction_sample_limit = sample_limit.max(1);
-        self.maxmemory_eviction_max_cycles = max_cycles;
+        self.maxmemory_eviction_budget.max_cycles = max_cycles;
     }
 
     pub fn set_eviction_safety_gate(&mut self, safety_gate: EvictionSafetyGateState) {
@@ -8174,6 +8200,10 @@ pub struct ActiveExpireCycleStats {
     pub evicted_keys: usize,
 }
 
+// Share the socket rejection fingerprint limit with dispatch diagnostics.
+// The cap applies to optional evidence, never to the accepted request size.
+const REJECTION_DIGEST_BYTES: usize = 64;
+
 /// Source for the lazily-computed `input_digest` recorded in the evidence
 /// ledger. The digest is only materialized when the ledger is enabled and a
 /// threat event actually fires, so the success path pays nothing.
@@ -8181,18 +8211,38 @@ enum ThreatInputDigestSource<'a> {
     Frame(&'a RespFrame),
     Argv(&'a [Vec<u8>]),
     Bytes(&'a [u8]),
+    OverBudget,
     /// Pre-computed bytes (e.g. for TLS config events where the source is a
     /// rendered debug string, not a wire frame).
     Owned(Vec<u8>),
 }
 
-impl ThreatInputDigestSource<'_> {
+impl<'a> ThreatInputDigestSource<'a> {
+    /// Charge the canonical RESP2 shape before copying any rejected argument.
+    /// Even an empty argument consumes framing bytes, so this also bounds the
+    /// number of lengths inspected. A structured integer or simple string
+    /// needs no more space than its canonical bulk representation.
+    fn rejected_command(frame: Option<&'a RespFrame>, argv: &'a [Vec<u8>]) -> Self {
+        let digits = |n: usize| n.checked_ilog10().unwrap_or(0) as usize + 1;
+        let mut size = 3 + digits(argv.len());
+        for arg in argv {
+            size = size
+                .saturating_add(5 + digits(arg.len()))
+                .saturating_add(arg.len());
+            if size > REJECTION_DIGEST_BYTES {
+                return Self::OverBudget;
+            }
+        }
+        frame.map_or(Self::Argv(argv), Self::Frame)
+    }
+
     fn digest(&self) -> String {
         match self {
             Self::Frame(frame) => digest_bytes(&frame.to_bytes()),
             Self::Argv(argv) => digest_bytes(&argv_to_resp_bytes(argv)),
             Self::Bytes(bytes) => digest_bytes(bytes),
             Self::Owned(bytes) => digest_bytes(bytes),
+            Self::OverBudget => "unavailable:over-budget".into(),
         }
     }
 }
@@ -8552,7 +8602,9 @@ fn preserve_store_load_context(replacement: &mut Store, original: &Store) {
     replacement.forward_hash_field_ttl_enabled = original.forward_hash_field_ttl_enabled;
     replacement.active_expire_enabled = original.active_expire_enabled;
     replacement.pause_cron = original.pause_cron;
-    replacement.last_debug_log.clone_from(&original.last_debug_log);
+    replacement
+        .last_debug_log
+        .clone_from(&original.last_debug_log);
     replacement.track_del_removed = original.track_del_removed;
     replacement
         .cluster_preferred_endpoint_type
@@ -8867,7 +8919,9 @@ impl Runtime {
     }
 
     pub fn load_sentinel_config_file(&mut self, path: &std::path::Path) -> Result<(), String> {
-        let text = std::fs::read_to_string(path)
+        let text = fr_config::SensitiveFile::Sentinel
+            .open(path)
+            .and_then(std::io::read_to_string)
             .map_err(|err| format!("Failed to read sentinel config '{}': {err}", path.display()))?;
         self.server.store.sentinel_parse_config(&text)
     }
@@ -9002,7 +9056,7 @@ impl Runtime {
         self.server.cluster_last_vote_epoch = state.last_vote_epoch;
         self.server.store.cluster_bus.last_vote_epoch = state.last_vote_epoch;
         self.server.cluster_config = Some(file);
-        self.sync_cluster_replication_role();
+        self.sync_cluster_replication_role(true);
         self.server.pending_cluster_topology_change = true;
         Ok(())
     }
@@ -9010,7 +9064,7 @@ impl Runtime {
     /// Static cluster membership selects the same upstream transport used by
     /// REPLICAOF. Install the role before loading persistence so replica expiry
     /// ownership is also correct during startup and FULLRESYNC replacement.
-    fn sync_cluster_replication_role(&mut self) {
+    fn sync_cluster_replication_role(&mut self, changed_parent: bool) {
         let target = self
             .server
             .store
@@ -9018,20 +9072,25 @@ impl Runtime {
             .map(|primary| (primary.ip.clone(), primary.port));
         let Some((host, port)) = target else {
             if self.server.store.cluster_replica_of.is_none() {
+                self.server.cluster_full_sync_required = false;
                 self.promote_to_primary();
             }
             return;
         };
-        if matches!(
-            &self.server.replication_runtime_state.role,
-            ReplicationRoleState::Replica {
-                host: current_host,
-                port: current_port,
-                ..
-            } if *current_host == host && *current_port == port
-        ) {
+        if !changed_parent
+            && matches!(
+                &self.server.replication_runtime_state.role,
+                ReplicationRoleState::Replica {
+                    host: current_host,
+                    port: current_port,
+                    ..
+                } if *current_host == host && *current_port == port
+            )
+        {
             return;
         }
+        self.discard_incomplete_replication_unit();
+        self.server.cluster_full_sync_required = true;
         self.server.replication_runtime_state.role = ReplicationRoleState::Replica {
             host,
             port,
@@ -9062,7 +9121,11 @@ impl Runtime {
                 ReplicationRoleState::Replica { .. } => 0,
             };
         for peer in self.server.store.cluster_peers.values_mut() {
-            let has_bus_runtime = self.server.store.cluster_bus.has_peer_runtime(&peer.node_id);
+            let has_bus_runtime = self
+                .server
+                .store
+                .cluster_bus
+                .has_peer_runtime(&peer.node_id);
             if peer.replica_of.as_deref() != Some(self.server.store.cluster_node_id.as_str()) {
                 if !has_bus_runtime {
                     peer.replication_offset = 0;
@@ -9310,7 +9373,10 @@ impl Runtime {
         }
         self.server.store.cluster_node_timeout_ms = self.server.cluster_node_timeout;
         self.refresh_cluster_replication_offsets();
-        fr_store::cluster_bus_tick(&mut self.server.store.cluster_bus_view(), now_ms);
+        let mut view = self.server.store.cluster_bus_view();
+        view.migration_barrier = self.server.cluster_migration_barrier;
+        view.replica_no_failover |= self.server.cluster_full_sync_required;
+        fr_store::cluster_bus_tick(&mut view, now_ms);
         self.server.cluster_last_vote_epoch = self
             .server
             .cluster_last_vote_epoch
@@ -9419,7 +9485,7 @@ impl Runtime {
             }
         }
         if need_role_sync {
-            self.sync_cluster_replication_role();
+            self.sync_cluster_replication_role(true);
             self.server.pending_cluster_topology_change = true;
         }
         if need_save {
@@ -9633,9 +9699,7 @@ impl Runtime {
     /// table so Sentinel wire probes/failovers honor renamed commands.
     #[must_use]
     pub fn sentinel_mapped_command(&self, master_name: &str, cmd: &str) -> String {
-        self.server
-            .store
-            .sentinel_mapped_command(master_name, cmd)
+        self.server.store.sentinel_mapped_command(master_name, cmd)
     }
 
     #[must_use]
@@ -11118,6 +11182,9 @@ impl Runtime {
         let reply = parse_psync_reply(reply_line).map_err(|_| PersistError::InvalidFrame)?;
         match reply {
             PsyncReply::Continue { replid } => {
+                if self.server.cluster_full_sync_required {
+                    return Err(PersistError::InvalidFrame);
+                }
                 // Validate the complete prefix before changing replication
                 // identity or executing anything. Keep the original spans:
                 // re-encoding records would change PSYNC byte positions.
@@ -11294,6 +11361,7 @@ impl Runtime {
                 self.server.replication_runtime_state.secondary_replid = None;
                 self.disconnect_downstream_replicas();
                 self.server.replication_ack_state.primary_offset = offset;
+                self.server.cluster_full_sync_required = false;
                 // The received snapshot has replaced memory, not the durable
                 // AOF generation. Its frontier becomes valid after the rewrite.
                 self.server.replication_ack_state.local_fsync_offset = ReplOffset(0);
@@ -11333,6 +11401,9 @@ impl Runtime {
         else {
             return None;
         };
+        if self.server.cluster_full_sync_required {
+            return Some(("?".to_owned(), -1));
+        }
         if *state == "reconnect" || self.is_failover_in_progress() {
             // Redis 7.2.4 slaveTryPartialResynchronization sends reploff + 1:
             // ACK/INFO name the last applied byte; PSYNC names the next byte.
@@ -12130,6 +12201,23 @@ impl Runtime {
         }
         self.server.store.stat_clients_normal_mem_bytes = normal_total;
         self.server.store.stat_clients_replica_mem_bytes = replica_total;
+    }
+
+    /// Synchronize a client's output-buffer snapshot in `client_sessions` after
+    /// socket flush / async write completion drains `write_buf`, so `INFO memory`,
+    /// `MEMORY STATS`, `CLIENT LIST`, and `maxmemory` never charge stale bytes
+    /// from an already-transmitted reply.
+    pub fn update_client_output_buffer_bytes(
+        &mut self,
+        client_id: u64,
+        output_buffer_bytes: usize,
+        reply_buffer_size: usize,
+    ) {
+        if let Some(session) = self.server.client_sessions.get_mut(&client_id) {
+            session.output_buffer_bytes = output_buffer_bytes;
+            session.reply_buffer_size = reply_buffer_size;
+            session.reply_buffer_peak = session.reply_buffer_peak.max(reply_buffer_size);
+        }
     }
 
     /// (frankenredis-jrqgd) Feed a pre-dispatch sample of a client's
@@ -13372,11 +13460,7 @@ impl Runtime {
             }
         }
         for (pair, by_prefix) in bcast_invalidations {
-            let pending = self
-                .server
-                .tracking_bcast_pending
-                .entry(pair)
-                .or_default();
+            let pending = self.server.tracking_bcast_pending.entry(pair).or_default();
             for (prefix, keys) in by_prefix {
                 pending.entry(prefix).or_default().extend(keys);
             }
@@ -15355,7 +15439,9 @@ impl Runtime {
                 self.server.aof_only_record_count = 0;
                 self.server.aof_disk_flushed_records = 0;
             }
-            self.server.aof_fast_buf.extend_from_slice(b"*3\r\n$3\r\nSET\r\n");
+            self.server
+                .aof_fast_buf
+                .extend_from_slice(b"*3\r\n$3\r\nSET\r\n");
             self.server.aof_fast_buf.extend_from_slice(&raw_wire[13..]);
             let next_offset = self
                 .server
@@ -17396,7 +17482,10 @@ impl Runtime {
         };
 
         let start = self.chained_command_start();
-        let recycled = self.server.store.set_plain_owned_recycling(key, value, now_ms);
+        let recycled = self
+            .server
+            .store
+            .set_plain_owned_recycling(key, value, now_ms);
         let elapsed_us = self.finish_chained_command(start);
         if recycled.is_some() {
             self.recycled_large_buf = recycled;
@@ -53093,16 +53182,6 @@ impl Runtime {
                         "ERR Protocol error: too many arguments (limit: {})",
                         MAX_COMMAND_ARITY
                     ));
-                    // Cold path: hash the original frame when present, else a
-                    // byte-identical reconstruction from argv. (frankenredis-8yfmt)
-                    let recon;
-                    let digest_frame: &RespFrame = match frame {
-                        Some(f) => f,
-                        None => {
-                            recon = fr_command::argv_to_command_frame(argv);
-                            &recon
-                        }
-                    };
                     self.record_threat_event(ThreatEventInput {
                         now_ms,
                         packet_id,
@@ -53116,7 +53195,7 @@ impl Runtime {
                             argv.len(),
                             MAX_COMMAND_ARITY
                         ),
-                        input_source: ThreatInputDigestSource::Frame(digest_frame),
+                        input_source: ThreatInputDigestSource::rejected_command(frame, argv),
                         output: &reply,
                     });
                     return reply;
@@ -53400,7 +53479,7 @@ impl Runtime {
             ]));
         }
         if command_arity_ok
-            && let Some(reply) = self.reject_exec_over_maxmemory(special_command, now_ms)
+            && let Some(pressure) = self.exec_memory_pressure(special_command, now_ms)
         {
             if self.server.store.notify_keyspace_events != 0
                 && !self.server.store.keyspace_notifications.is_empty()
@@ -53409,7 +53488,12 @@ impl Runtime {
             }
             self.server
                 .record_command_rejected(argv, resolved_canonical);
-            return self.reject_and_flag_transaction(special_command, reply);
+            let reply = self.reject_and_flag_transaction(
+                special_command,
+                RespFrame::Error(MAXMEMORY_DENIAL.into()),
+            );
+            self.record_maxmemory_denial(pressure, argv, now_ms, packet_id, &reply);
+            return reply;
         }
         if command_arity_ok
             && let Some(reply) = self.reject_due_to_disk_write_error(
@@ -53584,7 +53668,7 @@ impl Runtime {
                     && self.server.maxmemory_bytes != 0
                     && !replica_ignores_maxmemory
                     && !is_multi_oom_exempt(cmd_bytes)
-                    && self.refresh_over_maxmemory(now_ms).status != EvictionLoopStatus::Ok
+                    && let Some(pressure) = self.admission_memory_pressure(now_ms)
                 {
                     if self.server.store.notify_keyspace_events != 0
                         && !self.server.store.keyspace_notifications.is_empty()
@@ -53595,9 +53679,9 @@ impl Runtime {
                     self.server
                         .record_command_rejected(argv, queued_meta.canonical);
                     self.apply_existing_client_reply_suppression_to_undispatched_reply();
-                    return RespFrame::Error(
-                        "OOM command not allowed when used memory > 'maxmemory'.".to_string(),
-                    );
+                    let reply = RespFrame::Error(MAXMEMORY_DENIAL.into());
+                    self.record_maxmemory_denial(pressure, argv, now_ms, packet_id, &reply);
+                    return reply;
                 }
                 let writes = self.command_has_write_flag(argv, special_command, Some(queued_meta));
                 let state = &mut self.session.transaction_state;
@@ -54070,8 +54154,10 @@ impl Runtime {
                                 let removed_logical: Vec<Vec<u8>> = del_removed_keys
                                     .iter()
                                     .map(|k| {
-                                        fr_store::decode_db_key(k)
-                                            .map_or_else(|| k.clone(), |(_, logical)| logical.to_vec())
+                                        fr_store::decode_db_key(k).map_or_else(
+                                            || k.clone(),
+                                            |(_, logical)| logical.to_vec(),
+                                        )
                                     })
                                     .collect();
                                 if !removed_logical.is_empty() {
@@ -55100,7 +55186,7 @@ impl Runtime {
             self.server.maxmemory_bytes,
             self.server.maxmemory_not_counted_bytes,
             self.server.maxmemory_eviction_sample_limit,
-            self.server.maxmemory_eviction_max_cycles,
+            self.server.maxmemory_eviction_budget,
             self.server.eviction_safety_gate,
         );
         self.server
@@ -55119,18 +55205,38 @@ impl Runtime {
             ));
         }
         self.server.last_eviction_loop = Some(loop_result);
-        self.server.store.over_maxmemory_live = loop_result.status != EvictionLoopStatus::Ok;
+        // processCommand denies writes only on eviction failure. A timed
+        // yield is productive work that continues from the server tick.
+        if loop_result.time_slice_elapsed {
+            self.server.background_eviction_pending = true;
+        }
+        self.server.store.over_maxmemory_live =
+            loop_result.status != EvictionLoopStatus::Ok && !loop_result.time_slice_elapsed;
         loop_result
+    }
+
+    /// Admission can evict keys even when the incoming write is refused.
+    /// Save the pre-pass fingerprint without scanning the keyspace.
+    fn admission_memory_pressure(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<(EvictionLoopResult, Option<u64>)> {
+        let before = self.server.store.cached_state_digest();
+        let result = self.refresh_over_maxmemory(now_ms);
+        self.server
+            .store
+            .over_maxmemory_live
+            .then_some((result, before))
     }
 
     /// processCommand's OOM gate for EXEC: `is_denyoom_command` is true for EXEC when any
     /// queued command is denyoom (`c->mstate.cmd_flags & CMD_DENYOOM`), so over maxmemory the
     /// whole transaction is refused -- `EXECABORT ... OOM` -- before anything in it runs.
-    fn reject_exec_over_maxmemory(
+    fn exec_memory_pressure(
         &mut self,
         special_command: Option<RuntimeSpecialCommand>,
         now_ms: u64,
-    ) -> Option<RespFrame> {
+    ) -> Option<(EvictionLoopResult, Option<u64>)> {
         if self.execution_source == ExecutionSource::AofLoad
             || !matches!(special_command, Some(RuntimeSpecialCommand::Exec))
             || !self.session.transaction_state.in_transaction
@@ -55163,13 +55269,8 @@ impl Runtime {
         // `processCommand()` -> `performEvictions()`), so queued compat
         // EVAL/EVALSHA scripts (which are not flagged CMD_DENYOOM) still see
         // an up-to-date OOM verdict on their inner write commands.
-        let eviction = self.refresh_over_maxmemory(now_ms);
-        if !any_denyoom || eviction.status == EvictionLoopStatus::Ok {
-            return None;
-        }
-        Some(RespFrame::Error(
-            "OOM command not allowed when used memory > 'maxmemory'.".to_string(),
-        ))
+        self.admission_memory_pressure(now_ms)
+            .filter(|_| any_denyoom)
     }
 
     fn enforce_maxmemory_before_dispatch(
@@ -55225,12 +55326,9 @@ impl Runtime {
             return None;
         }
 
-        let loop_result = self.refresh_over_maxmemory(now_ms);
         // Under the limit nothing is refused, whatever the command's flags: answer
         // before resolving them so the common write path pays no flag lookup.
-        if loop_result.status == EvictionLoopStatus::Ok {
-            return None;
-        }
+        let pressure = self.admission_memory_pressure(now_ms)?;
 
         // `scriptFlagsToCmdFlags` makes a resolved shebang script/function denyoom unless it
         // declares allow-oom or no-writes. Compat EVAL and unresolved EVALSHA/FCALL deliberately
@@ -55267,13 +55365,34 @@ impl Runtime {
             return None;
         }
 
+        let reply = RespFrame::Error(MAXMEMORY_DENIAL.into());
+        self.record_maxmemory_denial(pressure, argv, now_ms, packet_id, &reply);
+        Some(reply)
+    }
+
+    fn record_maxmemory_denial(
+        &mut self,
+        (loop_result, before): (EvictionLoopResult, Option<u64>),
+        argv: &[Vec<u8>],
+        now_ms: u64,
+        packet_id: u64,
+        reply: &RespFrame,
+    ) {
+        if !self.policy.emit_evidence_ledger {
+            return;
+        }
         let hardened_nonallowlisted = self.policy.mode == Mode::Hardened
             && !self
                 .policy
                 .is_deviation_allowed(HardenedDeviationCategory::ResourceClamp);
+        let exhausted = self.policy.mode == Mode::Hardened
+            && !hardened_nonallowlisted
+            && loop_result.cycle_budget_exhausted;
 
         let reason_code = if hardened_nonallowlisted {
             "expireevict.hardened_nonallowlisted_rejected"
+        } else if exhausted {
+            "expireevict.hardened_budget_exhausted_failclosed"
         } else if loop_result.failure == Some(EvictionLoopFailure::SafetyGateSuppressed) {
             "evict.safety_gate_contract_violation"
         } else {
@@ -55285,32 +55404,46 @@ impl Runtime {
                 "hardened maxmemory pressure handling rejected because resource clamp is not allowlisted (bytes_to_free_after={})",
                 loop_result.bytes_to_free_after
             )
+        } else if loop_result.cycle_budget_exhausted {
+            format!(
+                "eviction cycle limit reached (limit={}, evicted={}, bytes_to_free_after={})",
+                self.server.maxmemory_eviction_budget.max_cycles,
+                loop_result.evicted_keys,
+                loop_result.bytes_to_free_after
+            )
         } else if loop_result.failure == Some(EvictionLoopFailure::SafetyGateSuppressed) {
             "eviction suppressed by safety gate while over maxmemory".to_string()
         } else if loop_result.failure == Some(EvictionLoopFailure::NoCandidates) {
             "eviction loop found no candidates while over maxmemory".to_string()
         } else {
             format!(
-                "bounded eviction loop exhausted with status {:?} (bytes_to_free_after={})",
+                "eviction stopped with status {:?} (bytes_to_free_after={})",
                 loop_result.status, loop_result.bytes_to_free_after
             )
         };
 
-        let reply =
-            RespFrame::Error("OOM command not allowed when used memory > 'maxmemory'.".to_string());
-        self.record_threat_event(ThreatEventInput {
-            now_ms,
-            packet_id,
-            threat_class: ThreatClass::ResourceExhaustion,
-            preferred_deviation: Some(HardenedDeviationCategory::ResourceClamp),
-            subsystem: "eviction",
-            action: "maxmemory_enforcement",
-            reason_code,
-            reason,
-            input_source: ThreatInputDigestSource::Argv(argv),
-            output: &reply,
-        });
-        Some(reply)
+        // Never reconstruct a possibly large rejected write while already
+        // over memory. Only the command name contributes to the fingerprint.
+        let name = argv.first().map_or(&[][..], Vec::as_slice);
+        self.record_observed_threat(
+            ThreatEventInput {
+                now_ms,
+                packet_id,
+                threat_class: ThreatClass::ResourceExhaustion,
+                preferred_deviation: hardened_nonallowlisted
+                    .then_some(HardenedDeviationCategory::ResourceClamp),
+                subsystem: "eviction",
+                action: "maxmemory_enforcement",
+                reason_code,
+                reason,
+                input_source: ThreatInputDigestSource::Bytes(
+                    &name[..name.len().min(REJECTION_DIGEST_BYTES)],
+                ),
+                output: reply,
+            },
+            before,
+            true,
+        );
     }
 
     fn capture_aof_record(&mut self, argv: &[Vec<u8>]) {
@@ -55399,9 +55532,9 @@ impl Runtime {
         };
         let event = Self::command_to_keyspace_event(argv);
         let event_type = Self::command_to_notify_type(argv);
-        let is_rename = argv
-            .first()
-            .is_some_and(|c| c.eq_ignore_ascii_case(b"RENAME") || c.eq_ignore_ascii_case(b"RENAMENX"));
+        let is_rename = argv.first().is_some_and(|c| {
+            c.eq_ignore_ascii_case(b"RENAME") || c.eq_ignore_ascii_case(b"RENAMENX")
+        });
         let is_copy = argv
             .first()
             .is_some_and(|c| c.eq_ignore_ascii_case(b"COPY"));
@@ -55457,18 +55590,12 @@ impl Runtime {
                 );
             }
         } else if is_rename && cmd_keys.len() >= 2 {
-            self.server.store.notify_keyspace_event(
-                event_type,
-                "rename_from",
-                &cmd_keys[0],
-                db,
-            );
-            self.server.store.notify_keyspace_event(
-                event_type,
-                "rename_to",
-                &cmd_keys[1],
-                db,
-            );
+            self.server
+                .store
+                .notify_keyspace_event(event_type, "rename_from", &cmd_keys[0], db);
+            self.server
+                .store
+                .notify_keyspace_event(event_type, "rename_to", &cmd_keys[1], db);
         } else if is_copy && cmd_keys.len() >= 2 {
             let mut target_db = db;
             let mut i = 3;
@@ -55500,12 +55627,9 @@ impl Runtime {
                     .store
                     .notify_keyspace_event(event_type, event, dest, db);
             } else {
-                self.server.store.notify_keyspace_event(
-                    fr_store::NOTIFY_GENERIC,
-                    "del",
-                    dest,
-                    db,
-                );
+                self.server
+                    .store
+                    .notify_keyspace_event(fr_store::NOTIFY_GENERIC, "del", dest, db);
             }
         } else if argv
             .first()
@@ -55571,21 +55695,17 @@ impl Runtime {
                 );
             }
         }
-        let xadd_trimmed = xadd_trimmed_override.unwrap_or_else(|| {
-            std::mem::take(&mut self.server.store.last_xadd_trimmed)
-        });
+        let xadd_trimmed = xadd_trimmed_override
+            .unwrap_or_else(|| std::mem::take(&mut self.server.store.last_xadd_trimmed));
         if argv
             .first()
             .is_some_and(|c| c.eq_ignore_ascii_case(b"XADD"))
             && xadd_trimmed
         {
             for key in cmd_keys {
-                self.server.store.notify_keyspace_event(
-                    fr_store::NOTIFY_STREAM,
-                    "xtrim",
-                    key,
-                    db,
-                );
+                self.server
+                    .store
+                    .notify_keyspace_event(fr_store::NOTIFY_STREAM, "xtrim", key, db);
             }
         }
         if argv
@@ -56033,8 +56153,7 @@ impl Runtime {
         if !self.is_in_subscription_mode() || self.session.resp_protocol_version == 3 {
             return false;
         }
-        if self.session.requires_auth(&self.server.auth_state)
-            || self.server.store.cluster_enabled
+        if self.session.requires_auth(&self.server.auth_state) || self.server.store.cluster_enabled
         {
             return false;
         }
@@ -56952,7 +57071,10 @@ impl Runtime {
         command_label: &str,
         now_ms: u64,
     ) -> Option<RespFrame> {
-        if self.policy.mode != Mode::Hardened {
+        if !self
+            .policy
+            .is_deviation_allowed(HardenedDeviationCategory::ResourceClamp)
+        {
             return None;
         }
         let key = self.auth_backoff_key();
@@ -56964,7 +57086,7 @@ impl Runtime {
             now_ms,
             packet_id: next_packet_id(),
             threat_class: ThreatClass::AuthPolicyConfusion,
-            preferred_deviation: None,
+            preferred_deviation: Some(HardenedDeviationCategory::ResourceClamp),
             subsystem: "auth_backoff",
             action: "throttle_auth_bruteforce",
             reason_code: "auth.bruteforce_backoff_active",
@@ -56988,13 +57110,46 @@ impl Runtime {
         if self.policy.mode != Mode::Hardened {
             return;
         }
-        let key = self.auth_backoff_key();
-        let (failures, delay_ms) = self.server.auth_backoff.record_failure(key, now_ms);
+        let category = HardenedDeviationCategory::ResourceClamp;
+        let allowed = self.policy.is_deviation_allowed(category);
+        let recorded = if allowed {
+            let key = self.auth_backoff_key();
+            self.server.auth_backoff.record_failure(key, now_ms)
+        } else {
+            None
+        };
+        let Some((failures, delay_ms)) = recorded else {
+            // A full table falls back to the strict decision. A policy
+            // rejection must remain distinguishable from actual exhaustion.
+            self.record_threat_event(ThreatEventInput {
+                now_ms,
+                packet_id: next_packet_id(),
+                threat_class: ThreatClass::AuthPolicyConfusion,
+                preferred_deviation: (!allowed).then_some(category),
+                subsystem: "auth_backoff",
+                action: "deny_without_new_cooldown",
+                reason_code: if allowed {
+                    "auth.hardened_budget_exhausted_failclosed"
+                } else {
+                    "auth.hardened_nonallowlisted_rejected"
+                },
+                reason: if allowed {
+                    format!("all {AUTH_BACKOFF_MAX_PEERS} peer cooldowns active")
+                } else {
+                    "peer cooldown tracking is not allowlisted".into()
+                },
+                // The command form identifies the boundary without hashing
+                // a credential, account name or address into the event.
+                input_source: ThreatInputDigestSource::Bytes(command_label.as_bytes()),
+                output: reply,
+            });
+            return;
+        };
         self.record_threat_event(ThreatEventInput {
             now_ms,
             packet_id: next_packet_id(),
             threat_class: ThreatClass::AuthPolicyConfusion,
-            preferred_deviation: None,
+            preferred_deviation: Some(category),
             subsystem: "auth_backoff",
             action: if delay_ms > 0 {
                 "arm_auth_backoff"
@@ -57854,6 +58009,39 @@ impl Runtime {
         }
     }
 
+    /// ACL SAVE and CONFIG REWRITE both serialize credentials. Create the
+    /// sibling exclusively so a stale file or link can never be truncated.
+    fn create_config_temporary(
+        target: &std::path::Path,
+    ) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        for _ in 0..32 {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".fr-rewrite.{}.{seq}.tmp", std::process::id());
+            let path = target.with_file_name(name);
+            if path == target {
+                continue;
+            }
+            match options.open(&path) {
+                Ok(file) => return Ok((path, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a private configuration temporary file",
+        ))
+    }
+
     fn handle_acl_save(&self, argv: &[Vec<u8>]) -> RespFrame {
         if argv.len() != 2 {
             return CommandError::WrongSubcommandArity {
@@ -57869,35 +58057,43 @@ impl Runtime {
             return RespFrame::Error(ACL_FILE_NOT_CONFIGURED_ERR.to_string());
         };
         let content = self.server.auth_state.serialize_acl_rules();
-        // Append a distinct suffix rather than `with_extension("tmp")`: if `aclfile`
-        // itself ends in `.tmp`, `with_extension("tmp")` would resolve to `path` and
-        // truncate the live ACL file in place (mirrors acl.c::ACLSaveToFile).
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".fr-acl-save.tmp");
-        let tmp_path = std::path::PathBuf::from(tmp_os);
-        let mut created_tmp = false;
+        let mut created_tmp = None;
         match (|| -> std::io::Result<()> {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut file = std::fs::File::create(&tmp_path)?;
-            created_tmp = true;
+            let (tmp_path, mut file) = Self::create_config_temporary(path)?;
+            let tmp_path = created_tmp.insert(tmp_path);
             std::io::Write::write_all(&mut file, content.as_bytes())?;
             std::io::Write::write_all(&mut file, b"\n")?;
             std::io::Write::flush(&mut file)?;
+            // Preserve access bits only for the same owner/group. ACL SAVE
+            // replaces the entry. Never copy a link's 0777 mode or transfer
+            // a group grant to a different group.
+            #[cfg(unix)]
+            if let Ok(old) = std::fs::symlink_metadata(path)
+                && old.is_file()
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                let new = file.metadata()?;
+                if old.uid() == new.uid() && old.gid() == new.gid() {
+                    file.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o777))?;
+                }
+            }
+            fr_config::SensitiveFile::Acl.inspect(&file);
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&tmp_path, path)?;
+            std::fs::rename(tmp_path, path)?;
             Ok(())
         })() {
             Ok(()) => RespFrame::SimpleString("OK".to_string()),
             Err(err) => {
-                if created_tmp {
-                    let _ = std::fs::remove_file(&tmp_path);
+                if let Some(tmp_path) = created_tmp {
+                    let _ = std::fs::remove_file(tmp_path);
                 }
-                eprintln!("warn: failed to save ACL file '{}': {err}", path.display());
+                eprintln!("warn: failed to save ACL file ({:?})", err.kind());
                 // Mirrors upstream acl.c:2904 verbatim.
                 RespFrame::Error(
                     "ERR There was an error trying to save the ACLs. Please check the server logs for more information"
@@ -57918,7 +58114,10 @@ impl Runtime {
         let Some(path) = &self.server.acl_file_path else {
             return RespFrame::Error(ACL_FILE_NOT_CONFIGURED_ERR.to_string());
         };
-        let content = match std::fs::read_to_string(path) {
+        let content = match fr_config::SensitiveFile::Acl
+            .open(path)
+            .and_then(std::io::read_to_string)
+        {
             Ok(content) => content,
             Err(err) => return RespFrame::Error(format!("ERR {err}")),
         };
@@ -58083,14 +58282,20 @@ impl Runtime {
                 Err(_) => path.to_path_buf(),
             },
         };
-        let existing_perms = std::fs::metadata(&target_path)
-            .ok()
-            .map(|meta| meta.permissions());
-        let existing_content = match std::fs::read(&target_path) {
-            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
-        };
+        let (existing_perms, existing_content) =
+            match fr_config::SensitiveFile::Config.open(&target_path) {
+                Ok(mut file) => {
+                    let permissions = file.metadata().ok().map(|meta| meta.permissions());
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                    (
+                        permissions,
+                        Some(String::from_utf8_lossy(&bytes).into_owned()),
+                    )
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, None),
+                Err(err) => return Err(err),
+            };
 
         // The wildcard intentionally excludes private controls. Fetch them
         // explicitly so REWRITE preserves opt-ins and removes reset values.
@@ -58218,34 +58423,15 @@ impl Runtime {
         }
 
         let content = lines.join("\n") + "\n";
-        let tmp_path = {
-            static REWRITE_TMP_SEQ: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            let seq = REWRITE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut name = target_path
-                .file_name()
-                .map(std::ffi::OsString::from)
-                .unwrap_or_else(|| std::ffi::OsString::from("redis.conf"));
-            name.push(format!(".fr-rewrite.{}.{seq}.tmp", std::process::id()));
-            target_path.with_file_name(name)
-        };
-        let mut created_tmp = false;
+        let (tmp_path, mut file) = Self::create_config_temporary(&target_path)?;
         let res = (|| -> std::io::Result<()> {
             use std::io::Write;
-            let mut open_opts = std::fs::OpenOptions::new();
-            open_opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open_opts.mode(0o600);
-            }
-            let mut file = open_opts.open(&tmp_path)?;
-            created_tmp = true;
             file.write_all(content.as_bytes())?;
-            file.sync_all()?;
             if let Some(perms) = existing_perms {
                 let _ = file.set_permissions(perms);
             }
+            fr_config::SensitiveFile::Config.inspect(&file);
+            file.sync_all()?;
             drop(file);
             std::fs::rename(&tmp_path, &target_path)?;
             if let Some(parent) = target_path
@@ -58257,7 +58443,7 @@ impl Runtime {
             }
             Ok(())
         })();
-        if res.is_err() && created_tmp {
+        if res.is_err() {
             let _ = std::fs::remove_file(&tmp_path);
         }
         res
@@ -59134,6 +59320,7 @@ impl Runtime {
         let mut next_rdb_compression: Option<bool> = None;
         let mut next_rdb_checksum: Option<bool> = None;
         let mut next_maxmemory: Option<usize> = None;
+        let mut next_eviction_tenacity = None;
         let mut next_maxmemory_policy: Option<MaxmemoryPolicy> = None;
         let mut next_lfu_decay_time: Option<u64> = None;
         let mut next_lfu_log_factor: Option<u64> = None;
@@ -60619,6 +60806,9 @@ impl Runtime {
                         );
                     }
                 };
+                if canonical == "maxmemory-eviction-tenacity" {
+                    next_eviction_tenacity = Some(parsed as u8);
+                }
                 static_override_updates.push((canonical.to_string(), parsed.to_string()));
                 continue;
             }
@@ -61501,6 +61691,9 @@ impl Runtime {
             // not on the next write. Drained by `run_background_eviction`.
             self.server.background_eviction_pending = maxmemory != 0;
         }
+        if let Some(tenacity) = next_eviction_tenacity {
+            self.server.maxmemory_eviction_budget.time_limit = eviction_time_limit(tenacity);
+        }
         if let Some(maxmemory_policy) = next_maxmemory_policy {
             self.server.store.maxmemory_policy = maxmemory_policy;
         }
@@ -61751,8 +61944,7 @@ impl Runtime {
             } else if param == "cluster-allow-replica-migration" {
                 self.server.store.cluster_allow_replica_migration =
                     value.eq_ignore_ascii_case("yes");
-            } else if param == "cluster-replica-no-failover"
-                || param == "cluster-slave-no-failover"
+            } else if param == "cluster-replica-no-failover" || param == "cluster-slave-no-failover"
             {
                 self.server.store.cluster_replica_no_failover = value.eq_ignore_ascii_case("yes");
             } else if param == "cluster-preferred-endpoint-type" {
@@ -64624,12 +64816,12 @@ impl Runtime {
             self.queue_client_tracking_flush_invalidation();
             if !self.server.blocked_client_ids.is_empty() {
                 for db in [db1, db2] {
-                    let keys: Vec<Vec<u8>> = self
-                        .server
-                        .store
-                        .keys_matching_in_db_with_slices(db, b"*", now_ms, |matched| {
-                            matched.iter().map(|key| key.to_vec()).collect()
-                        });
+                    let keys: Vec<Vec<u8>> = self.server.store.keys_matching_in_db_with_slices(
+                        db,
+                        b"*",
+                        now_ms,
+                        |matched| matched.iter().map(|key| key.to_vec()).collect(),
+                    );
                     for key in keys {
                         self.server.ready_keys.insert(key);
                     }
@@ -65511,9 +65703,8 @@ slave_repl_offset:{primary_offset}\r\n"
                     let repl = &self.server.replication_runtime_state;
                     let total_bytes = repl.sync_total_bytes;
                     let read_bytes = repl.sync_read_bytes;
-                    let left_bytes = total_bytes.saturating_sub(
-                        i64::try_from(read_bytes).unwrap_or(i64::MAX),
-                    );
+                    let left_bytes =
+                        total_bytes.saturating_sub(i64::try_from(read_bytes).unwrap_or(i64::MAX));
                     let perc = if total_bytes > 0 {
                         (read_bytes as f64 / total_bytes as f64) * 100.0
                     } else {
@@ -65544,10 +65735,7 @@ master_sync_last_io_seconds_ago:{last_io_seconds_ago}\r\n"
                             i64::try_from((now_ms / 1_000).saturating_sub(down_ms / 1_000))
                                 .unwrap_or(i64::MAX)
                         });
-                    let _ = write!(
-                        info,
-                        "master_link_down_since_seconds:{down_since_secs}\r\n"
-                    );
+                    let _ = write!(info, "master_link_down_since_seconds:{down_since_secs}\r\n");
                 }
                 let _ = write!(
                     info,
@@ -65729,12 +65917,12 @@ replica_announced:{replica_announced}\r\n",
         let Some(subcommand) = subcommand else {
             return reply;
         };
+        let changed_parent = previous_replica_of != self.server.store.cluster_replica_of;
         if subcommand.eq_ignore_ascii_case(b"REPLICATE")
             || subcommand.eq_ignore_ascii_case(b"RESET")
-            || (subcommand.eq_ignore_ascii_case(b"FAILOVER")
-                && previous_replica_of != self.server.store.cluster_replica_of)
+            || changed_parent
         {
-            self.sync_cluster_replication_role();
+            self.sync_cluster_replication_role(changed_parent);
             if subcommand.eq_ignore_ascii_case(b"RESET") && previous_replica_of.is_some() {
                 // RESET promotes and empties a replica. Its inherited AOF must
                 // not resurrect the old parent's dataset on the next restart.
@@ -67021,14 +67209,17 @@ replica_announced:{replica_announced}\r\n",
             // then calls each queued command directly: evicting here could delete
             // data an earlier command in the same transaction just created.
             let dirty_before = self.server.store.dirty;
-            self.server.store.track_del_removed = !self.server.client_tracking_observed_keys.is_empty()
-                || !self.server.client_tracking_bcast_clients.is_empty();
+            self.server.store.track_del_removed =
+                !self.server.client_tracking_observed_keys.is_empty()
+                    || !self.server.client_tracking_bcast_clients.is_empty();
             let start = self.chained_command_start_pre();
             let fast_store_cmd = Self::is_exec_fast_store_command(queued_meta.canonical);
             let mut handled_migrate = false;
             let mut migrate_deleted_keys = Vec::new();
             let queued_disable_touch = self.session.client_no_touch
-                && !argv.first().is_some_and(|name| eq_ascii_token(name, b"TOUCH"))
+                && !argv
+                    .first()
+                    .is_some_and(|name| eq_ascii_token(name, b"TOUCH"))
                 && !Self::command_is_script_entrypoint(argv);
             let result = fr_store::with_touch_disabled(queued_disable_touch, || {
                 if fast_store_cmd {
@@ -67600,20 +67791,11 @@ replica_announced:{replica_announced}\r\n",
     ) -> Option<RespFrame> {
         // argv carries one entry per command-array element (1:1 with the frame's
         // items), so the gate evaluates on argv and the server hot path never
-        // needs the frame. The threat digest hashes the original frame when
-        // present, else a byte-identical reconstruction. (frankenredis-8yfmt)
+        // needs the frame. Rejected requests are sized before fingerprinting.
         if argv.len() > self.policy.gate.max_array_len {
             let reply = RespFrame::Error(
                 "ERR Protocol error: command array exceeds compatibility gate".to_string(),
             );
-            let recon;
-            let digest_frame: &RespFrame = match frame {
-                Some(f) => f,
-                None => {
-                    recon = fr_command::argv_to_command_frame(argv);
-                    &recon
-                }
-            };
             self.record_threat_event(ThreatEventInput {
                 now_ms,
                 packet_id,
@@ -67627,7 +67809,7 @@ replica_announced:{replica_announced}\r\n",
                     argv.len(),
                     self.policy.gate.max_array_len
                 ),
-                input_source: ThreatInputDigestSource::Frame(digest_frame),
+                input_source: ThreatInputDigestSource::rejected_command(frame, argv),
                 output: &reply,
             });
             return Some(reply);
@@ -67653,14 +67835,6 @@ replica_announced:{replica_announced}\r\n",
             let reply = RespFrame::Error(
                 "ERR Protocol error: bulk payload exceeds compatibility gate".to_string(),
             );
-            let recon;
-            let digest_frame: &RespFrame = match frame {
-                Some(f) => f,
-                None => {
-                    recon = fr_command::argv_to_command_frame(argv);
-                    &recon
-                }
-            };
             self.record_threat_event(ThreatEventInput {
                 now_ms,
                 packet_id,
@@ -67670,7 +67844,7 @@ replica_announced:{replica_announced}\r\n",
                 action: "fail_closed_bulk_len",
                 reason_code: "compat_bulk_len_exceeded",
                 reason: format!("bulk len {} exceeded {}", bulk_len, max_bulk_len),
-                input_source: ThreatInputDigestSource::Frame(digest_frame),
+                input_source: ThreatInputDigestSource::rejected_command(frame, argv),
                 output: &reply,
             });
             return Some(reply);
@@ -67697,7 +67871,7 @@ replica_announced:{replica_announced}\r\n",
             RespParseError::UnsupportedResp3Type(_) => "unsupported RESP3 type".to_string(),
             other => other.to_string(),
         };
-        let prefix = &request[..request.len().min(64)];
+        let prefix = &request[..request.len().min(REJECTION_DIGEST_BYTES)];
         let end = prefix
             .iter()
             .position(|&b| b == b'\n')
@@ -67763,7 +67937,21 @@ replica_announced:{replica_announced}\r\n",
         });
     }
 
-    fn record_threat_event(&mut self, input: ThreatEventInput<'_>) {
+    fn record_threat_event(&mut self, mut input: ThreatEventInput<'_>) {
+        if !self.policy.emit_evidence_ledger {
+            return;
+        }
+        if matches!(input.input_source, ThreatInputDigestSource::OverBudget)
+            && self
+                .policy
+                .is_deviation_allowed(HardenedDeviationCategory::ResourceClamp)
+        {
+            input.preferred_deviation = None;
+            input.reason_code = "dispatch.hardened_budget_exhausted_failclosed";
+            input
+                .reason
+                .push_str(" (rejected command exceeds fingerprint limit)");
+        }
         let post_dispatch = input.reason_code == "command_time_budget_exceeded";
         let before = if post_dispatch {
             None
@@ -67798,11 +67986,21 @@ replica_announced:{replica_announced}\r\n",
             "auth.bruteforce_backoff_active" => {
                 "hardened_auth_backoff_throttles_bounds_memory_and_tls_port_fails_closed"
             }
+            "auth.hardened_budget_exhausted_failclosed"
+            | "auth.hardened_nonallowlisted_rejected" => {
+                "hardened_auth_capacity_preserves_active_peers_and_strict_denials"
+            }
             "command_time_budget_exceeded" => "slow_mutation_records_observed_state_and_reply",
             "persist.disk_error_write_denied" => {
                 "misconf_denies_the_write_and_leaves_the_read_alone"
             }
             "compat_array_len_exceeded" => "compatibility_gate_trips_on_large_array",
+            "dispatch.hardened_budget_exhausted_failclosed" => {
+                "rejected_dispatch_bounds_fingerprints_before_reconstruction"
+            }
+            "expireevict.hardened_budget_exhausted_failclosed" => {
+                "hardened_eviction_exhaustion_tracks_actual_admission"
+            }
             _ => "",
         };
         let after = if observed_reply && input.reason_code == "command_time_budget_exceeded" {
@@ -86150,6 +86348,298 @@ mod tests {
     }
 
     #[test]
+    fn eviction_tenacity_commits_atomically_and_preserves_the_cycle_limit() {
+        use std::time::Duration;
+
+        let mut rt = Runtime::default_strict();
+        let setting = b"maxmemory-eviction-tenacity";
+        assert_eq!(
+            rt.server.maxmemory_eviction_budget.time_limit,
+            Some(Duration::from_micros(500))
+        );
+        for (value, limit) in [
+            ("0", Some(Duration::ZERO)),
+            ("11", Some(Duration::from_micros(575))),
+            ("100", None),
+        ] {
+            assert_eq!(
+                rt.execute_frame(command(&[b"CONFIG", b"SET", setting, value.as_bytes()]), 0),
+                RespFrame::SimpleString("OK".into())
+            );
+            assert_eq!(rt.server.maxmemory_eviction_budget.time_limit, limit);
+        }
+        for bad in [
+            command(&[b"CONFIG", b"SET", setting, b"101"]),
+            command(&[
+                b"CONFIG",
+                b"SET",
+                setting,
+                b"0",
+                b"active-defrag-cycle-min",
+                b"0",
+            ]),
+        ] {
+            assert!(matches!(rt.execute_frame(bad, 1), RespFrame::Error(_)));
+            assert_eq!(rt.server.maxmemory_eviction_budget.time_limit, None);
+        }
+        rt.enable_calibrated_memory(800_000);
+        rt.server.store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+        for i in 0..40_u8 {
+            rt.server.store.set(vec![i], vec![b'v'; 512], None, 1);
+        }
+        for max_cycles in [17, 16] {
+            rt.configure_maxmemory_enforcement(1, 0, 1, max_cycles);
+            if max_cycles == 16 {
+                assert_eq!(
+                    rt.execute_frame(command(&[b"CONFIG", b"SET", setting, b"0"]), 2),
+                    RespFrame::SimpleString("OK".into())
+                );
+            }
+            assert_eq!(
+                rt.execute_frame(command(&[b"SET", b"blocked", b"x"]), 3),
+                RespFrame::Error(super::MAXMEMORY_DENIAL.into())
+            );
+            let result = rt.last_eviction_loop_result().unwrap();
+            assert_eq!(result.evicted_keys, max_cycles);
+            assert!(result.cycle_budget_exhausted);
+            assert!(!result.time_slice_elapsed);
+        }
+    }
+
+    #[test]
+    fn productive_eviction_slice_admits_writes_and_resumes_on_tick() {
+        for path in ["direct", "queue", "exec", "script"] {
+            let mut rt = Runtime::default_hardened();
+            let ok = RespFrame::SimpleString("OK".into());
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[b"CONFIG", b"SET", b"maxmemory-eviction-tenacity", b"0"]),
+                    0,
+                ),
+                ok
+            );
+            rt.enable_calibrated_memory(800_000);
+            rt.server.store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+            for i in 0..64_u8 {
+                rt.server.store.set(vec![i], vec![b'v'; 512], None, 0);
+            }
+            let set = command(&[b"SET", b"admitted", b"v"]);
+            let queued = RespFrame::SimpleString("QUEUED".into());
+            if matches!(path, "queue" | "exec") {
+                assert_eq!(rt.execute_frame(command(&[b"MULTI"]), 1), ok);
+            }
+            let (request, expected) = match path {
+                "exec" => {
+                    assert_eq!(rt.execute_frame(set, 1), queued);
+                    (
+                        command(&[b"EXEC"]),
+                        RespFrame::Array(Some(vec![ok.clone()])),
+                    )
+                }
+                "queue" => (set, queued),
+                "script" => (
+                    command(&[b"EVAL", b"return redis.call('SET','admitted','v')", b"0"]),
+                    ok.clone(),
+                ),
+                _ => (set, ok.clone()),
+            };
+            let count = rt.evidence().events().len();
+            rt.configure_maxmemory_enforcement(1, 0, 1, 16_384);
+            assert_eq!(rt.execute_frame(request, 2), expected, "{path}");
+            let result = rt.last_eviction_loop_result().unwrap();
+            assert!(result.time_slice_elapsed);
+            assert!(!result.cycle_budget_exhausted);
+            assert_eq!(result.evicted_keys, 16);
+            assert!(!rt.server.store.over_maxmemory_live);
+            assert!(rt.server.background_eviction_pending);
+            assert_eq!(rt.evidence().events().len(), count);
+            if path == "queue" {
+                assert!(!rt.server.store.exists_no_touch(b"admitted", 2));
+                assert_eq!(
+                    rt.execute_frame(command(&[b"EXEC"]), 3),
+                    RespFrame::Array(Some(vec![ok]))
+                );
+            }
+            assert!(rt.server.store.exists_no_touch(b"admitted", 3));
+            for tick in 4..=10 {
+                rt.run_background_eviction(tick);
+            }
+            assert!(!rt.server.background_eviction_pending);
+            assert_eq!(rt.server.store.stat_evicted_keys, 65);
+            assert_eq!(rt.server.store.dbsize(10), 0);
+        }
+    }
+
+    #[test]
+    fn timed_eviction_orders_the_admitted_write_between_deletions_on_disk_and_wire() {
+        let (mut rt, path) = propagation_test_runtime("eviction_continuation");
+        rt.server.replication_runtime_state.ensure_replica(42);
+        rt.enable_calibrated_memory(800_000);
+        rt.server.store.maxmemory_policy = MaxmemoryPolicy::VolatileLru;
+        let ok = RespFrame::SimpleString("OK".into());
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"maxmemory-eviction-tenacity", b"0"]),
+                0,
+            ),
+            ok
+        );
+        let mut victims = std::collections::BTreeSet::new();
+        for i in 0..32 {
+            let key = format!("victim-{i}").into_bytes();
+            assert_eq!(
+                rt.execute_frame(command(&[b"SET", &key, b"x", b"PXAT", b"600000"]), 1),
+                ok
+            );
+            victims.insert(key);
+        }
+        rt.flush_aof_for_stop(1).expect("persist volatile keys");
+        let prior = propagation_incremental_records(&rt, &path).len();
+        let offset = rt.replication_primary_offset().0;
+        rt.configure_maxmemory_enforcement(1, 0, 5, 16_384);
+        let write: &[&[u8]] = &[b"SET", b"persistent", b"v"];
+        assert_eq!(rt.execute_frame(command(write), 2), ok);
+        assert_eq!(rt.server.store.stat_evicted_keys, 16);
+        rt.run_background_eviction(3);
+        assert_eq!(rt.server.store.stat_evicted_keys, 32);
+        rt.run_background_eviction(4);
+        assert!(!rt.server.background_eviction_pending);
+
+        let wire = fr_persist::decode_aof_stream(&rt.encoded_aof_stream_from_offset(offset))
+            .expect("replication records");
+        assert_eq!(wire.len(), 33);
+        for (index, record) in wire.iter().enumerate() {
+            if index == 16 {
+                assert_eq!(record, &propagation_records(&[write])[0]);
+            } else {
+                assert_eq!(record.argv.len(), 2);
+                assert_eq!(record.argv[0], b"DEL");
+                assert!(victims.remove(&record.argv[1]));
+            }
+        }
+        assert!(victims.is_empty());
+        rt.flush_aof_for_stop(4).expect("persist both passes");
+        assert_eq!(
+            &propagation_incremental_records(&rt, &path)[prior..],
+            wire.as_slice()
+        );
+        let mut recovered = Runtime::default_strict();
+        recovered.set_aof_path(path);
+        recovered.load_aof(5).expect("recover across timer yield");
+        assert_eq!(recovered.server.store.dbsize(5), 1);
+        assert_eq!(
+            recovered.execute_frame(command(&[b"GET", b"persistent"]), 5),
+            RespFrame::BulkString(Some(b"v".to_vec()))
+        );
+    }
+
+    #[test]
+    fn hardened_eviction_exhaustion_tracks_actual_admission() {
+        for path in ["direct", "queue", "exec"] {
+            for mode in ["strict", "hardened", "disabled"] {
+                let mut policy = if mode == "strict" {
+                    RuntimePolicy::default()
+                } else {
+                    RuntimePolicy::hardened()
+                };
+                if mode == "disabled" {
+                    policy.hardened_allowlist.clear();
+                }
+                let mut rt = Runtime::new(policy);
+                rt.server.store.maxmemory_policy = MaxmemoryPolicy::AllkeysLru;
+                for key in [b"a", b"b", b"c"] {
+                    rt.server.store.set(key.to_vec(), vec![b'v'; 512], None, 0);
+                }
+                let write = command(&[b"SET", b"rejected_key", b"private_value"]);
+                if path != "direct" {
+                    assert_eq!(
+                        rt.execute_frame(command(&[b"MULTI"]), 1),
+                        RespFrame::SimpleString("OK".into())
+                    );
+                }
+                let request = if path == "exec" {
+                    assert_eq!(
+                        rt.execute_frame(write, 2),
+                        RespFrame::SimpleString("QUEUED".into())
+                    );
+                    command(&[b"EXEC"])
+                } else {
+                    write
+                };
+                rt.configure_maxmemory_enforcement(64, 0, 1, 1);
+                let before = rt.server.store.state_digest();
+                let count = rt.evidence().events().len();
+                let reply = rt.execute_frame(request, 3);
+                let error = if path == "exec" {
+                    format!(
+                        "EXECABORT Transaction discarded because of: {}",
+                        super::MAXMEMORY_DENIAL
+                    )
+                } else {
+                    super::MAXMEMORY_DENIAL.to_owned()
+                };
+                assert_eq!(reply, RespFrame::Error(error), "{mode} {path}");
+                assert_eq!(rt.server.store.dbsize_in_db(0), 2);
+                assert_eq!(rt.server.store.stat_evicted_keys, 1);
+                assert!(!rt.server.store.exists_no_touch(b"rejected_key", 3));
+                let after = rt.server.store.state_digest();
+                assert_ne!(before, after);
+                assert_eq!(rt.evidence().events().len(), count + 1);
+                let event = &rt.evidence().events()[count];
+                let (code, action) = match mode {
+                    "strict" => (
+                        "evict.eviction_loop_contract_violation",
+                        DecisionAction::FailClosed,
+                    ),
+                    "hardened" => (
+                        "expireevict.hardened_budget_exhausted_failclosed",
+                        DecisionAction::FailClosed,
+                    ),
+                    _ => (
+                        "expireevict.hardened_nonallowlisted_rejected",
+                        DecisionAction::RejectNonAllowlisted,
+                    ),
+                };
+                assert_eq!(event.reason_code, code);
+                assert_eq!(event.decision_action, action);
+                assert_eq!(event.confidence, None);
+                assert_eq!(event.state_digest_before, before);
+                assert_eq!(event.state_digest_after, after);
+                assert_eq!(event.output_digest, super::digest_bytes(&reply.to_bytes()));
+                let label = if path == "exec" {
+                    b"EXEC".as_slice()
+                } else {
+                    b"SET"
+                };
+                assert_eq!(event.input_digest, super::digest_bytes(label));
+                assert!(!event.to_json_line().contains("private_value"));
+            }
+        }
+    }
+
+    #[test]
+    fn eviction_stopping_early_is_not_cycle_exhaustion() {
+        for eviction in [MaxmemoryPolicy::Noeviction, MaxmemoryPolicy::AllkeysLru] {
+            let mut rt = Runtime::default_hardened();
+            rt.enable_calibrated_memory(800_000);
+            rt.server.store.maxmemory_policy = eviction;
+            rt.server.store.set(b"k".to_vec(), vec![b'v'; 512], None, 0);
+            rt.configure_maxmemory_enforcement(1, 0, 1, 4);
+            let reply = rt.execute_frame(command(&[b"SET", b"denied", b"x"]), 1);
+            assert_eq!(reply, RespFrame::Error(super::MAXMEMORY_DENIAL.into()));
+            let result = rt.last_eviction_loop_result().unwrap();
+            assert!(!result.cycle_budget_exhausted);
+            assert_eq!(
+                result.evicted_keys,
+                usize::from(eviction == MaxmemoryPolicy::AllkeysLru)
+            );
+            let event = rt.evidence().events().last().unwrap();
+            assert_eq!(event.reason_code, "evict.eviction_loop_contract_violation");
+            assert_eq!(event.decision_action, DecisionAction::FailClosed);
+        }
+    }
+
+    #[test]
     fn exec_crossing_maxmemory_cannot_evict_between_queued_writes() {
         let mut rt = Runtime::default_strict();
         rt.configure_maxmemory_enforcement(65536, 0, 16, 4);
@@ -99820,6 +100310,81 @@ redis.register_function{function_name='readfn', callback=function() return 2 end
     }
 
     #[test]
+    fn rejected_dispatch_bounds_fingerprints_before_reconstruction() {
+        for array_limit in [true, false] {
+            for bytes in [42, 43, 44, 8_192] {
+                let mut policy = RuntimePolicy::hardened();
+                if array_limit {
+                    policy.gate.max_array_len = 1;
+                } else {
+                    policy.gate.max_bulk_len = 32;
+                }
+                let argv = vec![b"PING".to_vec(), vec![b'x'; bytes]];
+                let frame = fr_command::argv_to_command_frame(&argv);
+                let wire = frame.to_bytes();
+                for borrowed in [true, false] {
+                    let mut rt = Runtime::new(policy.clone());
+                    let state = rt.server.store.state_digest();
+                    let reply = if borrowed {
+                        rt.execute_argv_with_unix_time_us(&argv, 1, 1_000)
+                    } else {
+                        rt.execute_frame(frame.clone(), 1)
+                    };
+                    let message = if array_limit {
+                        "ERR Protocol error: command array exceeds compatibility gate"
+                    } else {
+                        "ERR Protocol error: bulk payload exceeds compatibility gate"
+                    };
+                    assert_eq!(reply, RespFrame::Error(message.into()));
+                    assert_eq!(rt.evidence().events().len(), 1);
+                    let event = &rt.evidence().events()[0];
+                    assert_eq!(event.state_digest_before, state);
+                    assert_eq!(event.state_digest_after, state);
+                    assert_eq!(event.output_digest, super::digest_bytes(&reply.to_bytes()));
+                    if bytes <= 43 {
+                        assert!(wire.len() <= 64);
+                        assert_eq!(event.input_digest, super::digest_bytes(&wire));
+                        assert_eq!(event.decision_action, DecisionAction::BoundedDefense);
+                    } else {
+                        assert!(wire.len() > 64);
+                        assert_eq!(event.input_digest, "unavailable:over-budget");
+                        assert_eq!(
+                            event.reason_code,
+                            "dispatch.hardened_budget_exhausted_failclosed"
+                        );
+                        assert_eq!(event.decision_action, DecisionAction::FailClosed);
+                    }
+                }
+            }
+        }
+
+        // Empty arguments still consume framing. Turning off logging or
+        // removing the allowance never changes the reply or admits the SET.
+        let mut policy = RuntimePolicy::hardened();
+        policy.gate.max_array_len = 2;
+        policy.hardened_allowlist.clear();
+        let mut argv = vec![b"SET".to_vec(), b"k".to_vec()];
+        argv.resize(1_025, Vec::new());
+        for enabled in [true, false] {
+            policy.emit_evidence_ledger = enabled;
+            let mut rt = Runtime::new(policy.clone());
+            assert_eq!(
+                rt.execute_argv_with_unix_time_us(&argv, 1, 1_000),
+                RespFrame::Error(
+                    "ERR Protocol error: command array exceeds compatibility gate".into()
+                )
+            );
+            assert_eq!(rt.server.store.dbsize_in_db(0), 0);
+            assert_eq!(rt.evidence().events().len(), usize::from(enabled));
+            if enabled {
+                let event = &rt.evidence().events()[0];
+                assert_eq!(event.decision_action, DecisionAction::RejectNonAllowlisted);
+                assert_eq!(event.input_digest, "unavailable:over-budget");
+            }
+        }
+    }
+
+    #[test]
     fn hardened_mode_allowlisted_gate_uses_bounded_defense() {
         let mut policy = RuntimePolicy::hardened();
         policy.gate.max_array_len = 1;
@@ -102278,10 +102843,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         // Rolling incremental AOF FEC checkpoint threshold defaults to 4 MiB and supports Redis memory units.
         assert_eq!(rt.aof_fec_segment_bytes(), 4 * 1024 * 1024);
         assert_eq!(
-            rt.execute_frame(
-                command(&[b"CONFIG", b"GET", b"aof-fec-segment-bytes"]),
-                0
-            ),
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"aof-fec-segment-bytes"]), 0),
             RespFrame::Array(Some(vec![
                 RespFrame::BulkString(Some(b"aof-fec-segment-bytes".to_vec())),
                 RespFrame::BulkString(Some(b"4194304".to_vec())),
@@ -107671,7 +108233,10 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             "{info}"
         );
         assert!(
-            info.contains(&format!("aof_rewrite_in_progress:{}\r\n", u8::from(can_fork))),
+            info.contains(&format!(
+                "aof_rewrite_in_progress:{}\r\n",
+                u8::from(can_fork)
+            )),
             "{info}"
         );
         settle_aof_rewrite_at(&mut rt, 10_000);
@@ -107701,7 +108266,8 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
 
     #[test]
     fn parse_proc_status_threads_extracts_exact_count() {
-        let sample = "Name:\tfrankenredis\nState:\tR (running)\nTgid:\t1234\nThreads:\t1\nSigQ:\t0/100\n";
+        let sample =
+            "Name:\tfrankenredis\nState:\tR (running)\nTgid:\t1234\nThreads:\t1\nSigQ:\t0/100\n";
         assert_eq!(super::parse_proc_status_threads(sample), Some(1));
         let multi = "Name:\tfrankenredis\nThreads:\t3\n";
         assert_eq!(super::parse_proc_status_threads(multi), Some(3));
@@ -107711,7 +108277,11 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             "Threads:\tunknown\n",
             "Threads:\t1\nThreads:\t2\n",
         ] {
-            assert_eq!(super::parse_proc_status_threads(invalid), None, "{invalid:?}");
+            assert_eq!(
+                super::parse_proc_status_threads(invalid),
+                None,
+                "{invalid:?}"
+            );
         }
     }
 
@@ -107804,7 +108374,10 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             "Threads:\t1 extra\n",
             "Threads:\t1\nThreads:\t2\n",
         ] {
-            assert!(super::verify_single_threaded_status(status).is_err(), "{status:?}");
+            assert!(
+                super::verify_single_threaded_status(status).is_err(),
+                "{status:?}"
+            );
         }
     }
 
@@ -107832,14 +108405,20 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             rt.execute_frame(command(&[b"BGSAVE"]), 3_000),
             RespFrame::SimpleString("Background saving started".to_string())
         );
-        assert!(rt.server.rdb_bgsave_pid.is_none(), "no child may inherit the worker");
+        assert!(
+            rt.server.rdb_bgsave_pid.is_none(),
+            "no child may inherit the worker"
+        );
         assert_eq!(rt.partition_rdb_changes_since_last_save(), 0);
         assert!(rt.server.store.stat_rdb_last_bgsave_ok);
         assert_eq!(
             rt.execute_frame(command(&[b"BGREWRITEAOF"]), 4_000),
             RespFrame::SimpleString("Background append only file rewriting started".to_string())
         );
-        assert!(rt.server.aof_rewrite_pid.is_none(), "no child may inherit the worker");
+        assert!(
+            rt.server.aof_rewrite_pid.is_none(),
+            "no child may inherit the worker"
+        );
         assert!(rt.server.aof_rewrite_generation.is_none());
         assert!(rt.server.store.stat_aof_last_bgrewrite_ok);
         assert_eq!(rt.server.aof_current_seq, 2);
@@ -107858,7 +108437,9 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         );
         let mut from_aof = Runtime::default_strict();
         from_aof.set_aof_path(aof);
-        from_aof.load_aof(5_000).expect("recover rewrite plus incremental tail");
+        from_aof
+            .load_aof(5_000)
+            .expect("recover rewrite plus incremental tail");
         assert_eq!(
             from_aof.execute_frame(command(&[b"GET", b"counter"]), 5_001),
             RespFrame::BulkString(Some(b"2".to_vec()))
@@ -108832,7 +109413,10 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             rt.execute_frame(command(&[b"LASTSAVE"]), 2_003),
             RespFrame::Integer(if can_fork { 0 } else { 2 })
         );
-        assert_eq!(rt.partition_rdb_changes_since_last_save(), if can_fork { 2 } else { 0 });
+        assert_eq!(
+            rt.partition_rdb_changes_since_last_save(),
+            if can_fork { 2 } else { 0 }
+        );
         assert_eq!(rt.server.store.stat_rdb_saves, 1);
         let RespFrame::BulkString(Some(info)) =
             rt.execute_frame(command(&[b"INFO", b"persistence"]), 3_000)
@@ -108840,7 +109424,10 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             panic!("expected INFO persistence");
         };
         let info = String::from_utf8(info).expect("INFO is UTF-8");
-        assert!(info.contains(&format!("rdb_bgsave_in_progress:{}\r\n", u8::from(can_fork))));
+        assert!(info.contains(&format!(
+            "rdb_bgsave_in_progress:{}\r\n",
+            u8::from(can_fork)
+        )));
         if can_fork {
             assert!(info.contains("rdb_current_bgsave_time_sec:1\r\n"));
             assert_eq!(
@@ -108900,11 +109487,17 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         rt.check_child_processes(8_000);
         assert_eq!(rt.server.rdb_bgsave_pid.is_some(), can_fork);
         assert_eq!(rt.server.store.stat_rdb_last_bgsave_ok, !can_fork);
-        assert_eq!(rt.server.store.last_save_time_sec, if can_fork { 0 } else { 8 });
+        assert_eq!(
+            rt.server.store.last_save_time_sec,
+            if can_fork { 0 } else { 8 }
+        );
         reap_rdb_at(&mut rt, 9_000);
         assert!(rt.server.store.stat_rdb_last_bgsave_ok);
         assert_eq!(rt.partition_rdb_changes_since_last_save(), 0);
-        assert_eq!(rt.server.store.last_save_time_sec, if can_fork { 9 } else { 8 });
+        assert_eq!(
+            rt.server.store.last_save_time_sec,
+            if can_fork { 9 } else { 8 }
+        );
         assert_eq!(rt.server.store.stat_rdb_saves, 2);
         let (entries, _) = fr_persist::read_rdb_file(&path).expect("read retried snapshot");
         assert_eq!(entries.len(), 1);
@@ -110118,6 +110711,32 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert_eq!(store.latency_tracker.maximum_ms("expire-cycle"), Some(28));
         store.record_expire_cycle_duration(std::time::Duration::from_millis(23), 1_100);
         assert_eq!(store.latency_history("expire-cycle").len(), 2);
+    }
+
+    #[test]
+    fn update_client_output_buffer_bytes_clears_flushed_reply_from_info_memory() {
+        let mut rt = Runtime::default_strict();
+        let mut session = rt.new_session();
+        session.qbuf_bytes = 0;
+        session.qbuf_free_bytes = 4_096;
+        session.output_buffer_bytes = 320_011;
+        session.reply_buffer_size = 320_011;
+        let client_id = session.client_id;
+        rt.record_client_session(&session);
+        rt.refresh_client_memory_aggregates();
+        assert_eq!(
+            rt.server.store.stat_clients_normal_mem_bytes,
+            432 + 4_096 + 320_011
+        );
+
+        rt.update_client_output_buffer_bytes(client_id, 0, 16_384);
+        rt.refresh_client_memory_aggregates();
+        assert_eq!(rt.server.store.stat_clients_normal_mem_bytes, 432 + 4_096);
+        assert_eq!(rt.server.client_sessions[&client_id].output_buffer_bytes, 0);
+        assert_eq!(
+            rt.server.client_sessions[&client_id].reply_buffer_size,
+            16_384
+        );
     }
 
     #[test]
@@ -116255,10 +116874,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             RespFrame::SimpleString("OK".to_string())
         );
         // 1. ACL DRYRUN denial must NOT append to ACL LOG.
-        let dry = rt.execute_frame(
-            command(&[b"ACL", b"DRYRUN", b"limited", b"GET", b"k"]),
-            1,
-        );
+        let dry = rt.execute_frame(command(&[b"ACL", b"DRYRUN", b"limited", b"GET", b"k"]), 1);
         assert!(matches!(dry, RespFrame::BulkString(Some(_))));
         assert_eq!(
             rt.execute_frame(command(&[b"ACL", b"LOG"]), 2),
@@ -116333,8 +116949,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             RespFrame::SimpleString("OK".to_string())
         );
         rt.record_acl_log_event("command", "after".to_string(), b"limited".to_vec(), 209);
-        let RespFrame::Array(Some(after_reset)) =
-            rt.execute_frame(command(&[b"ACL", b"LOG"]), 210)
+        let RespFrame::Array(Some(after_reset)) = rt.execute_frame(command(&[b"ACL", b"LOG"]), 210)
         else {
             panic!("expected post-reset ACL LOG array");
         };
@@ -116345,7 +116960,10 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         let RespFrame::BulkString(Some(cinfo)) = &fields[13] else {
             panic!("expected client-info bulk string");
         };
-        assert!(!cinfo.ends_with(b"\n"), "client-info must not end with newline");
+        assert!(
+            !cinfo.ends_with(b"\n"),
+            "client-info must not end with newline"
+        );
     }
 
     #[test]
@@ -116364,7 +116982,12 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         rt.server
             .replication_runtime_state
             .shift_replication_identity(fr_store::generate_run_id_hex(), ReplOffset(10));
-        assert!(rt.server.replication_runtime_state.secondary_replid.is_some());
+        assert!(
+            rt.server
+                .replication_runtime_state
+                .secondary_replid
+                .is_some()
+        );
         assert_eq!(
             rt.execute_frame(command(&[b"DEBUG", b"CHANGE-REPL-ID"]), 1),
             RespFrame::SimpleString("OK".to_string())
@@ -116442,7 +117065,14 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         rt.session.client_id = 11;
         assert_eq!(
             rt.execute_frame(
-                command(&[b"SENTINEL", b"MONITOR", b"mymaster", b"127.0.0.1", b"6379", b"2"]),
+                command(&[
+                    b"SENTINEL",
+                    b"MONITOR",
+                    b"mymaster",
+                    b"127.0.0.1",
+                    b"6379",
+                    b"2"
+                ]),
                 101
             ),
             RespFrame::SimpleString("OK".to_string())
@@ -116479,10 +117109,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     fn psync_rejects_filtered_replica_without_eof_capability() {
         let mut rt = Runtime::default_strict();
         assert_eq!(
-            rt.execute_frame(
-                command(&[b"REPLCONF", b"rdb-filter-only", b"functions"]),
-                1
-            ),
+            rt.execute_frame(command(&[b"REPLCONF", b"rdb-filter-only", b"functions"]), 1),
             RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(
@@ -116506,14 +117133,23 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         rt.set_sentinel_mode(true);
         assert_eq!(
             rt.execute_frame(
-                command(&[b"SENTINEL", b"MONITOR", b"mymaster", b"127.0.0.1", b"6379", b"2"]),
+                command(&[
+                    b"SENTINEL",
+                    b"MONITOR",
+                    b"mymaster",
+                    b"127.0.0.1",
+                    b"6379",
+                    b"2"
+                ]),
                 1000
             ),
             RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(
             rt.execute_frame(command(&[b"PUBLISH", b"other", b"msg"]), 1001),
-            RespFrame::Error("ERR Only HELLO messages are accepted by Sentinel instances.".to_string())
+            RespFrame::Error(
+                "ERR Only HELLO messages are accepted by Sentinel instances.".to_string()
+            )
         );
         let hello = format!(
             "10.0.0.2,26380,{},0,mymaster,127.0.0.1,6379,0",
@@ -116561,7 +117197,10 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         assert!(info.contains("master_sync_read_bytes:250\r\n"), "{info}");
         assert!(info.contains("master_sync_left_bytes:750\r\n"), "{info}");
         assert!(info.contains("master_sync_perc:25.00\r\n"), "{info}");
-        assert!(info.contains("master_sync_last_io_seconds_ago:3\r\n"), "{info}");
+        assert!(
+            info.contains("master_sync_last_io_seconds_ago:3\r\n"),
+            "{info}"
+        );
         assert!(info.contains("replica_announced:0\r\n"), "{info}");
     }
 
@@ -116595,16 +117234,15 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             RespFrame::Array(Some(vec![RespFrame::Integer(0), RespFrame::Integer(0)]))
         );
         rt.flush_aof_to_disk(15);
-        let incr = std::fs::read_to_string(
-            dir.join("appendonlydir").join("appendonly.aof.1.incr.aof"),
-        )
-        .expect("read incr");
+        let incr =
+            std::fs::read_to_string(dir.join("appendonlydir").join("appendonly.aof.1.incr.aof"))
+                .expect("read incr");
         assert!(
             incr.is_empty(),
             "publish-only MULTI/EXEC must not write empty MULTI/EXEC into AOF; got:\n{incr}"
         );
-        let repl = String::from_utf8_lossy(&rt.encoded_aof_stream_from_offset(repl_before))
-            .into_owned();
+        let repl =
+            String::from_utf8_lossy(&rt.encoded_aof_stream_from_offset(repl_before)).into_owned();
         assert!(repl.contains("MULTI") && repl.contains("PUBLISH") && repl.contains("EXEC"));
 
         // WATCH deduplication + wrong-arity WATCH inside MULTI taints EXECABORT.
@@ -119210,6 +119848,47 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn acl_save_keeps_private_modes_and_leaves_existing_staging_entries_alone() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let dir = unique_temp_path("fr_runtime_acl_private_save", "dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("users.acl");
+        let stale = dir.join("users.acl.fr-acl-save.tmp");
+        std::fs::write(&stale, b"unrelated").unwrap();
+        let mut rt = Runtime::default_strict();
+        rt.set_acl_file_path(target.clone());
+        let save = |rt: &mut Runtime| {
+            assert_eq!(
+                rt.execute_frame(command(&[b"ACL", b"SAVE"]), 0),
+                RespFrame::SimpleString("OK".into())
+            );
+        };
+        save(&mut rt);
+        assert_eq!(target.metadata().unwrap().mode() & 0o077, 0);
+        for mode in [0o600, 0o640, 0o644] {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            let before = target.metadata().unwrap();
+            save(&mut rt);
+            let after = target.metadata().unwrap();
+            assert_eq!(after.mode() & 0o777, mode);
+            assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        }
+        assert_eq!(std::fs::read(&stale).unwrap(), b"unrelated");
+
+        // A read follows the configured link. SAVE publishes a new entry at
+        // the configured name without touching or inheriting the link target.
+        let link = dir.join("link.acl");
+        symlink(&target, &link).unwrap();
+        rt.set_acl_file_path(link.clone());
+        let original = std::fs::read(&target).unwrap();
+        save(&mut rt);
+        assert!(!link.is_symlink());
+        assert_eq!(link.metadata().unwrap().mode() & 0o077, 0);
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+    }
+
     #[test]
     fn acl_save_handles_tmp_suffix_and_reports_upstream_io_error_wording() {
         let dir = unique_temp_path("fr_runtime_acl_save_tmp_io", "dir");
@@ -119239,6 +119918,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             "unexpected saved ACL content:\n{saved}"
         );
         assert!(!dir.join("users.tmp.fr-acl-save.tmp").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         // 2. When rename/write fails (e.g. aclfile points to an existing directory),
         //    ACL SAVE emits upstream acl.c:2904 wording verbatim and cleans up its temp file.
@@ -119253,6 +119933,11 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
             )
         );
         assert!(!dir.join("acl_is_a_dir.fr-acl-save.tmp").exists());
+        // Check the whole directory so the test catches leaked siblings
+        // regardless of the sequence number or temporary naming scheme.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(dir.join("acl_is_a_dir").is_dir());
+        assert_eq!(std::fs::read_to_string(tmp_named_acl).unwrap(), saved);
     }
 
     #[test]
@@ -124805,7 +125490,9 @@ mod rdb_key_integrity_tests {
             ]))
         );
         assert_eq!(exec_replies[3], RespFrame::Integer(1));
-        assert!(matches!(&exec_replies[4], RespFrame::Array(Some(r)) if r[0] == RespFrame::BulkString(Some(b"master".to_vec()))));
+        assert!(
+            matches!(&exec_replies[4], RespFrame::Array(Some(r)) if r[0] == RespFrame::BulkString(Some(b"master".to_vec())))
+        );
         assert_eq!(exec_replies[5], RespFrame::SimpleString("OK".to_string()));
 
         let exec_msgs: Vec<_> = rt
@@ -124867,10 +125554,7 @@ mod rdb_key_integrity_tests {
             ),
             RespFrame::SimpleString("OK".to_string())
         );
-        assert_eq!(
-            rt.replica_announce_ip(),
-            Some(Some("10.1.2.3".to_string()))
-        );
+        assert_eq!(rt.replica_announce_ip(), Some(Some("10.1.2.3".to_string())));
         assert_eq!(rt.replica_announce_port(), Some(Some(6399)));
         assert_eq!(
             rt.execute_frame(command(&[b"CONFIG", b"GET", b"replica-read-only"]), 101),
@@ -124889,7 +125573,10 @@ mod rdb_key_integrity_tests {
 
         // tracking-table-max-keys eviction & RESET observer cleanup.
         assert_eq!(
-            rt.execute_frame(command(&[b"CONFIG", b"SET", b"tracking-table-max-keys", b"1"]), 103),
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"tracking-table-max-keys", b"1"]),
+                103
+            ),
             RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(
@@ -125056,8 +125743,16 @@ mod rdb_key_integrity_tests {
             rt.execute_frame(command(&[b"GET", b"k2"]), 7),
             RespFrame::BulkString(Some(b"v2".to_vec()))
         );
-        assert!(rt.server.client_tracking_observed_keys.contains_key(b"k1".as_slice()));
-        assert!(!rt.server.client_tracking_observed_keys.contains_key(b"k2".as_slice()));
+        assert!(
+            rt.server
+                .client_tracking_observed_keys
+                .contains_key(b"k1".as_slice())
+        );
+        assert!(
+            !rt.server
+                .client_tracking_observed_keys
+                .contains_key(b"k2".as_slice())
+        );
 
         // MULTI/EXEC preserves CLIENT CACHING YES across queued commands and records reads.
         assert_eq!(
@@ -125077,7 +125772,11 @@ mod rdb_key_integrity_tests {
             RespFrame::Array(Some(vec![RespFrame::BulkString(Some(b"v2".to_vec()))]))
         );
         assert_eq!(rt.session.client_tracking.caching, None);
-        assert!(rt.server.client_tracking_observed_keys.contains_key(b"k2".as_slice()));
+        assert!(
+            rt.server
+                .client_tracking_observed_keys
+                .contains_key(b"k2".as_slice())
+        );
 
         // 2. RESP2 non-pubsub client must NOT receive unsolicited invalidation pushes.
         assert!(matches!(
@@ -125126,8 +125825,18 @@ mod rdb_key_integrity_tests {
             ),
             RespFrame::SimpleString("OK".to_string())
         );
-        assert!(rt.session.client_tracking.prefixes.contains(b"a".as_slice()));
-        assert!(rt.session.client_tracking.prefixes.contains(b"b".as_slice()));
+        assert!(
+            rt.session
+                .client_tracking
+                .prefixes
+                .contains(b"a".as_slice())
+        );
+        assert!(
+            rt.session
+                .client_tracking
+                .prefixes
+                .contains(b"b".as_slice())
+        );
         // Re-enabling BCAST with no PREFIX skips collision loop and adds "".
         assert_eq!(
             rt.execute_frame(command(&[b"CLIENT", b"TRACKING", b"ON", b"BCAST"]), 19),
@@ -125193,7 +125902,10 @@ mod rdb_key_integrity_tests {
             RespFrame::Map(_)
         ));
         assert_eq!(
-            rt.execute_frame(command(&[b"CONFIG", b"SET", b"notify-keyspace-events", b"KEA"]), 31),
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"notify-keyspace-events", b"KEA"]),
+                31
+            ),
             RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(
@@ -125218,7 +125930,11 @@ mod rdb_key_integrity_tests {
         rt.server.blocked_client_ids.remove(&999);
         assert!(rt.server.ready_keys.contains(b"dynq".as_slice()));
         // k1 was only read inside the script, so it must NOT be falsely invalidated.
-        assert!(rt.server.client_tracking_observed_keys.contains_key(b"k1".as_slice()));
+        assert!(
+            rt.server
+                .client_tracking_observed_keys
+                .contains_key(b"k1".as_slice())
+        );
 
         // 6. MULTI/EXEC supports SWAPDB, SLOWLOG, LASTSAVE, TIME.
         assert_eq!(
@@ -125237,11 +125953,8 @@ mod rdb_key_integrity_tests {
                 RespFrame::SimpleString("QUEUED".to_string())
             );
         }
-        let exec_res = rt.execute_frame_with_unix_time_us(
-            &command(&[b"EXEC"]),
-            37,
-            1_700_000_000_123_456,
-        );
+        let exec_res =
+            rt.execute_frame_with_unix_time_us(&command(&[b"EXEC"]), 37, 1_700_000_000_123_456);
         let RespFrame::Array(Some(items)) = exec_res else {
             panic!("expected EXEC array, got {exec_res:?}");
         };
@@ -125274,7 +125987,14 @@ mod rdb_key_integrity_tests {
         assert_eq!(
             rt.execute_frame(
                 command(&[
-                    b"ACL", b"SETUSER", b"reader", b"on", b">pw", b"+sort", b"+sort_ro", b"%R~*"
+                    b"ACL",
+                    b"SETUSER",
+                    b"reader",
+                    b"on",
+                    b">pw",
+                    b"+sort",
+                    b"+sort_ro",
+                    b"%R~*"
                 ]),
                 41
             ),
@@ -125334,7 +126054,10 @@ mod rdb_key_integrity_tests {
             )]))
         );
         assert_eq!(
-            rt.execute_frame(command(&[b"CONFIG", b"SET", b"active-expire-effort", b"5"]), 51),
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"active-expire-effort", b"5"]),
+                51
+            ),
             RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(rt.server.active_expire_budget.slow_cycle_sample_limit, 320);
@@ -125522,9 +126245,18 @@ mod rdb_key_integrity_tests {
             RespFrame::SimpleString("OK".to_string())
         );
         assert!(rt.is_command_paused(&[b"RESTORE-ASKING".to_vec(), b"k".to_vec()], 1));
-        assert!(rt.is_command_paused(&[b"FUNCTION".to_vec(), b"LOAD".to_vec(), b"src".to_vec()], 1));
         assert!(rt.is_command_paused(
-            &[b"XGROUP".to_vec(), b"CREATE".to_vec(), b"s".to_vec(), b"g".to_vec(), b"$".to_vec()],
+            &[b"FUNCTION".to_vec(), b"LOAD".to_vec(), b"src".to_vec()],
+            1
+        ));
+        assert!(rt.is_command_paused(
+            &[
+                b"XGROUP".to_vec(),
+                b"CREATE".to_vec(),
+                b"s".to_vec(),
+                b"g".to_vec(),
+                b"$".to_vec()
+            ],
             1
         ));
         assert!(!rt.is_command_paused(&[b"XGROUP".to_vec(), b"HELP".to_vec()], 1));
@@ -125600,19 +126332,13 @@ mod rdb_key_integrity_tests {
         let sub_session = rt.new_session();
         let sub_id = sub_session.client_id;
         let caller = rt.swap_session(sub_session);
-        let _ = rt.execute_frame(
-            command(&[b"SUBSCRIBE", b"__keyevent@0__:sortstore"]),
-            13,
-        );
+        let _ = rt.execute_frame(command(&[b"SUBSCRIBE", b"__keyevent@0__:sortstore"]), 13);
         let sub_session = rt.swap_session(caller);
         rt.record_client_session(&sub_session);
         let _ = rt.execute_frame(command(&[b"RPUSH", b"sort_src", b"2", b"1"]), 14);
         let _ = rt.drain_pubsub_outboxes();
         assert_eq!(
-            rt.execute_frame(
-                command(&[b"SORT", b"sort_src", b"STORE", b"sort_dst"]),
-                15
-            ),
+            rt.execute_frame(command(&[b"SORT", b"sort_src", b"STORE", b"sort_dst"]), 15),
             RespFrame::Integer(2)
         );
         let notifies: Vec<_> = rt
@@ -125662,11 +126388,19 @@ mod rdb_key_integrity_tests {
             "unexpected CLUSTER NODES output: {nodes}"
         );
         assert_eq!(
-            rt.server.store.cluster_node_auxiliary.get("nodename").map(String::as_str),
+            rt.server
+                .store
+                .cluster_node_auxiliary
+                .get("nodename")
+                .map(String::as_str),
             Some("shard-a")
         );
         assert_eq!(
-            rt.server.store.cluster_node_auxiliary.get("tls-port").map(String::as_str),
+            rt.server
+                .store
+                .cluster_node_auxiliary
+                .get("tls-port")
+                .map(String::as_str),
             Some("7443")
         );
         rt.server.store.cluster_enabled = false;
@@ -125740,7 +126474,9 @@ mod rdb_key_integrity_tests {
             "expected EVAL in MONITOR: {mon_lines:?}"
         );
         assert!(
-            mon_lines.iter().any(|l| l.contains("[0 lua] \"SET\" \"m_k\" \"m_v\"")),
+            mon_lines
+                .iter()
+                .any(|l| l.contains("[0 lua] \"SET\" \"m_k\" \"m_v\"")),
             "expected inner lua SET in MONITOR: {mon_lines:?}"
         );
         assert!(rt.server.store.script_monitor_records.is_empty());
@@ -125817,10 +126553,7 @@ mod rdb_key_integrity_tests {
         let bcast_id = bcast.client_id;
         let caller = rt.swap_session(bcast);
         assert_eq!(
-            rt.execute_frame(
-                command(&[b"SUBSCRIBE", b"__redis__:invalidate"]),
-                1,
-            ),
+            rt.execute_frame(command(&[b"SUBSCRIBE", b"__redis__:invalidate"]), 1,),
             RespFrame::Array(Some(vec![
                 RespFrame::BulkString(Some(b"subscribe".to_vec())),
                 RespFrame::BulkString(Some(b"__redis__:invalidate".to_vec())),
@@ -125951,7 +126684,10 @@ mod rdb_key_integrity_tests {
 
         // 4. CLIENT KILL USER default matches unauthenticated default clients when requirepass is set.
         assert_eq!(
-            rt.execute_frame(command(&[b"CONFIG", b"SET", b"requirepass", b"secret"]), 10_001),
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"requirepass", b"secret"]),
+                10_001
+            ),
             RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(
@@ -126060,7 +126796,10 @@ mod rdb_key_integrity_tests {
         };
         let info = String::from_utf8_lossy(&info_bytes);
         assert!(info.contains("configured_hz:1\r\n"), "{info}");
-        assert!(info.contains("\r\nhz:2\r\n"), "dynamic hz should double to 2 with >200 clients: {info}");
+        assert!(
+            info.contains("\r\nhz:2\r\n"),
+            "dynamic hz should double to 2 with >200 clients: {info}"
+        );
 
         // 7. redis.acl_check_cmd rejects invalid subcommands; post-precheck Lua WRONGTYPE hits MONITOR.
         assert!(matches!(
@@ -126086,11 +126825,7 @@ mod rdb_key_integrity_tests {
         let _ = rt.execute_frame(command(&[b"SET", b"str_wt", b"val"]), 10_015);
         let _ = rt.drain_monitor_output();
         let _ = rt.execute_frame(
-            command(&[
-                b"EVAL",
-                b"return redis.pcall('LPUSH', 'str_wt', 'x')",
-                b"0",
-            ]),
+            command(&[b"EVAL", b"return redis.pcall('LPUSH', 'str_wt', 'x')", b"0"]),
             10_016,
         );
         let mon_lines: Vec<String> = rt
@@ -126105,6 +126840,140 @@ mod rdb_key_integrity_tests {
                 .any(|l| l.contains("[0 lua] \"LPUSH\" \"str_wt\" \"x\"")),
             "post-precheck WRONGTYPE in Lua must still feed MONITOR: {mon_lines:?}"
         );
+    }
+
+    #[test]
+    fn hardened_auth_capacity_preserves_active_peers_and_strict_denials() {
+        use crate::{AUTH_BACKOFF_FREE_ATTEMPTS, AUTH_BACKOFF_MAX_PEERS, AuthBackoffKey};
+        use fr_config::{DecisionAction, RuntimePolicy};
+
+        let mut rt = Runtime::default_hardened();
+        let mut strict = Runtime::default_strict();
+        for server in [&mut rt, &mut strict] {
+            server.set_requirepass(Some(b"local_test_secret".to_vec()));
+            server.session.peer_addr = Some("192.0.2.1:8765".parse().unwrap());
+        }
+        let state = rt.server.store.state_digest();
+        let first = AuthBackoffKey::Client(0);
+        for id in 0..AUTH_BACKOFF_MAX_PEERS {
+            let key = AuthBackoffKey::Client(id as u64);
+            for attempt in 1..=AUTH_BACKOFF_FREE_ATTEMPTS {
+                let result = rt.server.auth_backoff.record_failure(key, 1_000);
+                assert_eq!(result.map(|(count, _)| count), Some(attempt));
+            }
+        }
+        let active = rt.server.auth_backoff.deadlines.clone();
+        assert_eq!(active.len(), AUTH_BACKOFF_MAX_PEERS);
+        for request in [
+            command(&[b"AUTH", b"unlisted_user", b"local_bad_secret"]),
+            command(&[
+                b"HELLO",
+                b"3",
+                b"AUTH",
+                b"unlisted_user",
+                b"local_bad_secret",
+            ]),
+        ] {
+            let count = rt.evidence().events().len();
+            let expected = strict.execute_frame(request.clone(), 1_249);
+            assert_eq!(
+                expected,
+                RespFrame::Error(crate::WRONGPASS_ERROR.to_string())
+            );
+            assert_eq!(rt.execute_frame(request, 1_249), expected);
+            assert_eq!(rt.is_authenticated(), strict.is_authenticated());
+            assert_eq!(rt.session.resp_protocol_version(), 2);
+            assert_eq!(rt.server.auth_backoff.deadlines, active);
+            assert_eq!(rt.server.auth_backoff.len(), AUTH_BACKOFF_MAX_PEERS);
+            assert_eq!(
+                rt.server.auth_backoff.remaining_backoff_ms(first, 1_249),
+                Some(1)
+            );
+            assert_eq!(rt.evidence().events().len(), count + 1);
+            let event = &rt.evidence().events()[count];
+            assert_eq!(
+                event.reason_code,
+                "auth.hardened_budget_exhausted_failclosed"
+            );
+            assert_eq!(event.decision_action, DecisionAction::FailClosed);
+            assert_eq!(event.confidence, None);
+            assert_eq!(event.state_digest_before, state);
+            assert_eq!(event.state_digest_after, state);
+            assert_eq!(
+                event.output_digest,
+                super::digest_bytes(&expected.to_bytes())
+            );
+            let row = event.to_json_line();
+            for private in [
+                "local_bad_secret",
+                "local_test_secret",
+                "unlisted_user",
+                "192.0.2.1",
+            ] {
+                assert!(!row.contains(private));
+            }
+        }
+
+        // Equal deadlines are resolved by key, independent of hash seed.
+        // Only one expired slot is reused. A success frees exactly that slot.
+        let request = command(&[b"AUTH", b"local_bad_secret"]);
+        assert_eq!(
+            rt.execute_frame(request.clone(), 1_250),
+            strict.execute_frame(request.clone(), 1_250)
+        );
+        assert!(!rt.server.auth_backoff.entries.contains_key(&first));
+        assert_eq!(rt.server.auth_backoff.len(), AUTH_BACKOFF_MAX_PEERS);
+        assert_eq!(
+            rt.server.auth_backoff.deadlines.len(),
+            AUTH_BACKOFF_MAX_PEERS
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"AUTH", b"local_test_secret"]), 1_251),
+            RespFrame::SimpleString("OK".into())
+        );
+        assert_eq!(rt.server.auth_backoff.len(), AUTH_BACKOFF_MAX_PEERS - 1);
+        assert_eq!(
+            rt.server.auth_backoff.deadlines.len(),
+            AUTH_BACKOFF_MAX_PEERS - 1
+        );
+
+        let mut policy = RuntimePolicy::hardened();
+        policy.hardened_allowlist.clear();
+        let mut denied = Runtime::new(policy);
+        denied.set_requirepass(Some(b"local_test_secret".to_vec()));
+        for _ in 0..=AUTH_BACKOFF_FREE_ATTEMPTS {
+            assert_eq!(
+                denied.execute_frame(request.clone(), 2_000),
+                strict.execute_frame(request.clone(), 2_000)
+            );
+        }
+        assert_eq!(denied.server.auth_backoff.len(), 0);
+        let event = denied.evidence().events().last().unwrap();
+        assert_eq!(event.reason_code, "auth.hardened_nonallowlisted_rejected");
+        assert_eq!(event.decision_action, DecisionAction::RejectNonAllowlisted);
+    }
+
+    #[test]
+    fn auth_backoff_preserves_deadlines_at_counter_and_time_limits() {
+        use crate::{AUTH_BACKOFF_MAX_DELAY_MS, AuthBackoffKey, AuthBackoffTracker};
+        let mut peers = AuthBackoffTracker::default();
+        let key = AuthBackoffKey::Client(u64::MAX);
+        assert_eq!(peers.record_failure(key, 0), Some((1, 0)));
+        peers.entries.get_mut(&key).unwrap().consecutive_failures = u32::MAX;
+        assert_eq!(
+            peers.record_failure(key, u64::MAX),
+            Some((u32::MAX, AUTH_BACKOFF_MAX_DELAY_MS))
+        );
+        assert_eq!(peers.deadlines.len(), 1);
+        for now in [0, u64::MAX] {
+            assert_eq!(
+                peers.remaining_backoff_ms(key, now),
+                Some(AUTH_BACKOFF_MAX_DELAY_MS)
+            );
+        }
+        peers.record_success(key);
+        assert!(peers.deadlines.is_empty());
+        assert!(peers.entries.is_empty());
     }
 
     #[test]
@@ -126171,10 +127040,13 @@ mod rdb_key_integrity_tests {
         // 2. Bounded memory: 10,000 distinct peer IPs never exceed AUTH_BACKOFF_MAX_PEERS.
         for ip_idx in 0u32..10_000 {
             let ip = std::net::Ipv4Addr::from(0x0a00_0000u32 + ip_idx);
-            hardened
-                .server
-                .auth_backoff
-                .record_failure(AuthBackoffKey::Ip(std::net::IpAddr::V4(ip)), 5_000 + u64::from(ip_idx));
+            assert_eq!(
+                hardened.server.auth_backoff.record_failure(
+                    AuthBackoffKey::Ip(std::net::IpAddr::V4(ip)),
+                    5_000 + u64::from(ip_idx),
+                ),
+                Some((1, 0))
+            );
         }
         assert!(
             hardened.server.auth_backoff.len() <= AUTH_BACKOFF_MAX_PEERS,

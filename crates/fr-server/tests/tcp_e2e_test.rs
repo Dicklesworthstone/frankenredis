@@ -6714,7 +6714,15 @@ fn exercise_lazyfree_streams(spawn: impl FnOnce(u16) -> ManagedChild) {
     );
     assert!(matches!(
         writer.send_command(&[
-            b"XREADGROUP", b"GROUP", b"g", b"Alice", b"COUNT", b"2", b"STREAMS", b"s", b">"
+            b"XREADGROUP",
+            b"GROUP",
+            b"g",
+            b"Alice",
+            b"COUNT",
+            b"2",
+            b"STREAMS",
+            b"s",
+            b">"
         ]),
         RespFrame::Array(Some(_))
     ));
@@ -8445,10 +8453,8 @@ fn tcp_background_persistence_stays_single_threaded_under_output_backpressure() 
                     "both slow readers must have pending output before persistence starts",
                 );
                 assert_single_threaded(&server);
-                let before = parse_info_u64(
-                    &control.send_command(&[b"INFO", b"persistence"]),
-                    counter,
-                );
+                let before =
+                    parse_info_u64(&control.send_command(&[b"INFO", b"persistence"]), counter);
                 let expected = if command == b"BGSAVE" {
                     "Background saving started"
                 } else {
@@ -8485,7 +8491,9 @@ fn tcp_background_persistence_stays_single_threaded_under_output_backpressure() 
             }
         }
         assert!(rdb.is_file(), "BGSAVE must publish its configured snapshot");
-        let log = server.log_contents().expect("read persistence subprocess log");
+        let log = server
+            .log_contents()
+            .expect("read persistence subprocess log");
         assert!(
             !log.contains("background RDB save is synchronous")
                 && !log.contains("background AOF rewrite is synchronous"),
@@ -12293,6 +12301,119 @@ fn tcp_command_line_user_declarations_apply_all_rules_after_default_off() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn tcp_sensitive_file_warnings_follow_open_files_and_stay_redacted() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    let port = reserve_port();
+    let dir = unique_temp_dir("frankenredis-file-access");
+    let config = dir.join("private-config-marker.conf");
+    let acl = dir.join("private-users-marker.acl");
+    let link = dir.join("acl-link-marker");
+    let rdb = dir.join("snapshot-marker.rdb");
+    let mode = |value| std::fs::Permissions::from_mode(value);
+    std::fs::write(
+        &acl,
+        "user default on nopass ~* &* +@all\nuser limited reset off >redaction-marker -@all\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&acl, mode(0o600)).unwrap();
+    symlink(&acl, &link).unwrap();
+    fr_persist::write_rdb_file(&rdb, &[], &[]).unwrap();
+    std::fs::set_permissions(&rdb, mode(0o604)).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "bind 127.0.0.1\nport {port}\ndir \"{}\"\ndbfilename snapshot-marker.rdb\naclfile \"{}\"\n",
+            dir.display(),
+            link.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, mode(0o600)).unwrap();
+    let server = spawn_frankenredis_config_only(port, config.to_str().unwrap());
+    let mut client = connect_client(port);
+    let ok = RespFrame::SimpleString("OK".into());
+    let startup = server.log_contents().unwrap();
+    assert!(startup.contains("file_access class=persistence reason=other_read"));
+    assert!(!startup.contains("file_access class=acl "));
+    assert!(!startup.contains("file_access class=config "));
+
+    // Same symlink, different target mode. Neither LOAD should mutate it.
+    let owner = acl.metadata().unwrap().uid();
+    std::fs::set_permissions(&acl, mode(0o604)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(send_command(&mut client, &[b"ACL", b"LOAD"]), ok);
+    }
+    assert!(link.is_symlink());
+    assert_eq!(acl.metadata().unwrap().mode() & 0o777, 0o604);
+    assert_eq!(acl.metadata().unwrap().uid(), owner);
+    std::fs::set_permissions(&config, mode(0o620)).unwrap();
+    assert_eq!(send_command(&mut client, &[b"CONFIG", b"REWRITE"]), ok);
+    assert_eq!(config.metadata().unwrap().mode() & 0o777, 0o620);
+    let log = server.log_contents().unwrap();
+    for expected in [
+        "class=acl reason=other_read",
+        "class=config reason=group_write",
+    ] {
+        assert_eq!(log.matches(expected).count(), 1);
+    }
+    for line in log.lines().filter(|line| line.contains("file_access")) {
+        assert!(!line.contains("marker") && !line.contains("limited") && !line.contains('/'));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tcp_sentinel_rewrite_reports_exposure_without_changing_the_link() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    let dir = unique_temp_dir("frankenredis-sentinel-access");
+    let port = reserve_port();
+    let config = dir.join("sentinel-marker.conf");
+    let link = dir.join("link-marker.conf");
+    std::fs::write(&config, format!("bind 127.0.0.1\nport {port}\n")).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&config, &link).unwrap();
+    let log = dir.join("stderr.log");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_frankenredis"));
+    command
+        .args(["--sentinel", "--config"])
+        .arg(&link)
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&log).unwrap()));
+    let server = ManagedChild::spawn_ready(command, Some(log), port);
+    let mut client = connect_client(port);
+    assert!(
+        !server
+            .log_contents()
+            .unwrap()
+            .contains("file_access class=sentinel ")
+    );
+    let owner = config.metadata().unwrap().uid();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o604)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            send_command(&mut client, &[b"SENTINEL", b"FLUSHCONFIG"]),
+            RespFrame::SimpleString("OK".into())
+        );
+    }
+    assert!(link.is_symlink());
+    assert_eq!(config.metadata().unwrap().mode() & 0o777, 0o604);
+    assert_eq!(config.metadata().unwrap().uid(), owner);
+    let log = server.log_contents().unwrap();
+    assert_eq!(
+        log.matches("file_access class=sentinel reason=other_read")
+            .count(),
+        1
+    );
+    assert!(
+        log.lines()
+            .filter(|line| line.contains("file_access"))
+            .all(|line| !line.contains("marker"))
+    );
+}
+
 #[test]
 fn tcp_config_file_applies_aclfile_startup_load() {
     let port = reserve_port();
@@ -12737,6 +12858,113 @@ fn tcp_waitaof_appendfsync_no_keeps_local_ack_visible_across_bgrewriteaof() {
         franken_after,
         RespFrame::Array(Some(vec![RespFrame::Integer(1), RespFrame::Integer(0)])),
         "franken BGREWRITEAOF must surface the buffered AOF append as a local ack",
+    );
+}
+
+#[test]
+fn tcp_lua_debugger_stops_on_source_and_isolates_only_yes_writes() {
+    let port = reserve_port();
+    let _server = spawn_frankenredis(port, None);
+    let mut other = BufferedTcpClient::connect(port);
+    let ok = RespFrame::SimpleString("OK".into());
+    let logs = |lines: &[&str]| {
+        RespFrame::Array(Some(
+            lines
+                .iter()
+                .map(|s| RespFrame::SimpleString((*s).into()))
+                .collect(),
+        ))
+    };
+    for mode in [b"YES".as_slice(), b"SYNC"] {
+        let mut client = BufferedTcpClient::connect(port);
+        assert_eq!(client.send_command(&[b"SCRIPT", b"DEBUG", mode]), ok);
+        assert_eq!(
+            other.send_command(&[b"EVAL", b"return 7", b"0"]),
+            RespFrame::Integer(7)
+        );
+        assert_eq!(
+            client.send_command(&[
+                b"EVAL",
+                b"local n = 4\nredis.call('set', 'key', n)\nreturn n",
+                b"0",
+            ]),
+            logs(&[
+                "* Stopped at 1, stop reason = step over",
+                "-> 1   local n = 4"
+            ])
+        );
+        assert_eq!(
+            client.send_command(&[b"b", b"3"]),
+            logs(&["   2   redis.call('set', 'key', n)", "  #3   return n"])
+        );
+        assert_eq!(
+            client.send_command(&[b"c"]),
+            logs(&[
+                "* Stopped at 3, stop reason = break point",
+                "->#3   return n"
+            ])
+        );
+        assert_eq!(client.send_command(&[b"print", b"n"]), logs(&["<value> 4"]));
+        assert_eq!(client.send_command(&[b"continue"]), logs(&["<endsession>"]));
+        assert_eq!(client.read_response(), RespFrame::Integer(4));
+        assert!(client.read_buf.is_empty());
+        assert_eq!(client.stream.read(&mut [0]).expect("session EOF"), 0);
+        let expected = (mode == b"SYNC").then(|| b"4".to_vec());
+        assert_eq!(
+            other.send_command(&[b"GET", b"key"]),
+            RespFrame::BulkString(expected)
+        );
+    }
+}
+
+#[test]
+fn tcp_lua_debugger_rejects_pending_replies_and_aborts_before_mutation() {
+    let port = reserve_port();
+    let _server = spawn_frankenredis(port, None);
+    let mut client = BufferedTcpClient::connect(port);
+    let mut pipeline = encode_command(&[b"PING"]);
+    pipeline.extend_from_slice(&encode_command(&[b"SCRIPT", b"DEBUG", b"YES"]));
+    client.write_all(&pipeline);
+    assert_eq!(
+        client.read_response(),
+        RespFrame::SimpleString("PONG".into())
+    );
+    assert_eq!(
+        client.read_response(),
+        RespFrame::Error("ERR SCRIPT DEBUG must be called outside a pipeline".into())
+    );
+    assert_eq!(
+        client.send_command(&[b"EVAL", b"return 7", b"0"]),
+        RespFrame::Integer(7)
+    );
+    assert_eq!(
+        client.send_command(&[b"SCRIPT", b"DEBUG", b"SYNC"]),
+        RespFrame::SimpleString("OK".into())
+    );
+    assert_eq!(
+        client.send_command(&[b"EVALSHA", &[b'a'; 40], b"0"]),
+        RespFrame::Error("ERR Please use EVAL instead of EVALSHA for debugging".into())
+    );
+    assert_eq!(
+        client.send_command(&[b"EVAL", b"return redis.call('set','key','v')", b"0"]),
+        RespFrame::Array(Some(vec![
+            RespFrame::SimpleString("* Stopped at 1, stop reason = step over".into()),
+            RespFrame::SimpleString("-> 1   return redis.call('set','key','v')".into()),
+        ]))
+    );
+    assert_eq!(
+        client.send_command(&[b"abort"]),
+        RespFrame::Array(Some(vec![RespFrame::SimpleString("<endsession>".into())]))
+    );
+    assert!(matches!(
+        client.read_response(),
+        RespFrame::Error(e) if e.starts_with("ERR script aborted for user request script: ")
+            && e.ends_with("on @user_script:1.")
+    ));
+    let mut other = BufferedTcpClient::connect(port);
+    assert_eq!(
+        other.send_command(&[b"EXISTS", b"key"]),
+        RespFrame::Integer(0)
     );
 }
 
@@ -13375,8 +13603,8 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
     use std::sync::atomic::AtomicBool;
 
     fn proc_thread_count(pid: u32) -> usize {
-        let status =
-            std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read /proc/<pid>/status");
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .expect("read /proc/<pid>/status");
         status
             .lines()
             .find_map(|line| {
@@ -13515,8 +13743,7 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
         for cycle in 0..20usize {
             let pre_threads = proc_thread_count(pid);
             assert_eq!(
-                pre_threads,
-                1,
+                pre_threads, 1,
                 "pre-fork Threads count drifted above 1 at cycle {cycle}"
             );
             let cmd_name: &[u8] = if cycle % 2 == 0 {
@@ -13607,7 +13834,8 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
     expected_digest_buf.extend_from_slice(&payload_64k);
     expected_digest_buf.push(b'\n');
     for cycle in 0..20usize {
-        expected_digest_buf.extend_from_slice(format!("cycle:marker:{cycle}=ok:{cycle}\n").as_bytes());
+        expected_digest_buf
+            .extend_from_slice(format!("cycle:marker:{cycle}=ok:{cycle}\n").as_bytes());
     }
     let expected_sha256 = fr_persist::startup_recovery::artifact_sha256_hex(&expected_digest_buf);
 
@@ -13625,8 +13853,12 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
             let marker_key = format!("cycle:marker:{cycle}");
             let marker_val = format!("ok:{cycle}");
             let got = send_command(&mut verify, &[b"GET", marker_key.as_bytes()]);
-            assert_eq!(got, RespFrame::BulkString(Some(marker_val.as_bytes().to_vec())));
-            reloaded_digest_buf.extend_from_slice(format!("{marker_key}={marker_val}\n").as_bytes());
+            assert_eq!(
+                got,
+                RespFrame::BulkString(Some(marker_val.as_bytes().to_vec()))
+            );
+            reloaded_digest_buf
+                .extend_from_slice(format!("{marker_key}={marker_val}\n").as_bytes());
         }
         let _ = verify.write_all(&encode_command(&[b"SHUTDOWN", b"NOSAVE"]));
         let mut eof = [0u8; 1];
@@ -13652,8 +13884,8 @@ fn single_threaded_fork_safety_under_50_client_backpressure_and_20_persistence_c
 #[test]
 fn replica_dns_resolution_and_concurrent_bgsave_preserves_single_threaded_fork_safety() {
     fn proc_thread_count(pid: u32) -> usize {
-        let status =
-            std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read /proc/<pid>/status");
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .expect("read /proc/<pid>/status");
         status
             .lines()
             .find_map(|line| {
@@ -13789,7 +14021,8 @@ fn replica_dns_resolution_and_concurrent_bgsave_preserves_single_threaded_fork_s
 
     // Reload replica's RDB snapshot and verify all 20 replicated keys survived cleanly.
     let verify_port = reserve_port();
-    let _verify_server = spawn_frankenredis_with_config(verify_port, replica_conf.to_str().unwrap());
+    let _verify_server =
+        spawn_frankenredis_with_config(verify_port, replica_conf.to_str().unwrap());
     let mut v = connect_client(verify_port);
     for i in 0..20usize {
         let k = format!("dns:repl:k:{i:02}");
@@ -13990,8 +14223,7 @@ fn lua_hardening_differential_parity_vs_vendored_redis_724() {
             })
         );
         assert_eq!(
-            fr_wire,
-            oracle_wire,
+            fr_wire, oracle_wire,
             "Lua differential mismatch vs Redis 7.2.4 on case {case_id}:\n  fr:     {fr_reply:?}\n  oracle: {oracle_reply:?}"
         );
     }
@@ -14099,8 +14331,7 @@ fn lua_nested_coroutine_yield_differential_parity_vs_vendored_redis_724() {
             })
         );
         assert_eq!(
-            fr_wire,
-            oracle_wire,
+            fr_wire, oracle_wire,
             "Nested coroutine differential mismatch vs Redis 7.2.4 on case {case_id}:\n  fr:     {fr_reply:?}\n  oracle: {oracle_reply:?}"
         );
     }
@@ -14147,7 +14378,10 @@ fn hardened_auth_backoff_redacted_ledger_and_fail_closed_tls_port() {
     let conf = dir.join("redis.conf");
     std::fs::write(
         &conf,
-        format!("dir {}\nsave \"\"\nrequirepass supersecret_canary_99\n", dir.display()),
+        format!(
+            "dir {}\nsave \"\"\nrequirepass supersecret_canary_99\n",
+            dir.display()
+        ),
     )
     .expect("write redis.conf");
 
@@ -14210,7 +14444,13 @@ fn hardened_auth_backoff_redacted_ledger_and_fail_closed_tls_port() {
     );
     let hello_throttled = send_command(
         &mut client,
-        &[b"HELLO", b"3", b"AUTH", b"default", b"wrong_canary_guess_42"],
+        &[
+            b"HELLO",
+            b"3",
+            b"AUTH",
+            b"default",
+            b"wrong_canary_guess_42",
+        ],
     );
     assert!(
         matches!(hello_throttled, RespFrame::Error(ref e) if e.contains("AUTH rate limited")),
@@ -14261,8 +14501,12 @@ fn large_fragmented_writes_and_dlrc_multi_client_fairness() {
     // `continue_large_plain_set_read` and `switch_to_direct` (zero-re-zero-fill path).
     let mut client = connect_client(port);
     let payload_a: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
-    let payload_b: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 7 + 3) % 251) as u8).collect();
-    let payload_h: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+    let payload_b: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 7 + 3) % 251) as u8)
+        .collect();
+    let payload_h: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 13 + 5) % 251) as u8)
+        .collect();
 
     for wire in [
         encode_command(&[b"SET", b"frag:plain", &payload_a]),
@@ -14356,8 +14600,11 @@ fn three_fr_sentinels_quorum_two_execute_notification_and_reconfig_scripts() {
     std::fs::create_dir_all(&replica2_dir).expect("mkdir replica2");
 
     let master_conf = master_dir.join("redis.conf");
-    std::fs::write(&master_conf, format!("dir {}\nsave \"\"\n", master_dir.display()))
-        .expect("write master conf");
+    std::fs::write(
+        &master_conf,
+        format!("dir {}\nsave \"\"\n", master_dir.display()),
+    )
+    .expect("write master conf");
     let _master = spawn_frankenredis_with_config(master_port, master_conf.to_str().unwrap());
     let _replica1 = spawn_frankenredis(replica1_port, Some(master_port));
     let _replica2 = spawn_frankenredis(replica2_port, Some(master_port));
@@ -14449,7 +14696,9 @@ fn three_fr_sentinels_quorum_two_execute_notification_and_reconfig_scripts() {
         let mut client = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
         let _ = client.set_read_timeout(Some(Duration::from_millis(500)));
         let _ = client.set_write_timeout(Some(Duration::from_millis(500)));
-        client.write_all(&encode_command(&[b"INFO", b"replication"])).ok()?;
+        client
+            .write_all(&encode_command(&[b"INFO", b"replication"]))
+            .ok()?;
         let mut acc = Vec::new();
         let mut buf = [0u8; 4096];
         for _ in 0..16 {
@@ -14719,11 +14968,8 @@ fn six_node_live_tcp_cluster_meet_gossip_failover_forget_and_spublish() {
     );
 
     // 2. Assign all 16,384 hash slots across primaries 0, 1, 2 and attach replicas 3->0, 4->1, 5->2.
-    let slot_ranges: [(&[u8], &[u8]); 3] = [
-        (b"0", b"5460"),
-        (b"5461", b"10922"),
-        (b"10923", b"16383"),
-    ];
+    let slot_ranges: [(&[u8], &[u8]); 3] =
+        [(b"0", b"5460"), (b"5461", b"10922"), (b"10923", b"16383")];
     for (p_idx, (start, end)) in slot_ranges.iter().enumerate() {
         let mut c = connect_client(ports[p_idx]);
         let r = send_command(&mut c, &[b"CLUSTER", b"ADDSLOTSRANGE", start, end]);
@@ -14840,7 +15086,10 @@ fn six_node_live_tcp_cluster_meet_gossip_failover_forget_and_spublish() {
         assert!(matches!(sub_ack, RespFrame::Array(Some(_))));
 
         let mut pub_client = connect_client(ports[0]);
-        let _ = send_command(&mut pub_client, &[b"PUBLISH", b"cluster:global:ch", b"hello_bus"]);
+        let _ = send_command(
+            &mut pub_client,
+            &[b"PUBLISH", b"cluster:global:ch", b"hello_bus"],
+        );
 
         let pushed = sub.read_response();
         assert_eq!(
@@ -14877,7 +15126,10 @@ fn six_node_live_tcp_cluster_meet_gossip_failover_forget_and_spublish() {
         "replica 3 did not automatically promote to primary owning 0-5460 after primary 0 SIGKILL",
     );
     let failover_ms = failover_start.elapsed().as_millis();
-    eprintln!("cluster-e2e: automatic failover completed in {failover_ms}ms (new primary={})", node_ids[3]);
+    eprintln!(
+        "cluster-e2e: automatic failover completed in {failover_ms}ms (new primary={})",
+        node_ids[3]
+    );
 
     // Verify all 5 surviving nodes converge cluster_state:ok and new writes work on promoted node 3!
     wait_until(
@@ -14969,8 +15221,8 @@ fn six_node_live_tcp_cluster_meet_gossip_failover_forget_and_spublish() {
     thread::sleep(Duration::from_millis(800));
     for &p in &ports[..5] {
         let mut c = connect_client(p);
-        let info = resp_bulk_text(&send_command(&mut c, &[b"CLUSTER", b"INFO"]))
-            .expect("CLUSTER INFO");
+        let info =
+            resp_bulk_text(&send_command(&mut c, &[b"CLUSTER", b"INFO"])).expect("CLUSTER INFO");
         assert_eq!(
             cluster_info_field(&info, "cluster_known_nodes").as_deref(),
             Some("5"),
@@ -15222,9 +15474,15 @@ fn direct_bulk_accumulator_fragmented_tcp_parity_and_limits_j6rnr() {
     let _server = spawn_frankenredis(port, None);
     let mut client = connect_client(port);
 
-    let p64k: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
-    let p256k: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
-    let p1m: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 41 + 11) & 0xff) as u8).collect();
+    let p64k: Vec<u8> = (0..(64 * 1024))
+        .map(|i| ((i * 13 + 7) & 0xff) as u8)
+        .collect();
+    let p256k: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 29 + 3) & 0xff) as u8)
+        .collect();
+    let p1m: Vec<u8> = (0..(1024 * 1024))
+        .map(|i| ((i * 41 + 11) & 0xff) as u8)
+        .collect();
 
     // 1. Plain SET 64 KiB @ 1 KiB chunks + 256 KiB @ 4 KiB chunks + 1 MiB @ 4 KiB chunks.
     for (key, payload, chunk_size) in [
@@ -15271,7 +15529,10 @@ fn direct_bulk_accumulator_fragmented_tcp_parity_and_limits_j6rnr() {
         panic!("expected integer TTL");
     };
     assert!((60..=120).contains(&ttl), "unexpected TTL: {ttl}");
-    eprintln!("{}", serde_json::json!({"case": "fragmented_set_ex", "payload_bytes": p256k.len(), "chunk_bytes": 4096, "ttl": ttl}));
+    eprintln!(
+        "{}",
+        serde_json::json!({"case": "fragmented_set_ex", "payload_bytes": p256k.len(), "chunk_bytes": 4096, "ttl": ttl})
+    );
 
     write_fragmented(
         &mut client,
@@ -15303,7 +15564,10 @@ fn direct_bulk_accumulator_fragmented_tcp_parity_and_limits_j6rnr() {
         send_command(&mut client, &[b"GET", b"frag:setpx"]),
         RespFrame::BulkString(Some(p64k.clone()))
     );
-    eprintln!("{}", serde_json::json!({"case": "fragmented_set_px_nx_get", "payload_bytes": p256k.len(), "chunk_bytes": 4096}));
+    eprintln!(
+        "{}",
+        serde_json::json!({"case": "fragmented_set_px_nx_get", "payload_bytes": p256k.len(), "chunk_bytes": 4096})
+    );
 
     // 3. Pipelined large SET EX + GET + PING in a single fragmented stream.
     let mut pipe_wire = encode_resp_argv(&[b"SET", b"frag:pipe", &p256k, b"EX", b"90"]);
@@ -15338,7 +15602,10 @@ fn direct_bulk_accumulator_fragmented_tcp_parity_and_limits_j6rnr() {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    assert!(Instant::now() < deadline, "timed out reading pipelined replies");
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out reading pipelined replies"
+                    );
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(err) => panic!("read pipelined replies: {err}"),
@@ -15349,7 +15616,10 @@ fn direct_bulk_accumulator_fragmented_tcp_parity_and_limits_j6rnr() {
     assert_eq!(pipe_replies[0], RespFrame::SimpleString("OK".to_string()));
     assert_eq!(pipe_replies[1], RespFrame::BulkString(Some(p256k.clone())));
     assert_eq!(pipe_replies[2], RespFrame::SimpleString("PONG".to_string()));
-    eprintln!("{}", serde_json::json!({"case": "fragmented_pipelined_set_get_ping", "payload_bytes": p256k.len(), "chunk_bytes": 4096}));
+    eprintln!(
+        "{}",
+        serde_json::json!({"case": "fragmented_pipelined_set_get_ping", "payload_bytes": p256k.len(), "chunk_bytes": 4096})
+    );
 
     // 4. MSET (two large values in one command), HSET, LPUSH, RPUSH, APPEND, SETRANGE.
     write_fragmented(
@@ -15442,7 +15712,10 @@ fn direct_bulk_accumulator_fragmented_tcp_parity_and_limits_j6rnr() {
         send_command(&mut client, &[b"GET", b"frag:sr"]),
         RespFrame::BulkString(Some(sr_expected))
     );
-    eprintln!("{}", serde_json::json!({"case": "fragmented_mset_hset_list_append_setrange", "payload_bytes": p256k.len(), "chunk_bytes": 4096}));
+    eprintln!(
+        "{}",
+        serde_json::json!({"case": "fragmented_mset_hset_list_append_setrange", "payload_bytes": p256k.len(), "chunk_bytes": 4096})
+    );
 
     // 5. DUMP + fragmented RESTORE (256 KiB serialized RDB dump blob).
     let RespFrame::BulkString(Some(dump_blob)) =
@@ -15463,11 +15736,17 @@ fn direct_bulk_accumulator_fragmented_tcp_parity_and_limits_j6rnr() {
         send_command(&mut client, &[b"GET", b"frag:restored"]),
         RespFrame::BulkString(Some(p256k))
     );
-    eprintln!("{}", serde_json::json!({"case": "fragmented_dump_restore", "payload_bytes": dump_blob.len(), "chunk_bytes": 4096}));
+    eprintln!(
+        "{}",
+        serde_json::json!({"case": "fragmented_dump_restore", "payload_bytes": dump_blob.len(), "chunk_bytes": 4096})
+    );
 
     // 6. proto-max-bulk-len rejection parity on a separate connection.
     assert_eq!(
-        send_command(&mut client, &[b"CONFIG", b"SET", b"proto-max-bulk-len", b"1048576"]),
+        send_command(
+            &mut client,
+            &[b"CONFIG", b"SET", b"proto-max-bulk-len", b"1048576"]
+        ),
         RespFrame::SimpleString("OK".to_string())
     );
     let mut bad_client = connect_client(port);
@@ -15587,11 +15866,17 @@ fn collection_restore_differential_parity_vs_vendored_redis_724_j6rnr7() {
     let mut dumps = Vec::new();
     for (orig, _) in keys {
         let RespFrame::BulkString(Some(blob)) = send_command(&mut rd, &[b"DUMP", orig]) else {
-            panic!("expected DUMP bulk string for {:?}", std::str::from_utf8(orig));
+            panic!(
+                "expected DUMP bulk string for {:?}",
+                std::str::from_utf8(orig)
+            );
         };
         dumps.push(blob);
     }
-    assert_eq!(send_command(&mut rd, &[b"FLUSHDB"]), RespFrame::SimpleString("OK".into()));
+    assert_eq!(
+        send_command(&mut rd, &[b"FLUSHDB"]),
+        RespFrame::SimpleString("OK".into())
+    );
 
     for ((_, target), dump_blob) in keys.iter().zip(&dumps) {
         assert_eq!(
@@ -15672,7 +15957,8 @@ fn collection_restore_differential_parity_vs_vendored_redis_724_j6rnr7() {
     );
 
     // 4. Hostile listpack fuzz seeds must all be rejected cleanly without panicking or crashing.
-    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/fuzz_dump_restore");
+    let corpus =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/fuzz_dump_restore");
     for seed_name in [
         "dump_hostile_set_listpack_duplicate_member",
         "dump_hostile_zset_listpack_duplicate_member",
