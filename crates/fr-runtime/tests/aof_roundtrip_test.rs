@@ -1504,10 +1504,8 @@ fn rdb_load_rejects_duplicate_collections_before_publishing_or_expiring_them() {
             let mut runtime = Runtime::default_strict();
             runtime.set_rdb_path(path.clone());
             assert_eq!(
-                runtime.execute_frame(
-                    command(&[b"SET", b"keep", b"safe", b"PXAT", b"9000"]),
-                    1000,
-                ),
+                runtime
+                    .execute_frame(command(&[b"SET", b"keep", b"safe", b"PXAT", b"9000"]), 1000,),
                 RespFrame::SimpleString("OK".to_string())
             );
             let original_records = runtime.aof_records().to_vec();
@@ -1544,10 +1542,7 @@ fn corrupt_aof_preamble_is_not_published_or_repaired_as_a_torn_tail() {
             RespFrame::SimpleString("OK".to_string())
         );
         assert_eq!(
-            runtime.execute_frame(
-                command(&[b"SET", b"keep", b"safe", b"PXAT", b"9000"]),
-                1000,
-            ),
+            runtime.execute_frame(command(&[b"SET", b"keep", b"safe", b"PXAT", b"9000"]), 1000,),
             RespFrame::SimpleString("OK".to_string())
         );
         let original_records = runtime.aof_records().to_vec();
@@ -1574,8 +1569,8 @@ fn fullresync_rejects_duplicate_collections_without_replacing_replica_history() 
         &[],
     );
     for rdb_type in [2, 3, 5] {
-        let path = expiry_aof_path(&format!("duplicate_fullresync_{rdb_type}"))
-            .with_extension("rdb");
+        let path =
+            expiry_aof_path(&format!("duplicate_fullresync_{rdb_type}")).with_extension("rdb");
         let mut runtime = Runtime::default_strict();
         runtime.set_rdb_path(path.clone());
         assert_eq!(
@@ -1710,7 +1705,10 @@ fn aof_fast_buf_preserves_order_when_active_expire_reaps_same_key() {
     );
     rt.flush_aof_to_disk(1000);
     assert_eq!(
-        rt.execute_frame(command(&[b"SET", b"k_race", b"ephemeral", b"PX", b"50"]), 1000),
+        rt.execute_frame(
+            command(&[b"SET", b"k_race", b"ephemeral", b"PX", b"50"]),
+            1000
+        ),
         RespFrame::SimpleString("OK".to_string())
     );
     rt.flush_aof_to_disk(1000);
