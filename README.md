@@ -249,7 +249,7 @@ Twelve crates set `#![forbid(unsafe_code)]`. The documentation scanner counts ma
 
 ### 5. Audit-first, repair-second
 
-The runtime records selected policy decisions with a SHA-256 digest, class and timestamp. The hardened TCP probe recorded unauthenticated requests but missed three malformed frames on fresh sockets. See the [reproduction](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) before relying on the ledger for incident review.
+The runtime records selected policy decisions with fingerprints, a class and a timestamp. The hardened TCP probe on `77178c6c` recorded unauthenticated requests but missed three malformed frames on fresh sockets. See the [reproduction](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) and [check the parser on your build](#checking-a-parser-incident) before relying on the ledger for incident review.
 
 ### 6. Profile-guided optimization with isomorphism proofs
 
@@ -592,20 +592,24 @@ Blocking commands (BLPOP/BRPOP/BLMOVE/BLMPOP/BZPOPMIN/BZPOPMAX/BZMPOP/XREAD BLOC
 
 ### Threat-event ledger format
 
-When `Runtime::record_threat_event` runs, it builds an in-memory record with the following fields.
+The [runtime](crates/fr-runtime/src/lib.rs) records an `EvidenceEvent`. The file writer encodes each record as one JSON object with the schema tag `fr_threat_ledger_v1`.
 
 ```
-ThreatEvent
-├── now_ms              u64                    server wall-clock at decision time
-├── packet_id           u64                    monotonic per-runtime sequence number
+EvidenceEvent
+├── ts_ms, ts_utc       u64, String            milliseconds and a unix_ms:<value> label
+├── packet_id           u64                    process-wide packet sequence number
+├── mode, severity      Mode, DriftSeverity    policy in effect at the decision
 ├── subsystem           &'static str           "protocol" / "persistence" / "replication" / …
 ├── action              &'static str           "reject" / "clamp" / "downgrade" / …
 ├── reason_code         &'static str           short machine-readable tag
 ├── reason              String                 one-line human-readable narrative
 ├── threat_class        ThreatClass            one of 8 (see table below)
-├── preferred_deviation Option<HardenedDeviationCategory>
-├── input_digest        [u8; 32]               SHA256 of the offending input bytes
-├── output              RespFrame              what the server returned to the client
+├── input_digest        String                 input fingerprint or availability marker
+├── output_digest       String                 reply fingerprint or availability marker
+├── state_digest_before, state_digest_after    observed store fingerprints when available
+├── replay_cmd          String                 matching regression command when available
+├── artifact_refs       Vec<String>            source and test references
+├── confidence          Option<f64>            null for an unscored policy decision
 └── decision_action     DecisionAction         FailClosed | BoundedDefense | RejectNonAllowlisted
 ```
 
@@ -624,11 +628,11 @@ The eight threat classes are:
 | `AuthPolicyConfusion` | ACL deny-allow conflict, deprecated user attempting privileged op |
 | `ConfigDowngradeAbuse` | Attempt to widen a protected CONFIG without proper authorization |
 
-Decision actions:
+The [policy](crates/fr-config/src/lib.rs) classifies a decision separately from the wire response.
 
-- **`FailClosed`**: reply with an error, log the event, do not mutate state.
-- **`BoundedDefense`**: apply a contract-preserving repair (e.g., clamp an oversized bulk to the ceiling), log the event, continue.
-- **`RejectNonAllowlisted`**: reply normally if the threat class is in the operator's `HARDENED_ALLOWLIST_DEFAULT`, otherwise treat as FailClosed.
+- **`FailClosed`** is the default when no deviation applies. A slow command can already have completed by the time the runtime records its elapsed time. This label alone cannot establish that the database stayed unchanged.
+- **`BoundedDefense`** means hardened mode permits the requested category of defense. Bounded parser diagnostics can still accompany an error and a disconnect.
+- **`RejectNonAllowlisted`** means hardened mode disallows the requested deviation. The allowlist contains categories such as `ResourceClamp` and `BoundedParserDiagnostics`.
 
 In strict mode every threat class defaults to `FailClosed` with `DriftSeverity::S0`; strict mode never silently defends.
 
@@ -1025,6 +1029,33 @@ python3 -B scripts/tracking_invalidation_lifecycle_gate.py --eviction \
 
 Redis 7.2.4 met the expectations in all 14 pressure cases. The local executable `77178c6c` met six. It missed the eviction in the ordinary tracked case and delivered the push late in the `INFO` case. The signed executable `f6082e1a` met two, diverged in eleven and could not complete one setup. Check the per-case result before relying on client-side caching under pressure.
 
+### Where memory goes after `UNLINK`
+
+An application deletes a large set and immediately recreates the same key. Which value can the background thread free? The event loop takes ownership of the old entry out of the dictionary before replying. The [worker](crates/fr-store/src/lazyfree.rs) receives that detached value. It has no reference to the store and never looks up the name again. A client can see the replacement even while destruction of the original set is in progress. Duplicate names in one `UNLINK` count once.
+
+| Request | How the store chooses what to defer |
+|---|---|
+| `UNLINK` | Estimate the work to destroy each value. Queue values whose estimated effort exceeds 64. |
+| `DEL` | Destroy inline by default. With `lazyfree-lazy-user-del yes` use the same test as `UNLINK`. |
+| `FLUSHDB` and `FLUSHALL` | An explicit `SYNC` or `ASYNC` wins. An omitted mode follows `lazyfree-lazy-user-flush`. An asynchronous job counts the keys it owns. |
+
+Effort depends on the representation. A large string can release one buffer. A hash table may need to release thousands of separately allocated fields. The [store](crates/fr-store/src/lib.rs) checks the stored encoding for sets, hashes and sorted sets. For lists it only needs to count up to the 65th quicklist node. For streams it estimates the number of nodes from live entries and the configured entries per node, then accounts for consumer groups using the first group's pending count. Byte limits, trimming and deleted entries can make this estimate differ from the physical tree.
+
+The worker starts on demand. A queue of 64 jobs limits the backlog by job count. A single job can own a whole database, so its byte cost still matters. When the queue is full or the thread cannot start, the event loop drops the value inline and gives it no background completion credit. A flush can also spend time walking keys in a shared dictionary or computing an uncached memory estimate before handoff. The persistence paths retire an idle worker before checking whether a fork is safe. With a busy worker, the single-thread check directs the operation to synchronous persistence.
+
+#### Reading the counters together
+
+Use one persistent connection for the write and a second for observation. Record the writer's `CLIENT ID` before sending a large request. From the observer, sample `DBSIZE`, `INFO memory` and `CLIENT LIST ID <writer-id>` immediately after deletion, again after a second, and once more after the writer disconnects.
+
+* **Key visibility** follows dictionary removal. `EXISTS` can return zero while `lazyfree_pending_objects` is positive.
+* **Background work** moves from `lazyfree_pending_objects` to `lazyfreed_objects` after destruction. A small job can finish between samples. `CONFIG RESETSTAT` clears the completed counter and leaves outstanding work alone.
+* **Connection memory** includes unread bytes in `qbuf` and spare input capacity in `qbuf-free`. The [TCP loop](crates/fr-server/src/main.rs) compacts buffers over 256 KiB when at most 64 KiB of unread data remains. Its idle scan can shrink buffers over 64 KiB toward 4 KiB when the tail fits and at least a second has elapsed since the last large read. Both paths preserve an incomplete next command.
+* **Resident memory** also depends on the allocator and the operating system. Releasing a value can leave pages available for reuse inside the process.
+
+One useful control is to send the same 100,000 numeric arguments to `EXISTS` against an empty database. It exercises the connection without creating a set. On executable `77178c6c`, both that control and a `SADD` followed by `UNLINK` left exactly 2,097,152 bytes of spare input capacity after five seconds. In the deletion run, `used_memory` went from 791,397 bytes to 6,841,421 at peak, settled at 2,888,632, then fell to 791,044 when the writer closed. That last step explains why a test that reconnects after every command can miss the problem.
+
+The Redis 7.2.4 `unit/lazyfree` external test passed four of four cases against Redis, two against `77178c6c` and one against `f6082e1a`. Those results identify the tested executables. The worker and buffer policies described here still need the same test on a fresh build.
+
 ### Glob matching (KEYS, SCAN MATCH, PSUBSCRIBE, ACL `~pattern`, …)
 
 The same `glob_match` engine in `fr-store` powers every place Redis accepts a pattern:
@@ -1087,14 +1118,14 @@ Cost of `PUBLISH channel msg`:
 - Per-pattern check: `O(num_patterns × glob_match_cost)`; every registered pattern is tested.
 - Total: `O(num_channel_subs + num_pattern_subs)`; every subscriber gets the message appended to a per-client `pubsub_outbox` (a `HashMap<ClientId, Vec<PubSubMessage>>` on `ServerState`) in the same poll tick.
 
-Cross-client delivery walks the subscriber set, pushes one `PubSubMessage::{Message,PMessage,SMessage}` envelope per subscriber into the outbox, and the event loop drains the outbox into each client's `write_buf` (encoding it as `*3\r\n$7\r\nmessage\r\n$<n>\r\n<channel>\r\n$<m>\r\n<payload>\r\n`) before the next `FileDispatch` phase flushes the buffers. There's no inter-thread queue because there's no second thread.
+Cross-client delivery walks the subscriber set, pushes one `PubSubMessage::{Message,PMessage,SMessage}` envelope per subscriber into the outbox, and the event loop drains the outbox into each client's `write_buf` (encoding it as `*3\r\n$7\r\nmessage\r\n$<n>\r\n<channel>\r\n$<m>\r\n<payload>\r\n`) before the next `FileDispatch` phase flushes the buffers. The same loop owns the subscriber set and the client outboxes.
 
 ### Why a single-threaded mio loop (and not `tokio` / a thread pool)?
 
 Operators ask about this choice often. Three reasons:
 
 1. **Determinism.** Redis's behavior model is "one logical thread, commands execute atomically in arrival order." Multi-threading the data path means giving up that model; Dragonfly and KeyDB both had to invent per-shard sharding or per-connection serialization to recover something like it. FrankenRedis preserves the original semantics by inheriting the original design.
-2. **Latency predictability.** A single-threaded mio loop has no lock contention, no context-switch jitter, no false-sharing across cores. The sub-millisecond p50 latency numbers in the Performance section fall out of that directly.
+2. **Latency predictability.** One loop owns the live dictionary, so commands can read and write it without a store-wide mutex. Large commands, scheduling delays and inline destruction can still make other clients wait. The measurements in the Performance section describe specific workloads.
 3. **Cognitive load.** The whole runtime fits in one synchronous mental model: read bytes, parse, dispatch, mutate, encode, write. There is no `tokio::spawn` to reason about, no `Arc<Mutex<...>>` over the store, no `async` color anywhere in the data path. The 5,076 conformance fixtures and 33 fuzz targets are all easier to write because of this. (An experimental per-core reactor mode, `--experimental-sharded-set-get-workers`, exists for single-key workloads; the default server is the single-threaded loop described here.)
 
 The trade-off is that a single-threaded server doesn't scale across cores for raw throughput. Neither does vendored Redis, and the established operational pattern (one Redis process per core, partitioned by application sharding or by cluster) applies unchanged to FrankenRedis.
@@ -1872,7 +1903,36 @@ FrankenRedis emits the same observability surface Redis operators are used to, p
 
 Hardened mode defaults to `threat-ledger.jsonl` in the working directory. Strict mode needs an explicit path for disk output. Set `--threat-ledger-file /path/to/ledger.jsonl` or `CONFIG SET threat-ledger-file <path>`. An empty value disables the writer. Check the exact name with `CONFIG GET threat-ledger-file`.
 
-The writer batches recorded events in the loop. Rows use `fr_threat_ledger_v1` with timestamps, reason codes, actions and digests. The in-memory history is bounded, writes can fail and some paths produce no row. Use a protected writable directory and verify a known event after startup. For example, on a private password-protected test instance, an unauthenticated command produced an `auth.noauth_gate_violation` row. A malformed TCP frame produced an error with no corresponding row.
+The writer batches recorded events in the loop. Rows use `fr_threat_ledger_v1` with timestamps, reason codes, actions and digests. The in-memory window holds at most 10,000 events. A failed open leaves pending events available to the next flush. A long outage can evict unwritten rows. In an embedded runtime, inspect `threat_ledger_write_failures()` and `evidence().dropped_unwritten()` separately. A partial file write followed by a retry can also leave a duplicate or incomplete line.
+
+#### Checking a parser incident
+
+Use a protected writable directory and an isolated, password-protected test instance. Send an unauthenticated `GET` before and after the test to check that the writer is running. Between the two requests, send `*1\r\n!invalid\r\n` on each of three fresh connections. The escapes stand for actual CR and LF bytes. Wait for the second authentication event before counting rows.
+
+| What to inspect | How to interpret it |
+|---|---|
+| `auth.noauth_gate_violation` | Two control events establish that the ledger accepted writes on both sides of the test. |
+| `protocol_parse_failure` | Expect one event per terminal rejection. A partial frame waiting for another read and a peer closing mid-upload do not establish malformed input. |
+| `input_digest` | A buffered rejection records `prefix:<length>:<digest>` over at most 64 bytes through the first newline. Several failures can have the same header. A streamed request whose header has already been consumed records `unavailable:streamed`. |
+| `output_digest` | A buffered error fingerprints the response. A malformed direct upload can close the socket without a reply, recorded as `no-reply`. |
+| `state_digest_before` and `state_digest_after` | A parser rejection cannot modify a key. When the incremental store digest is stale, the parser records `unavailable` to avoid scanning the database on the error path. For a slow write, check the reply and the dirty count as well. |
+| `replay_cmd` | Run the named regression with synthetic inputs. An empty field means the runtime has no mapped scenario for that reason. |
+
+The 64-bit FNV-1a fingerprints help correlate events. They provide no authentication or guarantee of uniqueness. Keep the file private. The [buffered TCP test](crates/fr-server/tests/tcp_e2e_test.rs) checks the replies around the rejection and looks for raw test markers in the file. The [direct-read tests](crates/fr-server/src/main.rs) distinguish a bad bulk terminator from EOF.
+
+In this three-connection probe, executables `77178c6c` and `f6082e1a` each returned three protocol errors in both strict and hardened modes. All four runs wrote both authentication controls and zero parser rows. Verify the expected rows and socket behavior on the exact build you deploy.
+
+#### Why a client must check both the reply and the key
+
+A different probe sends a 256 KiB bulk value in two writes and varies the last two bytes. With `\r\n`, every tested server acknowledged the write and stored the key. With only `\r`, every server waited and the key remained absent until the client sent `\n`. Replacing the terminator with `xx` produced the following results in both FrankenRedis modes.
+
+| Executable | `SET` with a malformed terminator | `HSET` with a malformed terminator |
+|---|---|---|
+| Redis 7.2.4 `e837dbb2` | `+OK` and key present | `:1` and key present |
+| FrankenRedis `77178c6c` | Closed without a reply, key absent | Closed without a reply, key absent |
+| FrankenRedis `f6082e1a` | Closed without a reply, key absent | `:1` and key present |
+
+Read the first reply immediately. Check `EXISTS` from another connection before retrying. Waiting for EOF on a connection that stays open after a successful write can look like a timeout even when the operation has already taken effect.
 
 ---
 
