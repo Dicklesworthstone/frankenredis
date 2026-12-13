@@ -2221,13 +2221,10 @@ const RDB_TYPE_HASH: u8 = 4;
 /// FrankenRedis-private type tag for hashes that carry at least one
 /// per-field TTL. Kept in a private high-numbered range so upstream's
 /// RDB_TYPE_STREAM_LISTPACKS_3 (21) can be decoded as a Redis stream.
-/// Layout on disk:
-///   [u8 type=100][key:string][u32 len][(field:string, value:string,
-///                                       expires_ms:u64)]×len
-/// The 0-sentinel convention: expires_ms == u64::MAX means "no TTL for
-/// this field"; any other value is the absolute ms-since-epoch deadline.
+/// The RDB entry has a key after this tag. DUMP omits the key. Both
+/// then use the same length-prefixed body with absolute field deadlines.
 /// (br-frankenredis-th7q)
-const RDB_TYPE_HASH_WITH_TTLS: u8 = 100;
+pub const RDB_TYPE_HASH_WITH_TTLS: u8 = 100;
 /// Tag 15: upstream's RDB_TYPE_STREAM_LISTPACKS (Redis 5.0-6.2), and also what fr's private
 /// stream encoding was written under before it moved to `RDB_TYPE_STREAM_PRIVATE`. The loader
 /// tries the upstream reading first.
@@ -2498,7 +2495,7 @@ pub enum RdbValue {
     /// (field, value, Some(abs_deadline_ms)) for a TTL'd field or
     /// (field, value, None) for a field without a TTL. Encoded via
     /// RDB_TYPE_HASH_WITH_TTLS (100). (br-frankenredis-th7q)
-    HashWithTtls(Vec<(Vec<u8>, Vec<u8>, Option<u64>)>),
+    HashWithTtls(Vec<RdbHashWithTtlField>),
     SortedSet(Vec<(Vec<u8>, f64)>),
     /// (BlackThrush 2026-08-26) A sorted set already encoded as its RDB
     /// `ZSET_LISTPACK` blob, built on the SAVE side from the store's own borrowed
@@ -2601,6 +2598,9 @@ impl<'a> RdbEntryRef<'a> {
 
 /// Borrowed field-value pair for hash encoding.
 pub type RdbHashPairRef<'a> = (std::borrow::Cow<'a, [u8]>, std::borrow::Cow<'a, [u8]>);
+
+/// Owned field, value and optional absolute expiry in milliseconds.
+pub type RdbHashWithTtlField = (Vec<u8>, Vec<u8>, Option<u64>);
 
 /// Borrowed field-value-ttl tuple for hash-with-ttls encoding.
 pub type RdbHashWithTtlFieldRef<'a> = (
@@ -2965,6 +2965,21 @@ fn rdb_encode_length(buf: &mut Vec<u8>, len: usize) {
     } else {
         buf.push(0x81);
         buf.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+}
+
+/// Encode the body of a private hash object for snapshots and DUMP.
+/// The only reserved deadline is u64::MAX, denoting a persistent field.
+pub fn encode_hash_with_ttls_body<'a>(
+    buf: &mut Vec<u8>,
+    fields: impl ExactSizeIterator<Item = (&'a [u8], &'a [u8], Option<u64>)>,
+    compress: bool,
+) {
+    rdb_encode_length(buf, fields.len());
+    for (field, value, deadline) in fields {
+        rdb_encode_string_with(buf, field, compress);
+        rdb_encode_string_with(buf, value, compress);
+        buf.extend_from_slice(&deadline.unwrap_or(u64::MAX).to_le_bytes());
     }
 }
 
@@ -4349,15 +4364,13 @@ fn encode_rdb_entry(
         RdbValue::HashWithTtls(fields) => {
             buf.push(RDB_TYPE_HASH_WITH_TTLS);
             rdb_encode_string_with(buf, &entry.key, compress);
-            rdb_encode_length(buf, fields.len());
-            for (field, value, expires_ms) in fields {
-                rdb_encode_string_with(buf, field, compress);
-                rdb_encode_string_with(buf, value, compress);
-                // u64::MAX sentinel = "no TTL". Any other value is
-                // the absolute ms-since-epoch deadline.
-                let encoded = expires_ms.unwrap_or(u64::MAX);
-                buf.extend_from_slice(&encoded.to_le_bytes());
-            }
+            encode_hash_with_ttls_body(
+                buf,
+                fields
+                    .iter()
+                    .map(|(f, v, t)| (f.as_slice(), v.as_slice(), *t)),
+                compress,
+            );
         }
         // VERBATIM: the save side already built exactly the bytes the
         // listpack arm below would have produced, from borrowed members.
@@ -4592,13 +4605,11 @@ fn encode_rdb_entry_borrowed(
         RdbValueRef::HashWithTtls(fields) => {
             buf.push(RDB_TYPE_HASH_WITH_TTLS);
             rdb_encode_string_with(buf, entry.key, compress);
-            rdb_encode_length(buf, fields.len());
-            for (field, value, expires_ms) in fields {
-                rdb_encode_string_with(buf, field.as_ref(), compress);
-                rdb_encode_string_with(buf, value.as_ref(), compress);
-                let encoded = expires_ms.unwrap_or(u64::MAX);
-                buf.extend_from_slice(&encoded.to_le_bytes());
-            }
+            encode_hash_with_ttls_body(
+                buf,
+                fields.iter().map(|(f, v, t)| (f.as_ref(), v.as_ref(), *t)),
+                compress,
+            );
         }
         RdbValueRef::ZsetListpack(blob) => {
             buf.push(RDB_TYPE_ZSET_LISTPACK);
@@ -7803,6 +7814,27 @@ pub fn rdb_decode_string_payload(data: &[u8]) -> Option<(Vec<u8>, usize)> {
     rdb_decode_string(data)
 }
 
+/// Read a private hash body, returning the number of bytes consumed so
+/// RESTORE can require an exact fit while an RDB can have more entries.
+pub fn decode_hash_with_ttls_body(data: &[u8]) -> Option<(Vec<RdbHashWithTtlField>, usize)> {
+    let (count, mut cursor) = rdb_decode_length(data)?;
+    // At least two string length bytes and an eight-byte deadline per field.
+    if count > (data.len() - cursor) / 10 {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(count.min(RDB_COLLECTION_PRESIZE_CAP));
+    for _ in 0..count {
+        let (field, fc) = rdb_decode_string(&data[cursor..])?;
+        cursor += fc;
+        let (value, vc) = rdb_decode_string(&data[cursor..])?;
+        cursor += vc;
+        let raw = u64::from_le_bytes(data.get(cursor..cursor + 8)?.try_into().ok()?);
+        cursor += 8;
+        fields.push((field, value, (raw != u64::MAX).then_some(raw)));
+    }
+    Some((fields, cursor))
+}
+
 fn rdb_decode_string(data: &[u8]) -> Option<(Vec<u8>, usize)> {
     let first = *data.first()?;
     let encoding = (first & 0xC0) >> 6;
@@ -8330,27 +8362,9 @@ fn decode_rdb_prefix_impl<const MOVE_LEGACY_HASH_ZIPLIST_FIELDS: bool>(
                         RdbValue::Hash(fields)
                     }
                     RDB_TYPE_HASH_WITH_TTLS => {
-                        let (count, c) =
-                            rdb_decode_length(&data[cursor..]).ok_or(PersistError::InvalidFrame)?;
-                        cursor += c;
-                        let mut fields = Vec::with_capacity(count.min(RDB_COLLECTION_PRESIZE_CAP));
-                        for _ in 0..count {
-                            let (f, c1) = rdb_decode_string(&data[cursor..])
-                                .ok_or(PersistError::InvalidFrame)?;
-                            cursor += c1;
-                            let (v, c2) = rdb_decode_string(&data[cursor..])
-                                .ok_or(PersistError::InvalidFrame)?;
-                            cursor += c2;
-                            if cursor + 8 > data.len() {
-                                return Err(PersistError::InvalidFrame);
-                            }
-                            let mut deadline_buf = [0u8; 8];
-                            deadline_buf.copy_from_slice(&data[cursor..cursor + 8]);
-                            cursor += 8;
-                            let raw = u64::from_le_bytes(deadline_buf);
-                            let expires = if raw == u64::MAX { None } else { Some(raw) };
-                            fields.push((f, v, expires));
-                        }
+                        let (fields, consumed) = decode_hash_with_ttls_body(&data[cursor..])
+                            .ok_or(PersistError::InvalidFrame)?;
+                        cursor += consumed;
                         RdbValue::HashWithTtls(fields)
                     }
                     RDB_TYPE_ZSET_2 => {

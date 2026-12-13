@@ -143,6 +143,61 @@ fn dump_restore_hash() {
 }
 
 #[test]
+fn dump_restore_hash_keeps_absolute_field_deadlines_across_transfer() {
+    let mut source = Runtime::default_strict();
+    source.set_forward_hash_field_ttl_enabled(true);
+    let mut target = Runtime::default_strict();
+    target.set_forward_hash_field_ttl_enabled(true);
+    let fields = [b"\x00f".as_slice(), b"early", b"keep"];
+    assert_eq!(
+        source.execute_frame(
+            command(&[
+                b"HSET", b"h", fields[0], b"x", fields[1], b"y", fields[2], b"z",
+            ]),
+            100,
+        ),
+        RespFrame::Integer(3)
+    );
+    let plain = extract_dump_payload(&source.execute_frame(command(&[b"DUMP", b"h"]), 100));
+    for (field, ttl) in [(fields[0], b"9".as_slice()), (fields[1], b"1")] {
+        assert_eq!(
+            source.execute_frame(
+                command(&[b"HEXPIRE", b"h", ttl, b"FIELDS", b"1", field]),
+                100,
+            ),
+            RespFrame::Array(Some(vec![RespFrame::Integer(1)]))
+        );
+    }
+    let payload = extract_dump_payload(&source.execute_frame(command(&[b"DUMP", b"h"]), 110));
+    assert_eq!(
+        target.execute_frame(command(&[b"RESTORE", b"copy", b"0", &payload]), 3_100),
+        RespFrame::SimpleString("OK".into())
+    );
+    let query = command(&[
+        b"HTTL", b"copy", b"FIELDS", b"3", fields[0], fields[1], fields[2],
+    ]);
+    assert_eq!(
+        target.execute_frame(query.clone(), 3_100),
+        RespFrame::Array(Some(vec![
+            RespFrame::Integer(6),
+            RespFrame::Integer(-2),
+            RespFrame::Integer(-1),
+        ]))
+    );
+    assert_eq!(
+        target.execute_frame(
+            command(&[b"RESTORE", b"copy", b"0", &plain, b"REPLACE"]),
+            3_500,
+        ),
+        RespFrame::SimpleString("OK".into())
+    );
+    assert_eq!(
+        target.execute_frame(query, 9_101),
+        RespFrame::Array(Some(vec![RespFrame::Integer(-1); 3]))
+    );
+}
+
+#[test]
 fn dump_restore_sorted_set() {
     let mut rt = Runtime::default_strict();
     rt.execute_frame(
