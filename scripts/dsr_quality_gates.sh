@@ -124,6 +124,11 @@ verify_live_pairs "$FR_BIN" "$REDIS_BIN" --snapshot-dir "$RUN_DIR/bin" 2>&1 | te
 FR_BIN="$RUN_DIR/bin/frankenredis"
 REDIS_BIN="$RUN_DIR/bin/redis-server"
 
+# Keep the frame transcripts with this run. The standalone pressure cases
+# and cross-engine replicas must exercise the same staged executables.
+TMPDIR="$RUN_DIR" python3 -B scripts/tracking_invalidation_lifecycle_gate.py --eviction \
+    --bin "$FR_BIN" --redis-bin "$REDIS_BIN" 2>&1 | tee "$RUN_DIR/tracking.log"
+
 # The command comparison alone does not interrupt an election or prove
 # that the acknowledged write reaches the new primary after promotion.
 python3 -B scripts/sentinel_differ.py --topology \

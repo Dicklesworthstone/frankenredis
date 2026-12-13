@@ -19,6 +19,8 @@ Usage: tracking_invalidation_lifecycle_gate.py <oracle_port> <fr_port>  Exit 0=p
        tracking_invalidation_lifecycle_gate.py --eviction --bin FR --redis-bin REDIS
 The pressure cases own fresh processes, since changing maxmemory on shared
 ports could evict unrelated keys. They compare ordered frames through a barrier.
+The replicated cases require the opposite engine to see the victim before
+pressure and the correct key set after the primary acknowledges replication.
 """
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -36,6 +38,7 @@ import time
 
 import _live_pair as pair
 from _respread import conn, encode_command, frame_len
+from replication_cross_compat_gate import wait_link_up
 
 def send(s, *a):
     b=b"*%d\r\n"%len(a)
@@ -153,6 +156,7 @@ PRESSURE_CASES = (
     "headroom", "noeviction", "no_victim", "forced", "delete", "sample",
     "redirect", "broken_redirect",
 )
+REPLICATED_CASES = ("replicated", "replicated_lazy", "replicated_noeviction")
 
 
 class Wire:
@@ -193,8 +197,8 @@ class Wire:
                 return frames
         raise ValueError("reply barrier not reached")
 
-    def info(self):
-        return parse_info(self.command("INFO", expected=None))
+    def info(self, *, replication=False):
+        return parse_info(self.command("INFO", expected=None), replication=replication)
 
     def client_id(self):
         raw = self.command("CLIENT", "ID", expected=None)
@@ -203,14 +207,17 @@ class Wire:
         return int(raw[1:])
 
 
-def parse_info(raw):
+def parse_info(raw, *, replication=False):
     if not raw.startswith(b"=") or not raw.partition(b"\r\n")[2].startswith(b"txt:"):
         raise ValueError("expected RESP3 verbatim INFO")
     fields = dict(line.split(b":", 1) for line in raw.splitlines() if b":" in line)
-    return {key: int(fields[key.encode()]) for key in (
+    keys = (
         "used_memory", "mem_not_counted_for_evict", "mem_clients_normal",
         "maxmemory", "evicted_keys", "expired_keys", "blocked_clients",
-    )}
+    )
+    if replication:
+        keys += ("sync_full", "sync_partial_ok")
+    return {key: int(fields[key.encode()]) for key in keys}
 
 
 def check_order(frames, expected, delta, evict):
@@ -250,7 +257,7 @@ def check_recorder():
             raise ValueError(f"failed negative control {reason}")
 
 
-def exercise(port, case, inputs, data):
+def exercise(port, case, inputs, data, replica_port=None):
     with ExitStack() as stack:
         client = Wire(stack.enter_context(conn(port)), inputs)
         if not client.command("HELLO", "3", expected=None).startswith(b"%"):
@@ -263,14 +270,45 @@ def exercise(port, case, inputs, data):
             target.command("SUBSCRIBE", "__redis__:invalidate", expected=(
                 b"*3\r\n$9\r\nsubscribe\r\n$20\r\n__redis__:invalidate\r\n:1\r\n"))
             client.command("CLIENT", "TRACKING", "ON", "REDIRECT", target_id)
-        elif case != "untracked":
+        elif case in REPLICATED_CASES:
+            if replica_port is None or not wait_link_up(replica_port):
+                return "replication_link_down"
+            replica = Wire(stack.enter_context(conn(replica_port)), inputs)
+            if not replica.command("HELLO", "3", expected=None).startswith(b"%"):
+                return "replica_negotiation_failed"
+            # Prove a real expiry before pressure. Wait for the seed to
+            # arrive before assigning its short TTL, even on a slow host.
+            client.command("SET", "expires-first", "v")
+            client.command("WAIT", 1, 3000, expected=ONE)
+            replica.command("GET", "expires-first", expected=b"$1\r\nv\r\n")
+            client.command("PEXPIRE", "expires-first", 100, expected=ONE)
+            deadline = time.monotonic() + 3
+            while True:
+                exists = client.command("EXISTS", "expires-first", expected=None)
+                if exists == ZERO:
+                    break
+                if exists != ONE:
+                    return "unexpected_expiry_reply"
+                if time.monotonic() >= deadline:
+                    return "expiry_timeout"
+                time.sleep(0.01)
+            client.command("CONFIG", "SET", "lazyfree-lazy-eviction",
+                           "yes" if case == "replicated_lazy" else "no")
+            case = "noeviction" if case == "replicated_noeviction" else "tracked"
+        elif replica_port is not None:
+            raise ValueError("unexpected replica for standalone pressure case")
+        # Tracking the expiry poll itself would put another key's push in
+        # the stream before the pressure measurement starts.
+        if not redir and case != "untracked":
             client.command("CLIENT", "TRACKING", "ON")
         if case == "retained":
             client.command("ECHO", b"a" * 320000,
                            expected=b"$320000\r\n" + b"a" * 320000 + b"\r\n")
         if case == "existing":
             client.command("SET", "big-key", "a")
-        before = data["before"] = client.info()
+        before = data["before"] = client.info(replication=replica_port is not None)
+        if replica_port is not None and (before["expired_keys"] != 1 or before["evicted_keys"]):
+            return "expiry_miscounted"
         headroom = 2**21 if case in ("headroom", "delete", "forced", "broken_redirect") else 102400
         limit = before["used_memory"] - before["mem_not_counted_for_evict"] + headroom
         policy = "noeviction" if case == "noeviction" else "volatile-random"
@@ -281,6 +319,14 @@ def exercise(port, case, inputs, data):
         else:
             client.command("SETEX", "volatile-key", 10000, "x")
         client.command("GET", "volatile-key", expected=b"$1\r\nx\r\n")
+        if replica_port is not None:
+            client.command("WAIT", 1, 3000, expected=ONE)
+            replica.command("EXISTS", "expires-first", expected=ZERO)
+            replica.command("GET", "volatile-key", expected=b"$1\r\nx\r\n")
+            ttl = replica.command("TTL", "volatile-key", expected=None)
+            if not ttl.startswith(b":") or not 5000 < int(ttl[1:]) <= 10000:
+                return "replica_victim_ttl"
+            data["replica_seed_ttl"] = int(ttl[1:])
         if case == "sample":
             data["before_growth"] = client.info()
         if case == "range":
@@ -348,6 +394,31 @@ def exercise(port, case, inputs, data):
                     return "unexpected_refusal"
                 if case != "headroom" and not write.startswith(b"-OOM "):
                     return "missing_oom"
+        if reason == "parity_ok" and replica_port is not None:
+            # WAIT can succeed even if the primary omitted a deletion from
+            # the stream. Check the surviving allocation and the victim.
+            client.command("WAIT", 1, 3000, expected=ONE)
+            replica.send("STRLEN", "big-key")
+            replica.send("EXISTS", "volatile-key")
+            replica.send("GET", "volatile-key")
+            replica.send("EXISTS", "oom-probe")
+            replica.send("PING")
+            observed = replica.through(PONG)
+            data["replica_frames"] = [f.hex() for f in observed]
+            value = b"_\r\n" if evict else b"$1\r\nx\r\n"
+            if observed != [b":200001\r\n", ZERO if evict else ONE, value, ZERO, PONG]:
+                return "wrong_replica_state"
+            data["replica_after"] = replica.info()
+            if data["replica_after"]["evicted_keys"] or data["replica_after"]["expired_keys"]:
+                return "replica_local_removal"
+            if not wait_link_up(replica_port):
+                return "replication_link_lost"
+            # A second snapshot could conceal a missing online deletion.
+            final = data["primary_final"] = client.info(replication=True)
+            if before["sync_full"] != 1 or any(
+                final[key] != before[key] for key in ("sync_full", "sync_partial_ok")
+            ):
+                return "replica_resynchronized"
         return reason
 
 
@@ -366,7 +437,8 @@ def eviction():
             raise RuntimeError("lifecycle server exited early")
     failed = []
     compared = 0
-    for case in PRESSURE_CASES:
+    cases = PRESSURE_CASES + REPLICATED_CASES
+    for case in cases:
         for role, (binary, digest) in (("oracle", oracle), ("candidate", candidate)):
             path = work / f"{case}-{role}.json"
             inputs = hashlib.sha256()
@@ -376,8 +448,17 @@ def eviction():
                 with ExitStack() as stack:
                     proc, port = pair.start(stack, role, binary, digest, False, None, False)
                     data["pid"] = proc.pid
-                    reason = exercise(port, case, inputs, data)
-                    if proc.poll() is not None:
+                    follower = replica_port = None
+                    if case in REPLICATED_CASES:
+                        peer = "oracle" if role == "candidate" else "candidate"
+                        engine = oracle if peer == "oracle" else candidate
+                        follower, replica_port = pair.start(
+                            stack, peer, *engine, False, None, False,
+                            extra_args=("--replicaof", "127.0.0.1", str(port)),
+                        )
+                        data.update(replica_pid=follower.pid, replica_role=peer)
+                    reason = exercise(port, case, inputs, data, replica_port)
+                    if proc.poll() is not None or (follower is not None and follower.poll() is not None):
                         reason = "early_exit"
                 code = int(reason != "parity_ok")
                 compared += 1
@@ -406,7 +487,7 @@ def eviction():
             with (work / "events.jsonl").open("a") as out:
                 print(json.dumps(event), file=out)
             print(json.dumps(event), flush=True)
-    if not compared or compared != 2 * len(PRESSURE_CASES):
+    if not PRESSURE_CASES or not REPLICATED_CASES or compared != 2 * len(cases):
         errors = 2
     verdict = "FAIL" if errors else "PASS"
     print(f"{verdict}: lifecycle and {compared} pressure runs {' '.join(failed)} {work}/events.jsonl")

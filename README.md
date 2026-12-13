@@ -1029,6 +1029,23 @@ python3 -B scripts/tracking_invalidation_lifecycle_gate.py --eviction \
 
 Redis 7.2.4 met the expectations in all 14 pressure cases. The local executable `77178c6c` met six. It missed the eviction in the ordinary tracked case and delivered the push late in the `INFO` case. The signed executable `f6082e1a` met two, diverged in eleven and could not complete one setup. Check the per-case result before relying on client-side caching under pressure.
 
+#### Following an eviction to a replica
+
+The client can receive a correctly ordered invalidation while a replica still serves the old value. To test both outcomes, `--eviction` also starts six fresh pairs. Each engine takes a turn as primary under ordinary eviction, lazy eviction and `noeviction`. The same command sequence runs during `/dsr` pre-release qualification on the staged executables.
+
+The probe first lets a short-lived control key expire. It enables tracking only after that control completes, since polling `EXISTS` on a tracked connection registers an interest of its own. Before allocating the large string, it reads the intended victim from the replica and checks the remaining TTL. This establishes that the replica had the value and that the key was a long way from expiring.
+
+After the pressure event, `WAIT` establishes that the replica acknowledged the primary's offset. A deletion omitted from the replication stream would leave nothing to acknowledge for that deletion. The probe therefore reads the replica directly.
+
+| Replica observation | Ordinary or lazy eviction | `noeviction` |
+|---|---|---|
+| `STRLEN big-key` | 200,001 | 200,001 |
+| `GET volatile-key` | Null | `x` |
+| `EXISTS oom-probe` after the primary refused the write | 0 | 0 |
+| Local expirations and evictions | 0 | 0 |
+
+The primary must report one full synchronization and no resynchronization during the measurement. Otherwise a replacement snapshot could hide a missing online deletion. On FrankenRedis `3b493211` and Redis 7.2.4 `e837dbb2` (binary SHA-256 prefixes), all 28 standalone runs and six replicated runs passed. The upstream `unit/tracking` suite also passed all 58 assertions on each executable, including the order of the eviction push and read reply.
+
 ### Where memory goes after `UNLINK`
 
 An application deletes a large set and immediately recreates the same key. Which value can the background thread free? The event loop takes ownership of the old entry out of the dictionary before replying. The [worker](crates/fr-store/src/lazyfree.rs) receives that detached value. It has no reference to the store and never looks up the name again. A client can see the replacement even while destruction of the original set is in progress. Duplicate names in one `UNLINK` count once.
