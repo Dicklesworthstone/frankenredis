@@ -568,6 +568,30 @@ The evaluator is exercised by:
 - 272 `core_scripting` conformance fixtures (the fifth-largest fixture family, behind `core_zset` 324, `core_strings` 307, `core_server` 282, and `core_stream` 273).
 - A separate `fuzz_function_restore` target covering `FUNCTION DUMP`/`RESTORE` round-trips through the RDB envelope.
 
+#### Reading a Lua debugger session on the wire
+
+`SCRIPT DEBUG SYNC` returning `+OK` tells you very little about what the next script will do. In particular, a client that expects to inspect a write before it runs needs to recognize the first stop. Use an expendable database for this check. On a server that only acknowledges the mode, even a script sent after `SCRIPT DEBUG YES` can write to the live database immediately.
+
+Here is the Redis 7.2.4 exchange for a read-only expression. Each request travels as an array of bulk strings on **one connection**. Wait for each reply before sending the next request. The arrows in the source listing are part of the server's reply.
+
+| Request | Expected RESP2 reply in order |
+|---|---|
+| `SCRIPT DEBUG SYNC` | Simple string `OK` |
+| `EVAL "return 7" 0` | Array of two simple strings, `* Stopped at 1, stop reason = step over` and `-> 1   return 7` |
+| `continue` | Array containing the simple string `<endsession>`, then integer `7`, then EOF |
+
+The stop precedes execution of the displayed line. With `local n = 4` on line 1, `redis.call('set', 'key', n)` on line 2 and `return n` on line 3, stepping once makes `print n` useful. A breakpoint at line 3 lets you inspect the result **after** the write. On Redis, aborting at that point in `SYNC` mode returns an error but leaves `key` set to `4`. Closing the debugger socket at the first stop also lets the synchronous script finish. Neither action rolls back a write. In `YES` mode the script runs in isolation and a second connection sees no key after completion.
+
+The [live debugger comparison](scripts/lua_debug_differ.py) starts fresh processes for each case. It compares RESP types, source lines, breakpoint markers, local values, the final result and connection closure. A second client tests whether arming leaks across connections and whether the script changed the dataset. The transcript hash covers the ordered actions and observed replies. It excludes process IDs and per-command timings so that two runs can be compared directly.
+
+```bash
+python3 -B scripts/lua_debug_differ.py \
+  --bin ./target/release-perf/frankenredis \
+  --redis-bin ./legacy_redis_code/redis/src/redis-server
+```
+
+Redis 7.2.4 (executable SHA-256 prefix `e837dbb2`) passed all 12 cases. FrankenRedis `3b493211` passed the `NO` and invalid-mode controls. It returned the script result immediately on both `EVAL` and `EVAL_RO`, and the `YES` write was visible from the second connection. The comparison exits nonzero on that binary. These checks cover a subset of debugger commands. They do not establish nested frame inspection, concurrent service during a stop, or persistence and replication behavior.
+
 ### Event loop discipline: DLRC in practice (`fr-eventloop`)
 
 **What the server runs.** The [mio loop](crates/fr-server/src/main.rs) validates accepts and reads and calls the active-expiration planner through the runtime. It passes the deferred listener and token counts to `plan_tick` for the poll timeout. The phase diagram below describes the separate `fr-eventloop::run_tick` model.
@@ -635,6 +659,32 @@ The [policy](crates/fr-config/src/lib.rs) classifies a decision separately from 
 - **`RejectNonAllowlisted`** means hardened mode disallows the requested deviation. The allowlist contains categories such as `ResourceClamp` and `BoundedParserDiagnostics`.
 
 In strict mode every threat class defaults to `FailClosed` with `DriftSeverity::S0`; strict mode never silently defends.
+
+#### Which inputs can change a decision?
+
+For the paths below, a change in a counter, deadline or configuration can change the action. None of these selectors takes an estimated probability as input. For example, `confidence: null` leaves the policy outcome intact. Neither a missing confidence field nor a score of `1.0` grants permission to bypass an ACL, widen a backlog or accept damaged bytes. A memory estimate in bytes and a deadline in milliseconds have units. Interpreting either as a probability would lose the information needed to replay the decision.
+
+Use the source revision to identify the rule implementation and the executable SHA-256 to identify a live run. `fr_threat_ledger_v1` identifies the record format. Only some paths emit threat records, so the last column also gives the test or observation to use when there is no such record.
+
+| Decision and inputs | Rule and cost of a wrong choice | Where to check |
+|---|---|---|
+| [Policy](crates/fr-config/src/lib.rs) receives the mode, threat class and optional deviation category | With no category, both modes select `FailClosed/S0`. Hardened mode selects `BoundedDefense/S1` for an allowed category and `RejectNonAllowlisted/S2` for a disallowed one. A false allowance can change the contract. A false refusal can reject useful work. | `strict_mode_decision_is_fail_closed_s0` and `hardened_mode_rejects_non_allowlisted_deviation`. Compare the reply with the recorded action. |
+| [Admission](crates/fr-server/src/main.rs) checks connection capacity. The buffered frame loop sees the active client count. | A full server replies with an error before closing the excess connection. One active client can process up to 4,096 frames per pass. With contention, the loop defers remaining frames after 128 so another ready client can run. | `accept_over_maxclients_replies_error_before_close` and `process_buffered_frames_defers_after_per_client_frame_budget`. The frame limit bounds work units, not elapsed time. |
+| [Expiration](crates/fr-eventloop/src/lib.rs) sees the cycle kind, pending count, database cursor and sample budget | Take the smaller of the pending count and the selected cycle limit. Rotate the database cursor modulo the database count, treating zero as one. Oversampling delays commands. Undersampling can retain dead keys longer. | `fr_p2c_008_u002_active_expire_cycle_budget_is_deterministic`. Include the cursor and cycle kind when reproducing a sample limit. |
+| [Eviction](crates/fr-runtime/src/lib.rs) sees policy, eligible victims, accounted bytes and work limits | A refusal after the last eligible victim has a different cause from spending the work allowance. A second pressure check during a script can also undo admission. Compare the reply with the key that survives and the deletion count. | [Sudden memory pressure](scripts/maxmemory_eviction_differ.py) checks `maxmemory_enforcement`, the reason code, severity and confidence. The fixed-rule expectation is an unscored refusal. |
+| [Partial synchronization](crates/fr-repl/src/lib.rs) receives the resolved replication ID, next offset and retained window | Continue only on a matching ID and covered offset. A full synchronization costs bandwidth, but continuing from a gap would lose history. A failed replica connection clears the handshake and schedules a retry after 250 ms. | `fr_p2c_006_u002_psync_rejects_offset_outside_window` and `replica_sync_clears_failed_connection_and_schedules_retry`. Capture the window endpoints before it rotates. |
+| [Sentinel](crates/fr-sentinel/src/failover.rs) filters candidates and compares priority, replication offset and run ID | A zero-priority replica is ineligible. Lower priority numbers win before larger offsets. Even a preferred candidate cannot replace required peer votes. Waiting can extend an outage. Promoting without votes can split authority. | `select_slave_prefers_lower_priority` and `a_quorum_that_needs_peer_votes_waits_and_aborts_without_them`. |
+| [Replay](crates/fr-persist/src/lib.rs) sees record boundaries and transaction state. [Generation verification](crates/fr-fec/src/lib.rs) checks identity, length and source digest. | A truncated transaction can leave a valid prefix. Complete corruption requires rejection. A missing or mismatched generation binding prevents verified recovery, even when repair symbols exist. Losing availability is preferable to installing the wrong generation. | `aof_eof_recovery_rejects_complete_corruption` and [generation rejection tests](crates/fr-fec/tests/sidecar.rs). Preserve the source and verify the recovery proof separately. |
+
+**A reproducible scheduling boundary.** Set `hz` to 1 and count the observing connection. With `dynamic-hz yes`, [`Runtime::server_hz`](crates/fr-runtime/src/lib.rs) starts at the configured value and doubles it while integer division gives more than 200 clients per tick, up to 500 Hz. At 401 clients the second division yields `401 / 2 = 200`. At 402 it yields 201, so the frequency doubles again. With `dynamic-hz no` the configured frequency wins. This trades more frequent maintenance against the time available for client commands.
+
+```bash
+python3 -B scripts/config_defaults_gate.py --check-dynamic-hz \
+  --bin ./target/release-perf/frankenredis \
+  --redis-bin ./legacy_redis_code/redis/src/redis-server
+```
+
+The optional check needs room for 402 simultaneous local connections. It reads `connected_clients`, `configured_hz` and `hz` from private servers, allowing time for a cron tick. The setting stays constant across count changes. At 402 clients the probe disables and re-enables scaling, then closes idle sockets to test the way back down. Expected frequencies in order are `1, 2, 2, 4, 1, 4, 2, 1, 1` Hz. Add `--report` with a fresh file path for the per-step observations and binary hashes. This checks the reported frequency. Measuring actual scheduling jitter requires timing the ticks themselves.
 
 ### RDB v11 byte layout, walked
 
@@ -1028,6 +1078,10 @@ The final three sizes bracket FrankenRedis's 16,384-cycle limit. With the timer 
 The volatile case makes the fate of the write unambiguous. The new key has no deadline and cannot be picked as a victim. A second connection subscribes to `__keyevent@0__:evicted` before the limit drops. While the writer stays idle, the listener checks each victim against the 64 seeded names. Polling `DBSIZE` during this interval could itself trigger another eviction pass. After all 64 notifications Redis still held the new value. The tested FrankenRedis processes were empty.
 
 The probe also checks [denial evidence](#threat-event-ledger-format). A refusal must have one matching eviction record. After a successful write, a separate `noeviction` refusal serves as a control so a missing ledger cannot pass silently. On `3b493211` the hardened records classified refusals as `BoundedDefense`. The probe expects `FailClosed` and distinguishes spending the full cycle allowance from finding no candidate. These evidence checks and the admission differences make `--check-budget` exit nonzero on that binary.
+
+**A write inside Lua.** A separate `--check-budget` case seeds 64 keys with ten-minute TTLs and uses `volatile-lru` with tenacity zero. One pipeline lowers the memory limit to one byte, runs `EVAL "return redis.call('SET','admitted','v')" 0` and restores the limit. The limit is deliberately impossible to reach. The interesting question is whether a productive eviction pass yields in time to admit the command, and whether the first write inside the script honors that decision. Recomputing pressure after caching the script can produce a different answer.
+
+The probe checks the reply, `GET admitted` and the identity `DBSIZE + evicted_keys = 64 + successful writes`. Redis `e837dbb2` returned `OK` and kept `v`. Both modes of FrankenRedis `3b493211` returned an `OOM` error carrying the script digest and line number, and the key was absent. The exact victim count can vary with timer scheduling.
 
 #### When an eviction reaches the client
 

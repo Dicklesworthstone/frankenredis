@@ -22,13 +22,17 @@ verifies:
     accidental disablement.
 
 Usage: config_defaults_gate.py [--bin PATH] [--redis-bin PATH] [--report PATH]
+                               [--check-dynamic-hz]
+The optional clock check requires room for 402 simultaneous local connections.
 Exit 0 if all checks pass, else 1.
 """
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
+import time
 
 from _live_pair import Connection, binaries, start
 
@@ -226,10 +230,15 @@ def check_private_settings(candidate, oracle, failures, events, *, port, mode="s
                     )
 
         # ACL rejection check on a separate connection (credentials redacted from reports).
-        assert candidate.cmd("ACL", "SETUSER", "cfg_denied", "on", ">redacted-test-pw", "-@all", "+ping") == "OK"
+        # These commands must run under python -O too. Never include the
+        # authentication arguments in failure reports.
+        if candidate.cmd_typed("ACL", "SETUSER", "cfg_denied", "on", ">redacted-test-pw",
+                               "-@all", "+ping") != ("+", "OK"):
+            raise ValueError(f"RESP{protocol} failed to create restricted CONFIG user")
         with Conn.connect(port, 3, read_timeout=4) as denied:
             denied.hello(protocol)
-            assert denied.cmd("AUTH", "cfg_denied", "redacted-test-pw") == "OK"
+            if denied.cmd_typed("AUTH", "cfg_denied", "redacted-test-pw") != ("+", "OK"):
+                raise ValueError(f"RESP{protocol} failed to authenticate restricted CONFIG user")
             g_err = denied.cmd("CONFIG", "GET", "rdb-fec")
             s_err = denied.cmd("CONFIG", "SET", "rdb-fec", "yes")
             ok_acl = (
@@ -241,7 +250,8 @@ def check_private_settings(candidate, oracle, failures, events, *, port, mode="s
                          diff=None if ok_acl else {"get": g_err, "set": s_err})
             if not ok_acl:
                 failures.append(f"RESP{protocol} ACL denial failed: get={g_err!r} set={s_err!r}")
-        assert candidate.cmd("ACL", "DELUSER", "cfg_denied") == 1
+        if candidate.cmd_typed("ACL", "DELUSER", "cfg_denied") != (":", 1):
+            raise ValueError(f"RESP{protocol} failed to remove restricted CONFIG user")
 
 
 def check_mode_rewrite_restart(candidate_info, failures, events):
@@ -305,8 +315,10 @@ def _run_mode_rewrite_restart_cycle(binary, digest, mode, protocol, work, conf, 
                 failures.append(f"{mode} RESP{protocol} post-restart FEC mismatch: got={got!r} wc={wc!r}")
 
             # Guard real RaptorQ recovery artifact emission against accidental disablement.
-            assert c.cmd("SET", "fec:guard:k", "fec:guard:v") == "OK"
-            assert c.cmd("SAVE") == "OK"
+            if c.cmd_typed("SET", "fec:guard:k", "fec:guard:v") != ("+", "OK"):
+                raise ValueError(f"{mode} RESP{protocol} failed to seed sidecar check")
+            if c.cmd_typed("SAVE") != ("+", "OK"):
+                raise ValueError(f"{mode} RESP{protocol} SAVE failed before sidecar check")
             rdb = work / "dump.rdb"
             env_file = work / "dump.rdb.envelope.json"
             sym_file = work / "dump.rdb.symbols"
@@ -378,6 +390,73 @@ HOST_SPECIFIC = {
 FR_ONLY = {"active-expire-enabled"}
 
 
+def check_dynamic_hz(candidate, oracle, failures, events):
+    """Observe the effective clock, including the integer division boundary."""
+    def info(c, section):
+        tag, body = c.cmd_typed("INFO", section)
+        if tag != "$" or not body:
+            raise ValueError(f"missing INFO {section}")
+        return dict(line.split(":", 1) for line in body.splitlines() if ":" in line)
+
+    # Redis 7.2.4 serverCron: clients / hz > 200. At 401 clients the
+    # quotient after the first doubling is still 200. Only 402 gives 201.
+    cases = [(200, "yes", 1), (201, "yes", 2), (401, "yes", 2),
+             (402, "yes", 4), (402, "no", 1), (402, "yes", 4),
+             (201, "yes", 2), (200, "yes", 1), (1, "yes", 1)]
+    for mode, engine in (("redis", oracle), ("strict", candidate), ("hardened", candidate)):
+        role = "oracle" if mode == "redis" else "candidate"
+        extra = () if mode == "redis" else ("--mode", mode)
+        with ExitStack() as stack:
+            proc, port = start(stack, role, *engine, False, None, False, extra_args=extra)
+            c = stack.enter_context(Conn.connect(port, 3, read_timeout=3))
+            peers = []
+            if c.cmd_typed("CONFIG", "SET", "hz", 1) != ("+", "OK"):
+                raise ValueError(f"{mode} cannot set hz")
+            setting = None
+            for count, dynamic, target in cases:
+                # The observer is itself a client. Keep peers idle so only
+                # connection count and the selected setting change.
+                connect_deadline = time.monotonic() + 10
+                while len(peers) + 1 < count:
+                    remaining = connect_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"{mode} failed to connect {count} clients")
+                    stream = socket.create_connection(("127.0.0.1", port), timeout=min(remaining, 3))
+                    peers.append(stack.enter_context(stream))
+                while len(peers) + 1 > count:
+                    peers.pop().close()
+                # Reapplying CONFIG between counts could hide a server that
+                # only recalculates the frequency on a configuration change.
+                if setting != dynamic:
+                    if c.cmd_typed("CONFIG", "SET", "dynamic-hz", dynamic) != ("+", "OK"):
+                        raise ValueError(f"{mode} cannot set dynamic-hz={dynamic}")
+                    setting = dynamic
+                if c.cmd_typed("CONFIG", "GET", "dynamic-hz") != ("*", ["dynamic-hz", dynamic]):
+                    raise ValueError(f"{mode} did not retain dynamic-hz={dynamic}")
+                # Redis computes hz on the next cron tick. A stale report
+                # can otherwise pass a tie before queued accepts finish.
+                deadline = time.monotonic() + 4
+                expected = (count, 1, target)
+                time.sleep(1.05)
+                while True:
+                    connected = int(info(c, "clients")["connected_clients"])
+                    server = info(c, "server")
+                    observed = (connected, int(server["configured_hz"]), int(server["hz"]))
+                    if observed == expected or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+                selector = f"clients={count} dynamic-hz={dynamic}"
+                passed = observed == expected and proc.poll() is None
+                record_event(events, stage="dynamic_hz", mode=mode, resp=2, selector=selector,
+                             passed=passed, diff=None if passed else {"expected": expected,
+                                                                   "observed": observed})
+                events[-1].update(connected_clients=observed[0], configured_hz=observed[1],
+                                  hz=observed[2], expected_hz=target)
+                print(f"{mode} {selector} observed={observed} expected={expected}", flush=True)
+                if not passed:
+                    failures.append(f"{mode} {selector} expected {expected}, observed {observed}")
+
+
 def parse_report_arg(argv):
     report_path = None
     remaining = []
@@ -397,6 +476,9 @@ def parse_report_arg(argv):
 
 def main():
     report_path, passthrough = parse_report_arg(sys.argv[1:])
+    check_clock = "--check-dynamic-hz" in passthrough
+    if check_clock:
+        passthrough.remove("--check-dynamic-hz")
     try:
         candidate, oracle = binaries(passthrough)
     except ValueError as exc:
@@ -444,6 +526,8 @@ def main():
                 failures.append(f"{role} exited early ({proc.returncode})")
 
     check_mode_rewrite_restart(candidate, failures, events)
+    if check_clock:
+        check_dynamic_hz(candidate, oracle, failures, events)
 
     exit_code = 1 if failures else 0
     if report_path is not None:
@@ -462,6 +546,7 @@ def main():
                 "--redis-bin", "<redis-7.2.4-bin>",
                 "--fr-sha256", candidate[1],
                 "--redis-sha256", oracle[1],
+                *(["--check-dynamic-hz"] if check_clock else []),
             ],
             "events": events,
             "failures": failures,

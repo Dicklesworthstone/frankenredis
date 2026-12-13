@@ -40,6 +40,7 @@ exits nonzero.
 
 import argparse
 from contextlib import ExitStack, closing
+import hashlib
 import json
 from pathlib import Path
 import platform
@@ -225,6 +226,40 @@ def pressure_case(engine, mode, policy, keys, tenacity):
         return accepted, evicted, size[1], event
 
 
+def script_pressure_case(engine, mode):
+    """Distinguish the admission sample from a second check inside redis.call."""
+    role = "oracle" if mode == "redis" else "candidate"
+    extra = () if mode == "redis" else ("--mode", mode)
+    with ExitStack() as stack:
+        _, port = pair.start(stack, role, *engine, False, None, False, extra_args=extra)
+        client = stack.enter_context(closing(RespClient(port, timeout=5)))
+        if client.cmd("CONFIG", "SET", "maxmemory-policy", "volatile-lru",
+                      "maxmemory-eviction-tenacity", "0") != OK:
+            raise ValueError("cannot set up script admission")
+        for i in range(64):
+            if client.cmd("SET", str(i), "data", "PX", "600000") != OK:
+                raise ValueError("cannot seed volatile keys")
+        # This write has no TTL. Subsequent volatile eviction cannot hide
+        # whether the script actually wrote the key.
+        source = "return redis.call('SET','admitted','v')"
+        digest = hashlib.sha1(source.encode(), usedforsecurity=False).hexdigest()
+        denied = ("-", f"{OOM[1]} script: {digest}, on @user_script:1.")
+        client.sock.sendall(encode_resp("CONFIG", "SET", "maxmemory", "1")
+                            + encode_resp("EVAL", source, "0")
+                            + encode_resp("CONFIG", "SET", "maxmemory", "0"))
+        lower, reply, restore = (client.read_reply() for _ in range(3))
+        value = client.cmd("GET", "admitted")
+        evicted = info_field(client, "stats", "evicted_keys")
+        size = client.cmd("DBSIZE")
+        accepted = reply == OK
+        if (lower != OK or restore != OK or reply not in (OK, denied)
+                or value != ("$", b"v" if accepted else None) or not 16 <= evicted <= 64
+                or size != (":", 64 + accepted - evicted)):
+            raise ValueError(f"{mode} EVAL inconsistent pressure result {lower!r} {reply!r} "
+                             f"{restore!r} GET={value!r} evicted={evicted} size={size!r}")
+        return accepted, evicted, value
+
+
 def check_budget(candidate, oracle):
     boundary = (EVICTION_CYCLES - 1, EVICTION_CYCLES, EVICTION_CYCLES + 1)
     cases = [("noeviction", 1, None), ("allkeys-lru", 8, None),
@@ -258,9 +293,15 @@ def check_budget(candidate, oracle):
             if (event["reason_code"] != expected or event["decision_action"] != "FailClosed"
                     or event["severity"] != "S0" or event["confidence"] is not None):
                 failures.append(f"{label} expected {expected} FailClosed S0 with null confidence")
+    for mode, engine in (("redis", oracle), ("strict", candidate), ("hardened", candidate)):
+        accepted, evicted, value = script_pressure_case(engine, mode)
+        print(f"{mode} volatile-lru EVAL keys=64 tenacity=0 evicted={evicted} "
+              f"{'OK' if accepted else 'OOM'} GET={value!r}")
+        if not accepted:
+            failures.append(f"{mode} EVAL denied after productive eviction")
     if failures:
         raise ValueError("\n".join(failures))
-    print(f"PASS: {len(cases)} eviction cases on Redis and both FrankenRedis modes")
+    print(f"PASS: {len(cases)} SET cases and one EVAL on Redis and both FrankenRedis modes")
     return 0
 
 
