@@ -81,7 +81,8 @@ python3 scripts/error_literal_census.py
 python3 scripts/command_arity_gate.py
 
 echo "=== [2/4] Rust formatting & workspace check/clippy via fail-closed rch ==="
-run_rch_cargo fmt --all -- --check
+# `cargo fmt` performs no compilation and is explicitly never-intercepted by rch.
+cargo fmt --all -- --check
 run_rch_cargo check -j 1 --workspace --all-targets
 run_rch_cargo clippy -j 1 --workspace --all-targets -- -D warnings
 

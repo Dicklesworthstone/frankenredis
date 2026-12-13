@@ -300,6 +300,22 @@ def check_rule_4_bench_workloads(root: Path) -> List[Violation]:
                 observed="missing exact workload count statement",
             )
         )
+    # A correct count alone allowed names the CLI rejected. Use the spelling
+    # emitted by Workload::as_str, scoped away from the CommandKind impl.
+    source = _read_text(root / "crates/fr-bench/src/main.rs")
+    impl = re.search(r"^impl Workload \{(.*?)^\}", source, re.M | re.S)
+    names = dict(re.findall(r'Self::(\w+)\s*=>\s*"([^"]+)"', impl[1] if impl else ""))
+    table = re.search(r"^\| Workload \| Shape \|\n(?:^\|.*\n)+", readme, re.M)
+    rows = re.findall(r"^\|\s*`([^`]+)`\s*\|", table[0] if table else "", re.M)
+    if (not workloads or set(names) != set(workloads)
+            or len(set(names.values())) != expected_n
+            or sorted(rows) != sorted(names.values())):
+        violations.append(Violation(
+            rule_id="R4_BENCH_WORKLOADS", file="README.md",
+            line=_line_of_offset(readme, table.start()) if table else 1,
+            expected=f"one row per Workload::as_str name: {sorted(names.values())}",
+            observed=f"workload table: {rows}",
+        ))
     return violations
 
 
@@ -788,6 +804,22 @@ def run_self_test(repo_root: Path) -> int:
                     "violations": [asdict(v) for v in vs],
                 }
             )
+
+        # Keep the count intact. Each previously undocumented CLI mismatch
+        # must fail on the table itself, including duplicate rows.
+        original = _read_text(base / "README.md")
+        for valid, invalid in (("integer-get", "integer_get"),
+                               ("zrange-withscores", "zrange_withscores"),
+                               ("lrange", "lpop")):
+            broken = original.replace(f"| `{valid}` |", f"| `{invalid}` |", 1)
+            (base / "README.md").write_text(broken, encoding="utf-8")
+            vs = check_rule_4_bench_workloads(base)
+            caught = (broken != original and len(vs) == 1 and repr(invalid) in vs[0].observed
+                      and vs[0].observed.startswith("workload table:"))
+            all_ok &= caught
+            results.append(dict(rule_id="R4_BENCH_WORKLOADS", planted_negative_caught=caught,
+                                violations=[asdict(v) for v in vs]))
+        (base / "README.md").write_text(original, encoding="utf-8")
 
         # Plant each old claim on its own in both documents. Matching another
         # row or another rule must never count as catching the planted row.

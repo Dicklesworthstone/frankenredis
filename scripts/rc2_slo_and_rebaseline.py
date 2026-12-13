@@ -127,11 +127,23 @@ def wait_replica_up(port: int, timeout: float = 15.0) -> None:
 
 def start_fr(fr_bin: Path, port: int, workdir: Path, extra_args: list[str] | None = None) -> subprocess.Popen[bytes]:
     workdir.mkdir(parents=True, exist_ok=True)
-    cmd = [str(fr_bin), "--bind", "127.0.0.1", "--port", str(port), "--mode", "strict"]
+    cmd = [
+        str(fr_bin),
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--mode",
+        "strict",
+        "--save",
+        "",
+        "--dir",
+        str(workdir),
+    ]
     if extra_args:
         cmd.extend(extra_args)
-    log_f = (workdir / "fr.stderr.log").open("wb")
-    p = subprocess.Popen(cmd, cwd=str(workdir), stdout=subprocess.DEVNULL, stderr=log_f)
+    with (workdir / "fr.stderr.log").open("wb") as log_f:
+        p = subprocess.Popen(cmd, cwd=str(workdir), stdout=subprocess.DEVNULL, stderr=log_f)
     wait_ping(port, p)
     return p
 
@@ -153,8 +165,8 @@ def start_redis(redis_bin: Path, port: int, workdir: Path, extra_args: list[str]
     ]
     if extra_args:
         cmd.extend(extra_args)
-    log_f = (workdir / "redis.stderr.log").open("wb")
-    p = subprocess.Popen(cmd, cwd=str(workdir), stdout=subprocess.DEVNULL, stderr=log_f)
+    with (workdir / "redis.stderr.log").open("wb") as log_f:
+        p = subprocess.Popen(cmd, cwd=str(workdir), stdout=subprocess.DEVNULL, stderr=log_f)
     wait_ping(port, p)
     return p
 
@@ -538,7 +550,15 @@ def main() -> int:
     ap.add_argument("--skip-matrix", action="store_true")
     ap.add_argument("--json-out", type=Path, default=ROOT / "artifacts" / "rc2_slo_rebaseline_report.json")
     args = ap.parse_args()
-    report = run_all(args.fr, args.bench, args.redis, args.trials, args.client_threads, args.skip_matrix, args.json_out)
+    report = run_all(
+        args.fr.resolve(),
+        args.bench.resolve(),
+        args.redis.resolve(),
+        args.trials,
+        args.client_threads,
+        args.skip_matrix,
+        args.json_out.resolve() if args.json_out else None,
+    )
     print(json.dumps({"wrote": str(args.json_out), "host_quiet": report["host_was_quiet_both_phases"]}))
     return 0
 

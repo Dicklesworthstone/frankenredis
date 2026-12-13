@@ -24,13 +24,28 @@ def parse_args() -> argparse.Namespace:
 
 def load_json(path: Path) -> dict[str, Any]:
     with path.open(encoding="utf-8") as handle:
-        return json.load(handle)
+        report = json.load(handle)
+    if not isinstance(report, dict):
+        raise ValueError(f"expected a report object in {path}")
+    return report
 
 
 def normalize(report: dict[str, Any], source: Path) -> dict[str, Any]:
     schema = report.get("schema_version")
+    # The capture scripts embed the original report. Historical normalized
+    # files may omit the raw payload or some of these optional parameters.
+    raw = report.get("raw_report", {})
+    if not isinstance(raw, dict):
+        raise ValueError(f"invalid raw_report in {source}")
+    parameters = {
+        name: report.get(name, raw.get(name))
+        for name in ("keyspace", "datasize", "read_percent", "db", "client_threads",
+                     "trials", "harness_elf_sha256")
+        if name in report or name in raw
+    }
     if schema == "frankenredis_baseline/v1":
         return {
+            **parameters,
             "source": str(source),
             "server": report["server"],
             "server_version": report["server_version"],
@@ -46,9 +61,10 @@ def normalize(report: dict[str, Any], source: Path) -> dict[str, Any]:
             "total_time_sec": float(report["total_time_sec"]),
         }
 
-    if schema == "fr_bench_report/v1":
+    if schema in ("fr_bench_report/v1", "fr_bench_report/v2"):
         latency = report["latency_us"]
         return {
+            **parameters,
             "source": str(source),
             "server": "unknown",
             "server_version": "unknown",
@@ -68,22 +84,41 @@ def normalize(report: dict[str, Any], source: Path) -> dict[str, Any]:
 
 
 def percent_delta(reference: float, candidate: float) -> float:
-    if math.isclose(reference, 0.0):
-        return math.inf if not math.isclose(candidate, 0.0) else 0.0
+    if reference == 0:
+        if candidate != 0:
+            raise ValueError("percentage change is undefined for a zero reference")
+        return 0.0
     return ((candidate - reference) / reference) * 100.0
 
 
 def compare(reference: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    # Reject a different load even when the workload name is identical.
+    # v1 lacks client_threads and trials, so compare those when available.
+    fields = ["workload", "pipeline", "clients", "total_requests", "keyspace",
+              "datasize", "db", "client_threads", "trials"]
+    if reference["workload"] == "mixed":
+        fields.append("read_percent")
+    mismatches = [
+        key for key in fields
+        if key in reference and key in candidate and reference[key] != candidate[key]
+    ]
+    if mismatches:
+        raise ValueError(f"workload mismatch: different {', '.join(mismatches)}")
     metrics = {}
     for key in ("ops_sec", "p50_us", "p95_us", "p99_us", "p999_us", "total_time_sec"):
         ref_value = float(reference[key])
         cand_value = float(candidate[key])
+        if (not all(math.isfinite(value) and value >= 0 for value in (ref_value, cand_value))
+                or (key == "ops_sec" and min(ref_value, cand_value) == 0)):
+            raise ValueError(f"invalid benchmark metric: {key}")
         metrics[key] = {
             "reference": ref_value,
             "candidate": cand_value,
             "delta": cand_value - ref_value,
             "delta_pct": percent_delta(ref_value, cand_value),
         }
+        if not math.isfinite(metrics[key]["delta_pct"]):
+            raise ValueError(f"invalid percentage change: {key}")
 
     return {
         "reference": reference,
@@ -133,19 +168,15 @@ def render_text(result: dict[str, Any]) -> str:
 
 def main() -> int:
     args = parse_args()
-    reference = normalize(load_json(args.baseline_a), args.baseline_a)
-    candidate = normalize(load_json(args.baseline_b), args.baseline_b)
-    if (
-        reference["workload"] != candidate["workload"]
-        or reference["pipeline"] != candidate["pipeline"]
-    ):
-        raise SystemExit(
-            "workload mismatch: compare only like-for-like benchmark runs"
-        )
-    result = compare(reference, candidate)
+    try:
+        reference = normalize(load_json(args.baseline_a), args.baseline_a)
+        candidate = normalize(load_json(args.baseline_b), args.baseline_b)
+        result = compare(reference, candidate)
+    except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise SystemExit(f"cannot compare benchmark reports: {exc}") from exc
 
     if args.json:
-        print(json.dumps(result, indent=2, sort_keys=True))
+        print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
     else:
         print(render_text(result))
     return 0

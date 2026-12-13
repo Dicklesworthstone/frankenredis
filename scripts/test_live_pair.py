@@ -88,6 +88,32 @@ def main():
         if not ok:
             raise SystemExit(f"unexpected {label} result, see {log}")
 
+    # Compare the same captured workload through the raw and normalized
+    # readers. The v2 fixture exercises the schema, not a new measurement.
+    reference = pair.ROOT / "baselines/redis_7.2.4_get.json"
+    candidate = pair.ROOT / "baselines/frankenredis_v0.1.0_get.json"
+    raw = json.loads(candidate.read_text())["raw_report"]
+    v2 = dict(raw, schema_version="fr_bench_report/v2", trials=1, client_threads=2)
+    compare = [sys.executable, "-B", "scripts/compare_baselines.py", "--json"]
+    run("normalized", [*compare, reference, candidate], 0, '"delta_pct"')
+    expected = json.loads((work / "normalized.log").read_text())["metrics"]
+    for label, report in (("raw_v1", raw), ("raw_v2", v2)):
+        path = work / f"{label}.json"
+        path.write_text(json.dumps(report))
+        run(label, [*compare, reference, path], 0, '"delta_pct"')
+        if json.loads((work / f"{label}.log").read_text())["metrics"] != expected:
+            raise AssertionError(f"{label} changed the measured deltas")
+    for field in ("clients", "pipeline", "keyspace", "datasize", "requests", "db",
+                  "trials", "client_threads"):
+        path = work / f"mismatch_{field}.json"
+        path.write_text(json.dumps({**v2, field: v2[field] + 1}))
+        name = "total_requests" if field == "requests" else field
+        run(f"mismatch_{field}", [*compare, work / "raw_v2.json", path], 1,
+            f"workload mismatch: different {name}")
+    invalid = work / "invalid.json"
+    invalid.write_text(json.dumps(dict(v2, ops_per_sec="NaN")))
+    run("bad_metric", [*compare, reference, invalid], 1, "invalid benchmark metric: ops_sec")
+
     # A PONG from an occupied benchmark port cannot authorize a reset.
     with contextlib.ExitStack() as stack:
         with contextlib.redirect_stdout(sys.stderr):
