@@ -714,6 +714,7 @@ struct ClientConnection {
     write_failed: bool,
     session: ClientSession,
     read_buf: Vec<u8>,
+    last_large_query_ms: u64,
     large_set_read: Option<LargeSetReadState>,
     owned_plain_sets: VecDeque<OwnedPlainSetCommand>,
     direct_bulk_read: Option<DirectBulkAccumulator>,
@@ -1190,6 +1191,7 @@ impl ClientConnection {
             write_failed: false,
             session,
             read_buf: Vec::with_capacity(4096),
+            last_large_query_ms: now_ms,
             large_set_read: None,
             owned_plain_sets: VecDeque::new(),
             direct_bulk_read: None,
@@ -1234,6 +1236,22 @@ impl ClientConnection {
             .saturating_sub(self.write_pos)
             .saturating_add(self.writer_in_flight_bytes)
             .saturating_add(self.uring_in_flight_bytes)
+    }
+
+    // A single large multibulk command must not pin its peak allocation for
+    // the connection lifetime. Keep it through bursts, then shrink on the
+    // existing client scan. Preserve any partial frame and report real capacity.
+    fn trim_query_buffer(&mut self, now_ms: u64) -> bool {
+        if self.read_buf.capacity() <= 64 * 1024
+            || self.read_buf.len() > 4096
+            || now_ms.saturating_sub(self.last_large_query_ms) < 1000
+        {
+            return false;
+        }
+        self.read_buf.shrink_to(4096);
+        self.session.qbuf_bytes = self.read_buf.len();
+        self.session.qbuf_free_bytes = self.read_buf.capacity() - self.read_buf.len();
+        true
     }
 
     /// Retained transport allocations, including input moved out of read_buf
@@ -7800,7 +7818,7 @@ fn main() -> ExitCode {
         }
         if ts.saturating_sub(last_soft_limit_scan_ms) >= client_scan_interval_ms {
             last_soft_limit_scan_ms = ts;
-            enforce_output_soft_limits(&mut clients, &runtime, &mut closing_tokens, ts);
+            maintain_client_buffers(&mut clients, &mut runtime, &mut closing_tokens, ts);
         }
 
         // (frankenredis-zyx9q / jd75g) Apply a pending CONFIG SET port or bind
@@ -10882,6 +10900,9 @@ fn process_buffered_frames(
 ) -> bool {
     if conn.postponed_blocked_command.is_some() {
         return false;
+    }
+    if conn.read_buf.len() > 64 * 1024 {
+        conn.last_large_query_ms = ts;
     }
     let mut consumed_total = 0;
     let mut processed_frames = 0usize;
@@ -42704,7 +42725,7 @@ fn enforce_client_memory_limit(
     if runtime.client_eviction_limit_bytes() == 0 {
         return;
     }
-    enforce_output_soft_limits(clients, runtime, closing_tokens, now_ms);
+    maintain_client_buffers(clients, runtime, closing_tokens, now_ms);
     for (&token, conn) in clients.iter_mut() {
         if !conn.closing
             && conn.output_limit_bytes()
@@ -42777,11 +42798,10 @@ fn abort_client_output(token: Token, conn: &mut ClientConnection, closing_tokens
     conn.publish_busy_hook_state();
 }
 
-/// Enforce `client-output-buffer-limit` soft limits across live connections
-/// (upstream `networking.c::checkClientOutputBufferLimits`).
-fn enforce_output_soft_limits(
+/// Reclaim excess input capacity and enforce output soft limits in one pass.
+fn maintain_client_buffers(
     clients: &mut ClientMap,
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     closing_tokens: &mut TokenSet,
     now_ms: u64,
 ) {
@@ -42791,6 +42811,9 @@ fn enforce_output_soft_limits(
     for (&token, conn) in clients.iter_mut() {
         if conn.closing {
             continue;
+        }
+        if conn.trim_query_buffer(now_ms) {
+            runtime.record_client_session(&conn.session);
         }
         let pending = conn.output_limit_bytes();
         if pending == 0 {
@@ -68472,6 +68495,33 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
                 String::from_utf8_lossy(allowed)
             );
         }
+    }
+
+    #[test]
+    fn lazyfree_query_buffer_releases_idle_capacity_and_preserves_partial_frame() {
+        let mut runtime = Runtime::default_strict();
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let mut conn = crate::ClientConnection::new(
+            mio::net::TcpStream::from_std(stream),
+            runtime.new_session(),
+            1000,
+        );
+        conn.read_buf.resize(2 * 1024 * 1024, 0);
+        assert!(!conn.trim_query_buffer(2500));
+        conn.read_buf.clear();
+        conn.read_buf.extend_from_slice(b"*1\r\n$4\r\nPI");
+        let before = conn.client_transport_memory_bytes();
+        assert!(!conn.trim_query_buffer(1999));
+        assert!(conn.trim_query_buffer(2000));
+        assert_eq!(&conn.read_buf, b"*1\r\n$4\r\nPI");
+        assert!(conn.client_transport_memory_bytes() + 1_000_000 < before);
+        assert_eq!(
+            conn.session.qbuf_bytes + conn.session.qbuf_free_bytes,
+            conn.read_buf.capacity()
+        );
+        assert!(!conn.trim_query_buffer(3000));
     }
 
     #[test]
