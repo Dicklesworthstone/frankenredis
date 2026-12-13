@@ -1740,7 +1740,7 @@ The [Redis cluster code](https://github.com/redis/redis/blob/d2c8a4b91e8c0e6aefd
 
 **Why check the data twice.** The old and new primary can have unrelated replication histories with identical byte offsets. A reconnect to a different history needs a full synchronization. A snapshot can produce a correct initial read even when the live stream never starts. The probe checks a key present before the handoff, writes a second value after it, and checks that the replica left behind still receives its original primary's writes. It also checks `ROLE`, shard ID, the parent's epoch and the redirect for a key outside the new shard.
 
-The [migration probe](scripts/cluster_admin_parity_gate.py) starts isolated loopback clusters with separate configuration files and data directories. It takes about two minutes on a local Linux host. A failing case exits nonzero. Without `--migration`, the same program runs the 62 standalone command checks and 42 memory comparisons used in the `/dsr` live suite. Each memory case checks both the encoding and byte count. The standalone run checks the exact disabled-cluster errors. Only the multi-node run exercises live slot ownership and migration.
+The [migration probe](scripts/cluster_admin_parity_gate.py) starts isolated loopback clusters with separate configuration files and data directories. Allow about three minutes on a local Linux host. A failing case exits nonzero. Without `--migration`, the same program runs the 62 standalone command checks and 42 memory comparisons used in the `/dsr` live suite. Each memory case checks both the encoding and byte count. The standalone run checks the exact disabled-cluster errors. Only the multi-node run exercises live slot ownership and migration.
 
 ```bash
 python3 -B scripts/cluster_admin_parity_gate.py --migration \
@@ -1754,11 +1754,16 @@ python3 -B scripts/cluster_admin_parity_gate.py --migration \
 | `final-off` | With automatic migration disabled, A remains an empty primary. The redirect to B survives a restart. |
 | `chain` | D initially follows A. When A follows B, D must also follow B directly. Each node must agree on the slot owner and both parents. |
 | `orphan` | B has two replicas. C loses its only replica. The lower-ID replica of B moves to C and replaces its dataset. The other replica continues receiving writes from B. |
+| `orphan-rejoin` | B has three replicas. The one with the lowest node ID goes offline before C loses its only replica. Both healthy siblings stay with B. The returning replica attaches to B, then moves to C. |
 | `orphan-off`, `orphan-barrier`, `orphan-lone` | After a confirmed failure, the probe observes the donor for eight seconds. Disabling migration, requiring two replicas to remain, or having only one replica even with a zero barrier prevents a move. |
+
+The rejoin case separates two decisions. Redis counts working replicas to rank potential donors, then compares the IDs of **all attached replicas** of the leading donors. Failure changes the count while the failed replica's ID can still win the tie. Both healthy siblings would leave enough coverage for B. Neither substitutes for the missing sibling.
+
+The eighth node in `orphan-rejoin` keeps A covered so C is the only possible destination. This matters when reproducing a migration. Redis can mark a primary as eligible when it receives its first slot if other primaries already have replicas. A restart can load the same relationships in a different order from a rewritten `nodes.conf`. In a seven-node run with A uncovered, the returning replica chose A and its sibling moved to C. Record the parents of **every** replica when diagnosing an unexpected move.
 
 **Before a planned restart**, compare the parent IDs on every node with the records in the former owner's `nodes.conf`. In one Redis 7.2.4 run, D already reported B as its primary while A still recorded D as a replica of A. Restarting A immediately failed because the saved topology contained a replica chain. The probe waits up to 12 seconds for agreement and then restarts the process. That check covers a settled handoff. An interruption mid-transfer remains a separate recovery risk.
 
-The Redis 7.2.4 executable `e837dbb2` completed the seven settled scenarios. FrankenRedis `3b493211` passed the four controls. It refused the two enabled final-slot transfers and left C without a replica. These identifiers are binary SHA-256 prefixes. Verify the executable intended for deployment with the same command. Replication is asynchronous, so seeing a value after a successful handoff gives no guarantee that every acknowledged write survives a partition.
+The Redis 7.2.4 executable `e837dbb2` passed all eight scenarios. FrankenRedis `3b493211` passed the four controls. It refused the two enabled final-slot transfers and left C without a replica in both `orphan` and `orphan-rejoin`. These identifiers are binary SHA-256 prefixes. Verify the executable intended for deployment with the same command. Replication is asynchronous, so seeing a value after a successful handoff gives no guarantee that every acknowledged write survives a partition.
 
 ---
 

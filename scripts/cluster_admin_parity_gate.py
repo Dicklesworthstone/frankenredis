@@ -276,12 +276,21 @@ def await_cluster(description, check, timeout=12):
 
 def migration_case(stack, role, engine, case):
     # A owns just slot 0. For the orphan cases B has either one or two
-    # replicas and C loses its only replica F. A has never had a replica.
+    # replicas and C loses its only replica F. The rejoin case adds one
+    # more replica on B and one on A.
     parents = {"a": "-", "b": "-", "c": "-"}
     if case.startswith("orphan"):
         parents.update(d="b", f="c")
         if case != "orphan-lone":
             parents["e"] = "b"
+        if case == "orphan-rejoin":
+            # A third replica sorts before both d and e. Even after it
+            # fails, two reachable siblings still satisfy the barrier.
+            parents["1"] = "b"
+            # Parsing a rewritten nodes.conf may assign A its first slot
+            # after loading other replica records, making A eligible too.
+            # Keep A covered so C is the only possible destination.
+            parents["2"] = "a"
     elif case == "chain":
         parents["d"] = "a"
     slots = {"a": "0", "b": "1-8191", "c": "8192-16383"}
@@ -422,10 +431,17 @@ def migration_case(stack, role, engine, case):
         expect("c", "SET", "8209", "new")
         await_cluster("original datasets", lambda: read("d", "22179") == b"$3\r\nold\r\n"
                       and read("f", "8209") == b"$3\r\nnew\r\n")
+        if case == "orphan-rejoin":
+            children.pop("1").close()
+            await_cluster("failure of the lowest replica", lambda: all(
+                "fail" in rows(n)["1" * 40][2].split(",") for n in ("d", "e")))
+            snapshot("lowest-failed")
         lost = time.monotonic()
         children.pop("f").close()
-        await_cluster("confirmed failure", lambda: "fail" in rows("d")["f" * 40][2].split(","))
+        await_cluster("confirmed failure", lambda: all(
+            "fail" in rows(n)["f" * 40][2].split(",") for n in ("d", "e") if n in children))
         snapshot("failure")
+        moving = "d"
         if case != "orphan":
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
@@ -433,22 +449,32 @@ def migration_case(stack, role, engine, case):
                     raise ValueError("ineligible donor lost a replica")
                 time.sleep(0.1)
             snapshot("retained")
-            return
-        await_cluster("automatic migration", lambda: linked("d", "c"))
-        if time.monotonic() - lost < 5 or not linked("e", "b"):
+            if case != "orphan-rejoin":
+                return
+            moving = "1"
+            lost = time.monotonic()
+            start(moving)
+            await_cluster("original parent on rejoin", lambda: linked(moving, "b"))
+            snapshot("lowest-returned")
+        await_cluster("automatic migration", lambda: linked(moving, "c"))
+        remaining = [n for n in ("d", "e") if n != moving]
+        if time.monotonic() - lost < 5 or not all(linked(n, "b") for n in remaining):
             raise ValueError("premature migration or wrong donor")
+        if case == "orphan-rejoin" and not linked("2", "a"):
+            raise ValueError("the covered primary lost its replica")
         snapshot("migrated")
-        await_cluster("replacement snapshot", lambda: read("d", "8209") == b"$3\r\nnew\r\n")
+        await_cluster("replacement snapshot", lambda: read(moving, "8209") == b"$3\r\nnew\r\n")
         # A visible value alone does not prove that the old keyspace was replaced.
-        expect("d", "DBSIZE", reply=b":1\r\n")
+        expect(moving, "DBSIZE", reply=b":1\r\n")
         expect("b", "SET", "22179", "other")
-        await_cluster("old stream", lambda: read("e", "22179") == b"$5\r\nother\r\n")
+        await_cluster("old stream", lambda: all(
+            read(n, "22179") == b"$5\r\nother\r\n" for n in remaining))
         expect("c", "SET", "8209", "after")
-        await_cluster("new stream", lambda: read("d", "8209") == b"$5\r\nafter\r\n")
-        expect("d", "GET", "22179", reply=f"-MOVED 1 127.0.0.1:{ports['b']}\r\n".encode())
-        restart("d", "c")
-        await_cluster("rejoined stream", lambda: read("d", "8209") == b"$5\r\nafter\r\n")
-        expect("d", "DBSIZE", reply=b":1\r\n")
+        await_cluster("new stream", lambda: read(moving, "8209") == b"$5\r\nafter\r\n")
+        expect(moving, "GET", "22179", reply=f"-MOVED 1 127.0.0.1:{ports['b']}\r\n".encode())
+        restart(moving, "c")
+        await_cluster("rejoined stream", lambda: read(moving, "8209") == b"$5\r\nafter\r\n")
+        expect(moving, "DBSIZE", reply=b":1\r\n")
         return
 
     expect("b", "SET", "22179", "seed")
@@ -495,7 +521,8 @@ def migration_case(stack, role, engine, case):
 def migration():
     candidate, oracle = pair.binaries()
     failed = []
-    for case in ("final", "final-off", "chain", "orphan", "orphan-off", "orphan-barrier", "orphan-lone"):
+    for case in ("final", "final-off", "chain", "orphan", "orphan-rejoin",
+                 "orphan-off", "orphan-barrier", "orphan-lone"):
         for role, engine in (("oracle", oracle), ("candidate", candidate)):
             try:
                 with ExitStack() as stack:
