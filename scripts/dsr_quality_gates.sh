@@ -210,6 +210,11 @@ verify_live_pairs "$FR_BIN" "$REDIS_BIN" --snapshot-dir "$RUN_DIR/bin" 2>&1 | te
 FR_BIN="$RUN_DIR/bin/frankenredis"
 REDIS_BIN="$RUN_DIR/bin/redis-server"
 
+# Exercise the deployed client against the staged binaries. Both engines
+# must reopen each live export before the migration checks can pass.
+TMPDIR="$RUN_DIR" python3 -B scripts/test_live_pair.py --client-only \
+    --bin "$FR_BIN" --redis-bin "$REDIS_BIN" 2>&1 | tee "$RUN_DIR/client-transfer.log"
+
 # Keep the frame transcripts with this run. The standalone pressure cases
 # and cross-engine replicas must exercise the same staged executables.
 TMPDIR="$RUN_DIR" python3 -B scripts/tracking_invalidation_lifecycle_gate.py --eviction \

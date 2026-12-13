@@ -1484,6 +1484,39 @@ redis-cli -p 6379 latency doctor
 redis-cli -p 6379 acl whoami
 ```
 
+#### Trying a transaction and a binary import
+
+The client treats interactive input and `--pipe` input differently. In a transaction, `MULTI`, the queued commands and `EXEC` all need the same connection. The following example uses a disposable, empty database. The last two replies are both `11`. A separate client can then read the committed value.
+
+```bash
+redis-cli -p 6379 -e --raw <<'COMMANDS'
+SET counter 10
+MULTI
+INCR counter
+GET counter
+EXEC
+COMMANDS
+redis-cli -p 6379 -3 GET counter
+```
+
+For `--pipe`, the contents of `commands.txt` above must be RESP frames. A bulk string's byte count lets a value contain both a zero byte and a CRLF pair. This example sends a five-byte value, waits for both replies and reads the stored bytes back without the client's usual newline.
+
+```bash
+printf '*3\r\n$3\r\nSET\r\n$4\r\nblob\r\n$5\r\na\x00\r\nb\r\n*2\r\n$3\r\nGET\r\n$4\r\nblob\r\n' |
+  redis-cli -p 6379 --pipe --pipe-timeout 4
+redis-cli -p 6379 --raw -D '' GET blob | od -An -tx1
+# 61 00 0d 0a 62
+```
+
+The client reports `errors: 0, replies: 2` for this input. It sends its own final `ECHO` to recognize the end of the replies. Use this method for a finite batch of ordinary commands. A blocking request can delay the marker, and a connection that suppresses replies can hide it altogether.
+
+The [client smoke test](scripts/redis_cli_smoke_test.sh) starts its own server in a private directory and checks its process ID before writing. It exercises these requests with Redis 7.2.4's client, checks a RESP3 map, and verifies that `-e` returns an error for an invalid increment without altering the list. It requires Bash, Python 3 and `timeout` or `gtimeout`. Supply the executable paths explicitly to select a build.
+
+```bash
+bash scripts/redis_cli_smoke_test.sh --mode strict \
+  --bin ./target/release/frankenredis --redis-cli ./legacy_redis_code/redis/src/redis-cli
+```
+
 ---
 
 ## Configuration
@@ -1682,6 +1715,39 @@ Stage 3 records ten attempts per job type. A job that finishes before the second
 - Encoder selects a compact upstream type tag per value shape (listpack/intset/hashtable/skiplist/quicklist).
 - The [object type table](#rdb-v11-byte-layout-walked) distinguishes the three upstream stream layouts, legacy containers and private extensions.
 - Check the RDB version and object types before importing. A field deadline uses a private object type. A function library can parse differently even with a valid checksum.
+
+### Exporting a live database and checking the entire file
+
+Use the [RDB exporter](scripts/export_rdb.py) to take a point-in-time copy from a running node without shell access to its data directory. It uses the replication connection opened by `redis-cli --rdb`. The server may need to produce a full snapshot, so allow for that work on a busy primary. The file covers the logical databases served by that node. A cluster with multiple primaries needs separate copies and a plan for writes that cross the capture times.
+
+The command requires Python 3.11 or later on a Unix host, plus `redis-cli` and `redis-check-rdb` from Redis 7.2.4. It looks in `legacy_redis_code/redis/src` and then on `PATH`. Use `--redis-cli` and `--redis-check-rdb` to select explicit paths. The default endpoint is `127.0.0.1:6379`. For a named ACL user, set `REDISCLI_AUTH` in the client environment and pass `--user`. The connection uses plain TCP. Use a trusted local connection or a protected tunnel.
+
+```bash
+snapshot=$(python3 -B scripts/export_rdb.py --port 6379 --output-dir ./orders-snapshot) || exit 1
+printf '%s\n' "$snapshot"
+digest=$(printf '%s\n' "$snapshot" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')
+python3 -B scripts/export_rdb.py --verify ./orders-snapshot/dump.rdb --sha256 "$digest"
+```
+
+Choose a fresh directory under an existing, trusted parent. An existing destination stops the export before any download. The exporter creates a private directory and writes `download.part` with owner-only permissions. Redis can send a length or an end marker. Using a named file lets `redis-cli` strip the marker in the second case. The exporter flushes the file to disk, checks it, renames it to `dump.rdb` within the same directory and syncs the directory entries. A failed transfer or validation can leave a partial file for inspection. Use a new directory for the next attempt.
+
+Three checks answer different questions.
+
+| Check | What it establishes |
+|---|---|
+| RDB structure and CRC64 | The Redis reader can parse the objects and confirms the embedded checksum. A disabled checksum fails this check. |
+| Final byte offset | The checksum ends at the physical end of the file. The stock checker accepted a 409-byte input containing two complete snapshots after reading only the first 254 bytes. The exporter rejects that input. |
+| SHA-256 | A later `--verify` can compare every byte with the digest saved at export. Keep the expected digest independently of the copy you intend to verify. |
+
+The JSON result gives the path, size in bytes, RDB version, `keys_read` and SHA-256. A deadline stored in an RDB is absolute. A key counted during verification can already be expired when the server starts. The file also omits writes made after the snapshot, the append-only tail, server configuration and local recovery sidecars. Keep the original persistence files through a tested cutover. Private object types such as hash-field deadlines require a compatible reader and can fail the Redis 7.2.4 check.
+
+To rehearse the transfer on disposable data, run the [live client test](scripts/test_live_pair.py). Each engine exports a snapshot and both engines start cold on separate copies. The test compares binary bytes and an absolute expiration time, checks the same key name in DB 0 and DB 3, acknowledges a pending stream entry exactly once and commits a transaction after restart. It also checks that a wrong digest, damaged checksum, incomplete transfer, extra bytes or reused destination cannot produce a successful result.
+
+```bash
+python3 -B scripts/test_live_pair.py --client-only \
+  --bin ./target/release/frankenredis \
+  --redis-bin ./legacy_redis_code/redis/src/redis-server
+```
 
 ### Checking a function library through two cold starts
 

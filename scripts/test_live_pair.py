@@ -5,6 +5,7 @@ import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -19,6 +20,7 @@ import _live_pair as pair
 import aof_appendonly_cli_restart_gate as aof
 import blocking_fairness_gate as blocking
 import cluster_admin_parity_gate as admin
+import export_rdb
 import replication_cross_compat_gate as replication
 import rc2_slo_and_rebaseline as slo
 
@@ -107,7 +109,10 @@ def check_report_pair(work, inputs, run):
             directory = f"redis-source-{variant}"
             (dest / directory).mkdir()
             shutil.copy2(migration / directory / "dump.rdb", dest / directory)
-        rows = [json.loads(line) for line in (migration / "events.jsonl").read_text().splitlines()]
+        try:
+            rows = [json.loads(line) for line in (migration / "events.jsonl").read_text().splitlines()]
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"invalid migration event before {label} control") from exc
         row = next(item for item in rows if item["check"] == target)
         if label == "diagnostic":
             with (dest / row["log"]).open("ab") as stream:
@@ -266,32 +271,137 @@ def read_report(path):
         raise AssertionError(f"invalid test input or comparison output in {path}: {exc}") from exc
 
 
+def check_client_transfer(work, engines, run):
+    """Use the installed Redis client and cold readers, including a real pending entry."""
+    cli = export_rdb.tool("redis-cli", os.environ.get("REDIS_CLI"))
+    checker = export_rdb.tool("redis-check-rdb", os.environ.get("REDIS_CHECK_RDB"))
+    for binary in (cli, checker):
+        print(f"TOOL {binary.name} sha256={pair.sha256_file(binary)}", file=sys.stderr)
+    smoke = ["bash", "scripts/redis_cli_smoke_test.sh", "--redis-cli", cli]
+    fr, digest = engines["candidate"]
+    run("cli_missing_server", [*smoke, "--bin", work / "absent"], 2, "non-executable binary")
+    run("cli_missing_client", ["bash", smoke[1], "--bin", fr, "--redis-cli", work / "absent"],
+        2, "non-executable binary")
+    run("cli_wrong_build", [*smoke, "--bin", fr], 2, "SHA-256 mismatch",
+        env={"FR_SHA256": "0" * 64})
+    for mode in ("strict", "hardened"):
+        run(f"cli_{mode}", [*smoke, "--bin", fr, "--mode", mode], 0, "33/33 passed",
+            mode=mode, env={"FR_SHA256": digest})
+
+    backup = [sys.executable, "-B", "scripts/export_rdb.py", "--redis-check-rdb", checker]
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        failed = work / "incomplete"
+        run("export_disconnected", [*backup, "--redis-cli", cli, "--port", reserved.getsockname()[1],
+                                    "--output-dir", failed], 1, "redis-cli export failed")
+        if (failed / "dump.rdb").exists():
+            raise AssertionError("a failed transfer produced a finished snapshot")
+    # Cross several read buffers with embedded NUL, CRLF and non-UTF8 bytes.
+    blob = bytes(range(256)) * 300 + b"\x00\r\n\xff"
+    deadline = int(time.time() * 1000) + 600_000
+
+    def expect(client, reply, *args):
+        actual = client.cmd(*args)
+        if actual != reply:
+            raise AssertionError(f"{args[0]} expected {str(reply)[:80]}, got {str(actual)[:80]}")
+
+    def boot(stack, role, **kwargs):
+        with contextlib.redirect_stdout(sys.stderr):
+            server, port = pair.start(stack, role, *engines[role], False, None, False, **kwargs)
+        client = stack.enter_context(contextlib.closing(pair.RespClient(port)))
+        return server, port, client
+
+    for writer in engines:
+        directory = work / f"export-{writer}"
+        snapshot = directory / "dump.rdb"
+        with contextlib.ExitStack() as stack:
+            server, port, client = boot(stack, writer)
+            if writer == "oracle":
+                pair.require_ok(client, "CONFIG", "SET", "repl-diskless-sync-delay", "0")
+            pair.require_ok(client, "MULTI")
+            expect(client, ("+", "QUEUED"), "SET", "blob", blob, "PXAT", str(deadline))
+            expect(client, ("+", "QUEUED"), "INCR", "count")
+            expect(client, ("*", [("+", "OK"), (":", 1)]), "EXEC")
+            expect(client, ("$", b"1-0"), "XADD", "stream", "1-0", "body", "one")
+            pair.require_ok(client, "XGROUP", "CREATE", "stream", "workers", "0")
+            client.cmd_ok("XREADGROUP", "GROUP", "workers", "c", "STREAMS", "stream", ">")
+            if client.cmd_ok("XPENDING", "stream", "workers")[0] != (":", 1):
+                raise AssertionError("stream export needs a pending entry")
+            pair.require_ok(client, "SELECT", "3")
+            pair.require_ok(client, "SET", "blob", "db3")
+            command = [*backup, "--redis-cli", cli, "--port", port, "--output-dir", directory]
+            run(f"export_{writer}", command, 0, '"sha256"')
+            pair.require_server_pid(client, server.pid)
+            original = snapshot.read_bytes()
+            report = read_report(work / f"export_{writer}.log")
+            sha = hashlib.sha256(original).hexdigest()
+            if (report != {"path": str(snapshot), "bytes": len(original), "keys_read": 4,
+                           "rdb_version": 11, "sha256": sha}
+                    or directory.stat().st_mode & 0o077 or snapshot.stat().st_mode & 0o077):
+                raise AssertionError("incorrect snapshot identity, size or permissions")
+            run(f"export_{writer}_reuse", command, 1, "destination already exists")
+        verify = [*backup, "--verify", snapshot, "--sha256"]
+        run(f"verify_{writer}", [*verify, sha], 0, sha)
+        run(f"verify_{writer}_wrong_digest", [*verify, "0" * 64], 1, "SHA-256 mismatch")
+        for label, data, reason in (
+            ("short", original[:8], "truncated"),
+            ("checksum", original[:-1] + bytes([original[-1] ^ 1]), "redis-check-rdb rejected"),
+            ("disabled", original[:-8] + bytes(8), "checksum disabled"),
+            ("suffix", original + original, "exact file size"),
+        ):
+            damaged = work / f"{writer}-{label}.rdb"
+            damaged.write_bytes(data)
+            run(f"verify_{writer}_{label}", [*backup, "--verify", damaged], 1, reason)
+
+        for reader in engines:
+            data = work / f"{writer}-to-{reader}"
+            data.mkdir(mode=0o700)
+            shutil.copy(snapshot, data / "dump.rdb")
+            with contextlib.ExitStack() as stack:
+                server, _, client = boot(stack, reader, data_dir=data)
+                expect(client, (":", 3), "DBSIZE")
+                expect(client, ("$", blob), "GET", "blob")
+                expect(client, (":", deadline), "PEXPIRETIME", "blob")
+                expect(client, ("$", b"1"), "GET", "count")
+                expect(client, (":", 1), "XACK", "stream", "workers", "1-0")
+                expect(client, (":", 0), "XACK", "stream", "workers", "1-0")
+                pair.require_ok(client, "MULTI")
+                expect(client, ("+", "QUEUED"), "INCR", "count")
+                expect(client, ("*", [(":", 2)]), "EXEC")
+                pair.require_ok(client, "SELECT", "3")
+                expect(client, (":", 1), "DBSIZE")
+                expect(client, ("$", b"db3"), "GET", "blob")
+                pair.require_server_pid(client, server.pid)
+                print(f"RESTORED {writer}->{reader} sha256={sha} pid={server.pid} pxat={deadline}",
+                      file=sys.stderr)
+        if snapshot.read_bytes() != original:
+            raise AssertionError("verification or reload altered the exported RDB")
+
+
 def main():
-    check_reader()
-    check_cluster_admin()
-    check_slo_measurements()
-    (fr, fhash), (rd, rhash) = pair.binaries()
+    client_only = sys.argv[1:2] == ["--client-only"]
+    (fr, fhash), (rd, rhash) = pair.binaries(sys.argv[2:] if client_only else None)
     work = Path(tempfile.mkdtemp(prefix="test-live-pair-"))
-    check_blocking_fixture(work)
-    check_replay_fixture(work)
-    check_replication_fixture(work)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=pair.ROOT,
                                        text=True, timeout=10).strip()
-    # Real exited and non-listening processes, without a substitute server.
-    with subprocess.Popen([rd, "--version"], stdout=subprocess.DEVNULL) as ended:
-        ended.wait(timeout=5)
-        must_reject("exited early", pair.wait_port_ready, 0, ended)
-    with contextlib.ExitStack() as stack, socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        with contextlib.redirect_stdout(sys.stderr):
-            server, _ = pair.start(stack, "oracle", rd, rhash, False, None, False)
-        must_reject("did not become ready", pair.wait_port_ready, reserved.getsockname()[1],
-                    server, 0.1)
 
-    def run(label, argv, expected, reason):
+    def run(label, argv, expected, reason, *, mode="strict", env=None):
         begin = time.monotonic()
         command = list(map(str, argv))
-        result = subprocess.run(command, cwd=pair.ROOT, capture_output=True, timeout=120)
+        replay = ["env", *(f"{k}={v}" for k, v in env.items()), *command] if env else command
+        child_env = os.environ.copy()
+        child_env.pop("REDISCLI_AUTH", None)
+        # Candidate paths and environment-supplied tool paths are arguments
+        # to a repository script. Only these two launchers are valid here.
+        if command[0] == sys.executable and command[1] == "-B":
+            launcher = sys.executable
+        elif command[0] == "bash" and command[1] in (
+                "scripts/redis_cli_smoke_test.sh", "scripts/dsr_quality_gates.sh"):
+            launcher = "bash"
+        else:
+            raise ValueError(f"unsupported test command: {command[:2]}")
+        result = subprocess.run([launcher, *command[1:]], cwd=pair.ROOT, capture_output=True,
+                                timeout=120, env={**child_env, **(env or {})})
         output = result.stdout + result.stderr
         ok = (result.returncode == expected and reason.encode() in output
               and (expected == 0 or b"COMPARED " not in output))
@@ -300,17 +410,35 @@ def main():
         print(json.dumps(dict(
             schema_version="fr_testlog_v1", ts_utc=datetime.now(timezone.utc).isoformat(),
             suite_id="live_pair", test_or_scenario_id=label, packet_id="FR-P2C-002",
-            mode="strict", verification_path="e2e", seed=0, revision=revision,
+            mode=mode, verification_path="e2e", seed=0, revision=revision,
             candidate_sha256=fhash, oracle_sha256=rhash,
-            input_digest=hashlib.sha256(json.dumps(command).encode()).hexdigest(),
+            input_digest=hashlib.sha256(json.dumps(replay).encode()).hexdigest(),
             output_digest=hashlib.sha256(output).hexdigest(),
             duration_ms=round((time.monotonic() - begin) * 1000),
             outcome="pass" if ok else "fail", reason_code=label, expected_exit=expected,
             actual_exit=result.returncode, expected_marker=reason,
-            replay_cmd=shlex.join(command), artifact_refs=[str(log)],
+            replay_cmd=shlex.join(replay), artifact_refs=[str(log)],
         )), flush=True)
         if not ok:
             raise SystemExit(f"unexpected {label} result, see {log}")
+
+    check_client_transfer(work, {"candidate": (fr, fhash), "oracle": (rd, rhash)}, run)
+    if client_only:
+        return
+    check_reader()
+    check_cluster_admin()
+    check_slo_measurements()
+    check_blocking_fixture(work)
+    check_replay_fixture(work)
+    check_replication_fixture(work)
+    # Real exited and non-listening processes, without a substitute server.
+    with contextlib.ExitStack() as stack, socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        with contextlib.redirect_stdout(sys.stderr):
+            server, _ = pair.start(stack, "oracle", rd, rhash, False, None, False)
+        must_reject("did not become ready", pair.wait_port_ready, reserved.getsockname()[1],
+                    server, 0.1)
+    must_reject("exited early", pair.wait_port_ready, 0, server)
 
     check_report_pair(work / "report-pair", [(fr, fhash), (rd, rhash)], run)
 
