@@ -10,12 +10,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use fr_fec::{
-    load_or_create_generation_auth_key, write_generation_bound_sidecar,
-};
+use fr_fec::{load_or_create_generation_auth_key, write_generation_bound_sidecar};
 use fr_persist::startup_recovery::recover_rdb_for_startup;
 use fr_persist::{RdbEntry, RdbValue, decode_rdb, encode_rdb};
 use fr_repl::{
@@ -209,12 +207,33 @@ impl<P> SimNet<P> {
 /// Replayable fault schedule event for deterministic minimization/shrinking.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum FaultEvent {
-    ClientWrite { tick: u64, key: String, val: String, require_wait: usize },
-    PartitionLink { tick: u64, from: usize, to: usize },
-    HealAll { tick: u64 },
-    PrimaryCrash { tick: u64 },
-    ForceStalePromotionBug { tick: u64, replica: usize },
-    InjectSplitBrainLeaderBug { tick: u64, epoch: u64, leader_a: usize, leader_b: usize },
+    ClientWrite {
+        tick: u64,
+        key: String,
+        val: String,
+        require_wait: usize,
+    },
+    PartitionLink {
+        tick: u64,
+        from: usize,
+        to: usize,
+    },
+    HealAll {
+        tick: u64,
+    },
+    PrimaryCrash {
+        tick: u64,
+    },
+    ForceStalePromotionBug {
+        tick: u64,
+        replica: usize,
+    },
+    InjectSplitBrainLeaderBug {
+        tick: u64,
+        epoch: u64,
+        leader_a: usize,
+        leader_b: usize,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -283,14 +302,18 @@ struct SimReplWrite {
 
 #[derive(Clone, Debug)]
 enum ReplWireMsg {
-    Append { replid: String, write: SimReplWrite },
-    Ack { replica: usize, offset: u64, aof_fsynced: u64 },
+    Append {
+        replid: String,
+        write: SimReplWrite,
+    },
+    Ack {
+        replica: usize,
+        offset: u64,
+        aof_fsynced: u64,
+    },
 }
 
-fn run_replication_schedule(
-    seed: u64,
-    events: &[FaultEvent],
-) -> Result<(), (String, String)> {
+fn run_replication_schedule(seed: u64, events: &[FaultEvent]) -> Result<(), (String, String)> {
     let mut rng = SplitMix64::new(seed);
     let mut clock = SimClock::new(1_000, 4, &mut rng, 15);
     let mut net: SimNet<ReplWireMsg> = SimNet::new(rng.range(12), rng.range(40) + 5);
@@ -471,9 +494,7 @@ fn run_replication_schedule(
                 FaultEvent::PrimaryCrash { .. } => {
                     if primary_alive {
                         // Elect the replica with the highest replication offset (Redis/Sentinel rule).
-                        let best_replica = (0..3)
-                            .max_by_key(|&r| replica_offsets[r])
-                            .unwrap();
+                        let best_replica = (0..3).max_by_key(|&r| replica_offsets[r]).unwrap();
                         let promoted_offset = replica_offsets[best_replica];
                         // Invariant: EVERY write acknowledged by WAIT/WAITAOF (quorum >= 2 of 3)
                         // MUST exist on the highest-offset replica!
@@ -607,7 +628,8 @@ fn run_replication_schedule(
         }
 
         // Invariant: primary lag is always non-negative and primary_offset >= max acked offset.
-        if primary_alive && primary_progress.replica_ack_offset.0 > primary_progress.primary_offset.0
+        if primary_alive
+            && primary_progress.replica_ack_offset.0 > primary_progress.primary_offset.0
         {
             return Err((
                 "REPL_OFFSET_MONOTONICITY".to_string(),
@@ -669,13 +691,19 @@ enum SentinelWireMsg {
     Hello(HelloMessage),
 }
 
-fn make_sentinel_node(idx: usize, master_port: u16, quorum: u32, replica_ports: &[u16]) -> SentinelState {
+fn make_sentinel_node(
+    idx: usize,
+    master_port: u16,
+    quorum: u32,
+    replica_ports: &[u16],
+) -> SentinelState {
     let mut s = SentinelState::new();
     let runid = format!("{:040x}", 0x1000 + idx);
     s.myid.copy_from_slice(runid.as_bytes());
     s.announce_ip = Some("127.0.0.1".to_string());
     s.announce_port = Some(26379 + idx as u16);
-    s.monitor("mymaster", "127.0.0.1", master_port, quorum).unwrap();
+    s.monitor("mymaster", "127.0.0.1", master_port, quorum)
+        .unwrap();
     let master = s.get_master_mut("mymaster").unwrap();
     master.down_after_period = 1_500;
     master.failover_timeout = 3_000;
@@ -696,10 +724,7 @@ fn make_sentinel_node(idx: usize, master_port: u16, quorum: u32, replica_ports: 
     s
 }
 
-fn run_sentinel_dst_seed(
-    seed: u64,
-    inject_split_brain: bool,
-) -> Result<(), (String, String)> {
+fn run_sentinel_dst_seed(seed: u64, inject_split_brain: bool) -> Result<(), (String, String)> {
     let mut rng = SplitMix64::new(seed);
     let node_count = if seed % 3 == 0 { 5 } else { 3 };
     let quorum = (node_count / 2 + 1) as u32;
@@ -823,9 +848,7 @@ fn run_sentinel_dst_seed(
                             if prev != &myid {
                                 return Err((
                                     "SENTINEL_SPLIT_BRAIN_LEADER".to_string(),
-                                    format!(
-                                        "epoch {fe} elected two leaders: {prev} and {myid}"
-                                    ),
+                                    format!("epoch {fe} elected two leaders: {prev} and {myid}"),
                                 ));
                             }
                         } else {
@@ -886,7 +909,13 @@ fn run_sentinel_dst_seed(
                 let hello = create_hello_message(&nodes[i], master);
                 for j in 0..node_count {
                     if j != i {
-                        net.send(global_now, i, j, SentinelWireMsg::Hello(hello.clone()), &mut rng);
+                        net.send(
+                            global_now,
+                            i,
+                            j,
+                            SentinelWireMsg::Hello(hello.clone()),
+                            &mut rng,
+                        );
                     }
                 }
             }
@@ -937,7 +966,13 @@ fn run_sentinel_dst_seed(
                     sentinel_key,
                     reply,
                 } => {
-                    apply_peer_reply(&mut nodes[target], "mymaster", &sentinel_key, Some(reply), now_t);
+                    apply_peer_reply(
+                        &mut nodes[target],
+                        "mymaster",
+                        &sentinel_key,
+                        Some(reply),
+                        now_t,
+                    );
                 }
                 SentinelWireMsg::Hello(hello) => {
                     let act = process_hello_message(&nodes[target], &hello, now_t);
@@ -1106,7 +1141,9 @@ fn dst_simdisk_crash_bitflip_raptorq_recovery_1000_seeds() {
         let mut entries = Vec::with_capacity(key_count);
         for k in 0..key_count {
             let val_len = 64 + rng.range(256) as usize;
-            let val: Vec<u8> = (0..val_len).map(|b| ((b as u64 ^ rng.next_u64()) & 0xff) as u8).collect();
+            let val: Vec<u8> = (0..val_len)
+                .map(|b| ((b as u64 ^ rng.next_u64()) & 0xff) as u8)
+                .collect();
             entries.push(RdbEntry {
                 db: 0,
                 key: format!("dst:ds{dataset_idx}:k{k}").into_bytes(),
@@ -1144,11 +1181,8 @@ fn dst_simdisk_crash_bitflip_raptorq_recovery_1000_seeds() {
             }
             std::fs::write(&rdb_path, &damaged).expect("inject sector bitflip");
 
-            let proofs = recover_rdb_for_startup(
-                &rdb_path,
-                1_700_000_100_000 + total_seeds * 10,
-            )
-            .expect("RaptorQ startup preflight must recover single-sector corruption");
+            let proofs = recover_rdb_for_startup(&rdb_path, 1_700_000_100_000 + total_seeds * 10)
+                .expect("RaptorQ startup preflight must recover single-sector corruption");
             assert_eq!(
                 proofs.len(),
                 1,
@@ -1171,7 +1205,11 @@ fn dst_simdisk_crash_bitflip_raptorq_recovery_1000_seeds() {
 fn dst_planted_bug_detection_and_deterministic_seed_shrinker() {
     // 1. Planted lost-WAIT write bug -> invariant checker MUST catch and shrink!
     let mut bad_schedule = vec![
-        FaultEvent::PartitionLink { tick: 0, from: 0, to: 3 },
+        FaultEvent::PartitionLink {
+            tick: 0,
+            from: 0,
+            to: 3,
+        },
         FaultEvent::ClientWrite {
             tick: 1,
             key: "k:acked".to_string(),
@@ -1185,7 +1223,10 @@ fn dst_planted_bug_detection_and_deterministic_seed_shrinker() {
             val: "also_committed".to_string(),
             require_wait: 2,
         },
-        FaultEvent::ForceStalePromotionBug { tick: 20, replica: 2 },
+        FaultEvent::ForceStalePromotionBug {
+            tick: 20,
+            replica: 2,
+        },
     ];
     let shrunk = shrink_schedule(42, &bad_schedule, |ev| {
         run_replication_schedule(42, ev).err()
@@ -1239,7 +1280,10 @@ fn cluster_shard_id(shard: usize) -> String {
     format!("{:040x}", 0x1000 + shard + 1)
 }
 
-fn build_six_node_cluster(bootstrap_via_meet: bool, full_slot_space: bool) -> Vec<fr_store::ClusterBusNode> {
+fn build_six_node_cluster(
+    bootstrap_via_meet: bool,
+    full_slot_space: bool,
+) -> Vec<fr_store::ClusterBusNode> {
     let mut nodes = Vec::with_capacity(6);
     for i in 0..6 {
         let shard = i % 3;
@@ -1291,7 +1335,15 @@ fn build_six_node_cluster(bootstrap_via_meet: bool, full_slot_space: bool) -> Ve
         }
     } else {
         // Pre-connected mesh for high-speed fault-injection seeds.
-        let snapshots: Vec<(String, String, Option<String>, u16, u16, u64, std::collections::BTreeSet<u16>)> = nodes
+        let snapshots: Vec<(
+            String,
+            String,
+            Option<String>,
+            u16,
+            u16,
+            u64,
+            std::collections::BTreeSet<u16>,
+        )> = nodes
             .iter()
             .map(|n| {
                 (
@@ -1468,7 +1520,9 @@ fn run_cluster_dst_seed(
                             epoch_winners.insert(new_config_epoch, winner);
                         }
                     }
-                    fr_store::ClusterBusAction::DeliverPubSub { sharded, channel, .. } => {
+                    fr_store::ClusterBusAction::DeliverPubSub {
+                        sharded, channel, ..
+                    } => {
                         if sharded && channel == b"dst:shard:ch" {
                             spublish_delivered = true;
                         }
@@ -1480,10 +1534,12 @@ fn run_cluster_dst_seed(
                         ..
                     } => {
                         // Invariant 2: One vote per epoch per voting primary.
-                        if message.kind == fr_protocol::cluster_bus::ClusterBusMessageKind::FailoverAuthAck
+                        if message.kind
+                            == fr_protocol::cluster_bus::ClusterBusMessageKind::FailoverAuthAck
                             && let Some(ref candidate) = target_node_id
                         {
-                            if let Some(prev_cand) = voter_history.get(&(i, message.current_epoch)) {
+                            if let Some(prev_cand) = voter_history.get(&(i, message.current_epoch))
+                            {
                                 if prev_cand != candidate {
                                     return Err((
                                         "CLUSTER_DOUBLE_VOTE_IN_EPOCH".to_string(),
@@ -1504,21 +1560,26 @@ fn run_cluster_dst_seed(
                                     fr_protocol::cluster_bus::ClusterBusMessageKind::Ping
                                         | fr_protocol::cluster_bus::ClusterBusMessageKind::Pong
                                 );
-                            let pkt = if force_wire {
-                                let wire = fr_protocol::cluster_bus::encode_cluster_bus_frame(&message)
-                                    .map_err(|e| ("CLUSTER_WIRE_ENCODE_ERR".to_string(), format!("{e:?}")))?;
-                                ClusterWirePacket {
-                                    src_ip: nodes[i].ip.clone(),
-                                    wire_bytes: Some(wire),
-                                    msg: None,
-                                }
-                            } else {
-                                ClusterWirePacket {
-                                    src_ip: nodes[i].ip.clone(),
-                                    wire_bytes: None,
-                                    msg: Some(message),
-                                }
-                            };
+                            let pkt =
+                                if force_wire {
+                                    let wire = fr_protocol::cluster_bus::encode_cluster_bus_frame(
+                                        &message,
+                                    )
+                                    .map_err(|e| {
+                                        ("CLUSTER_WIRE_ENCODE_ERR".to_string(), format!("{e:?}"))
+                                    })?;
+                                    ClusterWirePacket {
+                                        src_ip: nodes[i].ip.clone(),
+                                        wire_bytes: Some(wire),
+                                        msg: None,
+                                    }
+                                } else {
+                                    ClusterWirePacket {
+                                        src_ip: nodes[i].ip.clone(),
+                                        wire_bytes: None,
+                                        msg: Some(message),
+                                    }
+                                };
                             net.send(global_now, i, dst, pkt, &mut rng);
                         }
                     }
@@ -1532,7 +1593,9 @@ fn run_cluster_dst_seed(
                         let encoded = if force_wire {
                             Some(
                                 fr_protocol::cluster_bus::encode_cluster_bus_frame(&message)
-                                    .map_err(|e| ("CLUSTER_WIRE_ENCODE_ERR".to_string(), format!("{e:?}")))?,
+                                    .map_err(|e| {
+                                        ("CLUSTER_WIRE_ENCODE_ERR".to_string(), format!("{e:?}"))
+                                    })?,
                             )
                         } else {
                             None
@@ -1588,13 +1651,19 @@ fn run_cluster_dst_seed(
             } else {
                 pkt.payload.msg.expect("in-memory cluster message")
             };
-            fr_store::cluster_bus_on_message(&mut nodes[dst].as_view(), &pkt.payload.src_ip, msg, now_d);
+            fr_store::cluster_bus_on_message(
+                &mut nodes[dst].as_view(),
+                &pkt.payload.src_ip,
+                msg,
+                now_d,
+            );
         }
     }
 
     // Post-heal convergence invariants across ALL 6 nodes:
     // 1. Victim replica promoted to primary, former primary demoted to replica of victim replica!
-    if nodes[victim_replica].replica_of.is_some() || nodes[victim_replica].assigned_slots.is_empty() {
+    if nodes[victim_replica].replica_of.is_some() || nodes[victim_replica].assigned_slots.is_empty()
+    {
         return Err((
             "CLUSTER_FAILOVER_LIVENESS_FAILED".to_string(),
             format!(
@@ -1623,7 +1692,11 @@ fn run_cluster_dst_seed(
         if node.peers.len() != 5 {
             return Err((
                 "CLUSTER_MESH_CONVERGENCE_FAILED".to_string(),
-                format!("seed {seed}: node {} has {} peers (expected 5)", node.node_id, node.peers.len()),
+                format!(
+                    "seed {seed}: node {} has {} peers (expected 5)",
+                    node.node_id,
+                    node.peers.len()
+                ),
             ));
         }
         if node.replica_of.is_none() {

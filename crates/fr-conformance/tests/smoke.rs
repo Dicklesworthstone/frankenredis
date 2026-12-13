@@ -2775,6 +2775,277 @@ fn fr_p2c_009_e2e_contract_smoke() {
 }
 
 #[test]
+fn fr_p2c_001_through_009_fixture_execution_binds_strict_and_hardened_without_promoting_live_claims()
+ {
+    use fr_conformance::log_contract::{LogMode, LogOutcome};
+    use fr_conformance::phase2c_schema::{
+        EvidenceClass, EvidenceValidationOptions, PHASE2C_EVIDENCE_SCHEMA_VERSION,
+        PacketEvidenceManifest, ParityEvidenceStatus, RowAssertion, RowDisposition,
+        TestSymbolCatalog, V1Gate, sha256_hex_bytes, validate_phase2c_packet_evidence,
+    };
+
+    #[derive(Clone, Copy)]
+    enum RunnerKind {
+        Command,
+        Protocol,
+        Replay,
+        ReplHandshake,
+    }
+
+    let inventory: [(&str, &str, usize, RunnerKind, &str); 10] = [
+        (
+            "FR-P2C-001",
+            "fr_p2c_001_eventloop_journey.json",
+            5,
+            RunnerKind::Command,
+            "fr_p2c_001_e2e_contract_smoke",
+        ),
+        (
+            "FR-P2C-002",
+            "protocol_negative.json",
+            22,
+            RunnerKind::Protocol,
+            "fr_p2c_002_e2e_contract_smoke",
+        ),
+        (
+            "FR-P2C-003",
+            "fr_p2c_003_dispatch_journey.json",
+            8,
+            RunnerKind::Command,
+            "fr_p2c_003_e2e_contract_smoke",
+        ),
+        (
+            "FR-P2C-004",
+            "fr_p2c_004_acl_journey.json",
+            16,
+            RunnerKind::Command,
+            "fr_p2c_004_e2e_contract_smoke",
+        ),
+        (
+            "FR-P2C-005",
+            "persist_replay.json",
+            23,
+            RunnerKind::Replay,
+            "fr_p2c_005_e2e_contract_smoke",
+        ),
+        (
+            "FR-P2C-006",
+            "fr_p2c_006_replication_journey.json",
+            19,
+            RunnerKind::Command,
+            "fr_p2c_006_e2e_contract_smoke",
+        ),
+        (
+            "FR-P2C-006",
+            "fr_p2c_006_replication_handshake.json",
+            8,
+            RunnerKind::ReplHandshake,
+            "fr_p2c_006_replication_handshake_e2e_contract_smoke",
+        ),
+        (
+            "FR-P2C-007",
+            "fr_p2c_007_cluster_journey.json",
+            20,
+            RunnerKind::Command,
+            "fr_p2c_007_e2e_contract_smoke",
+        ),
+        (
+            "FR-P2C-008",
+            "fr_p2c_008_expire_evict_journey.json",
+            16,
+            RunnerKind::Command,
+            "fr_p2c_008_e2e_contract_smoke",
+        ),
+        (
+            "FR-P2C-009",
+            "fr_p2c_009_tls_config_journey.json",
+            13,
+            RunnerKind::Command,
+            "fr_p2c_009_e2e_contract_smoke",
+        ),
+    ];
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let phase2c_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/phase2c");
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let catalog = TestSymbolCatalog::scan_workspace(&repo_root).expect("scan workspace catalog");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let candidate_sha = "local_smoke_runtime_candidate";
+    let source_rev = "local_smoke_source_revision";
+    let mut manifest = PacketEvidenceManifest::empty(candidate_sha, source_rev);
+
+    for (packet_id, fixture_name, expected_cases, runner_kind, selector) in inventory {
+        let fixture_bytes =
+            std::fs::read(fixture_root.join(fixture_name)).expect("read fixture file");
+        let fixture_digest = sha256_hex_bytes(&fixture_bytes);
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&fixture_bytes).expect("parse fixture JSON");
+        let case_names = parsed["cases"]
+            .as_array()
+            .expect("cases array")
+            .iter()
+            .map(|case| case["name"].as_str().expect("case name").to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            case_names.len(),
+            expected_cases,
+            "fixture inventory drift for {fixture_name}"
+        );
+
+        for (strict_mode, mode, mode_tag) in [
+            (true, LogMode::Strict, "strict"),
+            (false, LogMode::Hardened, "hardened"),
+        ] {
+            let mut cfg = HarnessConfig::default_paths();
+            cfg.strict_mode = strict_mode;
+            let diff = match runner_kind {
+                RunnerKind::Command => run_fixture(&cfg, fixture_name),
+                RunnerKind::Protocol => run_protocol_fixture(&cfg, fixture_name),
+                RunnerKind::Replay => run_replay_fixture(&cfg, fixture_name),
+                RunnerKind::ReplHandshake => run_replication_handshake_fixture(&cfg, fixture_name),
+            }
+            .expect("run packet fixture");
+            assert_eq!(
+                diff.total, expected_cases,
+                "{fixture_name} ({mode_tag}) total mismatch"
+            );
+            assert_eq!(
+                diff.passed, expected_cases,
+                "{fixture_name} ({mode_tag}) failures: {:?}",
+                diff.failed
+            );
+
+            let receipt_path = tmp.path().join(format!(
+                "{packet_id}_{fixture_name}_{mode_tag}.receipt.json"
+            ));
+            let receipt_body = format!(
+                "{{\"packet_id\":\"{packet_id}\",\"fixture\":\"{fixture_name}\",\"mode\":\"{mode_tag}\",\"total\":{},\"passed\":{}}}\n",
+                diff.total, diff.passed
+            );
+            let digest = sha256_hex_bytes(receipt_body.as_bytes());
+            std::fs::write(&receipt_path, &receipt_body).expect("write receipt");
+
+            // Bind U001 (model/fixture-admissible) and also attempt E001 (requires live/restart/topology)
+            // so we prove U001 succeeds while E001 is rejected for insufficient_evidence_class.
+            let u001_id = format!("{packet_id}-U001");
+            let e001_id = format!("{packet_id}-E001");
+            let first_case = case_names[0].clone();
+            let mut gates = vec![V1Gate::G2];
+            if matches!(
+                packet_id,
+                "FR-P2C-002"
+                    | "FR-P2C-003"
+                    | "FR-P2C-004"
+                    | "FR-P2C-005"
+                    | "FR-P2C-006"
+                    | "FR-P2C-007"
+                    | "FR-P2C-008"
+                    | "FR-P2C-009"
+            ) {
+                gates.push(V1Gate::G4);
+            }
+            manifest.records.push(fr_conformance::phase2c_schema::ExecutedEvidenceRecord {
+                schema_version: PHASE2C_EVIDENCE_SCHEMA_VERSION.to_string(),
+                record_id: format!("{packet_id}_{fixture_name}_{mode_tag}"),
+                packet_id: packet_id.to_string(),
+                candidate_sha256: candidate_sha.to_string(),
+                source_revision: source_rev.to_string(),
+                test_binary: "fr-conformance::smoke".to_string(),
+                selector: selector.to_string(),
+                actual_cases: case_names.clone(),
+                fixture_name: Some(fixture_name.to_string()),
+                fixture_digest: Some(fixture_digest.clone()),
+                mode,
+                seed: 0,
+                observed_event: format!(
+                    "executed {expected_cases} deterministic cases from {fixture_name} in {mode_tag} mode"
+                ),
+                expected_digest: digest.clone(),
+                actual_digest: digest,
+                outcome: LogOutcome::Pass,
+                evidence_class: EvidenceClass::Fixture,
+                gates,
+                raw_receipt_path: receipt_path.to_string_lossy().to_string(),
+                asserted_rows: vec![
+                    RowAssertion {
+                        row_id: u001_id,
+                        actual_case: first_case.clone(),
+                        observed_effect: format!("deterministic fixture case {first_case} matched"),
+                    },
+                    RowAssertion {
+                        row_id: e001_id,
+                        actual_case: first_case.clone(),
+                        observed_effect: format!(
+                            "fixture-only run {first_case} cannot satisfy live TCP/restart claim"
+                        ),
+                    },
+                ],
+            });
+        }
+    }
+
+    let options = EvidenceValidationOptions {
+        expected_candidate_sha256: Some(candidate_sha.to_string()),
+        expected_source_revision: Some(source_rev.to_string()),
+        required_modes: vec![LogMode::Strict, LogMode::Hardened],
+        verify_receipt_files: true,
+        verify_fixture_files: true,
+        require_fresh_sidecar: false,
+        repo_root: Some(repo_root),
+        fixture_root: Some(fixture_root),
+    };
+
+    for idx in 1..=9 {
+        let packet_id = format!("FR-P2C-00{idx}");
+        let report = validate_phase2c_packet_evidence(
+            &phase2c_root.join(&packet_id),
+            Some(&manifest),
+            &catalog,
+            &options,
+        )
+        .expect("validate packet traceability");
+        assert!(
+            report.rejected_records.is_empty(),
+            "{packet_id} had unexpected rejected_records: {:?}",
+            report.rejected_records
+        );
+        // Structural readiness stays READY_FOR_IMPL, while parity stays BLOCKED because fixture runs
+        // cannot satisfy live TCP / restart / topology claims.
+        assert_eq!(report.structural_readiness, "READY_FOR_IMPL");
+        assert_eq!(report.parity_evidence_status, ParityEvidenceStatus::Blocked);
+
+        let u001 = report
+            .rows
+            .iter()
+            .find(|r| r.row_id == format!("{packet_id}-U001"))
+            .expect("U001 row");
+        assert!(
+            matches!(u001.disposition, RowDisposition::Proven { .. }),
+            "{packet_id}-U001 should be Proven by strict+hardened fixture runs, got {:?}",
+            u001.disposition
+        );
+
+        let e001 = report
+            .rows
+            .iter()
+            .find(|r| r.row_id == format!("{packet_id}-E001"))
+            .expect("E001 row");
+        match &e001.disposition {
+            RowDisposition::MissingProof {
+                rejection_reasons, ..
+            } => assert!(
+                rejection_reasons
+                    .iter()
+                    .any(|reason| reason.contains("insufficient_evidence_class")),
+                "{packet_id}-E001 must reject fixture-only evidence as insufficient_evidence_class: {rejection_reasons:?}"
+            ),
+            other => panic!("{packet_id}-E001 should remain MissingProof, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn core_hash_conformance() {
     let cfg = HarnessConfig::default_paths();
     let diff = run_fixture(&cfg, "core_hash.json").expect("hash fixture");
