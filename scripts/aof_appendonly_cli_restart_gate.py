@@ -19,167 +19,150 @@ Every arm is compared against LIVE redis on the identical sequence, and the gate
 FAILS CLOSED: an engine that will not start, a digest that moves across the restart,
 or a digest that differs from redis's is a failure, never a skip.
 
-    aof_appendonly_cli_restart_gate.py <fr-bin> [redis-bin] [base-port]
+Also load each persist_replay.json stream on its own cold process. Compare
+terminal state after the last requested observation. The simulated-clock
+tests in fr-conformance own the intermediate millisecond boundaries.
+
+    aof_appendonly_cli_restart_gate.py --bin FR --redis-bin REDIS
 """
-import os
-import shutil
-import socket
+from contextlib import ExitStack, closing, contextmanager
+import json
+from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FR = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "target/release/frankenredis")
-REDIS = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(ROOT, "legacy_redis_code/redis/src/redis-server")
-BASE = int(sys.argv[3]) if len(sys.argv) > 3 else 47301
+import _live_pair as pair
+from rc2_whole_system_qualification import RespClient, RespError, encode_resp, parse_info_map
+
 KEYS = 200
+FIXTURE = pair.ROOT / "crates/fr-conformance/fixtures/persist_replay.json"
+ARMS = ("cli", "config", "appenddirname")
+MARKER = "__fr_end_of_replay__"
 
 
-def resp(*args):
-    out = b"*%d\r\n" % len(args)
-    for a in args:
-        if isinstance(a, str):
-            a = a.encode()
-        out += b"$%d\r\n%s\r\n" % (len(a), a)
-    return out
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
 
 
-def read_reply(sock, buf):
-    while True:
-        if b"\r\n" in buf:
-            line, rest = buf.split(b"\r\n", 1)
-            if line[:1] in (b"+", b"-", b":", b"*"):
-                return line, rest
-            if line[:1] == b"$":
-                n = int(line[1:])
-                if n == -1:
-                    return b"(nil)", rest
-                if len(rest) >= n + 2:
-                    return rest[:n], rest[n + 2:]
-        chunk = sock.recv(1 << 20)
-        if not chunk:
-            raise RuntimeError("server closed the connection")
-        buf += chunk
+def load_cases(path=FIXTURE):
+    fixture = json.loads(path.read_bytes())
+    cases = fixture["cases"]
+    require(fixture["suite"] == "persist_replay" and len(cases) == 23 and
+            len({c["name"] for c in cases}) == len(cases), "incomplete replay fixture")
+    require(all(c["records"] and c["assertions"] for c in cases) and
+            sum(len(c["records"]) for c in cases) == 85 and
+            sum(len(c["assertions"]) for c in cases) == 47, "missing replay record or assertion")
+    return cases
 
 
-def boot(binary, port, argv_tail, workdir):
-    proc = subprocess.Popen(
-        [binary, *argv_tail, "--port", str(port), "--enable-debug-command", "yes"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=workdir,
-    )
-    for _ in range(100):
-        if proc.poll() is not None:
-            raise RuntimeError("exited at startup rc=%s" % proc.returncode)
-        try:
-            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
-            sock.sendall(resp("PING"))
-            reply, _ = read_reply(sock, b"")
-            if reply.startswith(b"+PONG"):
-                return proc, sock
-        except OSError:
-            time.sleep(0.4)
-    proc.kill()
-    raise RuntimeError("did not become ready")
+def case_ids(cases):
+    return [*ARMS, *(case["name"] for case in cases)]
 
 
-def stop(proc, sock):
+@contextmanager
+def boot(role, engine, work, arm):
+    with ExitStack() as stack:
+        config = work / "server.conf" if arm == "config" else None
+        args = [] if config else ["--appendonly", "yes", "--save", "", "--dir", "."]
+        if arm == "appenddirname":
+            args.extend(["--appenddirname", "customdir"])
+        proc, port = pair.start(stack, role, *engine, True, None, True,
+                                data_dir=work, config=config, extra_args=args)
+        client = stack.enter_context(closing(RespClient(port, timeout=3)))
+        pair.require_server_pid(client, proc.pid)
+        info = parse_info_map(client.cmd_ok("INFO", "persistence"))
+        require(info["aof_enabled"] == "1", f"{role} {arm} AOF disabled")
+        yield client
+        client.sock.sendall(encode_resp("SHUTDOWN", "NOSAVE"))
+        require(proc.wait(timeout=5) == 0, f"{role} {arm} shutdown failed")
+
+
+def digest(client):
+    value = client.cmd_ok("DEBUG", "DIGEST")
+    require(isinstance(value, str) and re.fullmatch("[a-f0-9]{40}", value) and
+            value != "0" * 40, f"invalid DEBUG DIGEST {value!r}")
+    return value
+
+
+def restart(role, engine, arm):
+    work = Path(tempfile.mkdtemp(prefix="fr-aof-"))
+    if arm == "config":
+        (work / "server.conf").write_text('appendonly yes\nsave ""\ndir .\nenable-debug-command yes\n')
+    with boot(role, engine, work, arm) as client:
+        client.sock.sendall(b"".join(encode_resp("SET", f"k{i}", f"v{i}") for i in range(KEYS)))
+        for i in range(KEYS):
+            require(client.read_reply() == ("+", "OK"), f"{role} {arm} seed {i} failed")
+        before = digest(client)
+    directory = work / ("customdir" if arm == "appenddirname" else "appendonlydir")
+    size = sum(path.stat().st_size for path in directory.glob("*.incr.aof"))
+    require(size > 0, f"{role} {arm} no incremental AOF")
+    with boot(role, engine, work, arm) as client:
+        require(client.cmd("DBSIZE") == (":", KEYS), f"{role} {arm} lost keys")
+        after = digest(client)
+        require(after == before, f"{role} {arm} digest changed {before} -> {after}")
+    print(f"{role} {arm}: {KEYS} keys digest={after} incremental_bytes={size}")
+    return after
+
+
+def replay(role, engine, case):
+    work = Path(tempfile.mkdtemp(prefix="fr-replay-"))
+    directory = work / "appendonlydir"
+    directory.mkdir()
+    name = case["name"]
+    payload = b"".join(encode_resp(*row) for row in case["records"])
+    require(MARKER.encode() not in payload, "replay control key collision")
+    # A missing original key is sometimes the correct answer. A control
+    # record at EOF distinguishes a completed load from an empty startup.
+    (directory / "appendonly.aof.1.incr.aof").write_bytes(
+        payload + encode_resp("SET", MARKER, name))
+    (directory / "appendonly.aof.manifest").write_text("file appendonly.aof.1.incr.aof seq 1 type i\n")
+    selected = "0"
+    for row in case["records"]:
+        if row[0].upper() == "SELECT":
+            selected = row[1]
+    now = case["now_ms"]
+    observations = sorted(case["assertions"], key=lambda a: a.get("at_ms", now))
+    horizon = observations[-1].get("at_ms", now) - now
+    require(0 <= horizon <= 5000, f"{name} unsupported wall-clock horizon")
+    terminal = {a["key"]: a["expect"] for a in observations}
+    with boot(role, engine, work, name) as client:
+        pair.require_ok(client, "SELECT", selected)
+        require(client.cmd("GET", MARKER) == ("$", name.encode()), f"{role} {name} tail missing")
+        time.sleep(horizon / 1000)
+        values = {}
+        for key, expected in terminal.items():
+            reply = client.cmd("GET", key)
+            want = ("$", expected.encode() if expected is not None else None)
+            require(reply == want, f"{role} {name} GET {key}: {reply!r} vs {want!r}")
+            values[key] = reply
+        return values, digest(client)
+
+
+def main():
+    candidate, oracle = pair.binaries(description=__doc__)
+    cases = load_cases()
+    results = []
+    for role, engine in (("oracle", oracle), ("candidate", candidate)):
+        rows = {arm: restart(role, engine, arm) for arm in ARMS}
+        require(len(set(rows.values())) == 1, f"{role} restart modes disagree")
+        for case in cases:
+            rows[case["name"]] = replay(role, engine, case)
+        results.append(rows)
+    reference, actual = results
+    pair.check_cases(case_ids(cases), actual, reference)
+    for name in reference:
+        require(reference[name] == actual[name], f"state divergence after {name}")
+    print(f"OK: {len(ARMS)} appendonly restarts and {len(cases)} cold replay terminal states")
+
+
+if __name__ == "__main__":
     try:
-        sock.sendall(resp("SHUTDOWN", "NOSAVE"))
-        sock.close()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=60)
-    except Exception:
-        proc.kill()
-
-
-def incr_bytes(workdir, dirname="appendonlydir"):
-    d = os.path.join(workdir, dirname)
-    if not os.path.isdir(d):
-        return 0
-    return sum(os.path.getsize(os.path.join(d, f))
-               for f in os.listdir(d) if f.endswith(".incr.aof"))
-
-
-def arm(label, binary, argv_tail, workdir, port, conf=None, positional_conf=False):
-    """Seed, restart, and report (digest_before, digest_after, dbsize_after, incr)."""
-    os.makedirs(workdir, exist_ok=True)
-    tail = list(argv_tail)
-    if conf is not None:
-        path = os.path.join(workdir, "server.conf")
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(conf.replace("__WD__", workdir))
-        tail = [path] if positional_conf else ["--config", path]
-    proc, sock = boot(binary, port, tail, workdir)
-    buf = b""
-    for i in range(KEYS):
-        sock.sendall(resp("SET", "k%d" % i, "v%d" % i))
-    for _ in range(KEYS):
-        _, buf = read_reply(sock, buf)
-    sock.sendall(resp("DEBUG", "DIGEST"))
-    before, buf = read_reply(sock, buf)
-    stop(proc, sock)
-    on_disk = incr_bytes(workdir, "customdir" if "--appenddirname" in tail else "appendonlydir")
-    proc2, sock2 = boot(binary, port + 1, tail, workdir)
-    buf2 = b""
-    sock2.sendall(resp("DBSIZE"))
-    dbsize, buf2 = read_reply(sock2, buf2)
-    sock2.sendall(resp("DEBUG", "DIGEST"))
-    after, buf2 = read_reply(sock2, buf2)
-    stop(proc2, sock2)
-    return (before.decode("latin1"), after.decode("latin1"),
-            dbsize.decode("latin1"), on_disk)
-
-
-CONF = 'appendonly yes\nsave ""\ndir __WD__\nenable-debug-command yes\n'
-FAILURES = []
-work = tempfile.mkdtemp(prefix="aof_cli_gate_", dir=os.environ.get("TMPDIR", "/tmp"))
-try:
-    # Redis first: it defines what "survives" means for this sequence.
-    try:
-        r_before, r_after, r_db, _ = arm(
-            "redis", REDIS, [], os.path.join(work, "redis"), BASE,
-            conf=CONF, positional_conf=True)
-    except Exception as exc:
-        print("FAIL: redis oracle arm did not run: %s" % exc)
-        sys.exit(1)
-    if r_before != r_after or r_db != ":%d" % KEYS:
-        print("FAIL: redis oracle did not survive its own restart -- the gate cannot "
-              "judge fr against it (before=%s after=%s dbsize=%s)" % (r_before, r_after, r_db))
-        sys.exit(1)
-
-    ARMS = [
-        ("fr  --appendonly yes (CLI)", ["--appendonly", "yes", "--save", "", "--dir", "."], None, False),
-        ("fr  --config <file>", [], CONF, False),
-        ("fr  --appendonly + --appenddirname",
-         ["--appendonly", "yes", "--save", "", "--dir", ".", "--appenddirname", "customdir"], None, False),
-    ]
-    port = BASE + 10
-    for label, tail, conf, positional in ARMS:
-        wd = os.path.join(work, label.split()[1].strip("-") + str(port))
-        try:
-            before, after, dbsize, on_disk = arm(label, FR, tail, wd, port, conf=conf,
-                                                 positional_conf=positional)
-        except Exception as exc:
-            FAILURES.append("%s: did not run: %s" % (label, exc))
-            port += 10
-            continue
-        ok = before == after and after == r_after and dbsize == ":%d" % KEYS
-        print("  %-38s dbsize %-6s digest %s -> %s  incr=%dB  %s"
-              % (label, dbsize, before[1:9], after[1:9], on_disk, "ok" if ok else "FAIL"))
-        if not ok:
-            FAILURES.append(
-                "%s: dbsize=%s digest %s -> %s (redis %s), incr.aof %d B was on disk"
-                % (label, dbsize, before, after, r_after, on_disk))
-        port += 10
-finally:
-    shutil.rmtree(work, ignore_errors=True)
-
-if FAILURES:
-    print("\nFAIL: %d arm(s) lost data across a restart:" % len(FAILURES))
-    for f in FAILURES:
-        print("  - %s" % f)
-    sys.exit(1)
-print("OK: appendonly yes survives a restart via CLI flag, config file, and custom appenddirname")
+        main()
+    except (ValueError, KeyError, OSError, EOFError, RuntimeError, RespError,
+            subprocess.TimeoutExpired) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(2)

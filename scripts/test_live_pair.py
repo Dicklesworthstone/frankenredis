@@ -14,6 +14,8 @@ import tempfile
 import time
 
 import _live_pair as pair
+import aof_appendonly_cli_restart_gate as aof
+import blocking_fairness_gate as blocking
 import rc2_slo_and_rebaseline as slo
 
 
@@ -46,6 +48,41 @@ def check_reader():
         ("unsuccessful", starts + "SKIP: wrong port\n" + success),
     ):
         must_reject(reason, pair.verify_output, output, 1, first, second)
+    must_reject("differ from", pair.verify_output, starts + success, 1, first, second, [2])
+    must_reject("identity count", pair.verify_output, starts + success, 1, first, second, [1], 2)
+    must_reject("duplicate", pair.verify_output, starts * 2 + success, 1, first, second, [1], 2)
+    must_reject("inconsistent", pair.verify_output, starts + success, 1, second, first)
+
+
+def check_replay_fixture(work):
+    cases = aof.load_cases()
+    ids = aof.case_ids(cases)
+    if len(set(ids)) != pair.GATES["aof_appendonly_cli_restart"] or len(ids) != 26:
+        raise AssertionError("incomplete replay selection")
+    for field in ("records", "assertions"):
+        changed = [{**cases[0], field: cases[0][field][:-1]}, *cases[1:]]
+        path = work / f"truncated-{field}.json"
+        path.write_text(json.dumps({"suite": "persist_replay", "cases": changed}))
+        must_reject("missing replay", aof.load_cases, path)
+
+
+def check_blocking_fixture(work):
+    cases = blocking.load_cases()
+    ids = blocking.case_ids(cases)
+    if len(set(ids)) != pair.GATES["blocking_fairness"] or len(ids) != 181:
+        raise AssertionError("blocking gate must exercise the full fixture, waits and FIFO cases")
+    for kind, expected in (("bulk", b"$-1\r\n"), ("null_array", b"*-1\r\n")):
+        if blocking.fixture_wire({"kind": kind, "value": None}) != expected:
+            raise AssertionError(f"lost {kind} wire type")
+    for reason, changed in (
+        ("incomplete", cases[:-1]),
+        ("duplicate", cases[:-1] + [cases[0]]),
+        ("incomplete empty-source", [{**c, "expect": {"kind": "integer", "value": 0}}
+                                     if c["expect"]["value"] is None else c for c in cases]),
+    ):
+        path = work / f"{reason}.json"
+        path.write_text(json.dumps({"suite": "core_blocking", "cases": changed}))
+        must_reject(reason, blocking.load_cases, path)
 
 
 def check_slo_measurements():
@@ -113,6 +150,8 @@ def main():
     check_slo_measurements()
     (fr, fhash), (rd, rhash) = pair.binaries()
     work = Path(tempfile.mkdtemp(prefix="test-live-pair-"))
+    check_blocking_fixture(work)
+    check_replay_fixture(work)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=pair.ROOT,
                                        text=True, timeout=10).strip()
     # Real exited and non-listening processes, without a substitute server.

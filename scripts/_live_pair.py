@@ -108,9 +108,9 @@ def binaries(argv=None, *, description=None):
 
 
 @contextmanager
-def child(argv, work, env):
+def child(argv, work, env, *, cwd=None):
     with (work / "server.log").open("xb") as log, subprocess.Popen(
-        argv, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
+        argv, cwd=cwd or work, env=env, stdout=log, stderr=subprocess.STDOUT,
     ) as proc:
         try:
             yield proc
@@ -161,7 +161,8 @@ def benchmark_child(action, host, port, pid, binary):
             print(sha256_file(binary))
 
 
-def start(stack, role, binary, digest, debug, env, defaults, *, port=None, extra_args=()):
+def start(stack, role, binary, digest, debug, env, defaults, *, port=None, extra_args=(),
+          data_dir=None, config=None):
     work = Path(tempfile.mkdtemp(prefix=f"fr-{role}-"))
     flag = "--help" if role == "candidate" else "--version"
     info = subprocess.run([binary, flag], cwd=work, env=env, timeout=5,
@@ -174,7 +175,10 @@ def start(stack, role, binary, digest, debug, env, defaults, *, port=None, extra
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
-    argv = [binary, "--bind", "127.0.0.1", "--port", str(port)]
+    argv = [binary]
+    if config is not None:
+        argv.extend([config] if role == "oracle" else ["--config", config])
+    argv.extend(["--bind", "127.0.0.1", "--port", str(port)])
     if not defaults:
         argv.extend(["--save", "", "--appendonly", "no"])
     elif role == "oracle":
@@ -182,7 +186,7 @@ def start(stack, role, binary, digest, debug, env, defaults, *, port=None, extra
     if debug:
         argv.extend(["--enable-debug-command", "yes"])
     argv.extend(extra_args)
-    proc = stack.enter_context(child(argv, work, env))
+    proc = stack.enter_context(child(argv, work, env, cwd=data_dir))
     try:
         wait_port_ready(port, proc, timeout=12)
     except (TimeoutError, RuntimeError) as exc:
@@ -222,18 +226,27 @@ GATES = {
     "acl_semantics": 33, "sort_semantics": 29, "large_pipeline_drain": 6,
     "active_expire_reaping": 3, "config_persistence_reload": 13,
     "object_encoding_boundary": 23, "index_range_boundary": 670,
-    "reload_encoding_survival": 18,
+    "reload_encoding_survival": 18, "aof_appendonly_cli_restart": 26,
+    "blocking_fairness": 181,
 }
 
 
-def verify_output(output, minimum, candidate, oracle):
+def verify_output(output, minimum, candidate, oracle, expected_ids=None, starts_per_role=1):
     lines = output.splitlines()
     if any(line.startswith(("FAIL", "SKIP", "TIMEOUT")) for line in lines):
         raise ValueError("unsuccessful gate output")
+    pids = set()
+    if starts_per_role < 1 or sum(line.startswith("STARTED ") for line in lines) != 2 * starts_per_role:
+        raise ValueError("process identity count mismatch")
     for role, digest in (("candidate", candidate), ("oracle", oracle)):
         starts = [line for line in lines if line.startswith(f"STARTED {role} ")]
-        if len(starts) != 1 or not re.fullmatch(rf"STARTED {role} pid=[1-9]\d* sha256={digest}", starts[0]):
-            raise ValueError(f"{role} process identity missing or inconsistent")
+        if len(starts) != starts_per_role:
+            raise ValueError(f"{role} process identity count mismatch")
+        for line in starts:
+            match = re.fullmatch(rf"STARTED {role} pid=([1-9]\d*) sha256={digest}", line)
+            if not match or match[1] in pids:
+                raise ValueError(f"{role} process identity missing, duplicate or inconsistent")
+            pids.add(match[1])
     rows = [line.removeprefix("COMPARED ") for line in lines if line.startswith("COMPARED ")]
     if len(rows) != 1:
         raise ValueError("missing or duplicate comparison record")
@@ -244,6 +257,8 @@ def verify_output(output, minimum, candidate, oracle):
     if (not isinstance(ids, list) or not ids or len(ids) < minimum
             or any(type(i) not in (int, str) or i == "" for i in ids) or len(set(ids)) != len(ids)):
         raise ValueError("invalid or incomplete comparison IDs")
+    if expected_ids is not None and ids != expected_ids:
+        raise ValueError("comparison IDs differ from the selected cases")
     if not lines[-1].startswith(("OK: ", "PASS — ")):
         raise ValueError("missing final verdict")
     return len(ids)
@@ -253,15 +268,25 @@ def run_required():
     (fr, fhash), (rd, rhash) = binaries()
     total = 0
     for name, minimum in GATES.items():
+        expected = None
+        starts = 1
+        if name == "blocking_fairness":
+            import blocking_fairness_gate as blocking
+            expected = blocking.case_ids(blocking.load_cases())
+        elif name == "aof_appendonly_cli_restart":
+            import aof_appendonly_cli_restart_gate as aof
+            cases = aof.load_cases()
+            expected = aof.case_ids(cases)
+            starts = 2 * len(aof.ARMS) + len(cases)
         result = subprocess.run(
             [sys.executable, "-B", str(ROOT / "scripts" / f"{name}_gate.py"),
              "--bin", str(fr), "--redis-bin", str(rd), "--fr-sha256", fhash, "--redis-sha256", rhash],
             cwd=ROOT, capture_output=True, text=True, timeout=90,
         )
         if result.returncode:
-            print(f"{name} failed: {result.stderr or result.stdout}", file=sys.stderr)
+            print(f"{name} failed: {result.stdout}{result.stderr}", file=sys.stderr)
             return result.returncode
-        total += verify_output(result.stdout, minimum, fhash, rhash)
+        total += verify_output(result.stdout, minimum, fhash, rhash, expected, starts)
         print(f"{name}: {result.stdout.splitlines()[-1]}")
     if not total:
         raise ValueError("empty gate inventory")
