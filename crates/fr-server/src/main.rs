@@ -135,6 +135,8 @@ const REPLICA_RECONNECT_BACKOFF_MS: u64 = 250;
 const MAX_REPLICA_BYTES_PER_TICK: usize = 256 * 1024;
 const MAX_FRAMES_PER_CLIENT_TICK: usize = 4096;
 const MAX_REPLY_BYTES_PER_CLIENT_TICK: usize = 16 * 1024 * 1024;
+const INITIAL_QUERY_CAPACITY: usize = 4096;
+const MAX_RETAINED_QUERY_CAPACITY: usize = 256 * 1024;
 const DIRECT_OWNED_SET_MIN_VALUE: usize = 16 * 1024;
 const DIRECT_OWNED_SET_CHUNK: usize = 256 * 1024;
 
@@ -1189,7 +1191,7 @@ impl ClientConnection {
             uring_in_flight_bytes: 0,
             write_failed: false,
             session,
-            read_buf: Vec::with_capacity(4096),
+            read_buf: Vec::with_capacity(INITIAL_QUERY_CAPACITY),
             large_set_read: None,
             owned_plain_sets: VecDeque::new(),
             direct_bulk_read: None,
@@ -1234,6 +1236,30 @@ impl ClientConnection {
             .saturating_sub(self.write_pos)
             .saturating_add(self.writer_in_flight_bytes)
             .saturating_add(self.uring_in_flight_bytes)
+    }
+
+    /// Discard only consumed bytes. Ordinary pipelines reuse their allocation.
+    /// A large multibulk request can grow this buffer by megabytes, all of
+    /// which remains charged to the client even after the command's key is
+    /// deleted. Release that allocation before publishing the session snapshot.
+    fn consume_query_prefix(&mut self, consumed: usize) {
+        if consumed == 0 {
+            return;
+        }
+        let tail = &self.read_buf[consumed..];
+        if self.read_buf.capacity() > MAX_RETAINED_QUERY_CAPACITY
+            && tail.len() <= MAX_RETAINED_QUERY_CAPACITY / 4
+        {
+            // Copy at most one 64 KiB socket chunk, once. Keep the allocation
+            // while a larger incomplete frame or deferred pipeline is present.
+            let mut compact = Vec::with_capacity(INITIAL_QUERY_CAPACITY.max(tail.len()));
+            compact.extend_from_slice(tail);
+            self.read_buf = compact;
+        } else if tail.is_empty() {
+            self.read_buf.clear();
+        } else {
+            self.read_buf.drain(..consumed);
+        }
     }
 
     /// Retained transport allocations, including input moved out of read_buf
@@ -5195,11 +5221,7 @@ fn dispatch_shared_nothing_frames_impl<const COMBINE_PARTITION_RUNS: bool>(
         }
     }
 
-    if consumed_total == connection.read_buf.len() {
-        connection.read_buf.clear();
-    } else if consumed_total > 0 {
-        connection.read_buf.drain(..consumed_total);
-    }
+    connection.consume_query_prefix(consumed_total);
 }
 
 fn reap_shared_nothing_connections(
@@ -9641,7 +9663,7 @@ fn try_start_direct_bulk_accumulator(conn: &mut ClientConnection, config: Parser
     else {
         return false;
     };
-    conn.read_buf.clear();
+    conn.consume_query_prefix(conn.read_buf.len());
     conn.direct_bulk_read = Some(acc);
     true
 }
@@ -9710,7 +9732,7 @@ fn try_start_large_plain_set_read(conn: &mut ClientConnection, config: ParserCon
     ) else {
         return false;
     };
-    conn.read_buf.clear();
+    conn.consume_query_prefix(conn.read_buf.len());
     conn.large_set_read = Some(state);
     true
 }
@@ -10117,9 +10139,7 @@ fn dispatch_sharded_set_get_frames(
         }
     }
 
-    if consumed_total > 0 {
-        conn.read_buf.drain(..consumed_total);
-    }
+    conn.consume_query_prefix(consumed_total);
     if !conn.closing
         && !conn.read_buf.is_empty()
         && conn.large_set_read.is_none()
@@ -19787,9 +19807,7 @@ fn process_buffered_frames(
         }
     }
 
-    if consumed_total > 0 {
-        conn.read_buf.drain(..consumed_total);
-    }
+    conn.consume_query_prefix(consumed_total);
     if !conn.closing
         && !conn.read_buf.is_empty()
         && conn.large_set_read.is_none()
@@ -68573,6 +68591,43 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
                 assert_eq!(runtime.server.store().stat_evicted_clients, 0);
             }
         }
+    }
+
+    #[test]
+    fn query_compaction_preserves_unread_bytes_and_releases_transport_memory() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut conn = crate::ClientConnection::new(
+            mio::net::TcpStream::from_std(stream),
+            Runtime::default_strict().new_session(),
+            0,
+        );
+        let baseline = conn.client_transport_memory_bytes();
+        let suffix = b"*2\r\n$3\r\nGET\r\n$5\r\nab\0";
+        conn.read_buf.resize(1024 * 1024, b'x');
+        conn.read_buf.extend_from_slice(suffix);
+        let peak = conn.client_transport_memory_bytes();
+        assert!(peak > baseline + crate::MAX_RETAINED_QUERY_CAPACITY);
+
+        conn.consume_query_prefix(0);
+        assert_eq!(conn.read_buf.len(), 1024 * 1024 + suffix.len());
+        conn.consume_query_prefix(512 * 1024);
+        assert_eq!(conn.client_transport_memory_bytes(), peak);
+        conn.consume_query_prefix(512 * 1024);
+        assert_eq!(conn.read_buf.as_slice(), suffix);
+        assert_eq!(conn.client_transport_memory_bytes(), baseline);
+
+        conn.read_buf.resize(64 * 1024, b'x');
+        let ordinary = conn.read_buf.capacity();
+        conn.consume_query_prefix(conn.read_buf.len());
+        assert!(conn.read_buf.is_empty());
+        assert_eq!(conn.read_buf.capacity(), ordinary);
+        conn.read_buf.resize(1024 * 1024, b'x');
+        conn.consume_query_prefix(conn.read_buf.len());
+        assert!(conn.read_buf.is_empty());
+        assert_eq!(conn.client_transport_memory_bytes(), baseline);
     }
 
     #[test]
