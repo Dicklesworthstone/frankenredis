@@ -224,6 +224,11 @@ pub struct ClusterBusRuntimeState {
     pub pending_meets: Vec<PendingClusterMeet>,
     pub last_vote_epoch: u64,
     pub last_vote_time_ms: u64,
+    /// Last observation of a minority among configured voting primaries.
+    /// Kept for replicas too, since a subsequent promotion inherits this risk.
+    pub last_minority_time_ms: Option<u64>,
+    /// Primary admission remains closed briefly after quorum is restored.
+    pub rejoin_fenced: bool,
     pub election: FailoverElectionState,
     pub paused_for_mf_until_ms: u64,
     pub gossip_cursor: usize,
@@ -234,7 +239,13 @@ pub struct ClusterBusRuntimeState {
 
 impl ClusterBusRuntimeState {
     pub fn reset(&mut self) {
-        *self = Self::default();
+        // Redis's clusterUpdateState clocks survive CLUSTER RESET. Clearing
+        // topology must not erase a recent partition's admission fence.
+        *self = Self {
+            last_minority_time_ms: self.last_minority_time_ms,
+            rejoin_fenced: self.rejoin_fenced,
+            ..Self::default()
+        };
     }
 
     #[must_use]

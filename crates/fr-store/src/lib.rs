@@ -11104,12 +11104,22 @@ impl Store {
     /// an isolated minority cannot gather the votes needed to mark peers FAIL.
     #[must_use]
     pub fn cluster_is_down(&self) -> bool {
+        if self.cluster_replica_of.is_none() && self.cluster_bus.rejoin_fenced {
+            return true;
+        }
         let assigned = self.cluster_assigned_slot_count();
         let (_, fail_slots) = self.cluster_bus.slots_pfail_and_fail(&self.cluster_peers);
         let ok_slots = assigned.saturating_sub(fail_slots);
         if assigned == 0 || (self.cluster_require_full_coverage && ok_slots < 16384) {
             return true;
         }
+
+        let (primaries, reachable) = self.cluster_primary_reachability();
+        reachable <= primaries / 2
+    }
+
+    /// Return the configured voting-primary count and its reachable subset.
+    fn cluster_primary_reachability(&self) -> (usize, usize) {
 
         // Redis 7.2.4 clusterUpdateState counts primaries with at least one
         // slot, including the local primary. Replicas and empty primaries
@@ -11130,7 +11140,39 @@ impl Store {
                         .is_some_and(|health| health.pfail || health.fail)
             })
             .count();
-        primaries.saturating_sub(unreachable) <= primaries / 2
+        (primaries, primaries.saturating_sub(unreachable))
+    }
+
+    /// A primary leaving a minority waits for topology updates before serving
+    /// keys again, as clusterUpdateState does. This is separate from Redis's
+    /// startup delay: an empty, unconfigured topology does not start this clock.
+    /// The caller supplies the event clock, including deterministic test time.
+    pub fn refresh_cluster_rejoin_fence(&mut self, now_ms: u64) {
+        let (primaries, reachable) = self.cluster_primary_reachability();
+        let in_minority = primaries != 0 && reachable <= primaries / 2;
+        if in_minority {
+            self.cluster_bus.last_minority_time_ms = Some(
+                self.cluster_bus
+                    .last_minority_time_ms
+                    .map_or(now_ms, |previous| previous.max(now_ms)),
+            );
+        }
+        let rejoin_delay = self.cluster_node_timeout_ms.clamp(500, 5_000);
+        if reachable > primaries / 2
+            && self
+                .cluster_bus
+                .last_minority_time_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) >= rejoin_delay)
+        {
+            // Recovery is complete. A later timeout increase or backward
+            // clock sample must not re-arm a healthy primary's old fence.
+            self.cluster_bus.last_minority_time_ms = None;
+        }
+        self.cluster_bus.rejoin_fenced = self.cluster_replica_of.is_none()
+            && self
+                .cluster_bus
+                .last_minority_time_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) < rejoin_delay);
     }
 
     pub fn cluster_bus_view(&mut self) -> ClusterBusView<'_> {
@@ -55497,6 +55539,100 @@ mod tests {
         );
         store.cluster_require_full_coverage = false;
         assert!(store.cluster_is_down());
+    }
+
+    fn cluster_rejoin_fixture() -> super::Store {
+        let mut store = super::Store::new();
+        store.cluster_require_full_coverage = false;
+        store.cluster_assigned_slots.insert(0);
+        for (id, slot) in [("first", 1), ("second", 2)] {
+            store.cluster_peers.insert(
+                id.to_string(),
+                super::ClusterPeer {
+                    node_id: id.to_string(),
+                    slots: [slot].into_iter().collect(),
+                    ..super::ClusterPeer::default()
+                },
+            );
+            store.cluster_bus.peer_runtime.entry(id.to_string()).or_default().pfail = true;
+        }
+        store
+    }
+
+    #[test]
+    fn cluster_rejoin_delay_clamps_and_completed_recovery_does_not_rearm() {
+        for (timeout, delay) in [(1, 500), (700, 700), (5_000, 5_000), (15_000, 5_000)] {
+            let mut store = cluster_rejoin_fixture();
+            store.cluster_node_timeout_ms = timeout;
+            store.refresh_cluster_rejoin_fence(10_000);
+            assert!(store.cluster_is_down());
+            store.cluster_bus.peer_runtime.get_mut("first").unwrap().pfail = false;
+            store.refresh_cluster_rejoin_fence(10_001);
+            assert!(store.cluster_is_down(), "healthy quorum must wait: {timeout}");
+            store.refresh_cluster_rejoin_fence(10_000 + delay - 1);
+            assert!(store.cluster_is_down());
+            store.refresh_cluster_rejoin_fence(10_000 + delay);
+            assert!(!store.cluster_is_down());
+            assert_eq!(store.cluster_bus.last_minority_time_ms, None);
+
+            store.cluster_node_timeout_ms = 60_000;
+            store.refresh_cluster_rejoin_fence(10_000 + delay + 1);
+            assert!(!store.cluster_is_down(), "a larger timeout cannot undo recovery");
+            store.refresh_cluster_rejoin_fence(9_000);
+            assert!(!store.cluster_is_down(), "a backward clock cannot resurrect an old fence");
+        }
+    }
+
+    #[test]
+    fn cluster_rejoin_renews_on_minority_and_survives_clock_regression_and_reset() {
+        let mut store = cluster_rejoin_fixture();
+        store.cluster_node_timeout_ms = 700;
+        store.refresh_cluster_rejoin_fence(10_000);
+        store.refresh_cluster_rejoin_fence(9_000);
+        assert_eq!(store.cluster_bus.last_minority_time_ms, Some(10_000));
+        store.cluster_bus.peer_runtime.get_mut("first").unwrap().pfail = false;
+        store.refresh_cluster_rejoin_fence(10_600);
+        assert!(store.cluster_is_down());
+
+        store.cluster_bus.peer_runtime.get_mut("first").unwrap().pfail = true;
+        store.refresh_cluster_rejoin_fence(10_650);
+        assert_eq!(store.cluster_bus.last_minority_time_ms, Some(10_650));
+        store.cluster_bus.reset();
+        assert!(store.cluster_bus.peer_runtime.is_empty());
+        assert_eq!(store.cluster_bus.last_minority_time_ms, Some(10_650));
+        assert!(store.cluster_is_down(), "RESET must retain the pending grace period");
+        store.refresh_cluster_rejoin_fence(11_349);
+        assert!(store.cluster_is_down());
+        store.refresh_cluster_rejoin_fence(11_350);
+        assert!(!store.cluster_is_down());
+    }
+
+    #[test]
+    fn cluster_rejoin_tracks_replica_minority_but_does_not_gate_replicas_or_bootstrap() {
+        let mut empty = super::Store::new();
+        empty.cluster_require_full_coverage = false;
+        empty.refresh_cluster_rejoin_fence(1);
+        assert_eq!(empty.cluster_bus.last_minority_time_ms, None);
+        empty.cluster_assigned_slots.insert(0);
+        empty.refresh_cluster_rejoin_fence(2);
+        assert!(!empty.cluster_is_down(), "startup timing is separate from rejoin timing");
+
+        let mut store = cluster_rejoin_fixture();
+        store.cluster_node_timeout_ms = 1_000;
+        store.cluster_replica_of = Some("first".to_string());
+        store.refresh_cluster_rejoin_fence(10_000);
+        assert_eq!(store.cluster_bus.last_minority_time_ms, Some(10_000));
+        assert!(!store.cluster_bus.rejoin_fenced);
+        for health in store.cluster_bus.peer_runtime.values_mut() {
+            health.pfail = false;
+        }
+        store.refresh_cluster_rejoin_fence(10_001);
+        assert!(!store.cluster_is_down(), "replica reads do not wait for primary rejoin");
+        store.cluster_replica_of = None;
+        store.refresh_cluster_rejoin_fence(10_002);
+        assert!(store.cluster_is_down(), "promotion inherits the recent minority interval");
+        store.refresh_cluster_rejoin_fence(11_000);
+        assert!(!store.cluster_is_down());
     }
 
     #[test]

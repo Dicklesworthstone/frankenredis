@@ -9366,6 +9366,14 @@ impl Runtime {
         self.server.store.cluster_bus.links = links;
     }
 
+    fn refresh_cluster_rejoin_fence(&mut self, now_ms: u64) {
+        let was_down = self.server.store.cluster_is_down();
+        self.server.store.refresh_cluster_rejoin_fence(now_ms);
+        if was_down != self.server.store.cluster_is_down() {
+            self.server.pending_cluster_topology_change = true;
+        }
+    }
+
     /// Advance the pure `ClusterBusFsm` periodic cron tick.
     pub fn cluster_bus_tick(&mut self, now_ms: u64) {
         if !self.server.store.cluster_enabled {
@@ -9373,11 +9381,13 @@ impl Runtime {
         }
         let was_down = self.server.store.cluster_is_down();
         self.server.store.cluster_node_timeout_ms = self.server.cluster_node_timeout;
+        self.refresh_cluster_rejoin_fence(now_ms);
         self.refresh_cluster_replication_offsets();
         let mut view = self.server.store.cluster_bus_view();
         view.migration_barrier = self.server.cluster_migration_barrier;
         view.replica_no_failover |= self.server.cluster_full_sync_required;
         fr_store::cluster_bus_tick(&mut view, now_ms);
+        self.refresh_cluster_rejoin_fence(now_ms);
         self.server.cluster_last_vote_epoch = self
             .server
             .cluster_last_vote_epoch
@@ -9402,6 +9412,7 @@ impl Runtime {
         }
         let was_down = self.server.store.cluster_is_down();
         self.server.store.cluster_node_timeout_ms = self.server.cluster_node_timeout;
+        self.refresh_cluster_rejoin_fence(now_ms);
         self.refresh_cluster_replication_offsets();
         fr_store::cluster_bus_on_message(
             &mut self.server.store.cluster_bus_view(),
@@ -9409,6 +9420,7 @@ impl Runtime {
             msg,
             now_ms,
         );
+        self.refresh_cluster_rejoin_fence(now_ms);
         self.server.cluster_last_vote_epoch = self
             .server
             .cluster_last_vote_epoch
@@ -61808,6 +61820,9 @@ impl Runtime {
         if let Some(node_timeout) = next_cluster_node_timeout {
             self.server.cluster_node_timeout = node_timeout;
             self.server.store.cluster_node_timeout_ms = node_timeout;
+            if self.server.store.cluster_enabled {
+                self.refresh_cluster_rejoin_fence(now_ms);
+            }
         }
         if let Some(migration_barrier) = next_cluster_migration_barrier {
             self.server.cluster_migration_barrier = migration_barrier;
@@ -65911,6 +65926,9 @@ replica_announced:{replica_announced}\r\n",
             .iter()
             .any(|name| subcommand.eq_ignore_ascii_case(name))
         });
+        if changes_configuration {
+            self.refresh_cluster_rejoin_fence(now_ms);
+        }
         // clusterDelSlot removes shard-channel subscriptions when ownership is
         // deleted, including the delete/add pair in SETSLOT NODE. Opening a
         // migration leaves the authoritative owner and subscriptions intact.
@@ -65993,6 +66011,7 @@ replica_announced:{replica_announced}\r\n",
         if changes_configuration {
             // The command has already changed live ownership. Even if file
             // publication fails, blocked clients must follow that live state.
+            self.refresh_cluster_rejoin_fence(now_ms);
             self.server.pending_cluster_topology_change = true;
             if !self.server.store.cluster_bus.links.is_empty()
                 && !subcommand.eq_ignore_ascii_case(b"FAILOVER")
@@ -124213,6 +124232,90 @@ sentinel announce-port 26380
             runtime.execute_frame(command(&[b"GET", b"{unserved}key"]), 13),
             RespFrame::Error("CLUSTERDOWN Hash slot not served".to_string())
         );
+    }
+
+    #[test]
+    fn cluster_rejoin_fence_covers_lua_blocked_clients_loads_and_timeout_changes() {
+        let mut runtime = cluster_runtime_with_all_slots();
+        assert_eq!(
+            runtime.execute_frame(command(&[b"SET", b"key", b"original"]), 2),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        runtime.server.cluster_node_timeout = 700;
+        runtime.server.store.cluster_node_timeout_ms = 700;
+        assert!(fr_store::crc16_slot(b"key") > 1);
+        for (id, slot) in [("first", 0), ("second", 1)] {
+            runtime.server.store.cluster_assigned_slots.remove(&slot);
+            runtime.server.store.cluster_peers.insert(
+                id.to_string(),
+                fr_store::ClusterPeer {
+                    node_id: id.to_string(),
+                    slots: [slot].into_iter().collect(),
+                    ..fr_store::ClusterPeer::default()
+                },
+            );
+            runtime.server.store.cluster_bus.peer_runtime.entry(id.to_string()).or_default().pfail = true;
+        }
+        runtime.refresh_cluster_rejoin_fence(10_000);
+        runtime.server.store.cluster_bus.peer_runtime.get_mut("first").unwrap().pfail = false;
+        runtime.refresh_cluster_rejoin_fence(10_001);
+        let _ = runtime.take_cluster_topology_change();
+        let down = RespFrame::Error("CLUSTERDOWN The cluster is down".to_string());
+        assert_eq!(
+            runtime.execute_frame(command(&[b"SET", b"key", b"forbidden"]), 10_002),
+            down
+        );
+        assert_eq!(runtime.blocked_cluster_redirect(&[b"key".to_vec()], false), Some(down));
+        assert_eq!(
+            runtime.execute_frame(
+                command(&[b"EVAL", b"return redis.pcall('SET','key','forbidden').err", b"0"]),
+                10_003,
+            ),
+            RespFrame::BulkString(Some(
+                b"ERR Script attempted to execute a command while the cluster is down".to_vec()
+            ))
+        );
+        let RespFrame::BulkString(Some(info)) =
+            runtime.execute_frame(command(&[b"CLUSTER", b"INFO"]), 10_004)
+        else {
+            panic!("CLUSTER INFO must return bulk text");
+        };
+        assert!(String::from_utf8_lossy(&info).contains("cluster_state:fail\r\n"));
+        assert_eq!(
+            runtime.execute_frame(
+                command(&[b"CONFIG", b"SET", b"cluster-allow-reads-when-down", b"yes"]),
+                10_005,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            runtime.execute_frame(command(&[b"GET", b"key"]), 10_006),
+            RespFrame::BulkString(Some(b"original".to_vec()))
+        );
+        let mut replacement = Store::new();
+        preserve_store_load_context(&mut replacement, &runtime.server.store);
+        assert_eq!(replacement.cluster_bus.last_minority_time_ms, Some(10_000));
+        assert!(replacement.cluster_is_down(), "dataset loading must retain the fence");
+
+        runtime.refresh_cluster_rejoin_fence(10_699);
+        assert!(runtime.server.store.cluster_is_down());
+        assert!(!runtime.take_cluster_topology_change());
+        runtime.refresh_cluster_rejoin_fence(10_700);
+        assert!(runtime.take_cluster_topology_change(), "timer expiry must wake blocked clients");
+        assert_eq!(
+            runtime.execute_frame(command(&[b"SET", b"key", b"recovered"]), 10_701),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            runtime.execute_frame(
+                command(&[b"CONFIG", b"SET", b"cluster-node-timeout", b"60000"]),
+                10_702,
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(runtime.server.store.cluster_node_timeout_ms, 60_000);
+        assert_eq!(runtime.server.store.cluster_bus.last_minority_time_ms, None);
+        assert!(!runtime.server.store.cluster_is_down());
     }
 
     #[test]
