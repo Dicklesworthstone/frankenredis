@@ -9219,20 +9219,23 @@ fn geo_store_results(
 ) -> Result<RespFrame, CommandError> {
     let count_result = results.len() as i64;
     if results.is_empty() {
-        store.del(std::slice::from_ref(dest), now_ms);
+        store.delete_server_keys(std::slice::from_ref(dest));
     } else {
-        let pairs: Vec<(f64, Vec<u8>)> = results
+        let pairs: Vec<(Vec<u8>, f64)> = results
             .iter()
             .map(|(member, score, dist, _, _)| {
                 if storedist {
-                    (*dist / unit_mult, member.clone())
+                    (member.clone(), *dist / unit_mult)
                 } else {
-                    (*score, member.clone())
+                    (member.clone(), *score)
                 }
             })
             .collect();
-        store.del(std::slice::from_ref(dest), now_ms);
-        store.zadd(dest, &pairs, now_ms)?;
+        // Replace once, preserving the old value and PEL until the store
+        // hands them to lazyfree. A delete followed by ZADD also spuriously
+        // recreated the key and dirtied once more than Redis geo.c.
+        store.zstore_from_pairs(dest, pairs, false, now_ms);
+        store.dirty = store.dirty.saturating_add(results.len() as u64 - 1);
     }
     Ok(RespFrame::Integer(count_result))
 }
@@ -9424,7 +9427,7 @@ fn georadiusbymember(
     let Some((center_lon, center_lat)) = center else {
         return match store_key {
             Some(dest) => {
-                store.del(&[dest], now_ms);
+                store.delete_server_keys(&[dest]);
                 Ok(RespFrame::Integer(0))
             }
             None => Ok(RespFrame::Array(Some(Vec::new()))),
@@ -9981,7 +9984,7 @@ fn geosearchstore(
     let (Some(cx), Some(cy)) = (center_lon, center_lat) else {
         // FROMMEMBER with missing source key: store nothing,
         // return 0.
-        store.del(std::slice::from_ref(&synth[0]), now_ms);
+        store.delete_server_keys(std::slice::from_ref(&synth[0]));
         return Ok(RespFrame::Integer(0));
     };
 
@@ -14973,7 +14976,7 @@ fn zrangestore_cmd(
         if zscore_inverted_wrongtype_guard(store, src, lo, hi, now_ms)? {
             // Inverted range on a zset/missing src → empty result: delete dst
             // and return 0 (wrong-type src already returned WRONGTYPE above).
-            store.del(std::slice::from_ref(dst), now_ms);
+            store.delete_server_keys(std::slice::from_ref(dst));
             return Ok(RespFrame::Integer(0));
         }
         // LIMIT/REV pushed into the range walk — O(offset+count), not O(range)
@@ -15031,7 +15034,7 @@ fn zrangestore_cmd(
     let count = pairs.len() as i64;
     if pairs.is_empty() {
         // Delete dst if it exists
-        store.del(std::slice::from_ref(dst), now_ms);
+        store.delete_server_keys(std::slice::from_ref(dst));
     } else {
         // (frankenredis-t8rma) BYSCORE / BYLEX destinations are always created
         // skiplist-encoded upstream (zsetTypeCreate(-1, 0)); rank mode sizes by
@@ -33746,7 +33749,7 @@ fn sort_generic<const MOVE: bool>(
 
     if elements.is_empty() {
         if let Some(dest) = store_dest {
-            store.del(&[dest], now_ms);
+            store.delete_server_keys(&[dest]);
             return Ok(RespFrame::Integer(0));
         }
         return Ok(RespFrame::Array(Some(Vec::new())));
@@ -34120,7 +34123,7 @@ fn sort_generic<const MOVE: bool>(
     if let Some(dest) = store_dest {
         let result_count = output.len() as i64;
         if output.is_empty() {
-            store.del(&[dest], now_ms);
+            store.delete_server_keys(&[dest]);
         } else {
             let list_elements: Vec<Vec<u8>> = output
                 .into_iter()
@@ -34129,7 +34132,7 @@ fn sort_generic<const MOVE: bool>(
                     _ => Vec::new(),
                 })
                 .collect();
-            store.store_as_list(&dest, list_elements);
+            store.store_as_list(&dest, list_elements, now_ms);
         }
         Ok(RespFrame::Integer(result_count))
     } else {
@@ -40001,6 +40004,305 @@ mod tests {
         let (pending, completed) = store.lazyfree_counts();
         assert_eq!(pending + completed, 3);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn empty_store_results_use_server_deletion_policy() {
+        let members: Vec<_> = (0..1024).map(|i| i.to_string().into_bytes()).collect();
+        let commands: &[&[&[u8]]] = &[
+            &[b"SORT", b"missing", b"STORE", b"dst"],
+            &[b"SORT", b"list", b"LIMIT", b"0", b"0", b"STORE", b"dst"],
+            &[b"SORT", b"dst", b"LIMIT", b"0", b"0", b"STORE", b"dst"],
+            &[b"ZRANGESTORE", b"dst", b"missing", b"0", b"-1"],
+            &[b"ZRANGESTORE", b"dst", b"zset", b"2", b"1", b"BYSCORE"],
+            &[
+                b"GEORADIUS",
+                b"missing",
+                b"0",
+                b"0",
+                b"1",
+                b"km",
+                b"STORE",
+                b"dst",
+            ],
+            &[
+                b"GEORADIUSBYMEMBER",
+                b"missing",
+                b"center",
+                b"1",
+                b"km",
+                b"STORE",
+                b"dst",
+            ],
+            &[
+                b"GEOSEARCHSTORE",
+                b"dst",
+                b"missing",
+                b"FROMMEMBER",
+                b"center",
+                b"BYRADIUS",
+                b"1",
+                b"km",
+            ],
+        ];
+        for enabled in [false, true] {
+            for &command in commands {
+                let mut store = Store::new();
+                store.lazyfree_lazy_server_del = enabled;
+                // Oppose the policies to prove the internal destination does
+                // not inherit the setting for a client's explicit DEL.
+                store.lazyfree_lazy_user_del = !enabled;
+                store.sadd(b"dst", &members, 0).unwrap();
+                store.rpush(b"list", &[b"1".to_vec()], 0).unwrap();
+                store.zadd(b"zset", &[(1.0, b"a".to_vec())], 0).unwrap();
+                store.expire_milliseconds(b"dst", 1000, 0);
+                let watched = store.watch_key_lifecycle(0, b"dst", 1);
+                let dirty = store.dirty;
+                let argv: Vec<_> = command.iter().map(|arg| arg.to_vec()).collect();
+                assert_eq!(
+                    dispatch_argv(&argv, &mut store, 1).unwrap(),
+                    RespFrame::Integer(0),
+                    "{argv:?}"
+                );
+                assert!(!store.exists_no_stat(b"dst", 1));
+                assert!(watched.changed());
+                assert_eq!(store.dirty, dirty + 1);
+                let (pending, completed) = store.lazyfree_counts();
+                assert_eq!(pending + completed, usize::from(enabled), "{argv:?}");
+                assert_eq!(store.llen(b"list", 1).unwrap(), 1);
+                assert_eq!(store.zcard(b"zset", 1).unwrap(), 1);
+                assert_eq!(store.expires_in_db(0), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn geo_store_replaces_once_and_preserves_source_before_aliasing() {
+        let members: Vec<_> = (0..1024).map(|i| i.to_string().into_bytes()).collect();
+        for alias in [false, true] {
+            for storedist in [false, true] {
+                let mut store = Store::new();
+                store.lazyfree_lazy_server_del = true;
+                let geoadd: Vec<_> = ["GEOADD", "src", "0", "0", "center", "0.01", "0", "nearby"]
+                    .into_iter()
+                    .map(|arg| arg.as_bytes().to_vec())
+                    .collect();
+                dispatch_argv(&geoadd, &mut store, 0).unwrap();
+                let original_score = store.zscore(b"src", b"center", 0).unwrap().unwrap();
+                let dest: &[u8] = if alias { b"src" } else { b"dst" };
+                if !alias {
+                    store.sadd(dest, &members, 0).unwrap();
+                }
+                store.expire_milliseconds(dest, 1000, 0);
+                let version = store.key_modification_count(dest, 1);
+                let lifecycle = store.watch_key_lifecycle(0, dest, 1);
+                let dirty = store.dirty;
+                let mut argv: Vec<Vec<u8>> = vec![
+                    b"GEOSEARCHSTORE".to_vec(),
+                    dest.to_vec(),
+                    b"src".to_vec(),
+                    b"FROMMEMBER".to_vec(),
+                    b"center".to_vec(),
+                    b"BYRADIUS".to_vec(),
+                    b"2".to_vec(),
+                    b"km".to_vec(),
+                ];
+                if storedist {
+                    argv.push(b"STOREDIST".to_vec());
+                }
+                assert_eq!(
+                    dispatch_argv(&argv, &mut store, 1).unwrap(),
+                    RespFrame::Integer(2)
+                );
+                assert_eq!(store.zcard(dest, 1).unwrap(), 2);
+                assert_eq!(store.dirty, dirty + 2);
+                assert_eq!(store.key_modification_count(dest, 1), version + 1);
+                assert!(
+                    !lifecycle.changed(),
+                    "replacement must keep the existing key incarnation"
+                );
+                assert_eq!(store.expires_in_db(0), 0);
+                let center_score = store.zscore(dest, b"center", 1).unwrap().unwrap();
+                assert_eq!(center_score, if storedist { 0.0 } else { original_score });
+                let (pending, completed) = store.lazyfree_counts();
+                assert_eq!(pending + completed, usize::from(!alias));
+                if !alias {
+                    assert_eq!(
+                        store.zscore(b"src", b"center", 1).unwrap(),
+                        Some(original_score)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_results_preserve_expired_destination_semantics() {
+        let commands: &[&[&[u8]]] = &[
+            &[
+                b"GEOSEARCHSTORE",
+                b"dst",
+                b"src",
+                b"FROMMEMBER",
+                b"center",
+                b"BYRADIUS",
+                b"2",
+                b"km",
+            ],
+            &[
+                b"GEORADIUS",
+                b"src",
+                b"0",
+                b"0",
+                b"2",
+                b"km",
+                b"STORE",
+                b"dst",
+            ],
+            &[
+                b"GEORADIUSBYMEMBER",
+                b"src",
+                b"center",
+                b"2",
+                b"km",
+                b"STORE",
+                b"dst",
+            ],
+            &[b"ZRANGESTORE", b"dst", b"src", b"0", b"-1"],
+            &[b"SORT", b"src", b"ALPHA", b"STORE", b"dst"],
+        ];
+        let members: Vec<_> = (0..1024).map(|i| i.to_string().into_bytes()).collect();
+        for &command in commands {
+            for empty in [false, true] {
+                for lazy_expiry in [false, true] {
+                    let mut store = Store::new();
+                    store.active_expire_enabled = false;
+                    store.lazyfree_lazy_expire = lazy_expiry;
+                    store.lazyfree_lazy_server_del = !lazy_expiry;
+                    store.lazyfree_lazy_user_del = lazy_expiry;
+                    store.notify_keyspace_events = fr_store::NOTIFY_KEYEVENT
+                        | fr_store::NOTIFY_EXPIRED
+                        | fr_store::NOTIFY_NEW;
+                    let geoadd: Vec<_> =
+                        ["GEOADD", "src", "0", "0", "center", "0.01", "0", "nearby"]
+                            .into_iter()
+                            .map(|arg| arg.as_bytes().to_vec())
+                            .collect();
+                    dispatch_argv(&geoadd, &mut store, 0).unwrap();
+                    store.sadd(b"dst", &members, 0).unwrap();
+                    assert!(store.expire_milliseconds(b"dst", 40, 0));
+                    let watched = store.watch_key_lifecycle(0, b"dst", 1);
+                    let dirty = store.dirty;
+                    let _ = store.drain_keyspace_notifications();
+                    let argv: Vec<_> = command
+                        .iter()
+                        .map(|arg| {
+                            if empty && *arg == b"src" {
+                                b"missing".to_vec()
+                            } else {
+                                arg.to_vec()
+                            }
+                        })
+                        .collect();
+                    assert_eq!(
+                        dispatch_argv(&argv, &mut store, 50).unwrap(),
+                        RespFrame::Integer(if empty { 0 } else { 2 }),
+                        "{argv:?}"
+                    );
+                    assert!(watched.changed(), "{argv:?}");
+                    assert_eq!(store.expires_in_db(0), 0);
+                    assert_eq!(store.stat_expired_keys, u64::from(!empty), "{argv:?}");
+                    let result_dirty = if command[0] == b"ZRANGESTORE" { 1 } else { 2 };
+                    assert_eq!(store.dirty, dirty + if empty { 1 } else { result_dirty + 1 });
+                    let (pending, completed) = store.lazyfree_counts();
+                    assert_eq!(
+                        pending + completed,
+                        usize::from(if empty { !lazy_expiry } else { lazy_expiry }),
+                        "{argv:?}"
+                    );
+                    let expired = store.take_lazy_expired_propagation();
+                    let events = store.drain_keyspace_notifications();
+                    if empty {
+                        // dbDelete removes the physical destination without
+                        // performing lookupKeyWrite's passive expiry first.
+                        assert!(expired.is_empty(), "{argv:?}");
+                        assert!(events.is_empty(), "{argv:?}: {events:?}");
+                        assert!(!store.exists_no_stat(b"dst", 50));
+                    } else {
+                        // setKey expires the old destination, then publishes
+                        // creation of the new result as a distinct incarnation.
+                        assert_eq!(expired, vec![b"dst".to_vec()], "{argv:?}");
+                        assert_eq!(
+                            events,
+                            vec![
+                                (b"__keyevent@0__:expired".to_vec(), b"dst".to_vec()),
+                                (b"__keyevent@0__:new".to_vec(), b"dst".to_vec()),
+                            ],
+                            "{argv:?}"
+                        );
+                        if command[0] == b"SORT" {
+                            assert_eq!(store.llen(b"dst", 50).unwrap(), 2);
+                        } else {
+                            assert_eq!(store.zcard(b"dst", 50).unwrap(), 2);
+                        }
+                    }
+                    assert_eq!(store.zcard(b"src", 50).unwrap(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_store_results_leave_the_destination_and_pending_work_untouched() {
+        let commands: &[&[&[u8]]] = &[
+            &[b"SORT", b"wrong", b"STORE", b"dst"],
+            &[b"ZRANGESTORE", b"dst", b"wrong", b"0", b"-1"],
+            &[b"ZRANGESTORE", b"dst", b"wrong", b"2", b"1", b"BYSCORE"],
+            &[
+                b"GEOSEARCHSTORE",
+                b"dst",
+                b"wrong",
+                b"FROMMEMBER",
+                b"center",
+                b"BYRADIUS",
+                b"1",
+                b"km",
+            ],
+        ];
+        let members: Vec<_> = (0..1024).map(|i| i.to_string().into_bytes()).collect();
+        for &command in commands {
+            let mut store = Store::new();
+            store.lazyfree_lazy_server_del = true;
+            store.set(b"wrong".to_vec(), b"string".to_vec(), None, 0);
+            store.sadd(b"dst", &members, 0).unwrap();
+            store.expire_milliseconds(b"dst", 1000, 0);
+            let dirty = store.dirty;
+            let version = store.key_modification_count(b"dst", 1);
+            let argv: Vec<_> = command.iter().map(|arg| arg.to_vec()).collect();
+            assert!(matches!(
+                dispatch_argv(&argv, &mut store, 1),
+                Err(CommandError::Store(StoreError::WrongType))
+            ));
+            assert_eq!(store.scard(b"dst", 1).unwrap(), 1024);
+            assert_eq!(store.expires_in_db(0), 1);
+            assert_eq!(store.key_modification_count(b"dst", 1), version);
+            assert_eq!(store.dirty, dirty);
+            assert_eq!(store.lazyfree_counts(), (0, 0));
+        }
+
+        let mut store = Store::new();
+        store.lazyfree_lazy_server_del = true;
+        store.sadd(b"dst", &[b"packed".to_vec()], 0).unwrap();
+        let argv: Vec<_> = ["SORT", "missing", "STORE", "dst"]
+            .into_iter()
+            .map(|arg| arg.as_bytes().to_vec())
+            .collect();
+        assert_eq!(
+            dispatch_argv(&argv, &mut store, 1).unwrap(),
+            RespFrame::Integer(0)
+        );
+        assert_eq!(store.lazyfree_counts(), (0, 0));
+        assert!(!store.exists_no_stat(b"dst", 1));
     }
 
     #[test]

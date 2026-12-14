@@ -15379,7 +15379,15 @@ impl Store {
 
     pub fn del(&mut self, keys: &[Vec<u8>], now_ms: u64) -> u64 {
         // Internal removals are independent of the user-facing DEL policy.
-        self.del_inner(keys, now_ms, false)
+        self.del_inner(keys, Some(now_ms), false)
+    }
+
+    /// Discard a command's old destination using Redis dbDelete semantics.
+    /// Server-side replacement has its own policy, independent of explicit DEL.
+    /// Unlike a write lookup, dbDelete removes even a logically expired value
+    /// directly, without publishing an expiry or changing the deletion policy.
+    pub fn delete_server_keys<K: AsRef<[u8]>>(&mut self, keys: &[K]) -> u64 {
+        self.del_inner(keys, None, self.lazyfree_lazy_server_del)
     }
 
     /// Both the owned command dispatcher and borrowed TCP fast path use this
@@ -15390,7 +15398,7 @@ impl Store {
         now_ms: u64,
         unlink: bool,
     ) -> u64 {
-        self.del_inner(keys, now_ms, unlink || self.lazyfree_lazy_user_del)
+        self.del_inner(keys, Some(now_ms), unlink || self.lazyfree_lazy_user_del)
     }
 
     /// Snapshot both INFO counters under the same lock as completion and RESETSTAT.
@@ -15469,7 +15477,7 @@ impl Store {
     /// Both entry points share ONE body via `del_inner`, so the owned and borrowed
     /// paths cannot drift in what they remove or what they record.
     pub fn del_borrowed(&mut self, keys: &[&[u8]], now_ms: u64) -> u64 {
-        self.del_inner(keys, now_ms, false)
+        self.del_inner(keys, Some(now_ms), false)
     }
 
     fn defer_entry(&mut self, entry: Entry, groups: Option<StreamGroupState>) {
@@ -15538,7 +15546,12 @@ impl Store {
         true
     }
 
-    fn del_inner<K: AsRef<[u8]>>(&mut self, keys: &[K], now_ms: u64, lazy: bool) -> u64 {
+    fn del_inner<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        now_ms: Option<u64>,
+        lazy: bool,
+    ) -> u64 {
         let mut removed = 0_u64;
         self.last_del_removed.clear();
         // (perf) `last_del_removed` records the keys DEL/UNLINK actually removed so the command
@@ -15563,7 +15576,8 @@ impl Store {
             // the eliminated per-key lookup is itself gated at 1.75x isolated
             // (bitfield_resolve_lookup).
             let key = key.as_ref();
-            if self.has_expiry_due(now_ms)
+            if let Some(now_ms) = now_ms
+                && self.has_expiry_due(now_ms)
                 && evaluate_expiry(now_ms, self.expiry_ms(key)).should_evict
             {
                 self.drop_if_expired(key, now_ms);
@@ -35196,7 +35210,6 @@ impl Store {
         let zset_max_entries = self.zset_max_listpack_entries;
         let zset_max_value = self.zset_max_listpack_value;
         let zs = SortedSet::from_unique_pairs_with_limits(pairs, zset_max_entries, zset_max_value);
-        self.drop_stream_side_metadata(key);
         let mut entry = Entry::new(Value::SortedSet(zs), now_ms);
         // (frankenredis-t8rma) Upstream ZRANGESTORE pre-creates the destination
         // via zsetTypeCreate(length, 0). For BYSCORE / BYLEX the result count is
@@ -35215,11 +35228,15 @@ impl Store {
             // left an over-threshold rank result reporting listpack.
             Self::refresh_zset_encoding_flag(&mut entry, zset_max_entries, zset_max_value);
         }
+        // Redis setKey performs a write lookup before replacing a destination.
+        // An elapsed value must expire under lazyfree-lazy-expire, then the
+        // result creates a new key incarnation rather than overwriting it.
+        self.drop_if_expired(key, now_ms);
         self.internal_entries_insert(key, entry);
         // (frankenredis-bhd3u) Writing the destination set is a keyspace
         // mutation — bump dirty so ZRANGESTORE is persisted to RDB/AOF,
         // replicated, and surfaces keyspace notifications (all gate on the
-        // dirty counter changing). Only caller is zrangestore_cmd.
+        // dirty counter changing). GEO STORE adds the remaining result count.
         self.dirty = self.dirty.saturating_add(1);
     }
 
@@ -44428,17 +44445,17 @@ impl Store {
 
     /// Replace the value at `key` with a list built from `elements`.
     /// Used by SORT ... STORE to write the sorted result.
-    pub fn store_as_list(&mut self, key: &[u8], elements: Vec<Vec<u8>>) {
-        self.drop_stream_side_metadata(key);
+    pub fn store_as_list(&mut self, key: &[u8], elements: Vec<Vec<u8>>, now_ms: u64) {
         // (frankenredis-sortstoredirty) Upstream sortCommand's STORE arm does
         // `server.dirty += outputlen` (one unit per stored element), not a
         // single increment — only the empty-result delete path is +1 (handled
-        // by the caller via store.del). The sole caller (SORT ... STORE) always
+        // by the caller via delete_server_keys). The sole caller (SORT ... STORE) always
         // passes a non-empty list here.
         let stored = elements.len() as u64;
+        self.drop_if_expired(key, now_ms);
         self.internal_entries_insert(
             key,
-            Entry::new(Value::List(elements.into_iter().collect()), 0),
+            Entry::new(Value::List(elements.into_iter().collect()), now_ms),
         );
         self.dirty = self.dirty.saturating_add(stored.max(1));
     }
@@ -47975,7 +47992,7 @@ impl Store {
             if replace
                 && self.del_inner(
                     std::slice::from_ref(&key),
-                    now_ms,
+                    Some(now_ms),
                     self.lazyfree_lazy_server_del,
                 ) > 0
             {
@@ -58544,6 +58561,82 @@ mod tests {
                 assert!(groups.contains_key(b"new".as_slice()));
                 assert_eq!(store.stream_last_ids[key.as_slice()], (3, 0));
                 assert_eq!(store.stream_entries_added[key.as_slice()], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn lazyfree_result_replacement_retains_pending_entries_until_handoff() {
+        for enabled in [false, true] {
+            for sorted_set in [false, true] {
+                let mut store = Store::new();
+                store.lazyfree_lazy_server_del = enabled;
+                store.lazyfree_lazy_user_del = !enabled;
+                store.stream_node_max_entries = 1000;
+                let ids: Vec<_> = (1..=100).map(|id| (id, 0)).collect();
+                for &id in &ids {
+                    store.xadd(b"dst", id, &[(b"f", b"v")], 0).unwrap();
+                }
+                store.xgroup_create(b"dst", b"g", (0, 0), false, 0).unwrap();
+                let delivered = store
+                    .xreadgroup(
+                        b"dst",
+                        b"g",
+                        b"consumer",
+                        StreamGroupReadOptions {
+                            cursor: StreamGroupReadCursor::NewEntries,
+                            noack: false,
+                            count: None,
+                        },
+                        1,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(delivered.len(), ids.len());
+                // Removing the payload leaves the consumer group's pending
+                // entries alive. Those entries alone make the old stream
+                // expensive; dropping the PEL before replacement hides this.
+                store.xdel(b"dst", &ids, 2).unwrap();
+                let entry = store.entries.get(b"dst".as_slice()).unwrap();
+                let Value::Stream(stream) = &entry.value else {
+                    unreachable!()
+                };
+                assert!(stream.lazyfree_effort() <= LAZYFREE_THRESHOLD);
+                assert!(store.expensive_to_free(b"dst", entry));
+                assert_eq!(
+                    store.stream_groups[b"dst".as_slice()][b"g".as_slice()]
+                        .pending
+                        .len(),
+                    100
+                );
+                assert!(store.expire_milliseconds(b"dst", 500, 2));
+                let version = store.key_modification_count(b"dst", 3);
+                let generation = store.keyspace_generation;
+                let dirty = store.dirty;
+                if sorted_set {
+                    store.zstore_from_pairs(b"dst", vec![(b"new".to_vec(), 3.0)], false, 3);
+                    assert_eq!(store.zscore(b"dst", b"new", 3).unwrap(), Some(3.0));
+                } else {
+                    store.store_as_list(b"dst", vec![b"new".to_vec()], 3);
+                    assert_eq!(
+                        store.lrange(b"dst", 0, -1, 3).unwrap(),
+                        vec![b"new".to_vec()]
+                    );
+                }
+                assert_eq!(store.key_modification_count(b"dst", 3), version + 1);
+                assert_eq!(store.keyspace_generation, generation);
+                assert_eq!(store.dirty, dirty + 1);
+                assert_eq!(store.expiry_ms(b"dst"), None);
+                assert!(store.stream_groups.is_empty());
+                assert!(store.stream_last_ids.is_empty());
+                assert!(store.stream_entries_added.is_empty());
+                assert!(store.stream_max_deleted_ids.is_empty());
+                let (pending, completed) = store.lazyfree_counts();
+                assert_eq!(pending + completed, usize::from(enabled));
+                if let Some(worker) = &mut store.lazy_free {
+                    worker.join();
+                }
+                assert_eq!(store.lazyfree_counts(), (0, usize::from(enabled)));
             }
         }
     }
@@ -89972,7 +90065,7 @@ mod tests {
         // `server.dirty += outputlen` (one unit per stored element).
         let mut store = Store::new();
         let before = store.dirty;
-        store.store_as_list(b"d", vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]);
+        store.store_as_list(b"d", vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec()], 0);
         assert_eq!(store.dirty, before + 3);
     }
 
