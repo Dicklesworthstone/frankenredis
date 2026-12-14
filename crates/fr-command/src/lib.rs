@@ -14075,12 +14075,17 @@ fn cluster_cmd(
         store.cluster_peers.clear();
         store.cluster_migrating_slots_to.clear();
         store.cluster_importing_slots_from.clear();
+        let last_vote_epoch = store.cluster_bus.last_vote_epoch;
         store.cluster_bus.reset();
         if hard_reset {
             store.cluster_node_id = fr_store::generate_run_id_hex();
             store.cluster_shard_id = fr_store::generate_run_id_hex();
             store.cluster_current_epoch = 0;
             store.cluster_my_config_epoch = 0;
+        } else {
+            // A soft reset retains this node's identity and epoch, so its
+            // durable election promise must survive topology reconfiguration.
+            store.cluster_bus.last_vote_epoch = last_vote_epoch;
         }
         return Ok(RespFrame::SimpleString("OK".to_string()));
     }
@@ -29143,7 +29148,6 @@ fn eval_cmd(
         let mut isolated = store
             .isolated_script_snapshot()
             .map_err(|message| CommandError::Custom(message.into()))?;
-        let _settings = lua_eval::debugger::JsonScope::enter();
         return eval_body(argv, &mut isolated, now_ms, read_only_script, Some(session));
     }
     eval_body(argv, store, now_ms, read_only_script, debug.map(|d| d.0))

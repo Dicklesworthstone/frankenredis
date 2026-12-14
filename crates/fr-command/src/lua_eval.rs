@@ -101,8 +101,9 @@ use crate::{CommandError, SCRIPT_NOSCRIPT_ERROR, parse_i64_arg};
 //   (b) a self-referential table `local t = {}; t.x = t` — the table inner
 //       holds an `Rc` (via a contained `LuaValue::Table`) back to itself.
 // Real Redis's Lua has a mark-sweep collector; we emulate the teardown half.
-// Every allocation that can participate in a cycle — table inners and local
-// upvalue cells — registers a `Weak` handle in a thread-local registry. At the
+// Every allocation that can participate in a cycle — table inners, local
+// upvalue cells, and coroutine state — registers a `Weak` handle in a thread-local
+// registry. At the
 // end of each `eval_script` (success, error, OR panic-unwind, via the
 // `LuaGcScope` Drop guard) we sweep the slice of the registry allocated by that
 // eval and clears each still-live object's contents unless it remains reachable
@@ -118,6 +119,7 @@ use crate::{CommandError, SCRIPT_NOSCRIPT_ERROR, parse_i64_arg};
 enum LuaGcHandle {
     Table(Weak<RefCell<LuaTableInner>>),
     Cell(Weak<RefCell<LuaValue>>),
+    Coroutine(Weak<RefCell<LuaCoroutineInner>>),
 }
 
 thread_local! {
@@ -270,23 +272,23 @@ thread_local! {
     /// `LuaState`'s field cache memoises `Expr::Field` reads by
     /// (AST-name address, table address). Both halves of that key are stable
     /// only while the world is; this epoch is the third component that makes a
-    /// stale entry unservable. It is bumped from exactly FIVE sites, and the
+    /// stale entry unservable. It is bumped from exactly SIX sites, and the
     /// completeness argument is what makes the cache sound rather than merely
     /// plausible:
     ///
-    ///   * the THREE places `string_hash` can change -- `hash_set`'s remove and
+    ///   * the THREE ordinary mutation sites -- `hash_set`'s remove and
     ///     insert branches, and the GC sweep's `clear()`. `get_str` reads
     ///     `string_hash` and nothing else, so no other field can invalidate a
-    ///     cached field read. Verified by grep: those are the only
-    ///     `string_hash.{insert,remove,clear,retain,entry,get_mut}` or
-    ///     `string_hash =` sites in the crate, and no code outside this file
-    ///     writes `LuaTableInner`'s public fields at all.
+    ///     cached field read.
     ///   * the TWO `LuaTableInner` constructors. This closes an ABA hazard that
     ///     content-invalidation alone does not: a table could be dropped and a
     ///     NEW table allocated at the same heap address without ever touching
     ///     `string_hash`, which would make a stale entry's pointer compare
     ///     succeed against a different table. Bumping on construction means any
     ///     recycled address carries a fresh epoch.
+    ///   * debugger::isolation restores saved table fields with `mem::swap`.
+    ///     Its scope bumps once after restoring the entire graph, before a
+    ///     caller can observe any cached lookup against the restored contents.
     ///
     /// Bumping unconditionally -- rather than reasoning about which tables are
     /// reachable from a cached entry -- is deliberate: it makes the cache
@@ -314,6 +316,12 @@ fn lua_gc_register_cell(cell: &Rc<RefCell<LuaValue>>) {
     LUA_GC_REGISTRY.with(|reg| {
         reg.borrow_mut()
             .push(LuaGcHandle::Cell(Rc::downgrade(cell)))
+    });
+}
+
+fn lua_gc_register_coroutine(inner: &Rc<RefCell<LuaCoroutineInner>>) {
+    LUA_GC_REGISTRY.with(|registry| {
+        registry.borrow_mut().push(LuaGcHandle::Coroutine(Rc::downgrade(inner)));
     });
 }
 
@@ -367,97 +375,75 @@ fn lua_gc_sweep_and_drain_prefix(mark: usize) {
 struct LuaGcReachable {
     tables: HashSet<usize>,
     cells: HashSet<usize>,
+    coroutines: HashSet<usize>,
 }
 
 impl LuaGcReachable {
     fn visit_value(&mut self, value: &LuaValue) {
-        match value {
-            LuaValue::Table(table) => self.visit_table(table),
-            LuaValue::Function(function) => self.visit_function(function),
-            LuaValue::Userdata(LuaUserdata::Proxy(proxy)) => {
-                if let Some(metatable) = &proxy.metatable {
-                    self.visit_table(metatable);
+        // A shared metatable may retain a deep or cyclic graph, including a
+        // coroutine whose own upvalue points back to that coroutine. Keep both
+        // traversal depth and repeated coroutine visits off the native stack.
+        let mut pending = vec![LuaGraphEdge::Value(value.clone())];
+        while let Some(edge) = pending.pop() {
+            match edge {
+                LuaGraphEdge::Cell(cell) => {
+                    if self.cells.insert(Rc::as_ptr(&cell) as usize) {
+                        pending.push(LuaGraphEdge::Value(cell.borrow().clone()));
+                    }
                 }
+                LuaGraphEdge::Value(value) => match value {
+                    LuaValue::Table(table) => {
+                        if !self.tables.insert(Rc::as_ptr(&table.inner) as usize) {
+                            continue;
+                        }
+                        let inner = table.inner.borrow();
+                        pending.extend(inner.array.iter().cloned().map(LuaGraphEdge::Value));
+                        pending.extend(
+                            inner.string_hash.values().cloned().map(LuaGraphEdge::Value),
+                        );
+                        for (key, value) in &inner.other_hash {
+                            pending.push(LuaGraphEdge::Value(key.clone()));
+                            pending.push(LuaGraphEdge::Value(value.clone()));
+                        }
+                        if let Some(metatable) = &inner.metatable {
+                            pending.push(LuaGraphEdge::Value(LuaValue::Table(metatable.clone())));
+                        }
+                    }
+                    LuaValue::Function(function) => {
+                        if let Some(captured) = &function.captured_env {
+                            for scope in captured {
+                                pending.extend(
+                                    scope.iter().map(|(_, cell)| LuaGraphEdge::Cell(cell.clone())),
+                                );
+                            }
+                        }
+                        if let Some(table) = function.env_table.borrow().clone() {
+                            pending.push(LuaGraphEdge::Value(LuaValue::Table(table)));
+                        }
+                    }
+                    LuaValue::Userdata(LuaUserdata::Proxy(proxy)) => {
+                        if let Some(table) = proxy.metatable {
+                            pending.push(LuaGraphEdge::Value(LuaValue::Table(table)));
+                        }
+                    }
+                    LuaValue::Coroutine(coroutine) | LuaValue::WrappedCoroutine(coroutine) => {
+                        if self.coroutines.insert(Rc::as_ptr(&coroutine.inner) as usize) {
+                            coroutine.inner.borrow().retained_edges(&mut pending);
+                        }
+                    }
+                    LuaValue::Nil
+                    | LuaValue::Bool(_)
+                    | LuaValue::Number(_)
+                    | LuaValue::Str(_)
+                    | LuaValue::RustFunction(_)
+                    | LuaValue::Userdata(LuaUserdata::CjsonNull) => {}
+                },
             }
-            LuaValue::Coroutine(coroutine) | LuaValue::WrappedCoroutine(coroutine) => {
-                let (function, env, varargs) = {
-                    let inner = coroutine.inner.borrow();
-                    (inner.func.clone(), inner.env.clone(), inner.varargs.clone())
-                };
-                self.visit_function(&function);
-                self.visit_env(&env);
-                for value in &varargs {
-                    self.visit_value(value);
-                }
-            }
-            LuaValue::Nil
-            | LuaValue::Bool(_)
-            | LuaValue::Number(_)
-            | LuaValue::Str(_)
-            | LuaValue::RustFunction(_)
-            | LuaValue::Userdata(LuaUserdata::CjsonNull) => {}
         }
     }
 
     fn visit_table(&mut self, table: &LuaTable) {
-        let address = Rc::as_ptr(&table.inner) as usize;
-        if !self.tables.insert(address) {
-            return;
-        }
-        let (array, string_values, other_entries, metatable) = {
-            let inner = table.inner.borrow();
-            (
-                inner.array.clone(),
-                inner.string_hash.values().cloned().collect::<Vec<_>>(),
-                inner.other_hash.clone(),
-                inner.metatable.clone(),
-            )
-        };
-        for value in array.iter().chain(string_values.iter()) {
-            self.visit_value(value);
-        }
-        for (key, value) in &other_entries {
-            self.visit_value(key);
-            self.visit_value(value);
-        }
-        if let Some(metatable) = &metatable {
-            self.visit_table(metatable);
-        }
-    }
-
-    fn visit_function(&mut self, function: &LuaFunc) {
-        if let Some(captured) = &function.captured_env {
-            for scope in captured {
-                for (_, cell) in scope {
-                    self.visit_cell(cell);
-                }
-            }
-        }
-        if let Some(env_table) = function.env_table.borrow().clone() {
-            self.visit_table(&env_table);
-        }
-    }
-
-    fn visit_env(&mut self, env: &Option<Env>) {
-        let Some(env) = env else {
-            return;
-        };
-        for scope in &env.scopes {
-            for binding in &scope.locals {
-                self.visit_cell(&binding.cell);
-            }
-        }
-        if let Some(global_env) = &env.global_env {
-            self.visit_table(global_env);
-        }
-    }
-
-    fn visit_cell(&mut self, cell: &LuaCell) {
-        let address = Rc::as_ptr(cell) as usize;
-        if self.cells.insert(address) {
-            let value = cell.borrow().clone();
-            self.visit_value(&value);
-        }
+        self.visit_value(&LuaValue::Table(table.clone()));
     }
 }
 
@@ -499,7 +485,7 @@ fn lua_gc_break_cycles<'h>(handles: impl Iterator<Item = &'h LuaGcHandle>) {
                     // should hold a live borrow, and a contended borrow
                     // must never panic during cleanup.
                     if let Ok(mut inner) = inner.try_borrow_mut() {
-                        // Bump site 1 of 5 (see LUA_TABLE_FIELD_EPOCH):
+                        // Bump site 1 of 6 (see LUA_TABLE_FIELD_EPOCH):
                         // clearing string_hash invalidates cached reads.
                         bump_lua_field_epoch();
                         inner.array.clear();
@@ -519,6 +505,28 @@ fn lua_gc_break_cycles<'h>(handles: impl Iterator<Item = &'h LuaGcHandle>) {
                     }
                     if let Ok(mut slot) = cell.try_borrow_mut() {
                         *slot = LuaValue::Nil;
+                    }
+                }
+            }
+            LuaGcHandle::Coroutine(weak) => {
+                if let Some(coroutine) = weak.upgrade() {
+                    let reachable = reachable.get_or_insert_with(lua_gc_shared_reachable);
+                    if reachable.coroutines.contains(&(Rc::as_ptr(&coroutine) as usize)) {
+                        continue;
+                    }
+                    if let Ok(mut inner) = coroutine.try_borrow_mut() {
+                        // A coroutine can retain itself solely in varargs or
+                        // a suspended continuation, without any table/cell
+                        // back-edge for the other handle kinds to clear.
+                        inner.varargs.clear();
+                        inner.frames.clear();
+                        inner.env = None;
+                        inner.func.captured_env = None;
+                        // Other closures may share the environment cell.
+                        // Detach our reference; never reset their environment.
+                        inner.func.env_table = Rc::new(RefCell::new(None));
+                        inner.accounted_frame_bytes = 0;
+                        inner.status = LuaCoroutineStatus::Dead;
                     }
                 }
             }
@@ -788,6 +796,98 @@ struct LuaCoroutineInner {
     accounted_frame_bytes: usize,
 }
 
+/// Mutable graph edges retained by a suspended interpreter. Shared by the
+/// cycle collector and the isolated debugger checkpoint, so a continuation
+/// cannot be live for execution but invisible to either form of cleanup.
+enum LuaGraphEdge {
+    Value(LuaValue),
+    Cell(LuaCell),
+}
+
+fn lua_env_retained_edges(env: &Env, pending: &mut Vec<LuaGraphEdge>) {
+    for scope in env.scopes.iter().chain(&env.scope_pool) {
+        pending.extend(
+            scope.locals.iter().map(|binding| LuaGraphEdge::Cell(binding.cell.clone())),
+        );
+    }
+    if let Some(table) = &env.global_env {
+        pending.push(LuaGraphEdge::Value(LuaValue::Table(table.clone())));
+    }
+}
+
+impl LuaCoroutineInner {
+    fn retained_edges(&self, pending: &mut Vec<LuaGraphEdge>) {
+        pending.push(LuaGraphEdge::Value(LuaValue::Function(Box::new(self.func.clone()))));
+        if let Some(env) = &self.env {
+            lua_env_retained_edges(env, pending);
+        }
+        pending.extend(self.varargs.iter().cloned().map(LuaGraphEdge::Value));
+        for frame in &self.frames {
+            match frame {
+                CoroutineFrame::Assign { prefix, .. }
+                | CoroutineFrame::LocalAssign { prefix, .. }
+                | CoroutineFrame::Return { prefix, .. }
+                | CoroutineFrame::GenericForIter { prefix, .. } => {
+                    pending.extend(prefix.iter().cloned().map(LuaGraphEdge::Value));
+                }
+                CoroutineFrame::GenericForAfterBody { iter_fn, state, control, .. } => {
+                    for value in [iter_fn, state, control] {
+                        pending.push(LuaGraphEdge::Value(value.clone()));
+                    }
+                }
+                CoroutineFrame::LuaCallReturn {
+                    caller_env,
+                    caller_varargs,
+                    non_tail_continuations,
+                    ..
+                } => {
+                    lua_env_retained_edges(caller_env, pending);
+                    pending.extend(caller_varargs.iter().cloned().map(LuaGraphEdge::Value));
+                    pending.extend(non_tail_continuations.iter().map(|frame| {
+                        LuaGraphEdge::Value(frame.left.clone())
+                    }));
+                }
+                CoroutineFrame::ExprBinOpRight { left_val, .. } => {
+                    pending.push(LuaGraphEdge::Value(left_val.clone()));
+                }
+                CoroutineFrame::ExprIndexKey { table, .. } => {
+                    pending.push(LuaGraphEdge::Value(table.clone()));
+                }
+                CoroutineFrame::ExprCallAfterArg { func, prefix, .. } => {
+                    pending.push(LuaGraphEdge::Value(func.clone()));
+                    pending.extend(prefix.iter().cloned().map(LuaGraphEdge::Value));
+                }
+                CoroutineFrame::ExprMethodAfterArg { obj, func, prefix, .. } => {
+                    pending.push(LuaGraphEdge::Value(obj.clone()));
+                    pending.push(LuaGraphEdge::Value(func.clone()));
+                    pending.extend(prefix.iter().cloned().map(LuaGraphEdge::Value));
+                }
+                CoroutineFrame::ExprTableField { table, slot, .. } => {
+                    pending.push(LuaGraphEdge::Value(LuaValue::Table(table.clone())));
+                    if let TableConstructorResumeSlot::IndexValue(value) = slot {
+                        pending.push(LuaGraphEdge::Value(value.clone()));
+                    }
+                }
+                CoroutineFrame::Block { .. }
+                | CoroutineFrame::DiscardValue
+                | CoroutineFrame::TopLevelReturn
+                | CoroutineFrame::IfCond { .. }
+                | CoroutineFrame::WhileCond { .. }
+                | CoroutineFrame::WhileAfterBody { .. }
+                | CoroutineFrame::RepeatCond { .. }
+                | CoroutineFrame::RepeatAfterBody { .. }
+                | CoroutineFrame::NumericForAfterBody { .. }
+                | CoroutineFrame::ExprUnaryOp { .. }
+                | CoroutineFrame::ExprBinOpLeft { .. }
+                | CoroutineFrame::ExprField { .. }
+                | CoroutineFrame::ExprIndexTable { .. }
+                | CoroutineFrame::ExprCallAfterFunc { .. }
+                | CoroutineFrame::ExprMethodAfterObj { .. } => {}
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct UnwindingCalleeState {
     env: Env,
@@ -982,16 +1082,16 @@ enum LuaCoroutineStatus {
 
 impl LuaCoroutine {
     fn new(func: LuaFunc) -> Self {
-        Self {
-            inner: Rc::new(RefCell::new(LuaCoroutineInner {
-                func,
-                status: LuaCoroutineStatus::Suspended,
-                env: None,
-                varargs: Vec::new(),
-                frames: VecDeque::new(),
-                accounted_frame_bytes: 0,
-            })),
-        }
+        let inner = Rc::new(RefCell::new(LuaCoroutineInner {
+            func,
+            status: LuaCoroutineStatus::Suspended,
+            env: None,
+            varargs: Vec::new(),
+            frames: VecDeque::new(),
+            accounted_frame_bytes: 0,
+        }));
+        lua_gc_register_coroutine(&inner);
+        Self { inner }
     }
 
     fn status_name(&self) -> &'static [u8] {
@@ -1016,7 +1116,7 @@ impl LuaTable {
             shared_template: false,
             readonly: false,
         }));
-        // Bump site 4 of 5 (see LUA_TABLE_FIELD_EPOCH): a new table may reuse a
+        // Bump site 4 of 6 (see LUA_TABLE_FIELD_EPOCH): a new table may reuse a
         // freed address, so cached entries keyed on that address must not survive.
         bump_lua_field_epoch();
         // (frankenredis-qqq17) Track for cycle-breaking at eval end.
@@ -1027,7 +1127,7 @@ impl LuaTable {
     }
 
     fn new_shared_template() -> Self {
-        // Bump site 5 of 5 (see LUA_TABLE_FIELD_EPOCH): same address-reuse
+        // Bump site 5 of 6 (see LUA_TABLE_FIELD_EPOCH): same address-reuse
         // argument as `new()`.
         bump_lua_field_epoch();
         let inner = Rc::new(RefCell::new(LuaTableInner {
@@ -1222,7 +1322,7 @@ impl LuaTableInner {
     fn hash_set(&mut self, key: LuaValue, value: LuaValue) {
         if matches!(value, LuaValue::Nil) {
             if let LuaValue::Str(s) = key {
-                // Bump site 2 of 5 (see LUA_TABLE_FIELD_EPOCH).
+                // Bump site 2 of 6 (see LUA_TABLE_FIELD_EPOCH).
                 bump_lua_field_epoch();
                 if self.string_hash.remove(&s).is_some() {
                     self.string_keys_order.retain(|existing| existing != &s);
@@ -1233,7 +1333,7 @@ impl LuaTableInner {
             return;
         }
         if let LuaValue::Str(s) = key {
-            // Bump site 3 of 5 (see LUA_TABLE_FIELD_EPOCH).
+            // Bump site 3 of 6 (see LUA_TABLE_FIELD_EPOCH).
             bump_lua_field_epoch();
             if !self.string_hash.contains_key(&s) {
                 self.string_keys_order.push(s.clone());
@@ -21300,6 +21400,13 @@ pub(crate) fn eval_compiled_script_inner(
     // returns. Declared before `state` so the LuaState/Env drop first (reverse
     // declaration order), leaving only leaked cycle islands for the sweep.
     let _lua_gc = LuaGcScope::enter();
+    // Restore the parent's shared Lua graph AFTER the VM drops but BEFORE the
+    // collector runs. Restoring later would let debugger-only cycles escape
+    // collection as shared roots and discard their registry handles forever.
+    let _isolation = debugger
+        .as_ref()
+        .filter(|session| session.isolated)
+        .map(|_| debugger::IsolationScope::enter());
     // Read before `state` takes its mutable borrow of the store.
     let selected_db = store.dispatch_client_ctx.db_index;
     let phys_db = store.physical_db(selected_db);

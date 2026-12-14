@@ -323,6 +323,28 @@ fn minority_partition_fences_writes_before_fail_consensus_and_notifies_waiters()
         assert_eq!(run(runtime, &[b"GET", LEFT]), bulk(b"original"));
 
         runtime.cluster_bus_on_message(IPS[1], primary_heartbeat(1), 18_100);
+        // Redis gives a primary time to learn a newer slot owner before it
+        // resumes writes after a minority partition. The default node timeout
+        // clamps this rejoin grace to five seconds from the final minority
+        // observation immediately before the recovering PONG is applied.
+        let _ = runtime.take_cluster_topology_change();
+        assert_info(runtime, &["cluster_state:fail"]);
+        assert_eq!(
+            run(runtime, &[b"SET", LEFT, b"too-early"]),
+            error("CLUSTERDOWN The cluster is down and only accepts read commands")
+        );
+        assert_eq!(run(runtime, &[b"GET", LEFT]), bulk(b"original"));
+
+        runtime.cluster_bus_tick(23_099);
+        assert!(!runtime.take_cluster_topology_change());
+        assert_info(runtime, &["cluster_state:fail"]);
+        assert_eq!(
+            run(runtime, &[b"SET", LEFT, b"still-too-early"]),
+            error("CLUSTERDOWN The cluster is down and only accepts read commands")
+        );
+        assert_eq!(run(runtime, &[b"GET", LEFT]), bulk(b"original"));
+
+        runtime.cluster_bus_tick(23_100);
         assert!(runtime.take_cluster_topology_change());
         assert_info(runtime, &["cluster_state:ok"]);
         assert_eq!(run(runtime, &[b"SET", LEFT, b"after-recovery"]), ok());

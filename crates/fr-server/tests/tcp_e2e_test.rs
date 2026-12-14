@@ -13063,6 +13063,133 @@ fn tcp_lua_debugger_rejects_pending_replies_and_aborts_before_mutation() {
     );
 }
 
+#[test]
+fn tcp_lua_debugger_yes_restores_shared_lua_state_on_every_exit_path() {
+    let port = reserve_port();
+    let _server = spawn_frankenredis(port, None);
+    let mut observer = BufferedTcpClient::connect(port);
+    let ok = RespFrame::SimpleString("OK".into());
+    let ended = RespFrame::Array(Some(vec![RespFrame::SimpleString("<endsession>".into())]));
+    assert_eq!(
+        observer.send_command(&[
+            b"EVAL",
+            br#"local mt=getmetatable('')
+local n=10
+local shared={value=10}; shared.self=shared
+local function counter(d) n=n+d; shared.value=shared.value+d; return n end
+local function envfn() return marker end
+setfenv(envfn,{marker='parent'})
+local co=coroutine.create(function()
+    return (function(t,n) t.value=t.value+n; return t.value end)(
+        {value=3},coroutine.yield(0))
+end)
+coroutine.resume(co)
+mt.__fr_debug_isolation={shared=shared,alias=shared,counter=counter,envfn=envfn,co=co}
+cjson.encode_number_precision(11)
+return 1"#,
+            b"0",
+        ]),
+        RespFrame::Integer(1)
+    );
+    let original = RespFrame::Array(Some(vec![
+        RespFrame::Integer(10),
+        RespFrame::Integer(10),
+        RespFrame::Integer(1),
+        RespFrame::Integer(1),
+        RespFrame::BulkString(Some(b"parent".to_vec())),
+        RespFrame::BulkString(Some(b"suspended".to_vec())),
+        RespFrame::Integer(11),
+    ]));
+    for exit in ["continue", "error", "abort", "disconnect"] {
+        let mut client = BufferedTcpClient::connect(port);
+        assert_eq!(client.send_command(&[b"SCRIPT", b"DEBUG", b"YES"]), ok);
+        let source = if exit == "error" {
+            b"local marker=1\nerror('deliberate debugger test')".as_slice()
+        } else {
+            b"local marker=1\nreturn 9".as_slice()
+        };
+        assert_eq!(
+            client.send_command(&[b"EVAL", source, b"0"]),
+            RespFrame::Array(Some(vec![
+                RespFrame::SimpleString("* Stopped at 1, stop reason = step over".into()),
+                RespFrame::SimpleString("-> 1   local marker=1".into()),
+            ]))
+        );
+        assert_eq!(
+            client.send_command(&[
+                b"eval",
+                br#"local mt=getmetatable(''); local s=mt.__fr_debug_isolation
+s.counter(5); s.shared.value=99; s.shared.self={}
+setfenv(s.envfn,{marker='isolated'})
+coroutine.resume(s.co,10)
+mt.__fr_debug_isolation={replacement=true}
+cjson.encode_number_precision(3)
+return 1"#,
+            ]),
+            RespFrame::Array(Some(vec![RespFrame::SimpleString("<retval> 1".into())]))
+        );
+        if exit == "disconnect" {
+            client.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            drop(client);
+        } else {
+            let command = if exit == "abort" { b"abort".as_slice() } else { b"continue".as_slice() };
+            assert_eq!(client.send_command(&[command]), ended);
+            let reply = client.read_response();
+            match exit {
+                "continue" => assert_eq!(reply, RespFrame::Integer(9)),
+                "error" => assert!(
+                    matches!(reply, RespFrame::Error(ref text) if text.contains("deliberate debugger test"))
+                ),
+                "abort" => assert!(
+                    matches!(reply, RespFrame::Error(ref text) if text.contains("script aborted for user request"))
+                ),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(
+            observer.send_command(&[
+                b"EVAL",
+                br#"local s=getmetatable('').__fr_debug_isolation
+return {s.counter(0),s.shared.value,s.shared==s.alias,s.shared.self==s.shared,
+        s.envfn(),coroutine.status(s.co),cjson.encode_number_precision()}"#,
+                b"0",
+            ]),
+            original,
+            "shared interpreter state leaked after {exit}"
+        );
+    }
+    // The saved coroutine's argument table lived only in a suspended frame.
+    // Its state must still be the original value, not the debugger's 13.
+    assert_eq!(
+        observer.send_command(&[
+            b"EVAL",
+            b"local ok,n=coroutine.resume(getmetatable('').__fr_debug_isolation.co,2); return {ok,n}",
+            b"0",
+        ]),
+        RespFrame::Array(Some(vec![RespFrame::Integer(1), RespFrame::Integer(5)]))
+    );
+    let mut sync = BufferedTcpClient::connect(port);
+    assert_eq!(sync.send_command(&[b"SCRIPT", b"DEBUG", b"SYNC"]), ok);
+    let _ = sync.send_command(&[b"EVAL", b"return 9", b"0"]);
+    assert_eq!(
+        sync.send_command(&[
+            b"eval",
+            b"getmetatable('').__fr_debug_isolation.counter(2); cjson.encode_number_precision(3); return 1",
+        ]),
+        RespFrame::Array(Some(vec![RespFrame::SimpleString("<retval> 1".into())]))
+    );
+    assert_eq!(sync.send_command(&[b"continue"]), ended);
+    assert_eq!(sync.read_response(), RespFrame::Integer(9));
+    assert_eq!(
+        observer.send_command(&[
+            b"EVAL",
+            b"return {getmetatable('').__fr_debug_isolation.counter(0), cjson.encode_number_precision()}",
+            b"0",
+        ]),
+        RespFrame::Array(Some(vec![RespFrame::Integer(12), RespFrame::Integer(3)]))
+    );
+}
+
 /// tests/unit/scripting.tcl "Timedout read-only scripts can be killed by SCRIPT KILL" and
 /// unit/multi.tcl "MULTI and script timeout": past busy-reply-threshold a running script
 /// answers other clients -BUSY, serves MULTI and SCRIPT KILL, and a rejected command taints
