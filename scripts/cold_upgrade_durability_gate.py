@@ -15,9 +15,11 @@ MAC inputs in logs.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -26,6 +28,8 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+import _live_pair as pair
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -36,6 +40,14 @@ BINARY_VAL = b"A\x00\xff"
 QUOTED_FN = '#!lua name="qlib"\nredis.register_function("qfn", function() return 7 end)'
 PLAIN_FN = "#!lua name=plib\nredis.register_function('pfn', function() return 11 end)"
 EXCLUDED_TREE_NAMES = {".frankenredis-fec.key"}
+# SHA-256 of the frankenredis member of each v0.3.0 tarball, after checking
+# the archive against the release's minisign-verified SHA256SUMS.
+V030_BINARIES = {
+    "9a96e8b0f4d8775b633497b7d4b3becfee031ade45c5c6133587a25d945dfe03": "aarch64-apple-darwin",
+    "555c718180541325f24d5726fe2d0d41eecdd4185bad5f056823afb268da9b72": "aarch64-unknown-linux-gnu",
+    "ab4958fb96717b5bde1c7f238608e123d99a052b5f12a5f7ec2d631dbd841f6d": "x86_64-apple-darwin",
+    "f6082e1ae4ac6395478eba52d2e0db0f752dea1425b2936b9f6fe3283e5e6495": "x86_64-unknown-linux-gnu",
+}
 
 
 def check(cond: bool, msg: str) -> None:
@@ -84,15 +96,9 @@ def tree_digest(root: Path) -> str:
 
 
 def git_revision() -> str:
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "--short=12", "HEAD"],
-            cwd=str(REPO_ROOT),
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-    except Exception:
-        return "unknown"
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True, timeout=10,
+    ).strip()
 
 
 def free_port() -> int:
@@ -183,6 +189,13 @@ class Client:
         return r
 
 
+def isolated_env() -> dict[str, str]:
+    # Neither a cold boot nor fr-fec may read or provision an operator's key.
+    env = os.environ.copy()
+    env.pop("FRANKENREDIS_FEC_AUTH_KEY_FILE", None)
+    return env
+
+
 def start_server(
     binary: Path,
     port: int,
@@ -207,9 +220,8 @@ def start_server(
     if is_redis:
         cmd.extend(["--protected-mode", "no"])
     cmd.extend(extra_args)
-    fh = log_path.open("wb")
-    proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT)
-    proc._log_fh = fh  # type: ignore[attr-defined]
+    with log_path.open("xb") as fh:
+        proc = subprocess.Popen(cmd, cwd=data_dir, env=isolated_env(), stdout=fh, stderr=subprocess.STDOUT)
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -219,29 +231,30 @@ def start_server(
         try:
             with Client(port, timeout=1.0) as c:
                 if c.cmd("PING") == ("+", "PONG"):
+                    kind, info = c.cmd("INFO", "server")
+                    check(kind == "$" and isinstance(info, bytes)
+                          and f"process_id:{proc.pid}".encode() in info.splitlines(),
+                          "cold boot reached a different process")
+                    if is_redis:
+                        check(b"redis_version:7.2.4" in info.splitlines(), "wrong live Redis version")
                     return proc
         except OSError:
             time.sleep(0.03)
+        except BaseException:
+            stop_server(proc)
+            raise
     stop_server(proc)
     raise TimeoutError(f"server on port {port} did not become ready")
 
 
 def stop_server(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2.0)
-    finally:
-        fh = getattr(proc, "_log_fh", None)
-        if fh is not None:
-            try:
-                fh.close()
-            except Exception:
-                pass
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
 
 
 def expect_startup_failure(
@@ -266,18 +279,17 @@ def expect_startup_failure(
         "",
         *extra_args,
     ]
-    fh = log_path.open("wb")
-    proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT)
-    proc._log_fh = fh  # type: ignore[attr-defined]
+    with log_path.open("xb") as fh:
+        proc = subprocess.Popen(cmd, cwd=data_dir, env=isolated_env(), stdout=fh, stderr=subprocess.STDOUT)
     try:
         rc = proc.wait(timeout=timeout)
-        stop_server(proc)
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        check(rc != 0, f"expected non-zero startup failure, got rc=0; log={text[-400:]}")
-        return rc, text
     except subprocess.TimeoutExpired:
-        stop_server(proc)
         raise AssertionError(f"server unexpectedly stayed alive instead of failing closed! log={log_path}")
+    finally:
+        stop_server(proc)
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    check(rc > 0, f"expected startup rejection, got rc={rc}; log={text[-400:]}")
+    return rc, text
 
 
 def seed_rich_dataset(
@@ -436,7 +448,7 @@ def run_cold_upgrade_layouts(
     finally:
         stop_server(fb)
     check(tree_digest(src_rdb) == pristine_rdb_digest, "pristine Redis RDB source mutated!")
-    results["redis_rdb_upgrade_and_fallback"] = {"pristine_digest": pristine_rdb_digest[:16], "modes": ["strict", "hardened"]}
+    results["redis_rdb_upgrade_and_fallback"] = {"pristine_digest": pristine_rdb_digest, "modes": ["strict", "hardened"]}
 
     # Layout B: Single-file RDB preamble + RESP tail (legacy appendonly.aof without manifest)
     src_preamble = tmp_root / "src_single_file_preamble"
@@ -478,7 +490,7 @@ def run_cold_upgrade_layouts(
     finally:
         stop_server(sp2)
     check(tree_digest(src_preamble) == pristine_pre_digest, "pristine single-file preamble mutated!")
-    results["single_file_rdb_preamble_resp_tail"] = {"pristine_digest": pristine_pre_digest[:16]}
+    results["single_file_rdb_preamble_resp_tail"] = {"pristine_digest": pristine_pre_digest}
 
     # Layout C: Redis 7.2.4 multipart AOF with BGREWRITEAOF rotation + sealed/active incrementals
     src_mp = tmp_root / "src_redis_multipart"
@@ -494,12 +506,16 @@ def run_cold_upgrade_layouts(
     try:
         seed_rich_dataset(p_mp, include_quoted_fn=True, deadline_ms=deadline_ms, ledger=[])
         with Client(p_mp) as c:
-            c.cmd("BGREWRITEAOF")
+            check(c.cmd("BGREWRITEAOF") == ("+", "Background append only file rewriting started"),
+                  "Redis did not start BGREWRITEAOF")
             for _ in range(100):
-                info = c.cmd("INFO", "persistence")[1].decode("utf-8", errors="replace")
-                if "aof_rewrite_in_progress:0" in info:
+                info = c.cmd("INFO", "persistence")[1].splitlines()
+                if b"aof_rewrite_in_progress:0" in info:
+                    check(b"aof_last_bgrewrite_status:ok" in info, "Redis BGREWRITEAOF failed")
                     break
                 time.sleep(0.05)
+            else:
+                raise TimeoutError("Redis did not finish BGREWRITEAOF")
             c.ok("SET", "mp:after_rewrite", "incr-active-ok")
     finally:
         stop_server(rd_mp)
@@ -532,10 +548,12 @@ def run_cold_upgrade_layouts(
     )
     try:
         read_semantic_state(p_cmp2, expect_quoted_fn=True, expect_post_write=True)
+        with Client(p_cmp2) as c:
+            check(c.cmd("GET", "mp:after_rewrite") == ("$", b"incr-active-ok"), "multipart incr lost on boot2")
     finally:
         stop_server(cmp2)
     check(tree_digest(src_mp) == pristine_mp_digest, "pristine Redis multipart source mutated!")
-    results["redis_multipart_aof_rotation"] = {"pristine_digest": pristine_mp_digest[:16]}
+    results["redis_multipart_aof_rotation"] = {"pristine_digest": pristine_mp_digest}
 
     # Layout D: Signed v0.3.0 FrankenRedis multipart AOF (--appendonly yes --appendfilename legacy.aof)
     # -> upgrade to candidate + fallback rehearsal on preserved v0.3.0 original copy!
@@ -604,7 +622,7 @@ def run_cold_upgrade_layouts(
         stop_server(s_fbo)
     check(tree_digest(src_old) == pristine_old_digest, "pristine v0.3.0 source mutated!")
     results["v030_multipart_upgrade_and_fallback"] = {
-        "pristine_digest": pristine_old_digest[:16],
+        "pristine_digest": pristine_old_digest,
         "manifest_count": len(manifest_files),
     }
 
@@ -686,12 +704,14 @@ def run_interrupted_publication_and_ledger_checks(fr_bin: Path, tmp_root: Path) 
     with (trunc_dir / rel_incr).open("ab") as fh:
         fh.write(b"*3\r\n$3\r\nSET\r\n$9\r\ntrunckey1\r\n$20\r\npartial_body")
     before_trunc_hash = sha256_file(trunc_dir / rel_incr)
-    rc_trunc, _ = expect_startup_failure(
+    rc_trunc, message = expect_startup_failure(
         fr_bin,
         trunc_dir,
         tmp_root / "int_trunc_reject.log",
         ["--appendonly", "yes", "--appendfilename", "appendonly.aof", "--aof-load-truncated", "no"],
     )
+    check("failed to load AOF" in message and "Parse(Incomplete)" in message,
+          "unsealed tail failed for a reason other than incomplete AOF")
     after_trunc_hash = sha256_file(trunc_dir / rel_incr)
     check(
         before_trunc_hash == after_trunc_hash,
@@ -715,7 +735,7 @@ def run_interrupted_publication_and_ledger_checks(fr_bin: Path, tmp_root: Path) 
     check(tree_digest(base_dir) == pristine_base_digest, "pristine interrupt base mutated!")
 
     return {
-        "pristine_base_digest": pristine_base_digest[:16],
+        "pristine_base_digest": pristine_base_digest,
         "partial_multi_safe_2boots": True,
         "orphan_tmp_safe_2boots": True,
         "unsealed_tail_rejected_rc": rc_trunc,
@@ -727,6 +747,7 @@ def run_interrupted_publication_and_ledger_checks(fr_bin: Path, tmp_root: Path) 
 def run_fec(fr_fec_bin: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(fr_fec_bin), *args],
+        env=isolated_env(),
         capture_output=True,
         text=True,
         timeout=30,
@@ -739,7 +760,7 @@ def run_raptorq_generation_and_negatives(
     tmp_root: Path,
 ) -> dict[str, Any]:
     """Exercise authenticated generation-bound RaptorQ v1/v2 sidecars, byte-20 corruption recovery,
-    backup & v2 proof verification, two clean boots without repeat publication, and all 7 negative branches."""
+    backup & v2 proof verification, two clean boots without repeat publication, and five negative branches."""
     # Create an authentic candidate RDB snapshot with enough payload (>1 KiB) for multi-symbol/chunked v2 testing
     src_dir = tmp_root / "fec_src"
     p0 = free_port()
@@ -785,7 +806,7 @@ def run_raptorq_generation_and_negatives(
         ],
     )
     check(res_sc_v1.returncode == 0, f"fr-fec v1 generation-bound sidecar failed: {res_sc_v1.stderr}")
-    env_v1 = json.loads((gen_v1_dir / "dump.rdb.envelope.json").read_text(encoding="utf-8"))
+    env_v1 = pair.read_object(gen_v1_dir / "dump.rdb.envelope.json")
     check(
         env_v1.get("schema_version") == "frankenredis_fec_envelope/v1",
         f"expected v1 envelope schema, got {env_v1.get('schema_version')!r}",
@@ -837,7 +858,7 @@ def run_raptorq_generation_and_negatives(
         ],
     )
     check(res_sc.returncode == 0, f"fr-fec generation-bound sidecar failed: {res_sc.stderr}")
-    env_v2 = json.loads((gen_dir / "dump.rdb.envelope.json").read_text(encoding="utf-8"))
+    env_v2 = pair.read_object(gen_dir / "dump.rdb.envelope.json")
     check(
         env_v2.get("schema_version") == "frankenredis_fec_envelope/v2",
         f"expected v2 envelope schema, got {env_v2.get('schema_version')!r}",
@@ -876,7 +897,7 @@ def run_raptorq_generation_and_negatives(
     check(len(proofs_after_b1) == 1, f"expected 1 recovery proof after boot1, found {len(proofs_after_b1)}")
     check(len(backups_after_b1) == 1, f"expected 1 corrupt backup after boot1, found {len(backups_after_b1)}")
     check(sha256_file(backups_after_b1[0]) == damaged_sha, "corrupt backup does not match byte-20-flipped bytes!")
-    proof_obj = json.loads(proofs_after_b1[0].read_text(encoding="utf-8"))
+    proof_obj = pair.read_object(proofs_after_b1[0])
     check(
         proof_obj.get("schema_version") == "frankenredis_fec_in_place_recovery/v2",
         f"unexpected recovery proof schema: {proof_obj.get('schema_version')!r}",
@@ -916,24 +937,29 @@ def run_raptorq_generation_and_negatives(
     shutil.copytree(src_dir, unbound_dir)
     res_ub = run_fec(fr_fec_bin, ["sidecar", "--type", "state", "--repair-symbols", "4", "--symbol-size", "256", str(unbound_dir / "dump.rdb")])
     check(res_ub.returncode == 0, f"unbound sidecar creation failed: {res_ub.stderr}")
+    # Give the verifier a real key so this cannot pass on the same error
+    # as the omitted-key case. Only the generation record is absent.
+    shutil.copy2(pristine_gen_dir_snapshot / ".frankenredis-fec.key", unbound_dir)
     res_ub_gate = run_fec(fr_fec_bin, ["verify-gate", "--generation-bound", str(unbound_dir / "dump.rdb")])
-    check(res_ub_gate.returncode != 0, "old unbound sidecar unexpectedly passed --generation-bound gate!")
+    check(res_ub_gate.returncode > 0 and "read generation record" in res_ub_gate.stderr,
+          "unbound sidecar was not rejected for its missing generation record")
 
     # Negative 2: Omitted auth key rejects EVEN intact primary (no implicit generation stripping!)
     nokey_dir = tmp_root / "fec_neg_omitted_key"
-    shutil.copytree(pristine_gen_dir_snapshot, nokey_dir)
-    (nokey_dir / ".frankenredis-fec.key").unlink()
+    shutil.copytree(pristine_gen_dir_snapshot, nokey_dir, ignore=shutil.ignore_patterns(".frankenredis-fec.key"))
     nokey_before = tree_digest(nokey_dir)
-    rc_nokey, _ = expect_startup_failure(fr_bin, nokey_dir, tmp_root / "fec_neg_nokey.log", [])
-    check(tree_digest(nokey_dir) == nokey_before, "omitted-key rejection modified files!")
+    rc_nokey, message = expect_startup_failure(fr_bin, nokey_dir, tmp_root / "fec_neg_nokey.log", [])
+    check("stat generation auth key" in message, "expected missing key rejection")
+    check(tree_digest(nokey_dir) == nokey_before and not (nokey_dir / ".frankenredis-fec.key").exists(),
+          "omitted-key rejection modified files!")
 
     # Negative 3: Damaged primary without symbols fails closed preserving forensic bytes
     nosym_dir = tmp_root / "fec_neg_no_symbols"
-    shutil.copytree(pristine_gen_dir_snapshot, nosym_dir)
+    shutil.copytree(pristine_gen_dir_snapshot, nosym_dir, ignore=shutil.ignore_patterns("dump.rdb.symbols"))
     (nosym_dir / "dump.rdb").write_bytes(bytes(damaged_bytes))
-    (nosym_dir / "dump.rdb.symbols").unlink()
     nosym_before = sha256_file(nosym_dir / "dump.rdb")
-    rc_nosym, _ = expect_startup_failure(fr_bin, nosym_dir, tmp_root / "fec_neg_nosym.log", [])
+    rc_nosym, message = expect_startup_failure(fr_bin, nosym_dir, tmp_root / "fec_neg_nosym.log", [])
+    check("open symbols" in message, "expected missing symbols rejection")
     check(sha256_file(nosym_dir / "dump.rdb") == nosym_before, "missing-symbols failure altered damaged primary!")
 
     # Negative 4: Wrong generation (donor sidecar transplanted onto different primary) fails closed
@@ -956,7 +982,8 @@ def run_raptorq_generation_and_negatives(
     shutil.copy2(donor_dir / "dump.rdb.symbols", wrong_gen_dir / "dump.rdb.symbols")
     (wrong_gen_dir / "dump.rdb").write_bytes(bytes(damaged_bytes))
     wg_before = sha256_file(wrong_gen_dir / "dump.rdb")
-    rc_wg, _ = expect_startup_failure(fr_bin, wrong_gen_dir, tmp_root / "fec_neg_wrong_gen.log", [])
+    rc_wg, message = expect_startup_failure(fr_bin, wrong_gen_dir, tmp_root / "fec_neg_wrong_gen.log", [])
+    check("does not match committed generation" in message, "expected mismatched generation rejection")
     check(sha256_file(wrong_gen_dir / "dump.rdb") == wg_before, "wrong-generation failure altered target!")
 
     # Negative 5: Multi-block / loss beyond repair (truncate symbol stream to tiny stub) fails closed
@@ -967,27 +994,25 @@ def run_raptorq_generation_and_negatives(
     sym_bytes = sym_path.read_bytes()
     sym_path.write_bytes(sym_bytes[: min(32, len(sym_bytes))])
     by_before = sha256_file(beyond_dir / "dump.rdb")
-    rc_beyond, _ = expect_startup_failure(fr_bin, beyond_dir, tmp_root / "fec_neg_beyond.log", [])
+    rc_beyond, message = expect_startup_failure(fr_bin, beyond_dir, tmp_root / "fec_neg_beyond.log", [])
+    check("symbol stream range" in message and "out of bounds" in message,
+          "expected rejection of truncated repair symbols")
     check(sha256_file(beyond_dir / "dump.rdb") == by_before, "loss-beyond-repair failure altered damaged primary!")
 
-    # Verify zero key material leaked in any proof JSON or recovery log
-    key_hex = (pristine_gen_dir_snapshot / ".frankenredis-fec.key").read_text(encoding="utf-8", errors="replace").strip()
-    if key_hex:
-        check(key_hex not in proofs_after_b1[0].read_text(encoding="utf-8"), "auth key leaked in recovery proof!")
-        check(key_hex not in (tmp_root / "fec_rec_b1.log").read_text(encoding="utf-8", errors="replace"), "auth key leaked in boot1 log!")
-
-    def first_reason(text: str) -> str:
-        for line in text.splitlines():
-            s = line.strip()
-            if s:
-                return s[:160]
-        return "exit_nonzero"
+    # These are binary keys. Lossy UTF-8 conversion hides byte sequences.
+    keys = {path.read_bytes() for path in tmp_root.rglob(".frankenredis-fec.key")}
+    check(bool(keys) and all(len(key) == 32 for key in keys), "missing or invalid generated key")
+    representations = {value for key in keys for value in (
+        key, key.hex().encode(), key.hex().upper().encode(), base64.b64encode(key))}
+    for path in [*tmp_root.rglob("*.log"), *tmp_root.rglob("*.recovery-proof.*.json")]:
+        data = path.read_bytes()
+        check(not any(value in data for value in representations), f"auth key leaked in {path.name}")
 
     return {
-        "orig_rdb_sha256": orig_rdb_sha[:16],
-        "v1_byte20_damaged_sha256": v1_damaged_sha[:16],
+        "orig_rdb_sha256": orig_rdb_sha,
+        "v1_byte20_damaged_sha256": v1_damaged_sha,
         "v1_byte20_recovered": True,
-        "v2_multiblock_damaged_sha256": damaged_sha[:16],
+        "v2_multiblock_damaged_sha256": damaged_sha,
         "v2_multiblock_flipped": multiblock_flipped,
         "restored_matches_orig": True,
         "backup_matches_damaged": True,
@@ -995,11 +1020,11 @@ def run_raptorq_generation_and_negatives(
         "no_repeat_publication_boot2": True,
         "standalone_without_gen_ok": True,
         "negatives": {
-            "unbound_sidecar": {"rc": res_ub_gate.returncode, "reason": first_reason(res_ub_gate.stderr)},
-            "omitted_key": {"rc": rc_nokey, "reason": first_reason((tmp_root / "fec_neg_nokey.log").read_text(encoding="utf-8", errors="replace"))},
-            "missing_symbols": {"rc": rc_nosym, "reason": first_reason((tmp_root / "fec_neg_nosym.log").read_text(encoding="utf-8", errors="replace"))},
-            "wrong_generation": {"rc": rc_wg, "reason": first_reason((tmp_root / "fec_neg_wrong_gen.log").read_text(encoding="utf-8", errors="replace"))},
-            "beyond_repair": {"rc": rc_beyond, "reason": first_reason((tmp_root / "fec_neg_beyond.log").read_text(encoding="utf-8", errors="replace"))},
+            "unbound_sidecar": {"rc": res_ub_gate.returncode, "reason": "missing generation record"},
+            "omitted_key": {"rc": rc_nokey, "reason": "missing generation auth key"},
+            "missing_symbols": {"rc": rc_nosym, "reason": "missing symbols file"},
+            "wrong_generation": {"rc": rc_wg, "reason": "generation digest mismatch"},
+            "beyond_repair": {"rc": rc_beyond, "reason": "symbol stream range out of bounds"},
         },
         "key_material_leaks": 0,
     }
@@ -1008,7 +1033,10 @@ def run_raptorq_generation_and_negatives(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Cold upgrade, interrupted publication & RaptorQ recovery gate (.42)")
     ap.add_argument("--bin", type=Path, default=REPO_ROOT / "target" / "release-perf" / "frankenredis")
-    ap.add_argument("--old-bin", type=Path, default=Path("/data/tmp/frankenredis-review.SwhmkFqn/frankenredis"))
+    ap.add_argument("--old-bin", type=Path, default=os.environ.get("FR_PREVIOUS_RELEASE_BIN"),
+                    help="published v0.3.0 executable (defaults to FR_PREVIOUS_RELEASE_BIN)")
+    ap.add_argument("--fr-sha256")
+    ap.add_argument("--redis-sha256")
     ap.add_argument("--redis-bin", type=Path, default=REPO_ROOT / "legacy_redis_code" / "redis" / "src" / "redis-server")
     ap.add_argument("--fr-fec", type=Path, default=REPO_ROOT / "target" / "release-perf" / "fr-fec")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -1016,23 +1044,32 @@ def main() -> int:
     ap.add_argument("--jsonl", type=Path, default=None)
     args = ap.parse_args()
 
-    for label, path in (
-        ("candidate", args.bin),
-        ("old-bin", args.old_bin),
-        ("redis-bin", args.redis_bin),
-        ("fr-fec", args.fr_fec),
-    ):
-        if not path.is_file():
-            print(f"ERROR: missing {label} binary: {path}", file=sys.stderr)
-            return 2
+    if not args.old_bin:
+        ap.error("supply --old-bin or FR_PREVIOUS_RELEASE_BIN for the v0.3.0 upgrade")
+    sources = {"old_v030": args.old_bin, "candidate": args.bin,
+               "redis_724": args.redis_bin, "fr_fec": args.fr_fec}
+    identities = {}
+    for label, path in sources.items():
+        if not path.is_file() or not os.access(path, os.X_OK):
+            ap.error(f"missing or non-executable {label} binary: {path}")
+        digest = sha256_file(path)
+        if label == "old_v030" and digest not in V030_BINARIES:
+            ap.error("previous writer does not match a published v0.3.0 executable")
+        if digest in identities.values():
+            ap.error("duplicate executable SHA-256 across upgrade roles")
+        identities[f"{label}_sha256"] = digest
 
     rev = git_revision()
-    identities = {
-        "candidate_sha256": sha256_file(args.bin),
-        "old_v030_sha256": sha256_file(args.old_bin),
-        "redis_724_sha256": sha256_file(args.redis_bin),
-        "fr_fec_sha256": sha256_file(args.fr_fec),
-    }
+    for name, expected in (("candidate", args.fr_sha256), ("redis_724", args.redis_sha256)):
+        if expected is not None and identities[f"{name}_sha256"] != expected:
+            ap.error(f"{name} SHA-256 mismatch")
+    replay = shlex.join([
+        "python3", "-O", "-B", "scripts/cold_upgrade_durability_gate.py",
+        "--bin", str(args.bin), "--old-bin", str(args.old_bin),
+        "--redis-bin", str(args.redis_bin), "--fr-fec", str(args.fr_fec),
+        "--fr-sha256", identities["candidate_sha256"], "--redis-sha256", identities["redis_724_sha256"],
+        "--seed", str(args.seed),
+    ])
 
     started = time.perf_counter()
     records: list[dict[str, Any]] = []
@@ -1045,31 +1082,43 @@ def main() -> int:
                 "scenario": stage,
                 "seed": args.seed,
                 "revision": rev,
-                "identities": {k: v[:16] for k, v in identities.items()},
+                "identities": identities,
                 "outcome": "pass",
                 "duration_ms": round(dur_ms, 2),
                 "detail": detail,
-                "replay_cmd": (
-                    f"python3 -O -B scripts/cold_upgrade_durability_gate.py "
-                    f"--bin {args.bin} --old-bin {args.old_bin} "
-                    f"--redis-bin {args.redis_bin} --fr-fec {args.fr_fec}"
-                ),
+                "replay_cmd": replay,
             }
         )
 
     with tempfile.TemporaryDirectory(prefix="fr_cold_upgrade_gate_") as td:
-        tmp_root = Path(td)
+        tmp_root = Path(td).resolve()
+        # A concurrent build can replace any of the four executable paths
+        # between boots. Never mix writers, readers or recovery tools.
+        staged = {}
+        for label, path in sources.items():
+            dest = tmp_root / label
+            shutil.copyfile(path, dest)
+            if sha256_file(dest) != identities[f"{label}_sha256"]:
+                ap.error(f"{label} changed during staging")
+            dest.chmod(0o500)
+            staged[label] = dest
+        try:
+            pair.check_binary_role("candidate", staged["candidate"], tmp_root, isolated_env())
+            pair.check_binary_role("oracle", staged["redis_724"], tmp_root, isolated_env())
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            ap.error(str(exc))
+        candidate = staged["candidate"]
 
         t0 = time.perf_counter()
-        upgrade_res = run_cold_upgrade_layouts(args.bin, args.old_bin, args.redis_bin, tmp_root)
+        upgrade_res = run_cold_upgrade_layouts(candidate, staged["old_v030"], staged["redis_724"], tmp_root)
         emit("cold_upgrade_and_fallback_layouts", upgrade_res, (time.perf_counter() - t0) * 1000.0)
 
         t1 = time.perf_counter()
-        interrupt_res = run_interrupted_publication_and_ledger_checks(args.bin, tmp_root)
+        interrupt_res = run_interrupted_publication_and_ledger_checks(candidate, tmp_root)
         emit("interrupted_publication_and_ledger", interrupt_res, (time.perf_counter() - t1) * 1000.0)
 
         t2 = time.perf_counter()
-        fec_res = run_raptorq_generation_and_negatives(args.bin, args.fr_fec, tmp_root)
+        fec_res = run_raptorq_generation_and_negatives(candidate, staged["fr_fec"], tmp_root)
         emit("raptorq_generation_bound_recovery_and_negatives", fec_res, (time.perf_counter() - t2) * 1000.0)
 
     total_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -1080,6 +1129,7 @@ def main() -> int:
         "seed": args.seed,
         "tools": {"python3": sys.version.split()[0]},
         "identities": identities,
+        "previous_target": V030_BINARIES[identities["old_v030_sha256"]],
         "duration_ms": total_ms,
         "cold_upgrade": upgrade_res,
         "interrupted_publication": interrupt_res,

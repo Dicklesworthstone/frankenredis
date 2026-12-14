@@ -2840,7 +2840,10 @@ The CHANGELOG's Phase 11 section is largely the output of this workflow. The met
 
 The [project quality registry](scripts/dsr-repos.yaml) makes the [pre-release script](scripts/dsr_quality_gates.sh) a required `dsr` check. Select it for a single invocation without editing the host's registry.
 
+For the upgrade trial, verify the signature of the [v0.3.0 archive](https://github.com/Dicklesworthstone/frankenredis/releases/tag/v0.3.0) for the build host with [minisign.pub](minisign.pub). Unpack it in a separate directory. Set `FR_PREVIOUS_RELEASE_BIN` to the executable inside. The gate checks its SHA-256 against the executable extracted from each of the four signed release archives. A freshly built executable can report the same version as the published writer.
+
 ```bash
+export FR_PREVIOUS_RELEASE_BIN=/path/to/unpacked/v0.3.0/frankenredis
 DSR_REPOS_FILE="$PWD/scripts/dsr-repos.yaml" \
   dsr quality --tool frankenredis --work-dir "$PWD"
 ```
@@ -2848,6 +2851,27 @@ DSR_REPOS_FILE="$PWD/scripts/dsr-repos.yaml" \
 Use `--dry-run` to inspect the selected command. A dry run executes no checks. The full command runs the static checks, applies the disk preflight before remote Cargo work, runs the workspace tests and builds the `release-perf` executables. It then runs the live comparisons, whole-system tests and memory calibration, and verifies the committed upstream Tcl evidence. The live-only invocation above can diagnose an existing executable independently of build capacity. It cannot qualify a release.
 
 Each pre-release run prints its own `artifacts/quality.XXXXXXXX` directory. The runner copies both executables into `bin/` there, hashes each copy against its source and makes it read-only. Another build can replace `target/release-perf/frankenredis` while the tests run without changing which server starts at the next stage. The final check compares the executable hashes in `live.log`, the whole-system report and the memory report against those copies. Keep the directory together to investigate a failure.
+
+#### What survives a cold upgrade
+
+The [cold upgrade trial](scripts/cold_upgrade_durability_gate.py) runs the candidate, Redis 7.2.4, the published writer and `fr-fec` from private copies. It checks each server's process ID over the connection before writing any data. To isolate this trial on a host with prebuilt executables, use the same `FR_PREVIOUS_RELEASE_BIN` as above.
+
+```bash
+python3 -O -B scripts/cold_upgrade_durability_gate.py \
+  --bin target/release-perf/frankenredis \
+  --redis-bin legacy_redis_code/redis/src/redis-server \
+  --fr-fec target/release-perf/fr-fec \
+  --report /tmp/redis-cold-upgrade.json
+```
+
+| Input on disk | What a second boot can reveal |
+|---|---|
+| Redis RDB | The candidate reads the snapshot in strict and hardened modes, writes more data and saves again. A separate copy of the original must remain readable by Redis. |
+| Single AOF with an RDB preamble | The final RESP commands carry data absent from the preamble. Both boots must recover the tail. |
+| Redis multipart AOF | The writer finishes `BGREWRITEAOF` successfully before writing a marker. A reader that loads just the base file loses that marker. |
+| Published v0.3.0 multipart AOF | The candidate has to preserve its own follow-up writes. The old writer must also reopen a copy of the pristine input. This tests rollback using a retained backup. |
+
+Two interruption cases exercise a partial transaction without `EXEC` and an abandoned rewrite file. A third checks that disabling truncated AOF loading rejects an incomplete tail and preserves its bytes. Recovery trials use disposable keys private to each fixture. The test clears `FRANKENREDIS_FEC_AUTH_KEY_FILE` in child processes. It distinguishes missing generation records, missing keys, missing symbols, mismatched generations and symbols truncated beyond recovery. Each must fail for the expected reason. The pre-release run stores the identities and outcomes in `p0_gates/cold_upgrade_durability.json`.
 
 FrankenRedis does **not** use GitHub Actions for CI or releases (GitHub Actions is intentionally disabled). All compilation, verification, quality checks, cross-platform builds, signing, and releases run via fail-closed `rch` (`RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo ...`) and **`/dsr`** (`dsr quality`, `dsr build`, `dsr release`, `dsr fallback`):
 

@@ -442,6 +442,30 @@ def main():
 
     check_report_pair(work / "report-pair", [(fr, fhash), (rd, rhash)], run)
 
+    p0 = ["bash", "scripts/dsr_quality_gates.sh", "--verify-p0-gates-only", fr, rd]
+    run("missing_upgrade_writer", p0, 2, "missing or non-executable old_v030",
+        env={"FR_PREVIOUS_RELEASE_BIN": str(work / "missing-writer")})
+    run("substituted_upgrade_writer", p0, 2, "does not match a published v0.3.0 executable",
+        env={"FR_PREVIOUS_RELEASE_BIN": str(rd)})
+    if previous := os.environ.get("FR_PREVIOUS_RELEASE_BIN"):
+        cold = [sys.executable, "-B", "scripts/cold_upgrade_durability_gate.py",
+                "--bin", fr, "--redis-bin", rd, "--old-bin", previous]
+        run("missing_fec", cold + ["--fr-fec", work / "missing-fec"], 2, "non-executable fr_fec")
+        run("mixed_upgrade", cold + ["--fr-sha256", rhash], 2, "candidate SHA-256 mismatch")
+        run("duplicate_upgrade", cold + ["--bin", previous], 2, "duplicate executable SHA-256")
+        report = work / "upgrade.json"
+        external_key = work / "operator.key"
+        run("cold_upgrade", cold + ["--fr-sha256", fhash, "--redis-sha256", rhash, "--report", report],
+            0, "PASS cold_upgrade_durability_gate", env={"FRANKENREDIS_FEC_AUTH_KEY_FILE": str(external_key)})
+        result = pair.read_object(report)
+        identities = result["identities"]
+        if (external_key.exists() or result["verdict"] != "PASS" or len(result["cold_upgrade"]) != 4
+                or identities["candidate_sha256"] != fhash or identities["redis_724_sha256"] != rhash
+                or identities["old_v030_sha256"] != pair.sha256_file(Path(previous))
+                or identities["fr_fec_sha256"] != pair.sha256_file(pair.ROOT / "target/release-perf/fr-fec")
+                or len({v["reason"] for v in result["raptorq_durability"]["negatives"].values()}) != 5):
+            raise AssertionError("cold upgrade used an external key, inconsistent binaries or incomplete cases")
+
     # Compare the same captured workload through the raw and normalized
     # readers. The v2 fixture exercises the schema, not a new measurement.
     reference = pair.ROOT / "baselines/redis_7.2.4_get.json"

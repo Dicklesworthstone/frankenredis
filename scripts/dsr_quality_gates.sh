@@ -11,6 +11,7 @@
 #                       strict verification of committed 89/89 upstream Redis 7.2.4 Tcl receipt.
 #
 # Usage:
+#   export FR_PREVIOUS_RELEASE_BIN=/path/to/unpacked/v0.3.0/frankenredis  # pre-release and P0
 #   bash scripts/dsr_quality_gates.sh [--mode quick|pre-release] [--skip-build]
 #   bash scripts/dsr_quality_gates.sh --verify-tcl-only BINARY REPORT LOG
 #   bash scripts/dsr_quality_gates.sh --verify-live-only BINARY REDIS
@@ -38,6 +39,13 @@ verify_p0_gates() {
     version="$(python3 -B -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
     fr_hash="$(python3 -B -c 'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())' "$fr")"
     rd_hash="$(python3 -B -c 'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())' "$rd")"
+    # Run before the other live probes so a missing previous writer or
+    # recovery tool cannot silently drop upgrade and fallback coverage.
+    python3 -O -B scripts/cold_upgrade_durability_gate.py \
+        --bin "$fr" --fr-sha256 "$fr_hash" --redis-bin "$rd" --redis-sha256 "$rd_hash" \
+        --fr-fec "$ROOT/target/release-perf/fr-fec" \
+        --report "$out_dir/cold_upgrade_durability.json" \
+        --jsonl "$out_dir/cold_upgrade_durability.jsonl" 2>&1 | tee "$out_dir/cold_upgrade_durability.log"
     python3 -B scripts/config_defaults_gate.py \
         --bin "$fr" --redis-bin "$rd" \
         --report "$out_dir/config_defaults.json" 2>&1 | tee "$out_dir/config_defaults.log"
@@ -75,20 +83,6 @@ verify_p0_gates() {
     python3 -O -B scripts/slo_recompute_audit_gate.py \
         --report "$out_dir/slo_recompute_audit.json" \
         --jsonl "$out_dir/slo_recompute_audit.jsonl" 2>&1 | tee "$out_dir/slo_recompute_audit.log"
-    local fec_bin=""
-    for cand in "$ROOT/target/release-perf/fr-fec" "$ROOT/target/release/fr-fec" "$ROOT/target/debug/fr-fec"; do
-        if [[ -x "$cand" ]]; then
-            fec_bin="$cand"
-            break
-        fi
-    done
-    local old_bin="${FR_PREVIOUS_RELEASE_BIN:-/data/tmp/frankenredis-review.SwhmkFqn/frankenredis}"
-    if [[ -n "$fec_bin" && -x "$old_bin" ]]; then
-        python3 -O -B scripts/cold_upgrade_durability_gate.py \
-            --bin "$fr" --old-bin "$old_bin" --redis-bin "$rd" --fr-fec "$fec_bin" \
-            --report "$out_dir/cold_upgrade_durability.json" \
-            --jsonl "$out_dir/cold_upgrade_durability.jsonl" 2>&1 | tee "$out_dir/cold_upgrade_durability.log"
-    fi
     if [[ -z "$gate_bin" || ! -x "$gate_bin" ]]; then
         echo "FAIL: phase2c_schema_gate binary missing or non-executable (build -p fr-conformance --bin phase2c_schema_gate)" >&2
         return 1
@@ -151,6 +145,11 @@ done
 
 if [[ "$MODE" != "quick" && "$MODE" != "pre-release" ]]; then
     echo "error: --mode must be 'quick' or 'pre-release' (got '$MODE')" >&2
+    exit 2
+fi
+
+if [[ "$MODE" == "pre-release" && ! -x "${FR_PREVIOUS_RELEASE_BIN:-}" ]]; then
+    echo "FAIL: set FR_PREVIOUS_RELEASE_BIN to the unpacked v0.3.0 executable" >&2
     exit 2
 fi
 
@@ -225,14 +224,8 @@ TMPDIR="$RUN_DIR" python3 -B scripts/tracking_invalidation_lifecycle_gate.py --e
 python3 -B scripts/sentinel_differ.py --topology \
     --bin "$FR_BIN" --redis-bin "$REDIS_BIN" 2>&1 | tee "$RUN_DIR/sentinel.log"
 
-GATE_BIN=""
-for cand in "$ROOT/target/release-perf/phase2c_schema_gate" "$ROOT/target/release/phase2c_schema_gate" "$ROOT/target/debug/phase2c_schema_gate"; do
-    if [[ -x "$cand" ]]; then
-        GATE_BIN="$cand"
-        break
-    fi
-done
-if [[ -z "$GATE_BIN" ]]; then
+GATE_BIN="$ROOT/target/release-perf/phase2c_schema_gate"
+if [[ ! -x "$GATE_BIN" ]]; then
     echo "FAIL: phase2c_schema_gate binary missing; build -p fr-conformance --bin phase2c_schema_gate" >&2
     exit 1
 fi
