@@ -858,14 +858,12 @@ enum CoroutineFrame {
     },
     /// Resume `repeat <body> until <yielded>` (body scope is still pushed on `env`).
     RepeatCond {
-        line: u32,
         condition_line: u32,
         body: Block,
         cond: Expr,
     },
     /// Resume `repeat <body> until <cond>` after its body completed (body scope still pushed).
     RepeatAfterBody {
-        line: u32,
         condition_line: u32,
         body: Block,
         cond: Expr,
@@ -3013,8 +3011,8 @@ impl Parser {
         let body_result = self.parse_block();
         self.loop_depth -= 1;
         let body = body_result?;
-        let condition_line = self.cur_line();
         self.check_match(&Token::Until, "repeat", opener_line)?;
+        let condition_line = self.cur_line();
         let cond = self.parse_expr()?;
         Ok(Stmt::Repeat(body, cond, condition_line))
     }
@@ -6992,7 +6990,10 @@ impl<'a> LuaState<'a> {
                 outcome = Err(self.stop_error.clone());
                 break;
             }
+            // Lua 5.1 repeatstat marks the loop entry without emitting an
+            // instruction. The first body statement owns the first stop.
             if self.debugger.is_some()
+                && !matches!(stmt, Stmt::Repeat(..))
                 && let Err(error) = self.debug_line(*line, false, env)
             {
                 outcome = Err(error);
@@ -7575,12 +7576,23 @@ impl<'a> LuaState<'a> {
         Ok(ControlFlow::None)
     }
 
+    fn debug_repeat_condition(
+        &mut self,
+        line: u32,
+        cond: &Expr,
+        env: &mut Env,
+    ) -> Result<(), String> {
+        // luaK_goiftrue emits no test for an always-truthy literal.
+        if matches!(cond, Expr::Bool(true) | Expr::Number(_) | Expr::Str(_)) {
+            return Ok(());
+        }
+        self.debug_line(line, false, env)
+    }
+
     /// (frankenredis-lua-call-depth-ug22x) See `exec_while_stmt`: same reason, same cycle.
-    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn exec_repeat_stmt(
         &mut self,
-        line: u32,
         condition_line: u32,
         body: &[(u32, Stmt)],
         cond: &Expr,
@@ -7593,8 +7605,10 @@ impl<'a> LuaState<'a> {
             if self.iterations >= self.next_check_at && self.script_must_stop() {
                 return Err(self.stop_error.clone());
             }
-            if self.debugger.is_some() {
-                self.debug_line(line, back_edge, env)?;
+            if self.debugger.is_some() && back_edge {
+                // A backwards jump triggers a line hook even when the body
+                // and condition share a line. An empty loop stops at its test.
+                self.debug_last_line = None;
             }
             env.push_scope();
             let cf = match self.exec_stmts(body, env, varargs) {
@@ -7603,7 +7617,6 @@ impl<'a> LuaState<'a> {
                     // Keep body scope live on `env` until `RepeatAfterBody` evaluates `cond`
                     // or pops it on `break`/`return`.
                     self.push_unwind_frame(CoroutineFrame::RepeatAfterBody {
-                        line,
                         condition_line,
                         body: body.to_vec(),
                         cond: cond.clone(),
@@ -7634,7 +7647,7 @@ impl<'a> LuaState<'a> {
                 ControlFlow::None => {}
             }
             if self.debugger.is_some()
-                && let Err(err) = self.debug_line(condition_line, false, env)
+                && let Err(err) = self.debug_repeat_condition(condition_line, cond, env)
             {
                 env.pop_scope();
                 return Err(err);
@@ -7645,7 +7658,6 @@ impl<'a> LuaState<'a> {
                     // Body scope stays pushed so `cond` sees body locals across resume;
                     // `RepeatCond` pops it once `cond` resolves.
                     self.push_unwind_frame(CoroutineFrame::RepeatCond {
-                        line,
                         condition_line,
                         body: body.to_vec(),
                         cond: cond.clone(),
@@ -8108,15 +8120,9 @@ impl<'a> LuaState<'a> {
             Stmt::While(cond, body) => {
                 self.exec_while_stmt(self.current_line, cond, body, false, env, varargs)
             }
-            Stmt::Repeat(body, cond, condition_line) => self.exec_repeat_stmt(
-                self.current_line,
-                *condition_line,
-                body,
-                cond,
-                false,
-                env,
-                varargs,
-            ),
+            Stmt::Repeat(body, cond, condition_line) => {
+                self.exec_repeat_stmt(*condition_line, body, cond, false, env, varargs)
+            }
             // (frankenredis-lua-call-depth-ug22x) EXTRACTED, and the note that stood here
             // was WRONG about magnitude. It said this arm was "why" exec_stmt costs 1264 B.
             // Measured after moving it out: exec_stmt 1264 -> 1136, so NumericFor accounted for
@@ -10493,7 +10499,6 @@ impl<'a> LuaState<'a> {
                     }
                 },
                 CoroutineFrame::RepeatCond {
-                    line,
                     condition_line,
                     body,
                     cond,
@@ -10507,7 +10512,6 @@ impl<'a> LuaState<'a> {
                         signal = ResumeSignal::Flow(ControlFlow::None);
                     } else {
                         match self.exec_repeat_stmt(
-                            line,
                             condition_line,
                             &body,
                             &cond,
@@ -10529,7 +10533,6 @@ impl<'a> LuaState<'a> {
                     }
                 }
                 CoroutineFrame::RepeatAfterBody {
-                    line,
                     condition_line,
                     body,
                     cond,
@@ -10548,7 +10551,8 @@ impl<'a> LuaState<'a> {
                     }
                     ResumeSignal::Flow(ControlFlow::None) | ResumeSignal::Value(_) => {
                         if self.debugger.is_some()
-                            && let Err(err) = self.debug_line(condition_line, false, env)
+                            && let Err(err) =
+                                self.debug_repeat_condition(condition_line, &cond, env)
                         {
                             env.pop_scope();
                             return Err(rewrite_and_restore_on_err(self, err, &frames));
@@ -10558,7 +10562,6 @@ impl<'a> LuaState<'a> {
                             Err(err) if self.is_active_yield(&err) => {
                                 let values = self.pending_yield.take().unwrap_or_default();
                                 frames.push_front(CoroutineFrame::RepeatCond {
-                                    line,
                                     condition_line,
                                     body,
                                     cond,
@@ -10579,7 +10582,6 @@ impl<'a> LuaState<'a> {
                             signal = ResumeSignal::Flow(ControlFlow::None);
                         } else {
                             match self.exec_repeat_stmt(
-                                line,
                                 condition_line,
                                 &body,
                                 &cond,
@@ -21669,7 +21671,34 @@ mod tests {
             None,
         );
         assert_eq!(reply, RespFrame::Integer(2));
-        assert_eq!(stops.iter().filter(|&&line| line == 4).count(), 2);
+        assert_eq!(stops, [1, 3, 4, 3, 4, 5]);
+    }
+
+    #[test]
+    fn debugger_repeat_stops_follow_executable_lines() {
+        for (source, expected, result) in [
+            ("repeat\n return 11\nuntil false", &[2_u32][..], 11),
+            ("repeat\nuntil true\nreturn 12", &[3], 12),
+            (
+                "local n = 0\nrepeat n = n + 1 until n == 2\nreturn n",
+                &[1, 2, 2, 3],
+                2,
+            ),
+            (
+                "local n = 0\nrepeat\n n = n + 1 until n == 2\nreturn n",
+                &[1, 3, 3, 4],
+                2,
+            ),
+            (
+                "local n = 0\nrepeat\n n = n + 1\nuntil\n n == 2\nreturn n",
+                &[1, 3, 5, 3, 5, 6],
+                2,
+            ),
+        ] {
+            let (reply, stops) = stepped_debug_script(source.as_bytes(), None);
+            assert_eq!(reply, RespFrame::Integer(result), "{source}");
+            assert_eq!(stops, expected, "{source}");
+        }
     }
 
     #[test]
@@ -21692,8 +21721,13 @@ mod tests {
                     RespFrame::Integer(2),
                 ]))
             );
+            let entry = if loop_body.starts_with("repeat") {
+                4
+            } else {
+                3
+            };
             assert!(
-                stops.iter().filter(|&&line| line == 3).count() >= 2,
+                stops.iter().filter(|&&line| line == entry).count() >= 2,
                 "{loop_body}: {stops:?}"
             );
         }

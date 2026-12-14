@@ -138,12 +138,12 @@ The replica issues `PSYNC` / `FULLRESYNC` against the primary, streams the RDB s
 
 | Area | State | Detail |
 |---|---|---|
-| **Commands** | 242 top-level names including Sentinel, 150 subcommands. | `SCRIPT DEBUG` can acknowledge a mode change without opening the interactive Lua debugger. `DEBUG HTSTATS-KEY` can return a fixed “No stats available” response. Native Redis C modules and the module ABI are unsupported. |
+| **Commands** | 242 top-level names including Sentinel, 150 subcommands. | Verify `SCRIPT DEBUG` by reading the [first stop and final reply](#reading-a-lua-debugger-session-on-the-wire). `DEBUG HTSTATS-KEY` can return a fixed “No stats available” response. Native Redis C modules and the module ABI are unsupported. |
 | **Wire protocol** | RESP2 native; RESP3 inbound parsing with downconversion. | `fr-protocol` enforces upstream `max_bulk_len = 512 MiB`, `max_array_len = 1M`, `max_recursion_depth = 128`, CRLF-injection sanitization on error/string bodies. RESP3 `Map`/`Set` emitted on the reply side when the client negotiates `protocol_version=3` (`HELLO 3`) for `CONFIG GET`, `HGETALL`, `XINFO STREAM/GROUPS/CONSUMERS`. |
 | **Persistence** | Multi-part AOF and RDB up to version 11. | Test snapshots, incremental tails and function libraries separately. Some values use private types. A successful checksum alone cannot establish compatibility. |
 | **Replication** | TCP end-to-end, both directions. | `--replicaof` and `REPLICAOF`/`SLAVEOF` from clients; `AUTH`/`REPLCONF`/`PSYNC` handshake (including `REPLCONF rdb-only` and `REPLCONF rdb-filter-only functions` for `redis-cli --rdb`/`--functions-rdb`); `FULLRESYNC` snapshot stream; `CONTINUE` backlog replay; `REPLCONF ACK` offset accounting; replica-of-replica chaining; `min-replicas-to-write` / `min-replicas-max-lag` write admission; reconnect with backoff. Integration tests prove legacy → FrankenRedis, password-protected legacy → FrankenRedis, and FrankenRedis → replica → downstream replica. |
 | **Sentinel** | `--sentinel` enables peer monitoring, voting and failover. | Verify monitor discovery and quorum after startup. See [Sentinel](#sentinel) for differences between the tested builds. |
-| **Lua scripting** | Rust evaluator for Lua 5.1 scripts and functions. | Includes EVAL, FCALL, closures, coroutines, bit, cjson and cmsgpack. Test imports with the original library source. Quoted library metadata can fail, and the interactive Lua debugger is absent. |
+| **Lua scripting** | Rust evaluator for Lua 5.1 scripts and functions. | Includes EVAL, FCALL, closures, coroutines, bit, cjson and cmsgpack. Test imports with the original library source. Quoted library metadata can fail. Interactive debugging and loop stepping depend on the executable. |
 | **ACL** | User, command, key and channel permissions. | Rules update the allowed commands in declaration order. Check the effective result with `ACL DRYRUN` on your exact binary. |
 | **Pub/Sub** | Cross-client delivery. | SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/PUBLISH/PUBSUB plus shard variants SSUBSCRIBE/SUNSUBSCRIBE/SPUBLISH; subscription-mode command restriction; deterministic unsubscribe-all ordering. Keyspace notifications via `CONFIG SET notify-keyspace-events`. |
 | **Blocking ops** | Real socket-level blocking. | BLPOP/BRPOP/BLMOVE/BLMPOP/BRPOPLPUSH/BZPOPMIN/BZPOPMAX/BZMPOP/XREAD BLOCK/XREADGROUP BLOCK/WAIT/WAITAOF/CLIENT PAUSE with deadline tracking and session swap-out in the mio loop. |
@@ -603,7 +603,33 @@ python3 -B scripts/lua_debug_differ.py \
   --redis-bin ./legacy_redis_code/redis/src/redis-server
 ```
 
-Redis 7.2.4 (executable SHA-256 prefix `e837dbb2`) passed all 12 cases. FrankenRedis `3b493211` passed the `NO` and invalid-mode controls. It returned the script result immediately on both `EVAL` and `EVAL_RO`, and the `YES` write was visible from the second connection. The comparison exits nonzero on that binary. These checks cover a subset of debugger commands. They do not establish nested frame inspection, concurrent service during a stop, or persistence and replication behavior.
+In a 12-case session sample, Redis 7.2.4 (executable SHA-256 prefix `e837dbb2`) passed all 12 cases. FrankenRedis `3b493211` passed the `NO` and invalid-mode controls. It returned the script result immediately on both `EVAL` and `EVAL_RO`, and the `YES` write was visible from the second connection. The comparison exits nonzero on that binary. These checks cover a subset of debugger commands. They do not establish nested frame inspection, concurrent service during a stop, or persistence and replication behavior.
+
+##### Where a loop stops
+
+The line numbers matter when a breakpoint protects a write. Consider stepping through this five-line script with `SCRIPT DEBUG SYNC`.
+
+```lua
+local n = 0
+repeat
+ n = n + 1
+until n == 2
+return n
+```
+
+Redis 7.2.4 stops at lines **1, 3, 4, 3, 4, 5**. At the first stop on line 4, `n` is 1. At the second, it is 2. One more step from line 5 yields `<endsession>`, the integer 2 and a closed connection. A client that stops reading at the marker misses the result.
+
+Lua 5.1 marks the start of `repeat` as a jump destination. The keyword itself emits no instruction. In the [Rust evaluator](crates/fr-command/src/lua_eval.rs), the body owns the entry stop and the condition can stop while the body's local variables are still in scope. A backward jump allows another stop even if both parts share a source line. A return from the body skips the condition entirely. An empty `repeat until true` can step straight to the following statement.
+
+The 24-case wire comparison groups 13 session cases with 11 cases for stepping and console expressions. Each row describes the exact executable sampled, identified by its SHA-256 prefix.
+
+| Executable | Session | Stepping and console | Observed limits |
+|---|---:|---:|---|
+| Redis 7.2.4 `e837dbb2` | 13/13 | 11/11 | Reference for these scripts |
+| FrankenRedis `72c3551d` | 13/13 | 6/11 | Five `repeat` cases differ, including an extra stop at line 2 in the example |
+| FrankenRedis `617d6a5b` | 13/13 | 2/11 | Also differs on inline `repeat`, function entry, same-line statements and console evaluation |
+
+Both FrankenRedis executables fail the complete comparison. An identical final integer can hide a different sequence of stops. Run the comparison against the binary you intend to deploy.
 
 ### Event loop discipline: DLRC in practice (`fr-eventloop`)
 
@@ -2869,7 +2895,8 @@ Honest list of what FrankenRedis does *not* do today. The roadmap below tracks c
 - **TLS.** The server accepts plaintext. Bind to loopback or a private backend and terminate TLS in a proxy. Restrict backend access to the proxy, validate the certificate and hostname from the client, and verify that clients cannot reach the cleartext port directly. Local binary `77178c6c` rejected a nonzero `tls-port` on startup and at runtime. CLI `--tls-port 0` overrode the file setting. Signed v0.3.0 accepted nonzero settings while continuing to serve plaintext. Never infer encryption from a successful configuration command.
 - **Hash-field expiry.** Keep `--enable-hash-field-ttl yes` consistent across restarts and peers using the extension. The local and signed builds kept the deadline across SAVE and reload. With the flag off, HGET still read the value and HTTL returned an unknown-command error. In both builds a DUMP/RESTORE copy changed a 3,600-second TTL to permanent. Avoid object transfers of these hashes, including migration, until the target passes a deadline check. Keep an untouched backup with the original build and flags. Redis 7.4 file interchange is unverified.
 - **Maxmemory and tracking.** The [eviction gate](scripts/README.md) found missed evictions after sparse writes and a late invalidation on the local binary. Test headroom, OOM replies and push order before relying on client-side caches.
-- **Native modules.** The Redis C module ABI and interactive Lua debugger are unsupported. Inventory module-owned data before migration.
+- **Native modules.** The Redis C module ABI is unsupported. Inventory module-owned data before migration.
+- **Lua debugging.** Test [session isolation and line stepping](#reading-a-lua-debugger-session-on-the-wire) on a disposable dataset before debugging scripts that write.
 - **RaptorQ persistence sidecars are opt-in (`rdb-fec yes`; default `no`) and protect committed snapshots + sealed incremental AOF checkpoints.** `fr-fec` ships dual-codec RFC 6330 `raptorq-2.x-rfc6330` encoding with legacy `raptorq-1.8.1` read compatibility, HMAC-authenticated `.generation.json` binding, startup preflight repair with forensic `.corrupt.*` backups and Committed v2 receipts, and rolling sealed incremental AOF protection (`aof-fec-segment-bytes`). Unsealed active incremental AOF tails fail closed on crash corruption rather than silently rolling back live appends.
 - **The complete upstream Redis Tcl lane is evidence, not a blanket claim that every Redis test category is green.** The full external-mode workflow publishes its actual pass/skip/ignore/error counts. Separate upstream cluster, Sentinel, and module-API runners require topology/ABI-specific treatment and are not folded into the external-server count.
 - **Pre-1.0 release status.** Workspace version is `0.3.0`; tagged releases are published on GitHub, and `main` remains pre-1.0.
@@ -3177,7 +3204,7 @@ Test your scripts with representative inputs. The following outer coroutine yiel
 redis-cli EVAL 'local f = coroutine.wrap(function() coroutine.yield(7) return 9 end); return {f(), f()}' 0
 ```
 
-Nested yields, callbacks and some metamethods have limits. `SCRIPT DEBUG` can acknowledge a request without opening an interactive debugger.
+Nested yields, callbacks and some metamethods have limits. For `SCRIPT DEBUG`, check the [wire transcript for your executable](#reading-a-lua-debugger-session-on-the-wire). An acknowledgment alone cannot tell you whether the script stopped before its first write.
 
 ### Can I replicate from / to vendored Redis?
 

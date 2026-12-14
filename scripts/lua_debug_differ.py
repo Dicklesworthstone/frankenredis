@@ -16,9 +16,24 @@ from rc2_whole_system_qualification import RespClient, encode_resp
 
 OK = ("+", "OK")
 PROGRAM = "local n = 4\nredis.call('set', 'key', n)\nreturn n"
+# Source, exact stop sequence, final integer. Redis's line hook follows
+# executable instructions, including backward jumps and function entry.
+STEPPING = {
+    "while": ("local n = 0\nwhile n < 2 do n = n + 1 end\nreturn n", (1, 2, 2, 2, 3), 2),
+    "numeric-for": ("local n = 0\nfor i = 1, 2 do n = n + 1 end\nreturn n", (1, 2, 2, 2, 3), 2),
+    "repeat": ("local n = 0\nrepeat\n n = n + 1\nuntil n == 2\nreturn n", (1, 3, 4, 3, 4, 5), 2),
+    "repeat-inline": ("local n = 0\nrepeat n = n + 1 until n == 2\nreturn n", (1, 2, 2, 3), 2),
+    "repeat-return": ("repeat\n return 11\nuntil false", (2,), 11),
+    "repeat-empty": ("repeat\nuntil true\nreturn 12", (3,), 12),
+    "repeat-wrapped": ("local n = 0\nrepeat\n n = n + 1\nuntil\n n == 2\nreturn n", (1, 3, 5, 3, 5, 6), 2),
+    "repeat-shared": ("local n = 0\nrepeat\n n = n + 1 until n == 2\nreturn n", (1, 3, 3, 4), 2),
+    "function-entry": ("local function f() return 7 end; return f()", (1, 1), 7),
+    "same-line": ("local a = 1; a = a + 1\nreturn a", (1, 2), 2),
+    "console-return": ("local a = 10\nreturn a", (1, 2), 10),
+}
 CASES = ("off", "invalid", "pipeline", "digest", "first-stop", "inspect",
          "isolated", "sync", "abort", "breakpoint", "disconnect", "read-only",
-         "extended")
+         "extended", *STEPPING)
 
 
 def lines(*values):
@@ -79,7 +94,11 @@ def exercise(case, port, transcript):
         run(other, "unarmed peer", ["EVAL", "return 19", "0"], (":", 19))
         script = "return 7"
         final = (":", 7)
-        if case in ("sync", "isolated", "abort", "disconnect"):
+        stops = (1,)
+        if case in STEPPING:
+            script, stops, value = STEPPING[case]
+            final = (":", value)
+        elif case in ("sync", "isolated", "abort", "disconnect"):
             script = PROGRAM
             final = (":", 4)
         elif case == "inspect":
@@ -97,8 +116,9 @@ def exercise(case, port, transcript):
             )
             final = (":", 2)
         command = "EVAL_RO" if case == "read-only" else "EVAL"
-        first = run(c, "initial stop", [command, script, "0"], stop(1, script.splitlines()[0]))
-        if first[0] != "*":
+        source = script.splitlines()
+        first = run(c, "initial stop", [command, script, "0"], stop(stops[0], source[stops[0] - 1]))
+        if first[0] != "*" or first == lines("<endsession>"):
             # Never send debugger verbs to an ordinary command processor.
             # Still measure any externally visible effect of the premature reply.
             run(other, "premature write", ["GET", "key"], ("$", None))
@@ -117,7 +137,17 @@ def exercise(case, port, transcript):
             check("disconnect effect", after_eof, ("$", b"4"))
             run(other, "next script", ["EVAL", "return 2", "0"], (":", 2))
             return
-        if case == "inspect":
+        if case in STEPPING:
+            if case == "console-return":
+                run(c, "eval abs", ["eval", "math.abs(-11)"], lines("<retval> 11"))
+                run(c, "eval log", ["eval", "math.log(1)"], lines("<retval> 0"))
+                run(c, "eval tail call", ["eval", "return (function(n) return n + 5 end)(2)"],
+                    lines("<retval> 7"))
+            for i, line in enumerate(stops[1:], 2):
+                reply = run(c, f"stop {i}", ["step"], stop(line, source[line - 1]))
+                if reply[0] != "*" or reply == lines("<endsession>"):
+                    return  # The missing stop is already a transcript failure.
+        elif case == "inspect":
             run(c, "list", ["list"], lines("-> 1   local a = 'hi'", "   2   local n = 3",
                                             "   3   return n+1"))
             run(c, "bad breakpoint", ["b", "8"], lines("Wrong line number."))
@@ -157,7 +187,9 @@ def exercise(case, port, transcript):
                 lines("<redis> lrange l 0 -1", '<reply> ["v1","v2"]',
                       "* Stopped at 4, stop reason = step over", f"-> 4   {script.splitlines()[3]}"))
             run(c, "trace", ["t"], lines("In top level:", f"-> 4   {script.splitlines()[3]}"))
-        run(c, "end marker", ["abort" if case == "abort" else "continue"], lines("<endsession>"))
+        finish = "step" if case in STEPPING else "abort" if case == "abort" else "continue"
+        if run(c, "end marker", [finish], lines("<endsession>")) != lines("<endsession>"):
+            return  # A further stop here would block the final read.
         check("final result", c.read_reply, final)
         check("closed", lambda: bytes(c.buf) or c.sock.recv(1), b"")
         expected = b"4" if case in ("sync", "abort", "extended") else None
