@@ -60,6 +60,8 @@ pub struct ClusterPeerRuntime {
     pub migration_target: bool,
     /// Local observation only. A restart must observe the full delay again.
     pub orphaned_since_ms: Option<u64>,
+    /// Last granted failover vote about this primary, across election epochs.
+    pub last_failover_vote_ms: Option<u64>,
     /// `reporter_node_id -> reported_at_ms`
     pub fail_reports: BTreeMap<String, u64>,
 }
@@ -224,6 +226,8 @@ pub struct ClusterBusRuntimeState {
     pub pending_meets: Vec<PendingClusterMeet>,
     pub last_vote_epoch: u64,
     pub last_vote_time_ms: u64,
+    /// Per-primary vote cooldown when our own replica requests manual failover.
+    pub local_primary_vote_time_ms: Option<u64>,
     /// Last observation of a minority among configured voting primaries.
     /// Kept for replicas too, since a subsequent promotion inherits this risk.
     pub last_minority_time_ms: Option<u64>,
@@ -242,6 +246,8 @@ impl ClusterBusRuntimeState {
         // Redis's clusterUpdateState clocks survive CLUSTER RESET. Clearing
         // topology must not erase a recent partition's admission fence.
         *self = Self {
+            // RESET forgets remote nodes, but Redis retains myself->voted_time.
+            local_primary_vote_time_ms: self.local_primary_vote_time_ms,
             last_minority_time_ms: self.last_minority_time_ms,
             rejoin_fenced: self.rejoin_fenced,
             ..Self::default()
@@ -1473,6 +1479,23 @@ pub fn cluster_bus_on_message(
                     return;
                 }
             }
+            // Redis throttles votes about each primary for twice node-timeout,
+            // even across newer election epochs and manual FORCEACK requests.
+            // Other failed primaries can still elect independently. None means
+            // no vote yet, including when the deterministic clock starts at 0.
+            let previous_vote = if cand_master_id == view.node_id {
+                view.runtime.local_primary_vote_time_ms
+            } else {
+                view.runtime
+                    .peer_runtime
+                    .get(cand_master_id)
+                    .and_then(|primary| primary.last_failover_vote_ms)
+            };
+            if previous_vote.is_some_and(|last| {
+                now_ms.saturating_sub(last) < view.node_timeout_ms.saturating_mul(2)
+            }) {
+                return;
+            }
             // FORCEACK bypasses the failed-primary requirement only. A
             // candidate must never replace a newer owner of any claimed slot,
             // even when that owner is no longer its configured primary.
@@ -1490,6 +1513,15 @@ pub fn cluster_bus_on_message(
             *view.current_epoch = (*view.current_epoch).max(msg.current_epoch);
             view.runtime.last_vote_epoch = msg.current_epoch;
             view.runtime.last_vote_time_ms = now_ms;
+            if cand_master_id == view.node_id {
+                view.runtime.local_primary_vote_time_ms = Some(now_ms);
+            } else {
+                view.runtime
+                    .peer_runtime
+                    .entry(cand_master_id.clone())
+                    .or_default()
+                    .last_failover_vote_ms = Some(now_ms);
+            }
             // Persist lastVoteEpoch even if currentEpoch and all peer metadata
             // were already known. The host must complete this before ACK leaves.
             view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
@@ -1918,6 +1950,123 @@ mod tests {
         assert_eq!(node.runtime.last_vote_epoch, 11);
         assert_eq!(vote_count(&actions), 1);
         assert!(matches!(actions.first(), Some(ClusterBusAction::SaveConfig)));
+    }
+
+    #[test]
+    fn failover_votes_wait_two_timeouts_even_with_new_epochs_and_forceack() {
+        for force in [false, true] {
+            let mut node = voting_node();
+            node.runtime.peer_runtime.get_mut(&id(2)).unwrap().fail = !force;
+            cluster_bus_on_message(
+                &mut node.as_view(),
+                "127.0.0.1",
+                vote_request(4, 10, force),
+                0,
+            );
+            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+            assert_eq!(node.runtime.peer_runtime[&id(2)].last_failover_vote_ms, Some(0));
+
+            cluster_bus_on_message(
+                &mut node.as_view(),
+                "127.0.0.1",
+                vote_request(5, 11, force),
+                3_999,
+            );
+            let actions = cluster_bus_drain_actions(&mut node.as_view());
+            assert_eq!(vote_count(&actions), 0);
+            assert!(actions.contains(&ClusterBusAction::SaveConfig));
+            assert_eq!(node.current_epoch, 11);
+            assert_eq!(node.runtime.last_vote_epoch, 10);
+            assert_eq!(node.runtime.peer_runtime[&id(2)].last_failover_vote_ms, Some(0));
+
+            // Rejected attempts neither consume the newer epoch's vote nor
+            // extend the primary's cooldown; its exact deadline is admissible.
+            cluster_bus_on_message(
+                &mut node.as_view(),
+                "127.0.0.1",
+                vote_request(5, 11, force),
+                4_000,
+            );
+            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+            assert_eq!(node.runtime.peer_runtime[&id(2)].last_failover_vote_ms, Some(4_000));
+            cluster_bus_on_message(
+                &mut node.as_view(),
+                "127.0.0.1",
+                vote_request(4, 12, force),
+                3_999,
+            );
+            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+            cluster_bus_on_message(
+                &mut node.as_view(),
+                "127.0.0.1",
+                vote_request(4, 12, force),
+                8_000,
+            );
+            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+        }
+    }
+
+    #[test]
+    fn failover_vote_cooldowns_are_independent_for_different_primaries() {
+        let mut node = voting_node();
+        let mut candidate = node.peers[&id(4)].clone();
+        candidate.node_id = id(6);
+        candidate.replica_of = Some(id(3));
+        candidate.shard_id = id(3);
+        candidate.port = 7006;
+        candidate.bus_port = 17006;
+        node.peers.insert(id(6), candidate);
+        node.runtime.peer_runtime.entry(id(3)).or_default().fail = true;
+        cluster_bus_on_message(
+            &mut node.as_view(),
+            "127.0.0.1",
+            vote_request(4, 10, false),
+            10_000,
+        );
+        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+
+        let mut request = vote_request(6, 11, false);
+        request.replica_of = Some(id(3));
+        request.config_epoch = 9;
+        request.set_slot(2, false).unwrap();
+        request.set_slot(4, true).unwrap();
+        cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 10_001);
+        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+        assert_eq!(node.runtime.peer_runtime[&id(2)].last_failover_vote_ms, Some(10_000));
+        assert_eq!(node.runtime.peer_runtime[&id(3)].last_failover_vote_ms, Some(10_001));
+
+        cluster_bus_on_message(
+            &mut node.as_view(),
+            "127.0.0.1",
+            vote_request(5, 12, false),
+            10_002,
+        );
+        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+        assert_eq!(node.runtime.last_vote_epoch, 11);
+    }
+
+    #[test]
+    fn manual_failover_cooldown_for_our_own_replicas_survives_bus_reset() {
+        let mut node = voting_node();
+        node.peers.get_mut(&id(4)).unwrap().replica_of = Some(id(1));
+        let mut request = vote_request(4, 10, true);
+        request.replica_of = Some(id(1));
+        request.config_epoch = node.my_config_epoch;
+        request.set_slot(2, false).unwrap();
+        request.set_slot(1, true).unwrap();
+        cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request.clone(), 1_000);
+        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+        assert_eq!(node.runtime.local_primary_vote_time_ms, Some(1_000));
+
+        node.runtime.reset();
+        assert!(node.runtime.peer_runtime.is_empty());
+        assert_eq!(node.runtime.local_primary_vote_time_ms, Some(1_000));
+        request.current_epoch = 11;
+        cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request.clone(), 4_999);
+        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+        cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 5_000);
+        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+        assert_eq!(node.runtime.local_primary_vote_time_ms, Some(5_000));
     }
 
     #[test]
