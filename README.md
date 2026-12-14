@@ -2073,7 +2073,7 @@ The `fr-sentinel` crate is a clean-room reimplementation of Redis Sentinel, mode
 
 Start each peer with its own writable `sentinel.conf` and `--sentinel --config sentinel.conf`. Without configured monitors, `SENTINEL MASTERS` returns an empty list. For a three-peer test use `sentinel monitor mymaster 127.0.0.1 6379 2` with distinct local peer ports. Save each config before changes.
 
-Check `SENTINEL GET-MASTER-ADDR-BY-NAME mymaster` on every peer. The local binary loaded the monitor. The signed release reported no such primary, even when the primary was running. A runtime `SENTINEL MONITOR` worked on both builds. Verify `SENTINEL CKQUORUM mymaster` after peer discovery and again after restart. A prior local three-peer quorum-two failover passed. Split votes and cold restarts from disk need separate verification.
+Check `SENTINEL GET-MASTER-ADDR-BY-NAME mymaster` on every peer. The local binary loaded the monitor. The signed release reported no such primary, even when the primary was running. A runtime `SENTINEL MONITOR` worked on both builds. Verify `SENTINEL CKQUORUM mymaster` after peer discovery and again after restart. A prior local three-peer quorum-two failover passed. The [failover exercise](#following-an-acknowledged-write-through-failover) checks split votes and cold restarts separately.
 
 ### What a Sentinel majority tells you
 
@@ -2094,6 +2094,13 @@ The local executable with SHA-256 prefix `77178c6c` reports three usable monitor
 ten seconds after two stop in the quorum-one case. Redis 7.2.4 reports one.
 Check this case on the binary you intend to run. A successful promotion alone
 cannot establish that the monitor count is accurate.
+
+The [operator status command](#checking-whether-sentinel-can-authorize-failover)
+can check both thresholds while the primary is still available. On a three-monitor
+loopback deployment, Redis 7.2.4 `e837dbb2` and FrankenRedis `617d6a5b` and
+`72c3551d` each reported one usable monitor after two stopped. With quorum one,
+only majority authorization failed. Raising the configured quorum to two made
+both tests fail. The primary continued serving requests throughout this probe.
 
 Peer health and election votes need separate clocks. A monitor should probe its
 peers even while the primary is healthy. The first unanswered `PING` starts the timeout.
@@ -2130,6 +2137,26 @@ configuration. The next election must use a later epoch. After all monitors agre
 on the promoted replica, the test checks the value again. It brings up an empty
 server at the old primary's address, checks that it follows the new primary and
 rejects direct writes, then verifies a second acknowledged write in the reverse direction.
+
+#### Distinguishing a durable vote from a successful switch
+
+The three monitors first vote for three different candidates in epoch 9.
+Each must refuse a second choice for that epoch. The first election must advance
+past 9, and the election after the leader interruption must advance again. For
+the final leader, count distinct voters whose notifications name both the
+winning identity and the winning epoch. A retried notification from the same
+monitor contributes one vote. Two different choices from one voter in the
+same epoch fail the exercise.
+
+After the switch, all three monitors stop. Each restarts alone from its own
+`sentinel.conf` while the other two remain offline. This prevents a live peer
+from teaching a restarted monitor the answer before the first observation.
+Each process must recover its identity, the promoted address, configuration
+epoch, configured quorum and the identities and ports of both other voters.
+Every observed voter for the winner receives two more vote requests, one for
+the preceding epoch and one for the winning epoch. Both replies must withhold
+a fresh vote and retain the saved epoch. Look for `winning-votes` and three
+`cold-monitor` records per engine in the run log.
 
 The pre-release command runs both scenarios on the staged binaries and saves
 `sentinel.log` alongside `live.log`. Check the `below-quorum` observation, compare
@@ -2432,12 +2459,50 @@ Each poll opens a fresh connection, optionally authenticates and requests select
 | `offset_bytes`, `backlog_bytes`, `backlog_capacity_bytes` | The node's replication offset, retained history length and configured capacity in bytes. Compare offsets only within one replication history. |
 | `max_ack_age_s`, `primary_io_age_s` | Largest reported time since an online replica acknowledged the primary, and seconds since upstream I/O on a replica. Neither measures end-to-end write delay. |
 | `monitored_primaries`, `primaries_down`, `tilt`, `queued_scripts` | Local Sentinel counts and tilt flag. Both subjective and objective down reports contribute to the down count. |
+| `min_usable_sentinels`, `quorums_unreachable`, `majorities_unreachable` | With `--check-quorum`, the smallest usable voter count across monitored primaries and the number of primaries failing each threshold. One primary can contribute to both counts. |
 | `cluster_state`, `assigned_slots` | The contacted node's view of cluster health and assigned slots. |
 | `ledger_write_failures`, `recovery_outcome` | Unavailable from these replies. Check the embedded runtime counter and the recovery proof separately. A successful background save cannot establish that a repair succeeded. |
 
 Use `state` and `reasons` together. A fresh complete observation with no detected fault is `healthy` (exit 0). A reported problem such as a failed save, memory at its configured limit, a broken replication link, a syncing replica, Sentinel tilt or failed cluster is `degraded` (exit 1). Denied access, a timeout, lost contact, unsupported versions or missing required measurements produce `unknown` (exit 2). The last sample determines the exit code. Optional or inapplicable measurements can be null or absent. Never substitute zero for them.
 
 For stored rows, require the expected schema and `sampled_ms <= now_ms < expires_ms` before displaying a state. The module's `state_at(sample, now_ms)` performs this check. Expire the display even if the poller stops. The default lifetime is 15 seconds. Each poll shares a two-second deadline across connection, authentication and reads. Each bulk reply is capped at 256 KiB. Use a numeric address to avoid resolver waits. Watch mode sleeps at least one second between polls. Consecutive unknown results double the delay up to 60 seconds or the configured interval, whichever is greater. The next valid observation restores the original interval.
+
+#### Checking whether Sentinel can authorize failover
+
+A reachable primary can have no way to replace it automatically. For example,
+one Sentinel watching a healthy primary with quorum two can report `status=ok`
+and `NOQUORUM` at the same time. To detect that exposure before an outage,
+give the observer `+info` and `+sentinel|ckquorum` on the Sentinel endpoint.
+Set `FR_STATUS_PASSWORD` through the process environment. The example uses
+loopback. The same [TLS and client certificate options](#taking-a-snapshot-through-a-tls-frontend)
+apply when connecting through a frontend.
+
+```bash
+python3 -B scripts/fr_status.py --host 127.0.0.1 --port 26379 \
+  --user observer --check-quorum --timeout 2
+```
+
+The client discovers the monitored names in `INFO`, sends one `SENTINEL CKQUORUM`
+per primary over the same connection and returns aggregate counts. Names stay
+out of the JSON. The whole poll shares one deadline. Without `--check-quorum`,
+an INFO-only account can inspect primary health without the extra requests.
+
+| Three known voters, primary up | Result with `--check-quorum` |
+|---|---|
+| Three usable, quorum two | `healthy` |
+| Three usable, quorum four | `degraded` with `sentinel_no_quorum` |
+| One usable, quorum one | `degraded` with `sentinel_no_majority` |
+| One usable, quorum two | `degraded` with both reasons |
+
+The configured quorum controls agreement on a failure. The majority threshold
+is `floor(known voters / 2) + 1`. The client checks that the usable count and
+majority result agree with the voter count in `INFO`. If membership changes and
+the two replies conflict, the result is `unknown` with `inconsistent_quorum`.
+Denied access, an ordinary data server at the given address, a missing group
+or an incomplete round of replies also prevents a healthy verdict. When the
+primary goes down as well, `primary_down` can appear alongside either quorum
+reason. An affirmative result describes the contacted monitor's view at poll
+time. It cannot guarantee that an eligible replica has the latest write.
 
 #### Testing collection through a restart
 

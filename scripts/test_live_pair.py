@@ -30,6 +30,7 @@ import cluster_admin_parity_gate as admin
 import export_rdb
 import replication_cross_compat_gate as replication
 import rc2_slo_and_rebaseline as slo
+import sentinel_differ
 
 
 def must_reject(message, fn, *args):
@@ -415,6 +416,47 @@ def check_tls_status(work, writer, client, port, run, contexts):
             raise AssertionError(f"unexpected status or leaked metadata in {label}")
 
 
+def check_tls_quorum(work, role, engine, primary, run, contexts):
+    """Prove that a restricted observer can check quorum through a mutual TLS frontend."""
+    _, mutual, cert, client_cert, client_key, passphrase = contexts
+    name = "private-monitor"
+    password = secrets.token_hex(24)
+    with contextlib.ExitStack() as stack:
+        port = sentinel_differ.free_port()
+        conf = work / f"{role}-sentinel.conf"
+        conf.write_text(f"port {port}\nbind 127.0.0.1\n")
+        conf.chmod(0o600)
+        proc, admin = sentinel_differ.launch(stack, role, engine, port, conf)
+        pair.require_ok(admin, "SENTINEL", "MONITOR", name, "127.0.0.1", str(primary), "2")
+        pair.require_ok(admin, "ACL", "SETUSER", "observer", "reset", "on", ">" + password, "+info")
+        for case, state, reason, code in (("denied", "unknown", "restricted", 2),
+                                           ("short", "degraded", "sentinel_no_quorum", 1),
+                                           ("ready", "healthy", None, 0)):
+            if case == "short":
+                pair.require_ok(admin, "ACL", "SETUSER", "observer", "+sentinel|ckquorum")
+            elif case == "ready":
+                pair.require_ok(admin, "SENTINEL", "SET", name, "quorum", "1")
+            label = f"quorum_{role}_{case}"
+            with tls_frontend(mutual, port) as front:
+                run(label, [sys.executable, "-B", "scripts/fr_status.py", "--tls", "--port", front,
+                            "--server-name", "localhost", "--cacert", cert, "--cert", client_cert,
+                            "--key", client_key, "--user", "observer", "--check-quorum"],
+                    code, f'"state":"{state}"', auth=password, key_password=passphrase)
+            path = work / f"{label}.log"
+            sample = read_report(path)
+            metrics = sample["metrics"]
+            if (sample["reasons"] != ([reason] if reason else [])
+                    or any(word in path.read_text() for word in (name, "observer", "localhost", "127.0.0.1"))
+                    or (code == 2 and metrics)
+                    or (code != 2 and (sample["role"] != "sentinel" or metrics["primaries_down"] != 0
+                                       or metrics["monitored_primaries"] != 1
+                                       or metrics["min_usable_sentinels"] != 1
+                                       or metrics["quorums_unreachable"] != int(case == "short")
+                                       or metrics["majorities_unreachable"] != 0))):
+                raise AssertionError(f"unexpected quorum result or leaked metadata in {label}")
+        pair.require_server_pid(admin, proc.pid)
+
+
 def check_tls_export(work, writer, client, port, backup, run, contexts):
     ctx, mutual, cert, client_cert, client_key, passphrase = contexts
     password = secrets.token_hex(24)
@@ -524,6 +566,8 @@ def check_operator_lifecycle(work, candidate, run):
         "sentinel-down", "primary-lost", "disconnected-0", "disconnected-1",
         "disconnected-2", "restarted", "watch-resumed", "sentinel-recovered",
         "cluster-denied", "cluster-unassigned", "cluster-assigned",
+        "quorum-wrong-endpoint", "quorum-denied", "quorum-unreachable",
+        "quorum-mixed", "quorum-recovered", "quorum-and-primary-down",
     }
     try:
         rows = [json.loads(line) for line in (work / "operator_lifecycle.log").read_text().splitlines()
@@ -642,6 +686,7 @@ def check_client_transfer(work, engines, run):
             run(f"export_{writer}_reuse", command, 1, "destination already exists")
             snapshots.append((writer, snapshot, original))
             check_tls_status(work, writer, client, port, run, contexts)
+            check_tls_quorum(work, writer, engines[writer], port, run, contexts)
             snapshots.extend(check_tls_export(work, writer, client, port, backup, run, contexts))
             pair.require_server_pid(client, server.pid)
         verify = [*backup, "--verify", snapshot, "--sha256"]

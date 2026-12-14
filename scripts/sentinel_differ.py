@@ -30,6 +30,7 @@ import re
 import sys
 import time
 import _live_pair as pair
+import fr_status
 from rc2_whole_system_qualification import (
     RespClient, RespError, parse_info_map, sha256_file, wait_port_ready, wait_until,
 )
@@ -343,6 +344,24 @@ def election(streams, timeout):
     return peer, epochs[0]
 
 
+def check_quorum_view(peer, stage, usable, *, quorum=True, majority=True):
+    """Compare the public, redacted view with the live topology and raw CKQUORUM."""
+    row = fr_status.poll(HOST, peer.port, None, None, 2, 15, check_quorum=True)
+    reasons = []
+    if not majority:
+        reasons.append("sentinel_no_majority")
+    if not quorum:
+        reasons.append("sentinel_no_quorum")
+    metrics = row["metrics"]
+    trace("quorum-view", stage=stage, engine=peer.role, port=peer.port, sample=row)
+    require(row["role"] == "sentinel" and row["state"] == ("degraded" if reasons else "healthy")
+            and row["reasons"] == reasons and metrics["monitored_primaries"] == 1
+            and metrics["primaries_down"] == 0 and metrics["min_usable_sentinels"] == usable
+            and metrics["quorums_unreachable"] == int(not quorum)
+            and metrics["majorities_unreachable"] == int(not majority),
+            f"{stage}: status disagrees with topology")
+
+
 def isolate(peers):
     # Redis tests/sentinel/tests/06-ckquorum.tcl separates the configured
     # detection quorum from authorization by a majority of known monitors.
@@ -352,11 +371,13 @@ def isolate(peers):
         reply = peer.client.cmd("SENTINEL", "CKQUORUM", "m1")
         require(reply[0] == "+" and reply[1].startswith("OK 3 usable"), repr(reply))
         pair.require_ok(peer.client, "SENTINEL", "FLUSHCONFIG")
+    check_quorum_view(survivor, "healthy", 3)
     pair.require_ok(client, "SENTINEL", "SET", "m1", "quorum", "4")
     reply = client.cmd("SENTINEL", "CKQUORUM", "m1")
     trace("quorum-unreachable", reply=reply)
     require(reply[0] == "-" and reply[1].startswith("NOQUORUM 3 usable")
             and "specified quorum" in reply[1], repr(reply))
+    check_quorum_view(survivor, "configured-quorum", 3, quorum=False)
     pair.require_ok(client, "SENTINEL", "SET", "m1", "quorum", "1")
     for peer in peers[1:]:
         crash(peer.proc)
@@ -367,9 +388,45 @@ def isolate(peers):
             break
         time.sleep(0.1)
     trace("majority-unreachable", reply=reply)
+    isolated = reply[0] == "-" and reply[1].startswith("NOQUORUM 1 usable")
+    if isolated:
+        check_quorum_view(survivor, "majority", 1, majority=False)
     # Keep collecting promotion evidence even if this independent probe fails.
     pair.require_ok(client, "SENTINEL", "SET", "m1", "quorum", "2")
+    if isolated:
+        both = client.cmd("SENTINEL", "CKQUORUM", "m1")
+        trace("neither-reachable", reply=both)
+        require(both[0] == "-" and both[1].startswith("NOQUORUM 1 usable")
+                and "specified quorum" in both[1] and "majority" in both[1], repr(both))
+        check_quorum_view(survivor, "both", 1, quorum=False, majority=False)
     return reply
+
+
+def cold_monitors(peers, target, term, voters):
+    # Stop every monitor before reopening any. A running peer can otherwise
+    # repair a stale address or epoch through the hello channel.
+    for peer in peers:
+        crash(peer.proc)
+    for peer in peers:
+        previous = peer.proc.pid
+        peer.boot()
+        master = peer.master()
+        require(peer.proc.pid != previous and peer.address() == address(target)
+                and master["port"] == str(target) and master["config-epoch"] == str(term)
+                and master["quorum"] == "2", "lost primary, epoch or quorum during cold restart")
+        kind, rows = peer.client.cmd("SENTINEL", "SENTINELS", "m1")
+        expected = {(p.identity, str(p.port)) for p in peers if p is not peer}
+        require(kind == "*" and rows and len(rows) == len(expected), "lost peer count on restart")
+        others = [fields(row) for row in rows]
+        require({(p["runid"], p["port"]) for p in others} == expected, "changed voter set on restart")
+        if peer.identity in voters:
+            peer.primary = target
+            peer.vote(term - 1, "e" * 40, "*", term)
+            peer.vote(term, "f" * 40, "*", term)
+        trace("cold-monitor", engine=peer.role, port=peer.port, previous_pid=previous,
+              pid=peer.proc.pid, identity=peer.identity, epoch=term, primary=target,
+              peers=len(others), vote_replay_checked=peer.identity in voters)
+        crash(peer.proc)
 
 
 def automatic_failover(stack, role, engine):
@@ -415,6 +472,7 @@ def automatic_failover(stack, role, engine):
     first = election(streams, 25)
     require(first, "no election after restoring quorum")
     leader, epoch = first
+    require(epoch > 9, "leader claimed the deliberately split vote")
     crash(leader.proc)
     require(replication(replica)["role"] == "slave", "missed pre-promotion window")
     leader.boot()
@@ -446,6 +504,7 @@ def automatic_failover(stack, role, engine):
             "former primary accepted a divergent write after convergence")
     watermark(replica, returning, "after")
     require(returning.cmd("GET", "before") == ("$", b"acknowledged"), "old data missing")
+    voters = set()
     for peer in peers:
         actor = "leader" if peer is winner else "observer"
         peer.check_hook("reconfig", peer.mode, f"m1|{actor}|start|{HOST}|{port}|{HOST}|{target}")
@@ -453,19 +512,27 @@ def automatic_failover(stack, role, engine):
         trace("votes", port=peer.port, votes=votes)
         choices = {}
         for line in votes:
-            candidate, number = line.removeprefix("+vote-for-leader|").split()
+            match = re.fullmatch(r"\+vote-for-leader\|([a-f0-9]{40}) ([1-9][0-9]*)", line)
+            require(match, "malformed vote notification")
+            candidate, number = match.groups()
             require(choices.setdefault(number, candidate) == candidate,
                     f"peer {peer.port} voted twice in epoch {number}")
+        if choices.get(str(term)) == winner.identity:
+            voters.add(peer.identity)
         require(f"sentinel config-epoch m1 {term}" in lines(peer.conf) and
                 f"sentinel monitor m1 {HOST} {target} 2" in lines(peer.conf),
                 f"peer {peer.port} did not save new primary and epoch")
         reply = peer.client.cmd("SENTINEL", "CKQUORUM", "m1")
         require(reply[0] == "+" and reply[1].startswith("OK 3 usable"), repr(reply))
     require(not election(streams, 0), "additional leader elected")
+    trace("winning-votes", engine=role, epoch=term, leader=winner.identity, voters=sorted(voters))
+    require(len(voters) > len(peers) // 2, "missing majority of distinct votes for the final leader")
+    check_quorum_view(survivor, "rejoined", 3)
     trace("rejoined", port=port, role="slave", upstream=target)
     require(majority[0] == "-" and majority[1].startswith("NOQUORUM 1 usable")
             and "majority" in majority[1] and "specified quorum" not in majority[1],
             f"CKQUORUM with two monitors offline: {majority}")
+    cold_monitors(peers, target, term, voters)
 
 
 def main():
@@ -477,7 +544,7 @@ def main():
     if flags.topology:
         for role, engine in (("oracle", oracle), ("candidate", candidate)):
             for case in (manual_failover, automatic_failover):
-                trace("scenario", engine=role, scenario=case.__name__, schedule="fixed-v1")
+                trace("scenario", engine=role, scenario=case.__name__, schedule="fixed-v2")
                 with ExitStack() as stack:
                     case(stack, role, engine)
                 trace("pass", engine=role, scenario=case.__name__)

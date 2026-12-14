@@ -83,6 +83,46 @@ class StatusTests(unittest.TestCase):
                 fr_status.request(a, start + 0.05, fr_status.INFO)
             self.assertLess(time.monotonic() - start, 1)
 
+    def test_quorum_requires_complete_consistent_replies(self):
+        success = b"+OK 2 usable Sentinels. Quorum and failover authorization can be reached\r\n"
+        line = "name=hidden,status=ok,address=localhost:1,slaves=0,sentinels=3"
+        one = dict(redis_mode="sentinel", sentinel_masters="1", master0=line)
+        for reply, reason in [
+                (b"+OK\r\n", "invalid_quorum_reply"),
+                (b"$3\r\n123\r\n", "invalid_quorum_reply"),
+                (b"-NOQUORUM 1 usable Sentinels. hidden\r\n", "invalid_quorum_reply"),
+                (b"-NOPERM hidden\r\n", "restricted"),
+                (success.replace(b"2 usable", b"0 usable"), "invalid_quorum_reply"),
+                (success.replace(b"2 usable", b"1 usable"), "inconsistent_quorum"),
+                (success.replace(b"2 usable", b"4 usable"), "inconsistent_quorum"),
+                (success + b"+OK\r\n", "invalid_quorum_reply")]:
+            with self.subTest(reply=reply):
+                a, b = socket.socketpair()
+                with a, b:
+                    b.sendall(reply)
+                    with self.assertRaisesRegex(fr_status.Unavailable, "^" + reason + "$"):
+                        fr_status.sentinel_quorums(a, time.monotonic() + 1, one)
+        for info in (dict(one, sentinel_masters="0"), dict(one, sentinel_masters="1025"),
+                     dict(one, sentinel_masters="2"), dict(one, master1=line),
+                     dict(one, sentinel_masters="2", master1=line),
+                     dict(one, master0=line.replace("status=ok", "status=ok,status=odown")),
+                     dict(one, master0="status=ok,sentinels=3")):
+            with self.assertRaisesRegex(fr_status.Unavailable, "^incomplete_sentinel$"):
+                fr_status.sentinel_quorums(None, time.monotonic() + 1, info)
+
+    def test_quorum_keeps_name_bytes_private_and_exact(self):
+        name = b"west,\xc3\xa9-\xff"
+        info = fr_status.fields(b"redis_mode:sentinel\r\nsentinel_masters:1\r\nmaster0:name=" + name
+                                + b",status=ok,address=localhost:1,slaves=0,sentinels=1\r\n")
+        a, b = socket.socketpair()
+        with a, b:
+            b.settimeout(1)
+            b.sendall(b"+OK 1 usable Sentinels. Quorum and failover authorization can be reached\r\n")
+            self.assertEqual(fr_status.sentinel_quorums(a, time.monotonic() + 1, info), [(1, False, False)])
+            a.shutdown(socket.SHUT_WR)
+            with b.makefile("rb") as stream:
+                self.assertEqual(stream.read(), b"*3\r\n$8\r\nSENTINEL\r\n$8\r\nCKQUORUM\r\n$9\r\n" + name + b"\r\n")
+
 
 def require(condition, label):
     if not condition:
@@ -178,6 +218,9 @@ def exercise(binary):
         require(row["metrics"]["get_p99_us"] is not None, "seed latency missing")
         memory = parse_info_map(admin.cmd_ok("INFO", "memory"))
         check("standalone", row, "healthy", {"max_bytes": int(memory["maxmemory"])})
+        wrong = fr_status.poll("127.0.0.1", port, user, password, 1, 15, check_quorum=True)
+        require(wrong["reasons"] == ["expected_sentinel"] and not wrong["metrics"], "wrong endpoint")
+        check("quorum-wrong-endpoint", wrong, "unknown", {})
         admin.cmd_ok("ACL", "SETUSER", user, "-info")
         denied = read(port)
         require(denied["reasons"] == ["restricted"] and not denied["metrics"], "ACL denial")
@@ -235,8 +278,47 @@ def exercise(binary):
             require(row["role"] == "sentinel", "sentinel role")
 
         sentinel_check("sentinel", False)
+
+        def verify_quorum(label, expected, reasons, reference):
+            result = subprocess.run(
+                [sys.executable, "-B", str(script), "--port", str(sp), "--user", user, "--check-quorum"],
+                env=dict(os.environ, FR_STATUS_PASSWORD=password), capture_output=True, timeout=5)
+            try:
+                sample = json.loads(result.stdout)
+            except ValueError:
+                raise AssertionError(label + " invalid JSON") from None
+            check(label, sample, expected, reference)
+            require(result.returncode == {"healthy": 0, "degraded": 1, "unknown": 2}[expected]
+                    and not result.stderr, label + " CLI exit")
+            require(sample["reasons"] == reasons, label + " reasons")
+            if expected == "unknown":
+                require(not sample["metrics"], label + " partial metrics")
+
+        verify_quorum("quorum-denied", "unknown", ["restricted"], {})
+        sentinel.cmd_ok("ACL", "SETUSER", user, "+sentinel|ckquorum")
+        with closing(RespClient(sp, timeout=2)) as observer:
+            observer.cmd_ok("AUTH", user, password)
+            kind, error = observer.cmd("SENTINEL", "MYID")
+            require(kind == "-" and error.startswith("NOPERM"), "observer got unrelated Sentinel access")
+            kind, error = observer.cmd("SENTINEL", "CKQUORUM", marker)
+            require(kind == "-" and error.startswith("NOQUORUM 1 usable"), "configured quorum")
+        reference = dict(monitored_primaries=1, primaries_down=0, min_usable_sentinels=1,
+                         quorums_unreachable=1, majorities_unreachable=0)
+        verify_quorum("quorum-unreachable", "degraded", ["sentinel_no_quorum"], reference)
+        _, second, _ = launch()
+        other = marker + ",secondary"
+        sentinel.cmd_ok("SENTINEL", "MONITOR", other, "127.0.0.1", str(second), "1")
+        verify_quorum("quorum-mixed", "degraded", ["sentinel_no_quorum"],
+                      dict(reference, monitored_primaries=2))
+        sentinel.cmd_ok("SENTINEL", "REMOVE", other)
+        sentinel.cmd_ok("SENTINEL", "SET", marker, "quorum", "1")
+        verify_quorum("quorum-recovered", "healthy", [], dict(reference, quorums_unreachable=0))
+        sentinel.cmd_ok("SENTINEL", "SET", marker, "quorum", "2")
         stop_proc(primary)
         sentinel_check("sentinel-down", True)
+        verify_quorum("quorum-and-primary-down", "degraded", ["primary_down", "sentinel_no_quorum"],
+                      dict(reference, primaries_down=1))
+        sentinel.cmd_ok("ACL", "SETUSER", user, "-sentinel|ckquorum")
         wait_until("link down", lambda: replication(reader)["master_link_status"] == "down",
                    timeout=8)
         replica_check("primary-lost", rp, reader, "degraded", "slave")

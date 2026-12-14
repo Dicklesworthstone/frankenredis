@@ -33,8 +33,23 @@ def remaining(deadline):
     return seconds
 
 
+def quorum_reply(head):
+    """Decode the two independent reasons in Redis 7.2 SENTINEL CKQUORUM."""
+    match = re.fullmatch(rb"(\+OK|-NOQUORUM) ([1-9][0-9]{0,9}) usable Sentinels\. (.+)", head)
+    if not match:
+        raise Unavailable("invalid_quorum_reply")
+    prefix, count, detail = match.groups()
+    quorum = b"Not enough available Sentinels to reach the specified quorum for this master"
+    majority = b"Not enough available Sentinels to reach the majority and authorize a failover"
+    if prefix == b"+OK" and detail == b"Quorum and failover authorization can be reached":
+        return int(count), False, False
+    if prefix == b"-NOQUORUM" and detail in (quorum, majority, quorum + b". " + majority):
+        return int(count), quorum in detail, majority in detail
+    raise Unavailable("invalid_quorum_reply")
+
+
 def request(sock, deadline, args):
-    """Only AUTH status and bulk replies. Cap both frame length and elapsed time."""
+    """Bound each RESP frame and share the poll deadline across all commands."""
     sock.settimeout(remaining(deadline))
     sock.sendall(encode_command(args))
     data = bytearray()
@@ -51,6 +66,11 @@ def request(sock, deadline, args):
             raise Unavailable("invalid_reply")
         receive(1024 - len(data))
     head, _, body = data.partition(b"\r\n")
+    if args[:2] == ("SENTINEL", "CKQUORUM") and (
+            not head.startswith(b"-") or head.startswith(b"-NOQUORUM ")):
+        if body:
+            raise Unavailable("invalid_quorum_reply")
+        return quorum_reply(head)
     if head.startswith(b"-"):
         code = bytes(head[1:].split(b" ", 1)[0])
         raise Unavailable({
@@ -76,7 +96,9 @@ def request(sock, deadline, args):
 
 def fields(payload):
     result = {}
-    for line in payload.decode("ascii", "replace").split("\r\n"):
+    # Preserve bytes in Sentinel names for CKQUORUM. The other fields are
+    # projected through ASCII-only parsers before appearing in a sample.
+    for line in payload.decode("latin-1").split("\r\n"):
         if not line or line.startswith("#"):
             continue
         key, sep, value = line.partition(":")
@@ -111,7 +133,38 @@ def choice(raw, *allowed):
     return raw if raw in allowed else None
 
 
-def observations(info, cluster, expect_replicas):
+def sentinel_quorums(sock, deadline, info):
+    """Use only the monitored names in this poll. Never put names in the sample."""
+    if info.get("redis_mode") != "sentinel":
+        raise Unavailable("expected_sentinel")
+    count = number(info.get("sentinel_masters"))
+    if (not count or count > MAX_PEERS
+            or sum(bool(re.fullmatch(r"master[0-9]+", k)) for k in info) != count):
+        raise Unavailable("incomplete_sentinel")
+    groups = {}
+    for i in range(count):
+        # A name may contain a comma. Split at the actual status suffix.
+        line = info.get(f"master{i}", "")
+        label, sep, suffix = line.rpartition(",status=")
+        name = label.removeprefix("name=").encode("latin-1")
+        voters = number(member(suffix, "sentinels"))
+        if (not sep or not label.startswith("name=") or not name or name in groups or not voters
+                or member(line, "status") not in ("ok", "sdown", "odown")):
+            raise Unavailable("incomplete_sentinel")
+        groups[name] = voters
+    results = []
+    for name, voters in groups.items():
+        result = request(sock, deadline, ("SENTINEL", "CKQUORUM", name))
+        usable, _, no_majority = result
+        # Membership can change between INFO and CKQUORUM. Do not mix
+        # observations that disagree on whether a majority is reachable.
+        if usable > voters or no_majority != (2 * usable <= voters):
+            raise Unavailable("inconsistent_quorum")
+        results.append(result)
+    return results
+
+
+def observations(info, cluster, expect_replicas, *, quorums=None):
     """Project typed values only. Raw server strings can contain sensitive data."""
     version = info.get("redis_version", "")
     if not re.fullmatch(r"7\.2\.[0-9]{1,3}", version):
@@ -153,6 +206,16 @@ def observations(info, cluster, expect_replicas):
             missing.append("incomplete_sentinel")
         if tilt == "1":
             faults.append("sentinel_tilt")
+        if quorums is not None:
+            if not quorums or len(quorums) != masters:
+                raise Unavailable("incomplete_sentinel")
+            metrics.update(min_usable_sentinels=min(n for n, _, _ in quorums),
+                           quorums_unreachable=sum(q for _, q, _ in quorums),
+                           majorities_unreachable=sum(m for _, _, m in quorums))
+            if metrics["quorums_unreachable"]:
+                faults.append("sentinel_no_quorum")
+            if metrics["majorities_unreachable"]:
+                faults.append("sentinel_no_majority")
         if masters and masters <= MAX_PEERS:
             states = [member(info.get(f"master{i}", ""), "status") for i in range(masters)]
             if any(state not in ("ok", "sdown", "odown") for state in states):
@@ -246,7 +309,7 @@ def state_at(sample, now_ms):
 
 
 def poll(address, port, user, password, timeout, max_age, expect_replicas=0, *,
-         tls_context=None, server_name=None):
+         tls_context=None, server_name=None, check_quorum=False):
     started = time.monotonic()
     deadline = started + timeout
     sampled = time.time_ns() // 1_000_000
@@ -265,10 +328,11 @@ def poll(address, port, user, password, timeout, max_age, expect_replicas=0, *,
                     raise Unavailable("password_required")
                 request(sock, deadline, ("AUTH", user.encode(), password.encode()))
             info = fields(request(sock, deadline, INFO))
+            quorums = sentinel_quorums(sock, deadline, info) if check_quorum else None
             cluster = {}
             if info.get("redis_mode") == "cluster":
                 cluster = fields(request(sock, deadline, ("CLUSTER", "INFO")))
-            view = observations(info, cluster, expect_replicas)
+            view = observations(info, cluster, expect_replicas, quorums=quorums)
             remaining(deadline)
     except Unavailable as exc:
         reason = str(exc)
@@ -310,7 +374,10 @@ def main(argv=None):
     add_tls_options(parser)
     parser.add_argument("--timeout", type=float, default=2, help="whole poll budget in seconds")
     parser.add_argument("--max-age", type=int, default=15, help="sample lifetime in seconds")
-    parser.add_argument("--expect-replicas", type=int, default=0, help="minimum connected on a primary")
+    topology = parser.add_mutually_exclusive_group()
+    topology.add_argument("--expect-replicas", type=int, default=0, help="minimum connected on a primary")
+    topology.add_argument("--check-quorum", action="store_true",
+                          help="require Sentinel and check failover authorization for every monitored primary")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="poll repeatedly, minimum 1s")
     parser.add_argument("--count", type=int, help="stop after this many polls with --watch")
     args = parser.parse_args(argv)
@@ -336,7 +403,8 @@ def main(argv=None):
     attempts = failures = 0
     while True:
         sample = poll(args.host, args.port, args.user, password, args.timeout,
-                      args.max_age, args.expect_replicas, tls_context=context, server_name=args.server_name)
+                      args.max_age, args.expect_replicas, tls_context=context, server_name=args.server_name,
+                      check_quorum=args.check_quorum)
         attempts += 1
         failures = failures + 1 if sample["state"] == "unknown" else 0
         done = not args.watch or attempts == args.count
