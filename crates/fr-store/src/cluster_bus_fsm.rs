@@ -989,6 +989,7 @@ fn begin_failover_election(view: &mut ClusterBusView<'_>, now_ms: u64, force_ack
     view.runtime.election.force_ack = force_ack;
     view.runtime.election.votes.clear();
     view.runtime.election.manual_waiting_pause = false;
+    view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
 
     let mut req = build_base_message(view, ClusterBusMessageKind::FailoverAuthRequest);
     if force_ack {
@@ -1123,11 +1124,6 @@ pub fn cluster_bus_on_message(
     }
     view.runtime.stats.record_received(msg.kind);
 
-    // Monotonic cluster currentEpoch.
-    if msg.current_epoch > *view.current_epoch {
-        *view.current_epoch = msg.current_epoch;
-    }
-
     let sender_ip = msg
         .ip
         .map(|ip| ip.to_string())
@@ -1143,6 +1139,42 @@ pub fn cluster_bus_on_message(
         return;
     }
 
+    let should_learn = matches!(
+        msg.kind,
+        ClusterBusMessageKind::Meet | ClusterBusMessageKind::Ping | ClusterBusMessageKind::Pong
+    );
+    // Persist a newer currentEpoch even when the packet is later
+    // rejected. Otherwise a restart can accept requests from an older term.
+    if msg.current_epoch > *view.current_epoch
+        && (should_learn || view.peers.contains_key(&msg.sender))
+    {
+        *view.current_epoch = msg.current_epoch;
+        view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+    }
+
+    if msg.kind == ClusterBusMessageKind::FailoverAuthRequest {
+        // An election request cannot introduce a candidate or change its
+        // replication parent. Learn those relationships through heartbeats
+        // first, as Redis's known-node vote path requires.
+        let known_replica = view.peers.get(&msg.sender).is_some_and(|candidate| {
+            candidate.replica_of.is_some()
+                && candidate.replica_of.as_deref() == msg.replica_of.as_deref()
+        });
+        let known_primary = msg.replica_of.as_deref().is_some_and(|primary| {
+            (primary == view.node_id && view.replica_of.is_none())
+                || view
+                    .peers
+                    .get(primary)
+                    .is_some_and(|peer| peer.replica_of.is_none())
+        });
+        if !known_replica
+            || !known_primary
+            || msg.flags & (NODE_PRIMARY | NODE_REPLICA) != NODE_REPLICA
+        {
+            return;
+        }
+    }
+
     // Clear any matching pending MEET once we hear from that endpoint.
     view.runtime
         .pending_meets
@@ -1150,10 +1182,6 @@ pub fn cluster_bus_on_message(
 
     // Upsert known peer on MEET, PING, PONG (or update existing peer on any message).
     let mut topology_changed = false;
-    let should_learn = matches!(
-        msg.kind,
-        ClusterBusMessageKind::Meet | ClusterBusMessageKind::Ping | ClusterBusMessageKind::Pong
-    );
     if should_learn && !view.peers.contains_key(&msg.sender) {
         let shard_id = msg
             .extensions
@@ -1433,16 +1461,27 @@ pub fn cluster_bus_on_message(
                 if !view.runtime.peer_is_fail(cand_master_id) {
                     return;
                 }
-                if let Some(master) = view.peers.get(cand_master_id)
-                    && msg.config_epoch < master.config_epoch
-                {
-                    return;
-                }
+            }
+            // FORCEACK bypasses the failed-primary requirement only. A
+            // candidate must never replace a newer owner of any claimed slot,
+            // even when that owner is no longer its configured primary.
+            let stale_local_claim = *view.my_config_epoch > msg.config_epoch
+                && view.assigned_slots.iter().any(|slot| msg.owns_slot(*slot));
+            let stale_remote_claim = view.peers.values().any(|owner| {
+                owner.replica_of.is_none()
+                    && owner.config_epoch > msg.config_epoch
+                    && owner.slots.iter().any(|slot| msg.owns_slot(*slot))
+            });
+            if stale_local_claim || stale_remote_claim {
+                return;
             }
             // Grant vote!
             *view.current_epoch = (*view.current_epoch).max(msg.current_epoch);
             view.runtime.last_vote_epoch = msg.current_epoch;
             view.runtime.last_vote_time_ms = now_ms;
+            // Persist lastVoteEpoch even if currentEpoch and all peer metadata
+            // were already known. The host must complete this before ACK leaves.
+            view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
             let mut ack = build_base_message(view, ClusterBusMessageKind::FailoverAuthAck);
             ack.current_epoch = msg.current_epoch;
             emit_send(view, Some(msg.sender), sender_ip, sender_bus_port, ack);
@@ -1777,6 +1816,215 @@ mod tests {
 
     fn id(n: u8) -> String {
         format!("{n:040x}")
+    }
+
+    fn voting_node() -> ClusterBusNode {
+        let mut node = ClusterBusNode::new(id(1), id(1), "127.0.0.1".into(), 7001, 17001);
+        node.current_epoch = 10;
+        node.my_config_epoch = 8;
+        node.assigned_slots.insert(1);
+        for (n, parent, epoch, slots) in [
+            (2, None, 5, BTreeSet::from([2, 3])),
+            (3, None, 9, BTreeSet::from([4])),
+            (4, Some(2), 0, BTreeSet::new()),
+            (5, Some(2), 0, BTreeSet::new()),
+        ] {
+            node.peers.insert(
+                id(n),
+                ClusterPeer {
+                    node_id: id(n),
+                    shard_id: id(parent.unwrap_or(n)),
+                    replica_of: parent.map(id),
+                    ip: "127.0.0.1".into(),
+                    port: 7000 + u16::from(n),
+                    bus_port: 17000 + u16::from(n),
+                    hostname: None,
+                    config_epoch: epoch,
+                    replication_offset: 0,
+                    slots,
+                    auxiliary: BTreeMap::new(),
+                },
+            );
+        }
+        node.runtime.peer_runtime.entry(id(2)).or_default().fail = true;
+        node
+    }
+
+    fn vote_request(candidate: u8, current_epoch: u64, force: bool) -> ClusterBusMessage {
+        let mut request =
+            ClusterBusMessage::new(ClusterBusMessageKind::FailoverAuthRequest, id(candidate));
+        request.replica_of = Some(id(2));
+        request.flags = NODE_REPLICA;
+        request.ip = Some("127.0.0.1".parse().unwrap());
+        request.port = 7000 + u16::from(candidate);
+        request.bus_port = 17000 + u16::from(candidate);
+        request.current_epoch = current_epoch;
+        request.config_epoch = 5;
+        request.set_slot(2, true).unwrap();
+        if force {
+            request.message_flags[0] |= MESSAGE_FORCEACK;
+        }
+        request
+    }
+
+    fn vote_count(actions: &[ClusterBusAction]) -> usize {
+        actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    ClusterBusAction::Send { message, .. }
+                        if message.kind == ClusterBusMessageKind::FailoverAuthAck
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn failover_vote_persists_even_when_the_epoch_and_topology_are_already_known() {
+        let mut node = voting_node();
+        let request = vote_request(4, 10, false);
+        cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 1_000);
+        let actions = cluster_bus_drain_actions(&mut node.as_view());
+        assert_eq!(node.runtime.last_vote_epoch, 10);
+        assert_eq!(vote_count(&actions), 1);
+        assert!(matches!(actions.first(), Some(ClusterBusAction::SaveConfig)));
+
+        cluster_bus_on_message(
+            &mut node.as_view(),
+            "127.0.0.1",
+            vote_request(5, 10, false),
+            1_001,
+        );
+        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+        cluster_bus_on_message(
+            &mut node.as_view(),
+            "127.0.0.1",
+            vote_request(5, 11, false),
+            10_000,
+        );
+        let actions = cluster_bus_drain_actions(&mut node.as_view());
+        assert_eq!(node.runtime.last_vote_epoch, 11);
+        assert_eq!(vote_count(&actions), 1);
+        assert!(matches!(actions.first(), Some(ClusterBusAction::SaveConfig)));
+    }
+
+    #[test]
+    fn failover_forceack_never_overrides_a_newer_claimed_slot_owner() {
+        for force in [false, true] {
+            for owner in ["parent", "local", "remote"] {
+                let mut node = voting_node();
+                let mut request = vote_request(4, 11, force);
+                match owner {
+                    "parent" => node.peers.get_mut(&id(2)).unwrap().config_epoch = 6,
+                    "local" => request.set_slot(1, true).unwrap(),
+                    "remote" => request.set_slot(4, true).unwrap(),
+                    _ => unreachable!(),
+                }
+                if force {
+                    node.runtime.peer_runtime.get_mut(&id(2)).unwrap().fail = false;
+                }
+                cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 1_000);
+                assert_eq!(
+                    vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+                    0,
+                    "force={force}, owner={owner}"
+                );
+                assert_eq!(node.runtime.last_vote_epoch, 0);
+            }
+
+            let mut node = voting_node();
+            let mut request = vote_request(4, 11, force);
+            request.set_slot(500, true).unwrap(); // No configured owner to supersede.
+            if force {
+                node.runtime.peer_runtime.get_mut(&id(2)).unwrap().fail = false;
+            }
+            cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 1_000);
+            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+
+            // A live primary can vote for its own established replica during
+            // manual failover, while ordinary failure detection must refuse it.
+            let mut node = voting_node();
+            node.peers.get_mut(&id(4)).unwrap().replica_of = Some(id(1));
+            let mut request = vote_request(4, 11, force);
+            request.replica_of = Some(id(1));
+            request.config_epoch = node.my_config_epoch;
+            request.set_slot(2, false).unwrap();
+            request.set_slot(1, true).unwrap();
+            cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 1_000);
+            assert_eq!(
+                vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+                usize::from(force),
+            );
+        }
+    }
+
+    #[test]
+    fn failover_requires_an_established_replica_and_preserves_higher_terms() {
+        for invalid in ["unknown", "new-parent", "primary", "role-flags"] {
+            let mut node = voting_node();
+            let mut request = vote_request(4, 11, true);
+            match invalid {
+                "unknown" => request.sender = id(99),
+                "new-parent" => request.replica_of = Some(id(3)),
+                "primary" => request.sender = id(3),
+                "role-flags" => request.flags = NODE_PRIMARY,
+                _ => unreachable!(),
+            }
+            cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 1_000);
+            assert_eq!(
+                vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+                0,
+                "{invalid}"
+            );
+            assert_eq!(node.runtime.last_vote_epoch, 0);
+            assert_eq!(node.peers[&id(4)].replica_of, Some(id(2)));
+            assert!(node.peers[&id(3)].replica_of.is_none());
+        }
+
+        let mut node = voting_node();
+        let mut stale_claim = vote_request(4, 20, true);
+        stale_claim.set_slot(4, true).unwrap();
+        cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", stale_claim, 1_000);
+        let actions = cluster_bus_drain_actions(&mut node.as_view());
+        assert_eq!(vote_count(&actions), 0);
+        assert!(actions.contains(&ClusterBusAction::SaveConfig));
+        assert_eq!(node.current_epoch, 20);
+        cluster_bus_on_message(
+            &mut node.as_view(),
+            "127.0.0.1",
+            vote_request(4, 19, true),
+            2_000,
+        );
+        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+        cluster_bus_on_message(
+            &mut node.as_view(),
+            "127.0.0.1",
+            vote_request(4, 21, true),
+            10_000,
+        );
+        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+    }
+
+    #[test]
+    fn starting_an_election_persists_its_term_before_requesting_votes() {
+        let mut candidate = voting_node();
+        candidate.replica_of = Some(id(2));
+        candidate.assigned_slots.clear();
+        cluster_bus_start_manual_failover(
+            &mut candidate.as_view(),
+            ClusterFailoverMode::Force,
+            1_000,
+        )
+        .unwrap();
+        let actions = cluster_bus_drain_actions(&mut candidate.as_view());
+        assert!(matches!(actions.first(), Some(ClusterBusAction::SaveConfig)));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            ClusterBusAction::Broadcast(message)
+                if message.kind == ClusterBusMessageKind::FailoverAuthRequest
+                    && message.current_epoch == 11
+        )));
     }
 
     // Primary 1 never had a replica. Primary 2 has replicas 4 and 5,
