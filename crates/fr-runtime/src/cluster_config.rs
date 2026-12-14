@@ -706,6 +706,8 @@ mod tests {
     const SHARD: &str = "abcdef0123456789abcdef0123456789abcdef01";
     const PEER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const PEER_SHARD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const CANDIDATE_A: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const CANDIDATE_B: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
     fn fixture(slots: &str) -> String {
         format!(
@@ -750,6 +752,195 @@ mod tests {
         runtime.set_cluster_enabled(true);
         runtime.initialize_cluster_config(directory).unwrap();
         runtime
+    }
+
+    fn voting_fixture() -> String {
+        format!(
+            "{}{}{CANDIDATE_A} 127.0.0.3:6381@16381,,shard-id={PEER_SHARD} slave {PEER} 0 0 0 connected\n{CANDIDATE_B} 127.0.0.4:6382@16382,,shard-id={PEER_SHARD} slave {PEER} 0 0 0 connected\n",
+            fixture("0-8191"),
+            peer_fixture("8192-16383"),
+        )
+    }
+
+    fn vote_request(candidate: &str, epoch: u64) -> fr_protocol::cluster_bus::ClusterBusMessage {
+        use fr_protocol::cluster_bus::{
+            ClusterBusMessage, ClusterBusMessageKind, MESSAGE_FORCEACK, NODE_REPLICA,
+        };
+        let mut request =
+            ClusterBusMessage::new(ClusterBusMessageKind::FailoverAuthRequest, candidate.into());
+        request.replica_of = Some(PEER.into());
+        request.flags = NODE_REPLICA;
+        let (ip, port) = if candidate == CANDIDATE_A {
+            ("127.0.0.3", 6381)
+        } else {
+            ("127.0.0.4", 6382)
+        };
+        request.ip = Some(ip.parse().unwrap());
+        request.port = port;
+        request.bus_port = port + 10000;
+        request.current_epoch = epoch;
+        request.config_epoch = 23;
+        request.message_flags[0] |= MESSAGE_FORCEACK;
+        request.set_slot(8192, true).unwrap();
+        request
+    }
+
+    fn vote_count(actions: &[fr_store::ClusterBusAction]) -> usize {
+        actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    fr_store::ClusterBusAction::Send { message, .. }
+                        if message.kind
+                            == fr_protocol::cluster_bus::ClusterBusMessageKind::FailoverAuthAck
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn failover_vote_is_durable_before_ack_and_cannot_be_repeated_after_restart() {
+        let directory = directory("vote_restart");
+        let path = directory.join("nodes.conf");
+        std::fs::write(&path, voting_fixture()).unwrap();
+        let mut first = runtime(&directory);
+        assert_eq!(first.server.store.cluster_current_epoch, 23);
+        first.cluster_bus_on_message("127.0.0.3", vote_request(CANDIDATE_A, 23), 1000);
+        assert_eq!(
+            ClusterConfig::parse(&std::fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .last_vote_epoch,
+            8,
+        );
+        assert_eq!(
+            vote_count(&first.cluster_bus_drain_and_apply_actions(1000)),
+            1
+        );
+        let saved = ClusterConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.current_epoch, 23);
+        assert_eq!(saved.last_vote_epoch, 23);
+        drop(first);
+
+        let mut second = runtime(&directory);
+        second.cluster_bus_on_message("127.0.0.4", vote_request(CANDIDATE_B, 23), 10000);
+        assert_eq!(
+            vote_count(&second.cluster_bus_drain_and_apply_actions(10000)),
+            0
+        );
+        second.cluster_bus_on_message("127.0.0.4", vote_request(CANDIDATE_B, 24), 20000);
+        assert_eq!(
+            vote_count(&second.cluster_bus_drain_and_apply_actions(20000)),
+            1
+        );
+
+        // Even a rejected request advances the durable term. A restart must
+        // not subsequently grant an older request that was reordered in flight.
+        let mut stale_claim = vote_request(CANDIDATE_A, 30);
+        stale_claim.config_epoch = 1;
+        second.cluster_bus_on_message("127.0.0.3", stale_claim, 30000);
+        assert_eq!(
+            vote_count(&second.cluster_bus_drain_and_apply_actions(30000)),
+            0
+        );
+        let saved = ClusterConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.current_epoch, 30);
+        assert_eq!(saved.last_vote_epoch, 24);
+        drop(second);
+
+        let mut third = runtime(&directory);
+        third.cluster_bus_on_message("127.0.0.4", vote_request(CANDIDATE_B, 29), 40000);
+        assert_eq!(
+            vote_count(&third.cluster_bus_drain_and_apply_actions(40000)),
+            0
+        );
+        third.cluster_bus_on_message("127.0.0.4", vote_request(CANDIDATE_B, 31), 50000);
+        assert_eq!(
+            vote_count(&third.cluster_bus_drain_and_apply_actions(50000)),
+            1
+        );
+        assert_eq!(
+            ClusterConfig::parse(&std::fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .last_vote_epoch,
+            31,
+        );
+    }
+
+    #[test]
+    fn failed_vote_publication_suppresses_ack_but_allows_gossip_and_later_recovery() {
+        let directory = directory("vote_save_failure");
+        let path = directory.join("nodes.conf");
+        let saved_path = directory.join("saved.conf");
+        std::fs::write(&path, voting_fixture()).unwrap();
+        let mut first = runtime(&directory);
+        let before = std::fs::read(&path).unwrap();
+        std::fs::rename(&path, &saved_path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        first.cluster_bus_tick(1000);
+        first.cluster_bus_on_message("127.0.0.3", vote_request(CANDIDATE_A, 24), 1001);
+        let actions = first.cluster_bus_drain_and_apply_actions(1001);
+        assert_eq!(vote_count(&actions), 0);
+        assert!(actions.iter().any(|action| {
+            matches!(
+                action,
+                fr_store::ClusterBusAction::Send { message, .. }
+                    if message.kind == fr_protocol::cluster_bus::ClusterBusMessageKind::Ping
+            )
+        }));
+        assert_eq!(first.server.cluster_last_vote_epoch, 24);
+        assert_eq!(first.server.store.cluster_bus.last_vote_epoch, 24);
+        assert_eq!(std::fs::read(&saved_path).unwrap(), before);
+
+        std::fs::rename(&path, directory.join("blocked-publication-target")).unwrap();
+        std::fs::rename(&saved_path, &path).unwrap();
+        first.cluster_bus_on_message("127.0.0.4", vote_request(CANDIDATE_B, 24), 2000);
+        assert_eq!(
+            vote_count(&first.cluster_bus_drain_and_apply_actions(2000)),
+            0
+        );
+        first.cluster_bus_on_message("127.0.0.4", vote_request(CANDIDATE_B, 25), 100000);
+        assert_eq!(
+            vote_count(&first.cluster_bus_drain_and_apply_actions(100000)),
+            1
+        );
+        let saved = ClusterConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.current_epoch, 25);
+        assert_eq!(saved.last_vote_epoch, 25);
+        drop(first);
+
+        let mut restarted = runtime(&directory);
+        restarted.cluster_bus_on_message("127.0.0.3", vote_request(CANDIDATE_A, 25), 200000);
+        assert_eq!(
+            vote_count(&restarted.cluster_bus_drain_and_apply_actions(200000)),
+            0
+        );
+    }
+
+    #[test]
+    fn unbound_runtime_cannot_release_a_vote_even_without_a_save_action() {
+        let state = ClusterConfig::parse(&voting_fixture()).unwrap();
+        let mut runtime = Runtime::new(RuntimePolicy::default());
+        runtime.set_cluster_enabled(true);
+        state.apply(&mut runtime.server.store);
+        runtime.server.cluster_last_vote_epoch = state.last_vote_epoch;
+        runtime.server.store.cluster_bus.last_vote_epoch = state.last_vote_epoch;
+        runtime.cluster_bus_on_message("127.0.0.3", vote_request(CANDIDATE_A, 23), 1000);
+        // A transport boundary must enforce durability independently of the
+        // producer's bookkeeping, including in embedded/unconfigured runtimes.
+        runtime
+            .server
+            .store
+            .cluster_bus
+            .pending_actions
+            .retain(|action| !matches!(action, fr_store::ClusterBusAction::SaveConfig));
+        assert_eq!(
+            vote_count(&runtime.cluster_bus_drain_and_apply_actions(1000)),
+            0
+        );
+        assert_eq!(runtime.server.cluster_last_vote_epoch, 23);
+        assert!(runtime.server.cluster_config.is_none());
     }
 
     #[test]

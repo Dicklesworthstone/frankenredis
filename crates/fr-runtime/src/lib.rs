@@ -9499,12 +9499,27 @@ impl Runtime {
             self.sync_cluster_replication_role(true);
             self.server.pending_cluster_topology_change = true;
         }
-        if need_save {
+        let is_vote = |action: &fr_store::ClusterBusAction| {
+            matches!(
+                action,
+                fr_store::ClusterBusAction::Send { message, .. }
+                    | fr_store::ClusterBusAction::Broadcast(message)
+                    if message.kind == fr_protocol::cluster_bus::ClusterBusMessageKind::FailoverAuthAck
+            )
+        };
+        let voting = net_actions.iter().any(is_vote);
+        if need_save || voting {
             self.server.pending_cluster_topology_change = true;
-            if self.server.cluster_config.is_some()
+            // A positive vote is a durable promise, including when an action
+            // producer omitted SaveConfig. Never let an unbound or failed
+            // nodes.conf publication release an ACK to the transport. Keep the
+            // in-memory vote epoch so a retry cannot vote twice in this term;
+            // the candidate can try a later term after storage recovers.
+            if (self.server.cluster_config.is_some() || voting)
                 && let Err(err) = self.save_cluster_config()
             {
                 eprintln!("warn: failed to save cluster nodes.conf: {err}");
+                net_actions.retain(|action| !is_vote(action));
             }
         }
         net_actions
