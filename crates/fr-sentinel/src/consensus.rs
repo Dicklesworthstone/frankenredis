@@ -120,7 +120,7 @@ pub fn evaluate_o_down_with_ask_period(
         std::collections::HashMap::new();
     for vote in votes
         .iter()
-        .filter(|v| now.saturating_sub(v.vote_time) < vote_ttl)
+        .filter(|v| now.saturating_sub(v.vote_time) <= vote_ttl)
     {
         valid_votes
             .entry(vote.sentinel_runid.as_str())
@@ -185,12 +185,29 @@ pub fn evaluate_leader_election(
     quorum: u32,
     votes: &[LeaderVote],
 ) -> LeaderElectionResult {
+    tally_leader_votes(
+        my_runid,
+        sentinel_count,
+        quorum,
+        votes.iter().filter(|vote| vote.epoch == current_epoch),
+    )
+}
+
+/// Count ballots whose eligibility has already been checked by the caller.
+/// `sentinelGetLeader` checks peer ballots against the global current epoch,
+/// but its own ballot against the epoch of this master's failover attempt.
+pub(crate) fn tally_leader_votes<'a>(
+    my_runid: &str,
+    sentinel_count: u32,
+    quorum: u32,
+    votes: impl Iterator<Item = &'a LeaderVote>,
+) -> LeaderElectionResult {
     let majority = (sentinel_count / 2) + 1;
     let votes_needed = majority.max(quorum);
 
     let mut votes_by_voter: std::collections::HashMap<&str, &str> =
         std::collections::HashMap::new();
-    for vote in votes.iter().filter(|v| v.epoch == current_epoch) {
+    for vote in votes {
         votes_by_voter.insert(vote.voter_runid.as_str(), vote.leader_runid.as_str());
     }
     let mut vote_counts: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
@@ -323,6 +340,23 @@ pub fn apply_peer_reply(
     }
 }
 
+/// Redis forgets a peer's remote down report and ballot after five ask periods,
+/// even when the master is healthy or the peer is disconnected. These are
+/// cached reports, distinct from the local ballot persisted on the master.
+pub(crate) fn expire_peer_reports(
+    master: &mut SentinelRedisInstance,
+    now: u64,
+    ask_period: u64,
+) {
+    let vote_ttl = ask_period.saturating_mul(5);
+    for peer in master.sentinels.values_mut() {
+        if now.saturating_sub(peer.last_master_down_reply_time) > vote_ttl {
+            peer.flags.remove(crate::InstanceFlags::MASTER_DOWN);
+            peer.leader = None;
+        }
+    }
+}
+
 /// The peers' latest down/up answers as votes for `evaluate_o_down`, which
 /// discards any older than five ask periods.
 #[must_use]
@@ -412,6 +446,50 @@ mod tests {
         let result = evaluate_o_down(&master, &votes, 2000);
         assert!(result.should_mark_o_down);
         assert_eq!(result.votes_for_down, 1);
+    }
+
+    #[test]
+    fn peer_report_expiration_matches_the_down_vote_boundary() {
+        let mut master = make_master();
+        master.set_s_down(true, 1_000);
+        master.leader = Some("local-ballot".to_string());
+        master.leader_epoch = 7;
+        let mut peer =
+            SentinelRedisInstance::new_master("peer", SentinelAddr::new("127.0.0.1", 26380), 0);
+        peer.flags = InstanceFlags::SENTINEL;
+        peer.flags.insert(InstanceFlags::MASTER_DOWN);
+        peer.runid = Some("peer-runid".to_string());
+        peer.leader = Some("remote-ballot".to_string());
+        peer.leader_epoch = 7;
+        peer.last_master_down_reply_time = 1_000;
+        master.sentinels.insert("peer".to_string(), peer);
+        let ask_period = 700;
+        let deadline = 1_000 + ask_period * 5;
+        let votes = peer_o_down_votes(&master);
+
+        // Redis expires strictly after the deadline, not at it. A clock moving
+        // backward also must not turn a fresh report into an expired one.
+        for now in [999, deadline] {
+            expire_peer_reports(&mut master, now, ask_period);
+            assert_eq!(peer_leader_votes(&master).len(), 1);
+            assert!(master.sentinels["peer"].flags.contains(InstanceFlags::MASTER_DOWN));
+            assert!(
+                evaluate_o_down_with_ask_period(&master, &votes, now, ask_period)
+                    .should_mark_o_down
+            );
+        }
+
+        expire_peer_reports(&mut master, deadline + 1, ask_period);
+        assert!(peer_leader_votes(&master).is_empty());
+        assert!(!master.sentinels["peer"].flags.contains(InstanceFlags::MASTER_DOWN));
+        assert_eq!(master.sentinels["peer"].leader_epoch, 7);
+        assert_eq!(master.sentinels["peer"].last_master_down_reply_time, 1_000);
+        assert_eq!(master.leader.as_deref(), Some("local-ballot"));
+        assert_eq!(master.leader_epoch, 7);
+        assert!(
+            !evaluate_o_down_with_ask_period(&master, &votes, deadline + 1, ask_period)
+                .should_mark_o_down
+        );
     }
 
     #[test]

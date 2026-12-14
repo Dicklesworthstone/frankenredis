@@ -578,6 +578,7 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
     let ping_period = state.debug_config.ping_period;
     let info_period = state.debug_config.info_period;
     let publish_period = state.debug_config.publish_period;
+    let ask_period = state.debug_config.ask_period;
     let slave_reconf_timeout = state.debug_config.slave_reconf_timeout;
     let mut ios = Vec::new();
     let mut bump_epoch = None;
@@ -591,6 +592,7 @@ pub fn failover_step(state: &mut SentinelState, master_name: &str, now: u64) -> 
         let Some(master) = state.masters.get_mut(master_name) else {
             return ios;
         };
+        crate::consensus::expire_peer_reports(master, now, ask_period);
 
         // Only an unconfirmed promotion can be abandoned. Once the new master
         // has been observed, a reconfiguration deadline finishes the switch;
@@ -909,7 +911,10 @@ fn evaluate_wait_start(state: &mut SentinelState, master_name: &str, my_runid: &
             u32::try_from(master.sentinels.len())
                 .unwrap_or(u32::MAX)
                 .saturating_add(1),
-            crate::consensus::peer_leader_votes(master),
+            crate::consensus::peer_leader_votes(master)
+                .into_iter()
+                .filter(|vote| vote.epoch == state.current_epoch)
+                .collect::<Vec<_>>(),
         )
     };
     // The ballot is cast even for a forced failover, as sentinelGetLeader runs
@@ -918,7 +923,11 @@ fn evaluate_wait_start(state: &mut SentinelState, master_name: &str, my_runid: &
     // second failover of its own.
     let elected = {
         let mut counts: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
-        for vote in votes.iter().filter(|vote| vote.epoch == failover_epoch) {
+        // A HELLO or a vote for another monitored master may have advanced the
+        // global epoch since this attempt began. Redis then counts only peer
+        // reports for that current epoch, while retaining its local ballot
+        // for this master's failover epoch below.
+        for vote in &votes {
             *counts.entry(vote.leader_runid.as_str()).or_insert(0) += 1;
         }
         let candidate = counts
@@ -941,12 +950,11 @@ fn evaluate_wait_start(state: &mut SentinelState, master_name: &str, my_runid: &
                 epoch: failover_epoch,
             });
         }
-        crate::consensus::evaluate_leader_election(
+        crate::consensus::tally_leader_votes(
             my_runid,
-            failover_epoch,
             sentinel_count,
             quorum,
-            &votes,
+            votes.iter(),
         )
         .is_winner
     };
@@ -2101,6 +2109,219 @@ mod tests {
         peer.initialize_created_link_state(now);
         peer.runid = Some(runid.to_string());
         master.sentinels.insert(key, peer);
+    }
+
+    #[test]
+    fn split_votes_need_a_fresh_majority_after_peer_reports_expire() {
+        use crate::consensus::{PeerReply, apply_peer_reply};
+
+        let mut state = SentinelState::new();
+        let myid = state.myid_hex();
+        let t0 = 11_000_000;
+        monitored_master_with_probed_replicas(&mut state, t0);
+        {
+            let master = state.get_master_mut("m1").unwrap();
+            master.quorum = 2;
+            for (ip, runid) in [
+                ("10.0.0.20", "e"),
+                ("10.0.0.21", "f"),
+                ("10.0.0.22", "g"),
+                ("10.0.0.23", "h"),
+            ] {
+                add_peer(master, ip, &runid.repeat(40), t0);
+            }
+            master.set_s_down(true, t0);
+            master.set_o_down(true, t0);
+        }
+        assert!(failover_step(&mut state, "m1", t0).is_empty());
+        let epoch = state.current_epoch;
+        let other = "f".repeat(40);
+        for (key, leader) in [
+            ("10.0.0.20:26379", &myid),
+            ("10.0.0.21:26379", &other),
+            ("10.0.0.22:26379", &other),
+        ] {
+            apply_peer_reply(
+                &mut state,
+                "m1",
+                key,
+                Some(PeerReply {
+                    is_down: true,
+                    leader: Some(leader.clone()),
+                    leader_epoch: epoch,
+                }),
+                t0 + 100,
+            );
+        }
+        // Two votes for each candidate cannot authorize either one: quorum is
+        // two, but the majority of five known Sentinels is three.
+        assert!(failover_step(&mut state, "m1", t0 + 200).is_empty());
+        assert_eq!(state.masters["m1"].failover_state, FailoverState::WaitStart);
+
+        let resumed = t0 + 100 + state.debug_config.ask_period * 5 + 1;
+        apply_peer_reply(
+            &mut state,
+            "m1",
+            "10.0.0.23:26379",
+            Some(PeerReply {
+                is_down: true,
+                leader: Some(myid.clone()),
+                leader_epoch: epoch,
+            }),
+            resumed,
+        );
+        state.tilt = true;
+        assert!(failover_step(&mut state, "m1", resumed).is_empty());
+        assert!(state.masters["m1"].sentinels["10.0.0.20:26379"].leader.is_some());
+        state.tilt = false;
+        assert!(failover_step(&mut state, "m1", resumed).is_empty());
+        let master = &state.masters["m1"];
+        assert_eq!(master.failover_state, FailoverState::WaitStart);
+        assert_eq!(
+            master.sentinels.len(),
+            4,
+            "silent peers still count toward the majority"
+        );
+        assert!(master.sentinels["10.0.0.20:26379"].leader.is_none());
+        assert_eq!(master.leader.as_deref(), Some(myid.as_str()));
+        assert_eq!(master.leader_epoch, epoch);
+
+        // An answer from that same peer restores a live majority. The expired
+        // copy must neither count early nor prevent a later valid election.
+        apply_peer_reply(
+            &mut state,
+            "m1",
+            "10.0.0.20:26379",
+            Some(PeerReply {
+                is_down: true,
+                leader: Some(myid),
+                leader_epoch: epoch,
+            }),
+            resumed + 1,
+        );
+        assert!(failover_step(&mut state, "m1", resumed + 1).is_empty());
+        assert_eq!(state.masters["m1"].failover_state, FailoverState::SelectSlave);
+        apply_replica_probe(
+            state.get_master_mut("m1").unwrap(),
+            "10.0.0.11:6379",
+            resumed + 1,
+            Some(&replica_info("10.0.0.1", 6379, 200, &"b".repeat(40))),
+        );
+        assert!(failover_step(&mut state, "m1", resumed + 2).is_empty());
+        assert!(matches!(
+            failover_step(&mut state, "m1", resumed + 3).as_slice(),
+            [FailoverIo::PromoteReplica { replica_key, .. }] if replica_key == "10.0.0.11:6379"
+        ));
+    }
+
+    #[test]
+    fn peer_ballots_follow_global_epoch_while_local_vote_keeps_failover_epoch() {
+        use crate::consensus::{PeerReply, apply_peer_reply, cast_vote};
+
+        let mut state = SentinelState::new();
+        let myid = state.myid_hex();
+        let t0 = 12_000_000;
+        monitored_master_with_probed_replicas(&mut state, t0);
+        {
+            let master = state.get_master_mut("m1").unwrap();
+            master.quorum = 2;
+            add_peer(master, "10.0.0.20", &"e".repeat(40), t0);
+            add_peer(master, "10.0.0.21", &"f".repeat(40), t0);
+            master.set_s_down(true, t0);
+            master.set_o_down(true, t0);
+        }
+        assert!(failover_step(&mut state, "m1", t0).is_empty());
+        let failover_epoch = state.current_epoch;
+        state.monitor("m2", "10.1.0.1", 6379, 1).unwrap();
+        assert!(cast_vote(&mut state, "m2", "other-candidate", failover_epoch + 1).is_some());
+        let current_epoch = state.current_epoch;
+        for (key, leader_epoch) in [
+            ("10.0.0.20:26379", failover_epoch),
+            ("10.0.0.21:26379", current_epoch + 1),
+        ] {
+            apply_peer_reply(
+                &mut state,
+                "m1",
+                key,
+                Some(PeerReply {
+                    is_down: true,
+                    leader: Some(myid.clone()),
+                    leader_epoch,
+                }),
+                t0 + 100,
+            );
+        }
+        assert!(failover_step(&mut state, "m1", t0 + 200).is_empty());
+        assert_eq!(state.masters["m1"].failover_state, FailoverState::WaitStart);
+        assert_eq!(state.current_epoch, current_epoch);
+
+        // Redis counts the fresh current-epoch peer vote together with the
+        // stored local vote for this master's still-active failover attempt.
+        apply_peer_reply(
+            &mut state,
+            "m1",
+            "10.0.0.20:26379",
+            Some(PeerReply {
+                is_down: true,
+                leader: Some(myid.clone()),
+                leader_epoch: current_epoch,
+            }),
+            t0 + 300,
+        );
+        assert!(failover_step(&mut state, "m1", t0 + 301).is_empty());
+        let master = &state.masters["m1"];
+        assert_eq!(master.failover_state, FailoverState::SelectSlave);
+        assert_eq!(master.failover_epoch, failover_epoch);
+        assert_eq!(master.leader_epoch, failover_epoch);
+        assert_eq!(master.leader.as_deref(), Some(myid.as_str()));
+    }
+
+    #[test]
+    fn healthy_master_expires_remote_ballots_without_erasing_restart_vote() {
+        use crate::consensus::{PeerReply, apply_peer_reply, cast_vote};
+
+        let mut state = SentinelState::new();
+        let myid = state.myid_hex();
+        let t0 = 10_000;
+        state.monitor("m1", "10.0.0.1", 6379, 2).unwrap();
+        assert_eq!(cast_vote(&mut state, "m1", &myid, 7), Some(myid.clone()));
+        add_peer(
+            state.get_master_mut("m1").unwrap(),
+            "10.0.0.20",
+            &"e".repeat(40),
+            t0,
+        );
+        apply_peer_reply(
+            &mut state,
+            "m1",
+            "10.0.0.20:26379",
+            Some(PeerReply {
+                is_down: true,
+                leader: Some(myid.clone()),
+                leader_epoch: 7,
+            }),
+            t0,
+        );
+        let before = crate::format_sentinel_config(&state);
+        let deadline = t0 + state.debug_config.ask_period * 5;
+        state.record_peer_pong("10.0.0.20:26379", t0, deadline);
+        assert!(failover_step(&mut state, "m1", deadline + 1).is_empty());
+        let master = &state.masters["m1"];
+        assert!(!master.is_s_down());
+        let peer = &master.sentinels["10.0.0.20:26379"];
+        assert_eq!(peer.link.last_pong_time, deadline);
+        assert!(!peer.flags.contains(InstanceFlags::MASTER_DOWN));
+        assert!(
+            peer.leader.is_none(),
+            "PING health must not refresh a master-down report"
+        );
+        assert_eq!(master.leader.as_deref(), Some(myid.as_str()));
+        assert_eq!(crate::format_sentinel_config(&state), before);
+
+        let mut restarted = SentinelState::new();
+        crate::parse_sentinel_config(&mut restarted, &before).unwrap();
+        assert_eq!(restarted.masters["m1"].leader_epoch, 7);
+        assert!(cast_vote(&mut restarted, "m1", "different-candidate", 7).is_none());
     }
 
     /// (frankenredis-rc-sentinel-peer-votes) Three sentinels, quorum 2: this
