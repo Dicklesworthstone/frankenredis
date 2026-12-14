@@ -444,14 +444,20 @@ def exercise(binary):
         admin.cmd_ok("CONFIG", "SET", "threat-ledger-file", str(path))
         wait_until("pending event written", lambda: path.is_file() and path.read_bytes().endswith(b"\n"),
                    timeout=3)
-        events = [json.loads(line) for line in path.read_text().splitlines()]
+        try:
+            events = [json.loads(line) for line in path.read_text().splitlines()]
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise AssertionError("invalid recovered ledger") from None
         require([e["reason_code"] for e in events] == ["evict.eviction_loop_contract_violation"],
                 "expected exactly one retried denial")
         # Also exercise the actual CLI and its exit code on the recovered path.
         result = subprocess.run(
             [sys.executable, "-B", str(script), "--port", str(port), "--user", user, "--check-ledger"],
             env=dict(os.environ, FR_STATUS_PASSWORD=password), capture_output=True, timeout=5)
-        recovered = json.loads(result.stdout)
+        try:
+            recovered = json.loads(result.stdout)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise AssertionError("invalid status CLI response after retry") from None
         check("ledger-disabled", disabled, "degraded",
               {"ledger_enabled": False, "ledger_last_write_status": "none"})
         check("ledger-untested", untested, "unknown",

@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -25,10 +26,20 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _live_pair
-from rc2_whole_system_qualification import ROOT, RespClient, sha256_file
+from rc2_whole_system_qualification import ROOT, RespClient
 
-AUTH_SECRET = "SYNTH_SECRET_AUTH_9f4b2c7e_NEVER_LEAK"
-FRAME_SECRET = "SYNTH_SECRET_FRAME_8d1a6e3f_NEVER_LEAK"
+# Vary both sentinels per run while preserving the original wire lengths.
+AUTH_SECRET = f"SYNTH_SECRET_AUTH_{secrets.token_hex(4)}_NEVER_LEAK"
+FRAME_SECRET = f"SYNTH_SECRET_FRAME_{secrets.token_hex(4)}_NEVER_LEAK"
+PARSE = "protocol_parse_failure"
+AUTH = "auth.noauth_gate_violation"
+REPLAYS = {
+    PARSE: ("crates/fr-server/tests/tcp_e2e_test.rs",
+            "fr-server --test tcp_e2e_test tcp_parser_rejections_reach_ledger"),
+    AUTH: ("crates/fr-runtime/src/lib.rs",
+           "fr-runtime --lib fr_p2c_004_u005_noauth_gate_runs_before_dispatch"),
+}
+TEST_PREFIX = "RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 -p "
 
 
 def utc_now() -> str:
@@ -86,17 +97,27 @@ def send_raw_and_read(port: int, payload: bytes, *, chunk_size: int | None = Non
             except OSError:
                 closed = True
                 break
-        return b"".join(chunks), closed
+        reply = b"".join(chunks)
+        assert_no_secret_leaks(reply.decode(errors="replace"), "wire reply")
+        return reply, closed
 
 
-def read_ledger_rows(path: Path) -> list[dict]:
+def read_ledger_rows(path: Path, *, writing: bool = False) -> list[dict]:
     if not path.is_file():
         return []
-    rows = []
-    for line in path.read_text(errors="replace").splitlines():
-        line = line.strip()
-        if line:
-            rows.append(json.loads(line))
+    data = path.read_bytes()
+    if data and not data.endswith(b"\n"):
+        if not writing:
+            raise AssertionError("incomplete final ledger row")
+        # A concurrent append can split a UTF-8 character or a JSON token.
+        data = data[:data.rfind(b"\n") + 1]
+    try:
+        assert_no_secret_leaks(data.decode(), "ledger")
+        rows = [json.loads(line) for line in data.splitlines()]
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise AssertionError("invalid UTF-8 or JSON in ledger") from None
+    if not all(isinstance(row, dict) for row in rows):
+        raise AssertionError("ledger events must be JSON objects")
     return rows
 
 
@@ -104,43 +125,63 @@ def wait_ledger_count(path: Path, expected_min: int, timeout_s: float = 2.0) -> 
     deadline = time.monotonic() + timeout_s
     rows = []
     while time.monotonic() < deadline:
-        rows = read_ledger_rows(path)
+        rows = read_ledger_rows(path, writing=True)
         if len(rows) >= expected_min:
             return rows
         time.sleep(0.05)
-    return rows
+    raise AssertionError(f"ledger deadline: expected at least {expected_min} events, got {len(rows)}")
 
 
-def collect_workspace_test_fns() -> set[str]:
-    names: set[str] = set()
-    for p in (ROOT / "crates").rglob("*.rs"):
-        txt = p.read_text(errors="ignore")
-        for m in re.finditer(r"#\[test\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)", txt):
-            names.add(m.group(1))
-    return names
+def verify_replay_targets() -> None:
+    for source, target in REPLAYS.values():
+        name = target.split()[-1]
+        if not re.search(r"#\[test\]\s*fn\s+" + re.escape(name) + r"\s*\(", (ROOT / source).read_text()):
+            raise AssertionError(f"missing replay test {name} in {source}")
 
 
 def assert_no_secret_leaks(text: str, context: str) -> None:
-    for secret in (AUTH_SECRET, FRAME_SECRET):
+    for secret in (AUTH_SECRET, FRAME_SECRET, "SYNTH_SECRET_", "_NEVER_LEAK"):
         if secret in text:
-            raise AssertionError(f"PLAINTEXT SECRET LEAK ({secret}) in {context}")
+            raise AssertionError(f"PLAINTEXT SECRET LEAK in {context}")
 
 
-def verify_replay_commands(rows: list[dict], known_tests: set[str]) -> list[str]:
-    verified: list[str] = []
-    for idx, row in enumerate(rows):
-        cmd = row.get("replay_cmd", "")
-        if not isinstance(cmd, str) or not cmd.strip():
-            raise AssertionError(f"ledger row {idx} missing replay_cmd")
-        if "cargo test" not in cmd:
-            raise AssertionError(f"ledger row {idx} replay_cmd is not a cargo test command: {cmd!r}")
-        tokens = cmd.split()
-        # Extract the trailing test filter token(s) after -- or after --lib/--test <name>
-        selector = tokens[-1]
-        if selector not in known_tests:
-            raise AssertionError(f"ledger row {idx} replay_cmd selector '{selector}' not found in crates/ #[test] inventory: {cmd!r}")
-        verified.append(selector)
-    return verified
+def fnv64(data: bytes) -> str:
+    value = 0xcbf29ce484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return f"{value:016x}"
+
+
+def verify_events(rows: list[dict], mode: str, expected: list[tuple[bytes | None, bytes]]) -> None:
+    """Match each buffered framing line and observed error in wire order. None marks a NOAUTH control."""
+    if len(rows) != len(expected):
+        raise AssertionError(f"{mode}: expected {len(expected)} events, got {len(rows)}")
+    previous = -1
+    for index, (row, (header, reply)) in enumerate(zip(rows, expected, strict=True)):
+        reason = AUTH if header is None else PARSE
+        location = f"{mode} row {index} ({reason})"
+        packet = row.get("packet_id")
+        if type(packet) is not int or packet <= previous:
+            raise AssertionError(f"{location}: duplicate or unordered packet")
+        previous = packet
+        if (row.get("schema_version") != "fr_threat_ledger_v1" or row.get("mode") != mode
+                or row.get("reason_code") != reason):
+            raise AssertionError(f"{location}: wrong event")
+        source, target = REPLAYS[reason]
+        refs = row.get("artifact_refs")
+        if row.get("replay_cmd") != TEST_PREFIX + target or not isinstance(refs, list) or source not in refs:
+            raise AssertionError(f"{location}: wrong replay target")
+        if row.get("output_digest") != fnv64(reply):
+            raise AssertionError(f"{location}: reply fingerprint mismatch")
+        if header is not None:
+            if row.get("input_digest") != f"prefix:{len(header)}:{fnv64(header)}":
+                raise AssertionError(f"{location}: wrong framing prefix")
+            state = row.get("state_digest_before")
+            if (state != row.get("state_digest_after") or not isinstance(state, str)
+                    or not re.fullmatch(r"[a-f0-9]{16}|unavailable", state)):
+                raise AssertionError(f"{location}: missing or changed state")
+            if "confidence" not in row or row["confidence"] is not None:
+                raise AssertionError(f"{location}: parser confidence must be null")
 
 
 def run_bracketed_scenario(
@@ -149,9 +190,6 @@ def run_bracketed_scenario(
     mode: str,
     ledger_mode: str,
     work: Path,
-    known_tests: set[str],
-    *,
-    expect_parser_events: bool = True,
 ) -> dict:
     """Exercise bracketed invalid frames, partial frames, EOF, pipelined prefix & mutation."""
     data_dir = work / f"{mode}_{ledger_mode}"
@@ -221,7 +259,6 @@ def run_bracketed_scenario(
             rep, closed = send_raw_and_read(port, bad_payload)
             if not rep.startswith(b"-ERR"):
                 raise AssertionError(f"{mode}/{ledger_mode}: invalid frame #{i+1} expected -ERR, got {rep!r}")
-            assert_no_secret_leaks(rep.decode(errors="replace"), f"reply #{i+1}")
             if not closed:
                 raise AssertionError(f"{mode}/{ledger_mode}: invalid frame #{i+1} did not close socket")
             bad_replies.append(rep)
@@ -256,14 +293,16 @@ def run_bracketed_scenario(
             if c.cmd("GET", "audit:healthy") != ("$", b"alive_ok"):
                 raise AssertionError(f"{mode}/{ledger_mode}: healthy mutation check failed")
 
-        # Allow event loop flush tick to persist queued threat events.
-        time.sleep(0.35)
+        if expected_ledger is not None:
+            wait_ledger_count(expected_ledger, 7)
+        else:
+            # Give an incorrectly enabled writer a chance to produce a file.
+            time.sleep(0.35)
 
+    for path in (default_ledger, explicit_ledger):
+        if path != expected_ledger and path.exists():
+            raise AssertionError(f"{mode}/{ledger_mode}: unexpected ledger file {path.name}")
     if expected_ledger is None:
-        if default_ledger.exists() or explicit_ledger.exists():
-            raise AssertionError(
-                f"{mode}/{ledger_mode}: expected no ledger file, but found one in {data_dir}"
-            )
         return {
             "mode": mode,
             "ledger_mode": ledger_mode,
@@ -273,41 +312,20 @@ def run_bracketed_scenario(
             "total_events": 0,
         }
 
-    # Enabled ledger path (hardened/default, hardened/explicit, strict/explicit)
-    # Expected: 2 auth denials + 3 invalid sockets + 1 pipelined invalid + 1 invalid negative bulk = 5 parser + 2 auth = 7 rows
-    rows = wait_ledger_count(expected_ledger, 7 if expect_parser_events else 2, timeout_s=2.0)
-    raw_text = expected_ledger.read_text(errors="replace") if expected_ledger.is_file() else ""
-    assert_no_secret_leaks(raw_text, f"ledger {mode}/{ledger_mode}")
-
-    parser_rows = [r for r in rows if r.get("reason_code") == "protocol_parse_failure"]
-    auth_rows = [r for r in rows if r.get("reason_code") == "auth.noauth_gate_violation"]
-
-    if len(auth_rows) != 2:
-        raise AssertionError(f"{mode}/{ledger_mode}: expected 2 auth control rows, got {len(auth_rows)} (all={len(rows)})")
-    if expect_parser_events:
-        if len(parser_rows) != 5:
-            raise AssertionError(
-                f"{mode}/{ledger_mode}: expected exactly 5 parser rows (3 bracketed + 1 pipelined + 1 neg-bulk, 0 for EOF/incomplete), got {len(parser_rows)}"
-            )
-        for prow in parser_rows:
-            if prow.get("state_digest_before") != prow.get("state_digest_after"):
-                raise AssertionError(
-                    f"{mode}/{ledger_mode}: no-op parser rejection reported mutated state digests: {prow}"
-                )
-            if prow.get("confidence") is not None:
-                raise AssertionError(
-                    f"{mode}/{ledger_mode}: deterministic parser policy emitted non-null confidence: {prow}"
-                )
-            if not prow.get("input_digest") or not prow.get("output_digest"):
-                raise AssertionError(f"{mode}/{ledger_mode}: missing digests in parser row: {prow}")
-        verify_replay_commands(rows, known_tests)
+    # The server has stopped. Inspect the final file, including any late duplicates.
+    rows = read_ledger_rows(expected_ledger)
+    header = b"*1\r\n"
+    verify_events(rows, mode, [
+        (None, r_auth1), *((header, reply) for reply in bad_replies), (None, r_auth2),
+        (header, r_pipe.removeprefix(b"+OK\r\n+PONG\r\n")), (header, r_negbulk),
+    ])
 
     return {
         "mode": mode,
         "ledger_mode": ledger_mode,
         "file_created": expected_ledger.is_file(),
-        "parser_events": len(parser_rows),
-        "auth_events": len(auth_rows),
+        "parser_events": sum(row["reason_code"] == PARSE for row in rows),
+        "auth_events": sum(row["reason_code"] == AUTH for row in rows),
         "total_events": len(rows),
     }
 
@@ -345,16 +363,19 @@ def run_unwritable_recovery_scenario(fr_bin: Path, fr_sha: str, work: Path) -> d
             if c.cmd("PING") != ("+", "PONG"):
                 raise AssertionError("unwritable: server became unresponsive")
             c.cmd_ok("CONFIG", "SET", "threat-ledger-file", str(recovered_ledger))
-        # Trigger a fresh parse rejection after switching to writable ledger file.
-        rep2, _ = send_raw_and_read(port, b"*1\r\n!after_recovery\r\n")
-        if not rep2.startswith(b"-ERR"):
-            raise AssertionError(f"recovery: bad parse reply {rep2!r}")
-        rows = wait_ledger_count(recovered_ledger, 1, timeout_s=2.0)
+        # A fresh rejection must never stand in for the one pending before CONFIG SET.
+        first = wait_ledger_count(recovered_ledger, 1)
+        verify_events(first, "hardened", [(b"*1\r\n", rep)])
+        rep2, closed2 = send_raw_and_read(port, b"*2\r\n$-5\r\n")
+        if not rep2.startswith(b"-ERR") or not closed2:
+            raise AssertionError(f"recovery: bad parse reply {rep2!r} closed={closed2}")
+        wait_ledger_count(recovered_ledger, 2)
 
-    parser_rows = [r for r in rows if r.get("reason_code") == "protocol_parse_failure"]
-    if len(parser_rows) < 1:
-        raise AssertionError(f"recovery: expected >=1 parser event in recovered ledger, got {len(parser_rows)}")
-    return {"recovered_parser_events": len(parser_rows)}
+    rows = read_ledger_rows(recovered_ledger)
+    verify_events(rows, "hardened", [(b"*1\r\n", rep), (b"*2\r\n", rep2)])
+    if rows[:1] != first:
+        raise AssertionError("recovery: writer replaced the retried event")
+    return {"retried_before_next_request": len(first), "recovered_parser_events": len(rows)}
 
 
 def run_hardened_array_cap_differential(fr_bin: Path, fr_sha: str, rd_bin: Path, rd_sha: str, work: Path) -> dict:
@@ -382,30 +403,60 @@ def run_hardened_array_cap_differential(fr_bin: Path, fr_sha: str, rd_bin: Path,
             stack, "oracle", rd_bin, rd_sha, False, os.environ.copy(), False, data_dir=data_rd,
         )
         r_hard, c_hard = send_raw_and_read(p_hard, wire)
-        r_strict, _ = send_raw_and_read(p_strict, wire)
-        r_rd, _ = send_raw_and_read(p_rd, wire)
-        rows = wait_ledger_count(hard_ledger, 1, timeout_s=2.0)
+        r_strict, c_strict = send_raw_and_read(p_strict, wire)
+        r_rd, c_rd = send_raw_and_read(p_rd, wire)
+        wait_ledger_count(hard_ledger, 1)
 
     if not r_hard.startswith(b"-ERR") or not c_hard:
         raise AssertionError(f"hardened *2048 should reject and close: {r_hard!r} closed={c_hard}")
-    if not any(r.get("reason_code") == "protocol_parse_failure" for r in rows):
-        raise AssertionError(f"hardened *2048 missing protocol_parse_failure row: {rows}")
+    rows = read_ledger_rows(hard_ledger)
+    verify_events(rows, "hardened", [(b"*2048\r\n", r_hard)])
     # Both strict FrankenRedis and Redis 7.2.4 parse 2048-arg array and reply -ERR unknown command 'a'
-    if b"unknown command" not in r_strict.lower() or b"unknown command" not in r_rd.lower():
+    if c_strict or c_rd or r_strict != r_rd or not r_rd.startswith(b"-ERR unknown command 'a'"):
         raise AssertionError(f"strict vs Redis *2048 mismatch: strict={r_strict!r} redis={r_rd!r}")
     return {"hardened_rejected": True, "strict_matches_redis": True, "hardened_parse_rows": len(rows)}
 
 
+def result_digests(expected: dict, observed: dict) -> dict:
+    want = sha256_hex(json.dumps(expected, sort_keys=True).encode())
+    got = sha256_hex(json.dumps(observed, sort_keys=True).encode())
+    if want != got:
+        raise AssertionError(f"unexpected audit result: expected {expected}, observed {observed}")
+    return {"expected_digest": want, "actual_digest": got}
+
+
 def run_self_test() -> None:
-    """Deliberately failing control: prove zero parser rows despite 3 rejections is caught."""
-    fake_rows = [
-        {"reason_code": "auth.noauth_gate_violation"},
-        {"reason_code": "auth.noauth_gate_violation"},
-    ]
-    parser_rows = [r for r in fake_rows if r.get("reason_code") == "protocol_parse_failure"]
-    if len(parser_rows) == 5:
-        raise AssertionError("SELF-TEST FAILED: zero parser rows passed unexpectedly")
-    print("SELF-TEST PASS: zero parser rows behind 2 auth controls is caught (old v0.3.0 bug signature)")
+    """Run the same validator on a well-formed trace and on corruptions of it."""
+    verify_replay_targets()
+    header = b"*1\r\n"
+    error = b"-ERR Protocol error: expected '$', got '!'\r\n"
+    expected = [(header, error), (header, error)]
+    source, target = REPLAYS[PARSE]
+    first = dict(schema_version="fr_threat_ledger_v1", mode="strict", packet_id=1,
+                 reason_code=PARSE, input_digest="prefix:4:e53b16c744d67f93",
+                 output_digest=fnv64(error), state_digest_before="unavailable",
+                 state_digest_after="unavailable", confidence=None,
+                 replay_cmd=TEST_PREFIX + target, artifact_refs=[source])
+    second = dict(first, packet_id=2)
+    verify_events([first, second], "strict", expected)
+    controls = {
+        "auth only": [dict(row, reason_code=AUTH) for row in (first, second)],
+        "lost retry": [second],
+        "duplicate": [first, first],
+        "reordered": [second, first],
+        "extra": [first, second, dict(second, packet_id=3)],
+        "wrong prefix": [first, dict(second, input_digest="prefix:4:0000000000000000")],
+        "wrong reply": [first, dict(second, output_digest=fnv64(b"+OK\r\n"))],
+        "wrong crate": [first, dict(second, replay_cmd=first["replay_cmd"].replace("fr-server", "fr-store"))],
+        "mutation": [first, dict(second, state_digest_after="0123456789abcdef")],
+    }
+    for label, rows in controls.items():
+        try:
+            verify_events(rows, "strict", expected)
+        except AssertionError:
+            continue
+        raise AssertionError(f"SELF-TEST FAILED: accepted {label}")
+    print(f"SELF-TEST PASS: accepted valid trace and rejected {len(controls)} corruptions")
 
 
 def main() -> int:
@@ -415,6 +466,7 @@ def main() -> int:
     parser.add_argument("--fr-sha256")
     parser.add_argument("--redis-sha256")
     parser.add_argument("--log-jsonl", type=Path)
+    parser.add_argument("--work-dir", type=Path, help="retain logs and synthetic ledger files in a new directory")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
@@ -435,11 +487,15 @@ def main() -> int:
     fr_bin, fr_sha = candidate
     rd_bin, rd_sha = oracle
     revision = git_revision()
-    known_tests = collect_workspace_test_fns()
+    verify_replay_targets()
     records: list[dict] = []
 
-    with tempfile.TemporaryDirectory(prefix="fr-frame-audit-") as tmp:
-        work = Path(tmp)
+    with ExitStack() as stack:
+        if args.work_dir:
+            work = args.work_dir.resolve()
+            work.mkdir(mode=0o700, parents=True, exist_ok=False)
+        else:
+            work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="fr-frame-audit-")))
         matrix = [
             ("hardened", "default"),
             ("hardened", "explicit"),
@@ -450,8 +506,11 @@ def main() -> int:
         ]
         for mode, ledger_mode in matrix:
             t0 = time.monotonic()
-            res = run_bracketed_scenario(fr_bin, fr_sha, mode, ledger_mode, work, known_tests)
-            d = sha256_hex(json.dumps(res, sort_keys=True).encode())
+            res = run_bracketed_scenario(fr_bin, fr_sha, mode, ledger_mode, work)
+            enabled = ledger_mode == "explicit" or (mode, ledger_mode) == ("hardened", "default")
+            expected = dict(mode=mode, ledger_mode=ledger_mode, file_created=enabled,
+                            parser_events=5 if enabled else 0, auth_events=2 if enabled else 0,
+                            total_events=7 if enabled else 0)
             records.append({
                 "schema_version": "fr_testlog_v1",
                 "ts_utc": utc_now(),
@@ -463,8 +522,7 @@ def main() -> int:
                 "candidate_sha256": fr_sha,
                 "oracle_sha256": rd_sha,
                 "input_digest": sha256_hex(f"{mode}:{ledger_mode}:5_invalid_2_auth_eof_partial".encode()),
-                "expected_digest": d,
-                "actual_digest": d,
+                **result_digests(expected, res),
                 "state_before": {"mode": mode, "ledger_mode": ledger_mode},
                 "state_after": res,
                 "duration_ms": int((time.monotonic() - t0) * 1000),
@@ -478,7 +536,7 @@ def main() -> int:
 
         t0 = time.monotonic()
         rec_res = run_unwritable_recovery_scenario(fr_bin, fr_sha, work)
-        d = sha256_hex(json.dumps(rec_res, sort_keys=True).encode())
+        recovery = {"retried_before_next_request": 1, "recovered_parser_events": 2}
         records.append({
             "schema_version": "fr_testlog_v1",
             "ts_utc": utc_now(),
@@ -490,8 +548,7 @@ def main() -> int:
             "candidate_sha256": fr_sha,
             "oracle_sha256": rd_sha,
             "input_digest": sha256_hex(b"unwritable_dir_then_config_set_recovery"),
-            "expected_digest": d,
-            "actual_digest": d,
+            **result_digests(recovery, rec_res),
             "state_before": {"ledger_writable": False},
             "state_after": rec_res,
             "duration_ms": int((time.monotonic() - t0) * 1000),
@@ -505,7 +562,7 @@ def main() -> int:
 
         t0 = time.monotonic()
         cap_res = run_hardened_array_cap_differential(fr_bin, fr_sha, rd_bin, rd_sha, work)
-        d = sha256_hex(json.dumps(cap_res, sort_keys=True).encode())
+        cap = {"hardened_rejected": True, "strict_matches_redis": True, "hardened_parse_rows": 1}
         records.append({
             "schema_version": "fr_testlog_v1",
             "ts_utc": utc_now(),
@@ -517,8 +574,7 @@ def main() -> int:
             "candidate_sha256": fr_sha,
             "oracle_sha256": rd_sha,
             "input_digest": sha256_hex(b"multibulk_2048"),
-            "expected_digest": d,
-            "actual_digest": d,
+            **result_digests(cap, cap_res),
             "state_before": {"multibulk_len": 2048},
             "state_after": cap_res,
             "duration_ms": int((time.monotonic() - t0) * 1000),

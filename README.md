@@ -2640,6 +2640,32 @@ The 64-bit FNV-1a fingerprints help correlate events. They provide no authentica
 
 In this three-connection probe, executables `77178c6c` and `f6082e1a` each returned three protocol errors in both strict and hardened modes. All four runs wrote both authentication controls and zero parser rows. Verify the expected rows and socket behavior on the exact build you deploy.
 
+#### Following a rejection through a writer outage
+
+The [TCP audit](scripts/frame_rejection_audit_gate.py) runs six combinations of mode and file configuration. In each process it exercises the three malformed requests above, a pipelined error after a successful `AUTH` and `PING`, and an invalid negative bulk length. The pipeline ends with a `SET` whose key must stay absent. An independent authenticated connection writes and reads another key. This verifies that a terminal error stops the offending connection while other clients can still make progress.
+
+| File configuration | Strict mode | Hardened mode |
+|---|---|---|
+| Default | No file | 5 parser events and 2 authentication controls |
+| Explicit path | 5 parser events and 2 authentication controls | 5 parser events and 2 authentication controls |
+| Disabled | No file | No file |
+
+For example, the bytes `*1\r\n` produce `prefix:4:e53b16c744d67f93` even if the invalid bytes that follow differ. The audit checks increasing packet IDs, the first framing line, the fingerprint of the actual error reply and the replay target for each rejection. For a pipelined error it excludes the earlier successful replies. The final file is read after the server stops so a late duplicate or truncated line fails the check.
+
+In a separate process the writer initially points at a directory. After one rejection the test redirects it to a regular file and waits for that event **before sending another request**. The second rejection uses a different array length and error. The file must contain the original row unchanged, followed by the second row exactly once. A successful write of only the second row would hide a lost retry.
+
+Set `FR_BIN` and `REDIS_BIN` to the two executable paths and supply their expected SHA-256 digests. Choose a writable parent directory in `RUN_DIR`. The optional work directory must be new and retains synthetic events for inspection.
+
+```bash
+python3 -B scripts/frame_rejection_audit_gate.py --self-test
+python3 -B scripts/frame_rejection_audit_gate.py \
+  --bin "$FR_BIN" --fr-sha256 "$FR_SHA256" \
+  --redis-bin "$REDIS_BIN" --redis-sha256 "$REDIS_SHA256" \
+  --work-dir "${RUN_DIR:?}/parser" --log-jsonl "$RUN_DIR/parser/results.jsonl"
+```
+
+The eight scenarios passed on FrankenRedis `617d6a5b` and `72c3551d`. The Redis 7.2.4 comparison in this audit covers the strict reply and connection behavior for a 2,048-argument array. The file checks exercise FrankenRedis alone. These runs establish the retry behavior after an open failure. They do not measure throughput under sustained rejection or establish power-loss durability.
+
 #### Why a client must check both the reply and the key
 
 A different probe sends a 256 KiB bulk value in two writes and varies the last two bytes. With `\r\n`, every tested server acknowledged the write and stored the key. With only `\r`, every server waited and the key remained absent until the client sent `\n`. Replacing the terminator with `xx` produced the following results in both FrankenRedis modes.
