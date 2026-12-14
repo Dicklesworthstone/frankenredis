@@ -6,7 +6,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use fr_protocol::RespFrame;
+use fr_protocol::{
+    RespFrame,
+    cluster_bus::{ClusterBusMessage, ClusterBusMessageKind},
+};
 use fr_runtime::Runtime;
 
 const IDS: [&str; 2] = [
@@ -220,6 +223,158 @@ fn assert_info(runtime: &mut Runtime, expected: &[&str]) {
     for line in expected {
         assert!(lines.contains(line), "missing {line:?} in {reply:?}");
     }
+}
+
+fn primary_heartbeat(index: usize) -> ClusterBusMessage {
+    let mut message = ClusterBusMessage::new(ClusterBusMessageKind::Pong, IDS[index].to_owned());
+    message.port = PORTS[index];
+    message.bus_port = PORTS[index] + 10000;
+    message.current_epoch = 2;
+    message.config_epoch = index as u64 + 1;
+    message.extensions.shard_id = Some(IDS[index].to_owned());
+    for slot in (index * 8192)..((index + 1) * 8192) {
+        message.set_slot(slot as u16, true).unwrap();
+    }
+    message
+}
+
+#[test]
+fn minority_partition_fences_writes_before_fail_consensus_and_notifies_waiters() {
+    for coverage in [b"yes".as_slice(), b"no"] {
+        let (_, mut nodes) = two_primaries();
+        let runtime = &mut nodes[0];
+        assert_eq!(run(runtime, &[b"SET", LEFT, b"original"]), ok());
+        assert_eq!(
+            run(
+                runtime,
+                &[
+                    b"CONFIG",
+                    b"SET",
+                    b"cluster-require-full-coverage",
+                    coverage
+                ]
+            ),
+            ok()
+        );
+        assert_eq!(run(runtime, &[b"MULTI"]), ok());
+        assert_eq!(
+            run(runtime, &[b"SET", LEFT, b"queued-must-not-run"]),
+            RespFrame::SimpleString("QUEUED".to_owned())
+        );
+        runtime.cluster_bus_tick(1_000);
+        runtime.cluster_bus_tick(2_000);
+        let _ = runtime.take_cluster_topology_change();
+        // The other primary's outstanding PING exceeds node-timeout. This
+        // node alone cannot collect the majority required to publish FAIL.
+        runtime.cluster_bus_tick(18_001);
+        assert!(runtime.server.store().cluster_bus.peer_is_pfail(IDS[1]));
+        assert!(!runtime.server.store().cluster_bus.peer_is_fail(IDS[1]));
+        assert!(runtime.take_cluster_topology_change());
+        assert!(!runtime.take_cluster_topology_change());
+        assert_eq!(
+            runtime.blocked_cluster_redirect(&[LEFT.to_vec()], false),
+            Some(error("CLUSTERDOWN The cluster is down"))
+        );
+        assert_eq!(
+            run(runtime, &[b"EXEC"]),
+            error("CLUSTERDOWN The cluster is down")
+        );
+        assert_eq!(run(runtime, &[b"EXEC"]), error("ERR EXEC without MULTI"));
+        assert_eq!(
+            run(runtime, &[b"GET", LEFT]),
+            error("CLUSTERDOWN The cluster is down")
+        );
+        for key in [LEFT, RIGHT] {
+            assert_eq!(
+                run(runtime, &[b"SET", key, b"must-not-run"]),
+                error("CLUSTERDOWN The cluster is down")
+            );
+        }
+        assert_info(
+            runtime,
+            &[
+                "cluster_state:fail",
+                "cluster_slots_assigned:16384",
+                "cluster_slots_fail:0",
+            ],
+        );
+        assert_eq!(
+            run(runtime, &[b"PING"]),
+            RespFrame::SimpleString("PONG".to_owned())
+        );
+        assert_eq!(
+            run(
+                runtime,
+                &[b"CONFIG", b"SET", b"cluster-allow-reads-when-down", b"yes"]
+            ),
+            ok()
+        );
+        assert_eq!(run(runtime, &[b"GET", LEFT]), bulk(b"original"));
+        assert_eq!(run(runtime, &[b"GET", RIGHT]), moved(RIGHT_SLOT, 1));
+        assert_eq!(
+            run(runtime, &[b"SET", LEFT, b"must-not-run"]),
+            error("CLUSTERDOWN The cluster is down and only accepts read commands")
+        );
+        // A keyless EVAL reaches the nested redis.call admission path.
+        assert_eq!(
+            run(runtime, &[b"EVAL", b"local r=redis.pcall('SET',ARGV[1],'wrong'); return r.err", b"0", LEFT]),
+            bulk(b"ERR Script attempted to execute a write command while the cluster is down and readonly")
+        );
+        assert_eq!(run(runtime, &[b"GET", LEFT]), bulk(b"original"));
+
+        runtime.cluster_bus_on_message(IPS[1], primary_heartbeat(1), 18_100);
+        assert!(runtime.take_cluster_topology_change());
+        assert_info(runtime, &["cluster_state:ok"]);
+        assert_eq!(run(runtime, &[b"SET", LEFT, b"after-recovery"]), ok());
+        assert_eq!(run(runtime, &[b"GET", LEFT]), bulk(b"after-recovery"));
+    }
+}
+
+#[test]
+fn readonly_replica_obeys_primary_quorum_and_explicit_read_availability_policy() {
+    let (_, mut replica) = static_replica();
+    sync_static_replica(&mut replica);
+    assert_eq!(run(&mut replica, &[b"READONLY"]), ok());
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), bulk(b"left-value"));
+    replica.cluster_bus_tick(1_000);
+    replica.cluster_bus_tick(2_000);
+    // Keep this replica's own primary healthy while the other primary is
+    // unreachable. A replica plus its parent still supplies only one vote.
+    replica.cluster_bus_on_message(IPS[0], primary_heartbeat(0), 18_000);
+    let _ = replica.take_cluster_topology_change();
+    replica.cluster_bus_tick(18_001);
+    assert!(replica.take_cluster_topology_change());
+    assert_eq!(
+        run(&mut replica, &[b"GET", LEFT]),
+        error("CLUSTERDOWN The cluster is down")
+    );
+    assert_eq!(
+        run(
+            &mut replica,
+            &[b"CONFIG", b"SET", b"cluster-require-full-coverage", b"no"]
+        ),
+        ok()
+    );
+    assert_eq!(
+        run(&mut replica, &[b"GET", LEFT]),
+        error("CLUSTERDOWN The cluster is down")
+    );
+    assert_eq!(
+        run(
+            &mut replica,
+            &[b"CONFIG", b"SET", b"cluster-allow-reads-when-down", b"yes"]
+        ),
+        ok()
+    );
+    assert_eq!(run(&mut replica, &[b"GET", LEFT]), bulk(b"left-value"));
+    assert_eq!(
+        run(&mut replica, &[b"SET", LEFT, b"must-not-run"]),
+        error("CLUSTERDOWN The cluster is down and only accepts read commands")
+    );
+    assert_eq!(
+        replica.blocked_cluster_redirect(&[LEFT.to_vec()], true),
+        Some(error("CLUSTERDOWN The cluster is down"))
+    );
 }
 
 #[test]

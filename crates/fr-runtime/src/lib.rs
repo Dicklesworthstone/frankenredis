@@ -9371,6 +9371,7 @@ impl Runtime {
         if !self.server.store.cluster_enabled {
             return;
         }
+        let was_down = self.server.store.cluster_is_down();
         self.server.store.cluster_node_timeout_ms = self.server.cluster_node_timeout;
         self.refresh_cluster_replication_offsets();
         let mut view = self.server.store.cluster_bus_view();
@@ -9381,6 +9382,12 @@ impl Runtime {
             .server
             .cluster_last_vote_epoch
             .max(self.server.store.cluster_bus.last_vote_epoch);
+        if was_down != self.server.store.cluster_is_down() {
+            // Losing quorum can stop at PFAIL: an isolated minority cannot
+            // collect the votes that would emit a FAIL/SaveConfig action.
+            // Wake already-blocked clients even without a topology mutation.
+            self.server.pending_cluster_topology_change = true;
+        }
     }
 
     /// Feed a decoded inbound `ClusterBusMessage` into `ClusterBusFsm`.
@@ -9393,6 +9400,7 @@ impl Runtime {
         if !self.server.store.cluster_enabled {
             return;
         }
+        let was_down = self.server.store.cluster_is_down();
         self.server.store.cluster_node_timeout_ms = self.server.cluster_node_timeout;
         self.refresh_cluster_replication_offsets();
         fr_store::cluster_bus_on_message(
@@ -9405,6 +9413,9 @@ impl Runtime {
             .server
             .cluster_last_vote_epoch
             .max(self.server.store.cluster_bus.last_vote_epoch);
+        if was_down != self.server.store.cluster_is_down() {
+            self.server.pending_cluster_topology_change = true;
+        }
     }
 
     /// Drain all queued `ClusterBusAction`s, apply runtime-internal side effects

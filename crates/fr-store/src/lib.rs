@@ -11099,14 +11099,38 @@ impl Store {
         Self::default()
     }
 
-    /// Static topologies use configured ownership for slot coverage. Failure
-    /// detection and automatic primary election require the cluster bus.
+    /// Serving keys requires both the configured slot coverage and a majority
+    /// of reachable slot-owning primaries. PFAIL is sufficient to lose quorum:
+    /// an isolated minority cannot gather the votes needed to mark peers FAIL.
     #[must_use]
     pub fn cluster_is_down(&self) -> bool {
         let assigned = self.cluster_assigned_slot_count();
         let (_, fail_slots) = self.cluster_bus.slots_pfail_and_fail(&self.cluster_peers);
         let ok_slots = assigned.saturating_sub(fail_slots);
-        assigned == 0 || (self.cluster_require_full_coverage && ok_slots < 16384)
+        if assigned == 0 || (self.cluster_require_full_coverage && ok_slots < 16384) {
+            return true;
+        }
+
+        // Redis 7.2.4 clusterUpdateState counts primaries with at least one
+        // slot, including the local primary. Replicas and empty primaries
+        // neither contribute votes nor increase the required majority. A
+        // static peer without health observations remains reachable until the
+        // cluster bus establishes PFAIL/FAIL, as with the slot-coverage check.
+        let primaries = self.cluster_primary_count();
+        let unreachable = self
+            .cluster_peers
+            .values()
+            .filter(|peer| {
+                peer.replica_of.is_none()
+                    && !peer.slots.is_empty()
+                    && self
+                        .cluster_bus
+                        .peer_runtime
+                        .get(&peer.node_id)
+                        .is_some_and(|health| health.pfail || health.fail)
+            })
+            .count();
+        primaries.saturating_sub(unreachable) <= primaries / 2
     }
 
     pub fn cluster_bus_view(&mut self) -> ClusterBusView<'_> {
@@ -55306,6 +55330,156 @@ mod tests {
         assert!(store.cluster_is_down());
         store.cluster_require_full_coverage = false;
         assert!(!store.cluster_is_down());
+    }
+
+    #[test]
+    fn cluster_quorum_loss_does_not_require_fail_votes_or_missing_slots() {
+        let mut store = super::Store::new();
+        store.cluster_assigned_slots.extend(0..8192);
+        for (id, slots) in [("first", 8192..12288), ("second", 12288..16384)] {
+            store.cluster_peers.insert(
+                id.to_owned(),
+                super::ClusterPeer {
+                    node_id: id.to_owned(),
+                    slots: slots.collect(),
+                    ..super::ClusterPeer::default()
+                },
+            );
+        }
+        // Non-voters must not inflate either the quorum or its reachable count.
+        for (id, parent) in [("replica", Some("first")), ("empty-primary", None)] {
+            store.cluster_peers.insert(
+                id.to_owned(),
+                super::ClusterPeer {
+                    node_id: id.to_owned(),
+                    replica_of: parent.map(str::to_owned),
+                    ..super::ClusterPeer::default()
+                },
+            );
+            store
+                .cluster_bus
+                .peer_runtime
+                .entry(id.to_owned())
+                .or_default()
+                .pfail = true;
+        }
+        assert_eq!(store.cluster_primary_count(), 3);
+        assert!(!store.cluster_is_down());
+        store
+            .cluster_bus
+            .peer_runtime
+            .entry("first".to_owned())
+            .or_default()
+            .pfail = true;
+        assert!(
+            !store.cluster_is_down(),
+            "two of three primaries remain reachable"
+        );
+        store
+            .cluster_bus
+            .peer_runtime
+            .entry("second".to_owned())
+            .or_default()
+            .pfail = true;
+        assert_eq!(store.cluster_assigned_slot_count(), 16384);
+        assert!(store.cluster_is_down(), "PFAIL alone must fence a minority");
+        assert!(store.cluster_bus_view().cluster_down);
+        store.cluster_require_full_coverage = false;
+        assert!(
+            store.cluster_is_down(),
+            "coverage opt-out cannot waive quorum"
+        );
+
+        let first = store.cluster_bus.peer_runtime.get_mut("first").unwrap();
+        first.pfail = false;
+        first.fail = true;
+        assert!(
+            store.cluster_is_down(),
+            "confirmed FAIL also removes a vote"
+        );
+        store
+            .cluster_bus
+            .peer_runtime
+            .get_mut("second")
+            .unwrap()
+            .pfail = false;
+        assert!(
+            !store.cluster_is_down(),
+            "coverage opt-out permits the majority"
+        );
+        store.cluster_require_full_coverage = true;
+        assert!(
+            store.cluster_is_down(),
+            "a failed slot owner still breaks coverage"
+        );
+        store
+            .cluster_bus
+            .peer_runtime
+            .get_mut("first")
+            .unwrap()
+            .fail = false;
+        assert!(!store.cluster_is_down());
+    }
+
+    #[test]
+    fn cluster_quorum_rejects_an_even_split() {
+        let mut store = super::Store::new();
+        store.cluster_require_full_coverage = false;
+        store.cluster_assigned_slots.insert(0);
+        for (id, slot) in [("first", 1), ("second", 2), ("third", 3)] {
+            store.cluster_peers.insert(
+                id.to_owned(),
+                super::ClusterPeer {
+                    node_id: id.to_owned(),
+                    slots: [slot].into_iter().collect(),
+                    ..super::ClusterPeer::default()
+                },
+            );
+        }
+        store
+            .cluster_bus
+            .peer_runtime
+            .entry("first".to_owned())
+            .or_default()
+            .pfail = true;
+        assert!(!store.cluster_is_down(), "three of four is a majority");
+        store
+            .cluster_bus
+            .peer_runtime
+            .entry("second".to_owned())
+            .or_default()
+            .pfail = true;
+        assert!(store.cluster_is_down(), "two of four is not a majority");
+    }
+
+    #[test]
+    fn cluster_replica_cannot_supply_its_own_quorum_vote() {
+        let mut store = super::Store::new();
+        store.cluster_replica_of = Some("first".to_owned());
+        for (id, slots) in [("first", 0..8192), ("second", 8192..16384)] {
+            store.cluster_peers.insert(
+                id.to_owned(),
+                super::ClusterPeer {
+                    node_id: id.to_owned(),
+                    slots: slots.collect(),
+                    ..super::ClusterPeer::default()
+                },
+            );
+        }
+        assert_eq!(store.cluster_primary_count(), 2);
+        assert!(!store.cluster_is_down());
+        store
+            .cluster_bus
+            .peer_runtime
+            .entry("second".to_owned())
+            .or_default()
+            .pfail = true;
+        assert!(
+            store.cluster_is_down(),
+            "a replica and its parent are only one vote"
+        );
+        store.cluster_require_full_coverage = false;
+        assert!(store.cluster_is_down());
     }
 
     #[test]
