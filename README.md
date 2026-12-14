@@ -1230,12 +1230,30 @@ An application deletes a large set and immediately recreates the same key. Which
 | Expiration | `lazyfree-lazy-expire yes` applies the effort test when cron, a lookup, or an immediate expiration removes a whole key. |
 | Memory pressure | `lazyfree-lazy-eviction yes` applies the effort test to victims chosen by the eviction policy. An expired key encountered during the same pass follows the expiration setting. |
 | `FLUSHDB` and `FLUSHALL` | An explicit `SYNC` or `ASYNC` wins. An omitted mode follows `lazyfree-lazy-user-flush`. An asynchronous job counts the keys it owns. |
+| `SCRIPT FLUSH` and `FUNCTION FLUSH` | The same mode selection applies. The effort threshold is strictly greater than 64 unique scripts or registered functions. |
 
 Effort depends on the representation. A large string can release one buffer. A hash table may need to release thousands of separately allocated fields. The [store](crates/fr-store/src/lib.rs) checks the stored encoding for sets, hashes and sorted sets. For lists it only needs to count up to the 65th quicklist node.
 
 For streams, the current entries-per-node limit says little about an older stream. A byte limit can split a node early, trimming can leave partially filled nodes, and an operator can change the limit between writes. The store uses the first ID of each existing macro node, including nodes in a retained RDB image. With 64 or more IDs the root and leaves alone exceed the threshold. For smaller directories it sorts the IDs as 128-bit numbers and compares the first and last in each group to find their common byte prefix. Each shared path compresses to one node. The first differing byte determines the branches to count recursively. This bounds the work to 16 bytes per ID without decoding the fields. Consumer groups add a separate estimate based on group count and the first group's pending list.
 
 The worker starts on demand. A queue of 64 jobs limits the backlog by job count. A single job can own a whole database, so its byte cost still matters. When the queue is full or the thread cannot start, the event loop drops the value inline and gives it no background completion credit. A flush can also spend time walking keys in a shared dictionary or computing an uncached memory estimate before handoff. The persistence paths retire an idle worker before checking whether a fork is safe. With a busy worker, the single-thread check directs the operation to synchronous persistence.
+
+#### What a cache flush counts
+
+One Lua library can register hundreds of functions. Flushing it can require far more work than dropping one cached script. Redis 7.2.4 counts registrations across all libraries for `FUNCTION FLUSH`. For `SCRIPT FLUSH` it counts distinct cached scripts. Loading the same body twice returns the same digest and adds one entry in total.
+
+| Cache contents | Request | Background completions when the worker accepts the job |
+|---|---|---:|
+| 64 scripts | `SCRIPT FLUSH ASYNC` | 0 |
+| 65 scripts | `SCRIPT FLUSH ASYNC` | 65 |
+| One library with 65 functions | `FUNCTION FLUSH ASYNC` | 65 |
+| One library with 65 functions | `FUNCTION FLUSH SYNC` | 0 |
+
+The store keeps a running total of the payload bytes in each dictionary. It accounts for script bodies and their digest keys, library source, names, descriptions and flags. Replacing a library removes the old charge. A failed restore leaves the previous totals in place. These estimates exclude compiled Lua chunks and allocator overhead.
+
+At flush time the event loop takes the entire dictionary and its charge in one step. A large asynchronous flush transfers both to the worker. A function flush also invalidates cached callbacks. The next client can immediately reuse the old library name with a different function body. On completion the worker subtracts the old charge without looking up the replacement.
+
+The [lifecycle comparison](scripts/lazyfree_lifecycle_gate.py) reads the cache from a second socket, checks an invalid mode, flushes, then loads the same digest or replaces a function under its old name. It verifies the lookup again after the worker drains. A single `OK` cannot distinguish immediate removal from background destruction. Redis `e837dbb2` reported the counts above. FrankenRedis `72c3551d` and `617d6a5b` both removed the names but reported zero completions for the large asynchronous cases. The cache handoff requires verification on a matching build.
 
 #### What an overwrite costs
 
@@ -1283,7 +1301,7 @@ Under calibrated memory accounting, pending allocations still count toward memor
 
 One useful control is to send the same 100,000 numeric arguments to `EXISTS` against an empty database. It exercises the connection without creating a set. On executable `77178c6c`, both that control and a `SADD` followed by `UNLINK` left exactly 2,097,152 bytes of spare input capacity after five seconds. In the deletion run, `used_memory` went from 791,397 bytes to 6,841,421 at peak, settled at 2,888,632, then fell to 791,044 when the writer closed. That last step explains why a test that reconnects after every command can miss the problem.
 
-The Redis 7.2.4 `unit/lazyfree` external test passed four of four cases against Redis, two against `77178c6c` and one against `f6082e1a`. Those results identify the tested executables. The worker and buffer policies described here still need the same test on a fresh build.
+The Redis 7.2.4 `unit/lazyfree` external test passed four of four cases against Redis, four against `72c3551d`, two against `77178c6c` and one against `f6082e1a`. These four tests cover key deletion, database flush and stream metadata. Script and function caches require the separate comparison above.
 
 On `3b493211` in strict mode, all four unmodified `unit/lazyfree` tests passed. In hardened mode the first test stopped at the 100,002-element `SADD`, before `UNLINK` ran. The [lifecycle probe](scripts/lazyfree_lifecycle_gate.py) uses 1,000 members per request so it can observe reclamation in both modes. The [batch limit](#sizing-bulk-writes-in-hardened-mode) also explains why the upstream GEO fuzz case can stop during fixture loading before it compares any search results.
 

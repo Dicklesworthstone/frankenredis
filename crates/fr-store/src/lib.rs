@@ -9936,6 +9936,8 @@ pub struct Store {
     // (perf) foldhash — keyed by SHA1 hex (not attacker-collidable without breaking SHA1), so no
     // DoS surface; speeds up every EVALSHA lookup.
     script_cache: HashMap<String, Vec<u8>, foldhash::quality::RandomState>,
+    /// Keep the charge ready to transfer without walking every script on FLUSH.
+    script_cache_bytes: usize,
     /// Pub/Sub: channels this client is subscribed to.
     pub subscribed_channels: HashSet<Vec<u8>>,
     /// Pub/Sub: patterns this client is subscribed to.
@@ -9951,6 +9953,9 @@ pub struct Store {
     // (perf) foldhash — library name keys (set by the auth-gated FUNCTION LOAD; bounded), speeds up
     // every FCALL lookup.
     function_libraries: HashMap<String, FunctionLibrary, foldhash::quality::RandomState>,
+    /// FUNCTION FLUSH counts registrations, including multiple functions per library.
+    function_count: usize,
+    function_library_bytes: usize,
     /// Bumped on EVERY mutation of `function_libraries`.
     ///
     /// (BlackThrush 2026-08-27) fr-command caches a library's executed callbacks, and that
@@ -10806,12 +10811,15 @@ impl Default for Store {
             stream_entries_added: HashMap::default(),
             stream_max_deleted_ids: HashMap::default(),
             script_cache: HashMap::default(),
+            script_cache_bytes: 0,
             subscribed_channels: HashSet::new(),
             subscribed_patterns: HashSet::new(),
             subscribed_shard_channels: HashSet::new(),
             pubsub_pending: Vec::new(),
             script_pubsub_snapshot: None,
             function_libraries: HashMap::default(),
+            function_count: 0,
+            function_library_bytes: 0,
             function_generation: next_function_generation(),
             hash_field_expires: BTreeMap::new(),
             hash_field_expired_counts: BTreeMap::new(),
@@ -11010,6 +11018,24 @@ pub struct FunctionLibrary {
     pub code: Vec<u8>,
     /// Functions registered by this library: function_name → FunctionEntry.
     pub functions: Vec<FunctionEntry>,
+}
+
+impl FunctionLibrary {
+    /// The same payload estimate is used for a live library and a detached one.
+    fn payload_bytes(&self) -> usize {
+        let mut total = self.code.len() + self.name.len();
+        if let Some(desc) = &self.description {
+            total += desc.len();
+        }
+        for func in &self.functions {
+            total += func.name.len();
+            if let Some(desc) = &func.description {
+                total += desc.len();
+            }
+            total += func.flags.iter().map(String::len).sum::<usize>();
+        }
+        total
+    }
 }
 
 /// A single function within a library.
@@ -21550,11 +21576,15 @@ impl Store {
     }
 
     /// Command dispatchers validate the optional ASYNC/SYNC flag first.
-    /// An explicit SYNC must override lazyfree-lazy-user-flush.
-    pub fn flush_user_databases(&mut self, db: Option<usize>, mode: Option<&[u8]>) {
-        let lazy = mode.map_or(self.lazyfree_lazy_user_flush, |arg| {
+    /// An explicit mode overrides lazyfree-lazy-user-flush for all four FLUSH commands.
+    fn flush_async(&self, mode: Option<&[u8]>) -> bool {
+        mode.map_or(self.lazyfree_lazy_user_flush, |arg| {
             arg.eq_ignore_ascii_case(b"ASYNC")
-        });
+        })
+    }
+
+    pub fn flush_user_databases(&mut self, db: Option<usize>, mode: Option<&[u8]>) {
+        let lazy = self.flush_async(mode);
         if let Some(db) = db {
             self.flush_database_inner(db, lazy);
         } else {
@@ -45473,7 +45503,6 @@ impl Store {
         }
     }
 
-    /// Load a script into the cache, returning its SHA1 hex digest.
     /// (frankenredis-8tk8h) Number of scripts currently cached via
     /// SCRIPT LOAD / EVAL fallback insert. Mirrors upstream
     /// dictSize(server.lua_scripts), exposed via INFO memory's
@@ -45492,11 +45521,7 @@ impl Store {
     /// for script-memory growth.
     #[must_use]
     pub fn scripts_memory_bytes(&self) -> usize {
-        const SHA_HEX_LEN: usize = 40;
-        self.script_cache
-            .values()
-            .map(|body| SHA_HEX_LEN.saturating_add(body.len()))
-            .sum()
+        self.script_cache_bytes
     }
 
     /// (frankenredis-2usb3) Approximate functionsMemoryOverhead for
@@ -45508,28 +45533,10 @@ impl Store {
     /// watch for function-cache growth.
     #[must_use]
     pub fn functions_memory_bytes(&self) -> usize {
-        self.function_libraries
-            .values()
-            .map(|lib| {
-                let mut total = lib.code.len();
-                total = total.saturating_add(lib.name.len());
-                if let Some(desc) = &lib.description {
-                    total = total.saturating_add(desc.len());
-                }
-                for func in &lib.functions {
-                    total = total.saturating_add(func.name.len());
-                    if let Some(desc) = &func.description {
-                        total = total.saturating_add(desc.len());
-                    }
-                    for flag in &func.flags {
-                        total = total.saturating_add(flag.len());
-                    }
-                }
-                total
-            })
-            .sum()
+        self.function_library_bytes
     }
 
+    /// Load a script into the cache, returning its SHA1 hex digest.
     pub fn script_load(&mut self, script: &[u8]) -> String {
         let sha1_hex = sha1_hex(script);
         // (BlackThrush 2026-08-27) Only insert on a MISS. EVAL calls this on EVERY
@@ -45545,10 +45552,7 @@ impl Store {
         // `rdb_changes_since_last_save` in INFO, so moving it inside the branch would be an
         // observable change; whether EVAL of an already-cached script SHOULD count as a
         // change is a separate question from this one and is not decided here.
-        if !self.script_cache.contains_key(&sha1_hex) {
-            self.script_cache.insert(sha1_hex.clone(), script.to_vec());
-        }
-        self.dirty = self.dirty.saturating_add(1);
+        self.script_load_with_sha(&sha1_hex, script);
         sha1_hex
     }
 
@@ -45560,6 +45564,7 @@ impl Store {
         if !self.script_cache.contains_key(sha1_hex) {
             self.script_cache
                 .insert(sha1_hex.to_string(), script.to_vec());
+            self.script_cache_bytes += sha1_hex.len() + script.len();
         }
         self.dirty = self.dirty.saturating_add(1);
     }
@@ -45581,9 +45586,14 @@ impl Store {
             .collect()
     }
 
-    /// Flush the script cache.
-    pub fn script_flush(&mut self) {
-        self.script_cache.clear();
+    /// Remove every digest immediately. Only the detached map can reach the worker.
+    pub fn script_flush(&mut self, mode: Option<&[u8]>) {
+        let scripts = std::mem::take(&mut self.script_cache);
+        let bytes = std::mem::take(&mut self.script_cache_bytes);
+        let count = scripts.len();
+        if count > LAZYFREE_THRESHOLD && self.flush_async(mode) {
+            self.defer_drop(scripts, count, bytes);
+        }
         self.dirty = self.dirty.saturating_add(1);
     }
 
@@ -46077,7 +46087,7 @@ impl Store {
             functions,
         };
 
-        self.function_libraries.insert(lib_name.clone(), library);
+        self.insert_function_library(lib_name.clone(), library);
         self.bump_function_generation();
         self.dirty = self.dirty.saturating_add(1);
         Ok(lib_name)
@@ -46174,13 +46184,26 @@ impl Store {
         self.finish_function_load(lib_name, engine, code, registrations.to_vec())
     }
 
+    fn insert_function_library(&mut self, name: String, library: FunctionLibrary) {
+        self.function_count += library.functions.len();
+        self.function_library_bytes += library.payload_bytes();
+        if let Some(previous) = self.function_libraries.insert(name, library) {
+            self.uncharge_function_library(&previous);
+        }
+    }
+
+    fn uncharge_function_library(&mut self, library: &FunctionLibrary) {
+        self.function_count -= library.functions.len();
+        self.function_library_bytes -= library.payload_bytes();
+    }
+
     /// Delete a function library by name.
     pub fn function_delete(&mut self, name: &str) -> Result<(), StoreError> {
-        if self.function_libraries.remove(name).is_none() {
-            return Err(StoreError::GenericError(
-                "ERR Library not found".to_string(),
-            ));
-        }
+        let previous = self
+            .function_libraries
+            .remove(name)
+            .ok_or_else(|| StoreError::GenericError("ERR Library not found".to_string()))?;
+        self.uncharge_function_library(&previous);
         self.bump_function_generation();
         self.dirty = self.dirty.saturating_add(1);
         Ok(())
@@ -46209,10 +46232,15 @@ impl Store {
         !self.function_libraries.is_empty()
     }
 
-    /// Flush all function libraries.
-    pub fn function_flush(&mut self) {
-        self.function_libraries.clear();
+    /// Invalidate callbacks on the event loop even if library destruction is deferred.
+    pub fn function_flush(&mut self, mode: Option<&[u8]>) {
+        let libraries = std::mem::take(&mut self.function_libraries);
+        let count = std::mem::take(&mut self.function_count);
+        let bytes = std::mem::take(&mut self.function_library_bytes);
         self.bump_function_generation();
+        if count > LAZYFREE_THRESHOLD && self.flush_async(mode) {
+            self.defer_drop(libraries, count, bytes);
+        }
         self.dirty = self.dirty.saturating_add(1);
     }
 
@@ -46436,9 +46464,14 @@ impl Store {
         }
 
         if flush {
-            self.function_libraries.clear();
+            self.function_libraries = restored_libraries;
+            self.function_count = incoming.function_count;
+            self.function_library_bytes = incoming.function_library_bytes;
+        } else {
+            for (name, library) in restored_libraries {
+                self.insert_function_library(name, library);
+            }
         }
-        self.function_libraries.extend(restored_libraries);
         // A REPLACE swaps a library's callbacks under the same name: FCALL's per-library
         // cache must not keep serving the old ones.
         self.bump_function_generation();
@@ -46479,13 +46512,7 @@ impl Store {
 
     /// Get FUNCTION STATS data.
     pub fn function_stats(&self) -> (usize, usize) {
-        let lib_count = self.function_libraries.len();
-        let func_count: usize = self
-            .function_libraries
-            .values()
-            .map(|lib| lib.functions.len())
-            .sum();
-        (lib_count, func_count)
+        (self.function_libraries.len(), self.function_count)
     }
 
     /// Subscribe to a channel. Returns the total subscription count.
@@ -58467,6 +58494,75 @@ mod tests {
             assert_eq!(store.del_borrowed(&[b"key"], 3), 1);
             store.reset_info_stats();
         }
+    }
+
+    #[test]
+    fn lazyfree_script_charge_follows_unique_bodies_through_reuse() {
+        let mut store = Store::new();
+        let mut expected = 0;
+        for i in 0..65 {
+            let script = format!("return {i}");
+            let digest = store.script_load(script.as_bytes());
+            store.script_load_with_sha(&digest, script.as_bytes());
+            expected += 40 + script.len();
+        }
+        assert_eq!(store.script_count(), 65);
+        assert_eq!(store.scripts_memory_bytes(), expected);
+        store.script_flush(Some(b"ASYNC"));
+        assert_eq!(store.script_count(), 0);
+        assert_eq!(store.scripts_memory_bytes(), 0);
+        let stats = store.lazy_free.as_ref().unwrap().snapshot();
+        assert_eq!(stats.pending + stats.completed, 65);
+        assert_eq!(stats.bytes, if stats.pending == 0 { 0 } else { expected });
+        let digest = store.script_load(b"return 0");
+        store.lazy_free.as_mut().unwrap().join();
+        assert_eq!(store.lazyfree_counts(), (0, 65));
+        assert_eq!(store.pending_lazyfree_bytes(), 0);
+        assert_eq!(store.scripts_memory_bytes(), 48);
+        assert_eq!(store.script_get(digest.as_bytes()), Some(&b"return 0"[..]));
+        store.script_flush(Some(b"ASYNC"));
+        assert_eq!(store.lazyfree_counts(), (0, 65));
+        store.reset_info_stats();
+        assert_eq!(store.lazyfree_counts(), (0, 0));
+    }
+
+    #[test]
+    fn function_payload_and_registration_counts_follow_committed_libraries() {
+        let mut store = Store::new();
+        let two = sample_function_library("lib", "first", "second");
+        let one = b"#!lua name=lib\nredis.register_function('solo', function() return 7 end)";
+        let other = sample_function_library("other", "third", "fourth");
+        let two_bytes = two.len() + "libfirstsecond".len();
+        let one_bytes = one.len() + "libsolo".len();
+        let other_bytes = other.len() + "otherthirdfourth".len();
+        store.function_load(&two, false).unwrap();
+        let dump = store.function_dump();
+        assert_eq!(store.functions_memory_bytes(), two_bytes);
+        store.function_load(one, true).unwrap();
+        assert_eq!(store.function_stats(), (1, 1));
+        assert_eq!(store.functions_memory_bytes(), one_bytes);
+        assert!(store.function_load(&two, false).is_err());
+        assert!(store.function_restore(&dump, "APPEND").is_err());
+        assert_eq!(store.function_stats(), (1, 1));
+        assert_eq!(store.functions_memory_bytes(), one_bytes);
+
+        store.function_load(&other, false).unwrap();
+        store.function_restore(&dump, "REPLACE").unwrap();
+        assert_eq!(store.function_stats(), (2, 4));
+        assert_eq!(store.functions_memory_bytes(), two_bytes + other_bytes);
+        store.function_delete("lib").unwrap();
+        assert_eq!(store.function_stats(), (1, 2));
+        assert_eq!(store.functions_memory_bytes(), other_bytes);
+        store.function_restore(&dump, "APPEND").unwrap();
+        assert_eq!(store.function_stats(), (2, 4));
+        assert_eq!(store.functions_memory_bytes(), two_bytes + other_bytes);
+        store.function_restore(&dump, "FLUSH").unwrap();
+        assert_eq!(store.function_stats(), (1, 2));
+        assert_eq!(store.functions_memory_bytes(), two_bytes);
+        store.function_flush(Some(b"ASYNC"));
+        assert_eq!(store.function_stats(), (0, 0));
+        assert_eq!(store.functions_memory_bytes(), 0);
+        assert!(store.lazy_free.is_none());
     }
 
     #[test]

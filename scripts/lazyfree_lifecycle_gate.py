@@ -314,6 +314,83 @@ def run_engine_suite(port: int, role: str, pid: int, mode: str, samples: list) -
     return summary
 
 
+CACHE_FLUSH_CASES = (
+    # Entries, lazyfree-lazy-user-flush, explicit mode, background completions.
+    (64, "no", "ASYNC", 0), (65, "no", "aSyNc", 65),
+    (65, "yes", "SYNC", 0), (65, "no", None, 0), (65, "yes", None, 65),
+)
+
+
+def cache_flush_trials(port, pid, samples):
+    """Count scripts and registered functions, independent of library count."""
+    trials = {}
+    with closing(RespClient(port)) as writer, closing(RespClient(port)) as obs:
+        _live_pair.require_server_pid(writer, pid)
+        _live_pair.require_server_pid(obs, pid)
+        for family in ("SCRIPT", "FUNCTION"):
+            for count, default, mode, expected in CACHE_FLUSH_CASES:
+                label = f"{family}/{count}/{default}/{mode or 'default'}"
+                last = count - 1
+                writer.cmd_ok("CONFIG", "SET", "lazyfree-lazy-user-flush", default)
+                writer.cmd_ok("CONFIG", "RESETSTAT")
+                if family == "SCRIPT":
+                    for i in range(count):
+                        digest = writer.cmd_ok("SCRIPT", "LOAD", f"return {i}")
+                    if writer.cmd("SCRIPT", "LOAD", f"return {last}") != ("$", digest):
+                        raise AssertionError(f"{label}: repeated load changed digest")
+                    lookup = ("SCRIPT", "EXISTS", digest)
+                    present, absent = ("*", [(":", 1)]), ("*", [(":", 0)])
+                    field = "number_of_cached_scripts"
+                    invalid = "ERR SCRIPT FLUSH only support SYNC|ASYNC option"
+                else:
+                    body = "#!lua name=lfcache\n" + "\n".join(
+                        f"redis.register_function('lf_{i}',function(keys,args) return {i} end)"
+                        for i in range(count))
+                    if writer.cmd("FUNCTION", "LOAD", body) != ("$", b"lfcache"):
+                        raise AssertionError(f"{label}: library not registered")
+                    lookup = ("FCALL", f"lf_{last}", "0")
+                    present, absent = (":", last), ("-", "ERR Function not found")
+                    field = "number_of_functions"
+                    invalid = "ERR FUNCTION FLUSH only supports SYNC|ASYNC option"
+
+                before = wait_lazyfree_drain(obs)
+                info = parse_info_map(obs.cmd_ok("INFO", "memory"))
+                if (int(info[field]) != count or before["lazyfreed_objects"] != 0
+                        or (family == "FUNCTION" and int(info["number_of_libraries"]) != 1)):
+                    raise AssertionError(f"{label}: wrong registration count or stale completions")
+                bad = writer.cmd(family, "FLUSH", b"\xff")
+                if obs.cmd(*lookup) != present:
+                    raise AssertionError(f"{label}: invalid mode changed the cache")
+                command = (family, "FLUSH") if mode is None else (family, "FLUSH", mode)
+                if writer.cmd(*command) != ("+", "OK") or obs.cmd(*lookup) != absent:
+                    raise AssertionError(f"{label}: names still visible after flush")
+                first = sample_memory(obs)
+                # Reuse the digest or library immediately. Completing an earlier
+                # job must never remove a registration in the live dictionary.
+                if family == "SCRIPT":
+                    writer.cmd_ok("SCRIPT", "LOAD", f"return {last}")
+                    reused = present
+                else:
+                    writer.cmd_ok("FUNCTION", "LOAD", "#!lua name=lfcache\n"
+                                  f"redis.register_function('lf_{last}',function() return -7 end)")
+                    reused = (":", -7)
+                after = wait_lazyfree_drain(obs)
+                if obs.cmd(*lookup) != reused or obs.cmd("PING") != ("+", "PONG"):
+                    raise AssertionError(f"{label}: reuse failed or observer unavailable")
+                writer.cmd_ok(family, "FLUSH", "SYNC")
+                cleanup = wait_lazyfree_drain(obs)
+                require_completion(label + "/sync", after, cleanup, 0)
+                delta = after["lazyfreed_objects"] - before["lazyfreed_objects"]
+                trials[label] = {"completed": delta, "mode_error_ok": bad == ("-", invalid)}
+                samples.append({"trial": label, "pid": pid, "before": before, "detached": first,
+                                "after": after, "expected": expected, "completed": delta,
+                                "mode_error": bad, "input_sha256": sha256_hex(resp_encode(*command))})
+                if delta != expected or bad != ("-", invalid):
+                    print(f"DIFF {label}: expected {expected} completions and {invalid!r}, "
+                          f"got {delta} and {bad!r}")
+    return trials
+
+
 def server_delete_trials(port, pid, samples):
     """Compare live replies and completed work with the user policy set oppositely."""
     trials = {}
@@ -512,20 +589,22 @@ def main() -> int:
             report = logs.enter_context(args.log_jsonl.open("w", encoding="utf-8"))
         for mode in ("strict", "hardened"):
             t0 = time.monotonic()
-            results, errors, lifecycle, replication = {}, {}, {}, {}
+            results, errors, lifecycle, replication, caches = {}, {}, {}, {}, {}
             engines = {"oracle": oracle, "candidate": candidate}
             refs = []
             for role, engine in engines.items():
                 samples = []
                 opts = ("--mode", mode) if role == "candidate" else ()
                 errors[role] = {}
-                for lane in ("lifecycle", "server-delete"):
+                for lane in ("lifecycle", "server-delete", "cache-flush"):
                     try:
                         with ExitStack() as stack:
                             proc, port = _live_pair.start(stack, role, *engine, False, None, False,
                                                           extra_args=opts)
                             if lane == "lifecycle":
                                 lifecycle[role] = run_engine_suite(port, role, proc.pid, mode, samples)
+                            elif lane == "cache-flush":
+                                caches[role] = cache_flush_trials(port, proc.pid, samples)
                             else:
                                 results[role] = server_delete_trials(port, proc.pid, samples)
                             if proc.poll() is not None:
@@ -564,16 +643,26 @@ def main() -> int:
             )
             if not replication_ok:
                 print(f"FAIL {mode}/replication: {replication}", file=sys.stderr)
+            required = {
+                f"{family}/{count}/{default}/{option or 'default'}":
+                    {"completed": completed, "mode_error_ok": True}
+                for family in ("SCRIPT", "FUNCTION")
+                for count, default, option, completed in CACHE_FLUSH_CASES
+            }
+            cache_ok = (len(required) == 10
+                        and caches.get("oracle") == required == caches.get("candidate"))
             ok = (bool(paired) and not any(errors.values()) and not missing and not diffs
-                  and lifecycle_ok and replication_ok)
+                  and lifecycle_ok and replication_ok and cache_ok)
             failed |= not ok
             print(f"{mode}: lifecycle={'pass' if lifecycle_ok else 'fail'}, "
                   f"replication={'pass' if replication_ok else 'fail'}, "
+                  f"cache-flush={'pass' if cache_ok else 'fail'}, "
                   f"{len(paired)} paired server-delete trials, {len(diffs)} mismatches, "
                   f"{len(missing)} unpaired")
 
             def result_digest(role):
-                payload = [lifecycle.get(role), results.get(role), replication[role], errors[role]]
+                payload = [lifecycle.get(role), results.get(role), replication[role],
+                           caches.get(role), errors[role]]
                 return sha256_hex(json.dumps(payload, sort_keys=True).encode())
 
             record = {
@@ -591,6 +680,7 @@ def main() -> int:
                 "actual_digest": result_digest("candidate"),
                 "state_before": {"mode": mode, "fresh_processes": True},
                 "state_after": {"lifecycle": lifecycle, "replication": replication,
+                                "cache_flush": caches,
                                 "server_delete_trials": len(paired),
                                 "mismatches": diffs, "unpaired": missing, "errors": errors},
                 "duration_ms": int((time.monotonic() - t0) * 1000),

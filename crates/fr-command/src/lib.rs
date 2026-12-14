@@ -15451,16 +15451,13 @@ fn function_cmd(
                 "ERR unknown subcommand or wrong number of arguments for '{sub}'. Try FUNCTION HELP."
             )));
         }
-        if argv.len() == 3 {
-            let mode =
-                std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-            if !mode.eq_ignore_ascii_case("ASYNC") && !mode.eq_ignore_ascii_case("SYNC") {
-                return Ok(RespFrame::Error(
-                    "ERR FUNCTION FLUSH only supports SYNC|ASYNC option".to_string(),
-                ));
-            }
+        let mode = argv.get(2).map(Vec::as_slice);
+        if mode.is_some_and(|arg| !is_flush_mode_arg(arg)) {
+            return Ok(RespFrame::Error(
+                "ERR FUNCTION FLUSH only supports SYNC|ASYNC option".to_string(),
+            ));
         }
-        store.function_flush();
+        store.function_flush(mode);
         Ok(RespFrame::SimpleString("OK".to_string()))
     } else if sub.eq_ignore_ascii_case("KILL") {
         if argv.len() != 2 {
@@ -29846,16 +29843,13 @@ fn script_cmd(argv: &[Vec<u8>], store: &mut Store) -> Result<RespFrame, CommandE
                 "ERR SCRIPT FLUSH only support SYNC|ASYNC option".to_string(),
             ));
         }
-        if argv.len() == 3 {
-            let mode =
-                std::str::from_utf8(&argv[2]).map_err(|_| CommandError::InvalidUtf8Argument)?;
-            if !mode.eq_ignore_ascii_case("ASYNC") && !mode.eq_ignore_ascii_case("SYNC") {
-                return Ok(RespFrame::Error(
-                    "ERR SCRIPT FLUSH only support SYNC|ASYNC option".to_string(),
-                ));
-            }
+        let mode = argv.get(2).map(Vec::as_slice);
+        if mode.is_some_and(|arg| !is_flush_mode_arg(arg)) {
+            return Ok(RespFrame::Error(
+                "ERR SCRIPT FLUSH only support SYNC|ASYNC option".to_string(),
+            ));
         }
-        store.script_flush();
+        store.script_flush(mode);
         // Upstream SCRIPT FLUSH replaces the Lua VM, so cjson's settings return to defaults.
         lua_eval::cjson_reset_config();
         Ok(RespFrame::SimpleString("OK".to_string()))
@@ -39981,6 +39975,73 @@ mod tests {
     }
 
     #[test]
+    fn script_and_function_flush_respect_mode_and_registration_threshold() {
+        use std::fmt::Write as _;
+
+        for (count, lazy_default, mode, expected) in [
+            (64, false, Some("ASYNC"), 0),
+            (65, false, Some("aSyNc"), 65),
+            (65, true, Some("SyNc"), 0),
+            (65, false, None, 0),
+            (65, true, None, 65),
+        ] {
+            let mut store = Store::new();
+            store.lazyfree_lazy_user_flush = lazy_default;
+            let mut code = String::from("#!lua name=lfcache\n");
+            for i in 0..count {
+                store.script_load(format!("return {i}").as_bytes());
+                writeln!(
+                    code,
+                    "redis.register_function('lf_{i}',function(keys,args) return {i} end)"
+                )
+                .unwrap();
+            }
+            store.function_load(code.as_bytes(), false).unwrap();
+            let generation = store.function_generation();
+            for (index, family) in ["SCRIPT", "FUNCTION"].iter().enumerate() {
+                let mut args = vec![family.as_bytes().to_vec(), b"FLUSH".to_vec()];
+                if let Some(option) = mode {
+                    args.push(option.as_bytes().to_vec());
+                }
+                let reply = dispatch_argv(&args, &mut store, 0).unwrap();
+                assert_eq!(reply, RespFrame::SimpleString("OK".into()));
+                let (pending, completed) = store.lazyfree_counts();
+                assert_eq!(pending + completed, (index + 1) * expected);
+                assert_eq!(store.script_count(), 0);
+                if index == 0 {
+                    assert_eq!(store.function_stats(), (1, count));
+                    assert_eq!(store.function_generation(), generation);
+                } else {
+                    assert_eq!(store.function_stats(), (0, 0));
+                    assert_ne!(store.function_generation(), generation);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_binary_flush_mode_preserves_both_caches() {
+        let mut store = Store::new();
+        store.script_load(b"return 1");
+        store
+            .function_load(
+                b"#!lua name=lib\nredis.register_function('foo',function() return 1 end)",
+                false,
+            )
+            .unwrap();
+        for (family, verb) in [("SCRIPT", "support"), ("FUNCTION", "supports")] {
+            let args = [family.as_bytes().to_vec(), b"FLUSH".to_vec(), vec![0xff]];
+            assert_eq!(
+                dispatch_argv(&args, &mut store, 0).unwrap(),
+                RespFrame::Error(format!("ERR {family} FLUSH only {verb} SYNC|ASYNC option"))
+            );
+            assert_eq!(store.script_count(), 1);
+            assert_eq!(store.function_stats(), (1, 1));
+            assert_eq!(store.lazyfree_counts(), (0, 0));
+        }
+    }
+
+    #[test]
     fn lazyfree_flush_modes_preserve_other_databases_and_count_keys() {
         let mut store = Store::new();
         store.lazyfree_lazy_user_flush = true;
@@ -40180,9 +40241,8 @@ mod tests {
                     store.lazyfree_lazy_expire = lazy_expiry;
                     store.lazyfree_lazy_server_del = !lazy_expiry;
                     store.lazyfree_lazy_user_del = lazy_expiry;
-                    store.notify_keyspace_events = fr_store::NOTIFY_KEYEVENT
-                        | fr_store::NOTIFY_EXPIRED
-                        | fr_store::NOTIFY_NEW;
+                    store.notify_keyspace_events =
+                        fr_store::NOTIFY_KEYEVENT | fr_store::NOTIFY_EXPIRED | fr_store::NOTIFY_NEW;
                     let geoadd: Vec<_> =
                         ["GEOADD", "src", "0", "0", "center", "0.01", "0", "nearby"]
                             .into_iter()
@@ -40213,7 +40273,10 @@ mod tests {
                     assert_eq!(store.expires_in_db(0), 0);
                     assert_eq!(store.stat_expired_keys, u64::from(!empty), "{argv:?}");
                     let result_dirty = if command[0] == b"ZRANGESTORE" { 1 } else { 2 };
-                    assert_eq!(store.dirty, dirty + if empty { 1 } else { result_dirty + 1 });
+                    assert_eq!(
+                        store.dirty,
+                        dirty + if empty { 1 } else { result_dirty + 1 }
+                    );
                     let (pending, completed) = store.lazyfree_counts();
                     assert_eq!(
                         pending + completed,
@@ -63467,7 +63530,7 @@ mod tests {
             "the script must run before the flush, and must populate the SHA index; got {warm:?}"
         );
 
-        store.script_flush();
+        store.script_flush(None);
 
         let after = dispatch_argv(
             &[b"EVALSHA".to_vec(), sha.into_bytes(), b"0".to_vec()],
