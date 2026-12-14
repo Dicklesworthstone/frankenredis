@@ -14066,4 +14066,106 @@ mod tests {
         assert_eq!(read_step.blocking_timeout_ms, Some(5000));
         assert!(read_step.expect.is_some());
     }
+
+    #[test]
+    fn readme_four_crate_examples_compile_and_execute_verbatim() {
+        // 1. README.md:2456-2476 — fr-protocol parser & encoder
+        {
+            use fr_protocol::{ParseResult, ParserConfig, RespFrame, parse_frame_with_config};
+
+            let cfg = ParserConfig {
+                max_bulk_len: 16 * 1024 * 1024,
+                max_array_len: 1_000_000,
+                max_recursion_depth: 32,
+                allow_resp3: true,
+                pre_auth: None,
+            };
+            let ParseResult { frame, consumed } =
+                parse_frame_with_config(b"*1\r\n$4\r\nPING\r\n", &cfg).expect("parse PING");
+            assert_eq!(consumed, 14);
+            assert!(matches!(frame, RespFrame::Array(_)));
+
+            let mut out = Vec::with_capacity(64);
+            RespFrame::SimpleString("PONG".into()).encode_into(&mut out);
+            assert_eq!(out, b"+PONG\r\n");
+        }
+
+        // 2. README.md:2487-2511 — fr-store direct usage
+        {
+            use fr_store::Store;
+
+            let mut store = Store::new();
+            let now_ms: u64 = 1_778_889_600_000;
+            store.set(b"hello".to_vec(), b"world".to_vec(), None, now_ms);
+            let v = store.get(b"hello", now_ms).unwrap().unwrap();
+            assert_eq!(v, b"world");
+
+            store.set(
+                b"session:42".to_vec(),
+                b"alice".to_vec(),
+                Some(5_000),
+                now_ms,
+            );
+            assert_eq!(
+                store.get(b"session:42", now_ms + 1_000).unwrap().as_deref(),
+                Some(b"alice".as_slice())
+            );
+            assert_eq!(store.get(b"session:42", now_ms + 6_000).unwrap(), None);
+
+            store
+                .zadd(
+                    b"leaderboard",
+                    &[(1.0, b"alice".to_vec()), (3.5, b"bob".to_vec())],
+                    now_ms,
+                )
+                .unwrap();
+            let asc = store.zrange(b"leaderboard", 0, -1, now_ms).unwrap();
+            assert_eq!(asc, vec![b"alice".to_vec(), b"bob".to_vec()]);
+        }
+
+        // 3. README.md:2522-2538 — fr-persist RDB & AOF decode
+        {
+            use fr_persist::{
+                AofRecord, RdbEntry, RdbValue, decode_aof_stream, decode_rdb, encode_aof_stream,
+                encode_rdb,
+            };
+
+            let rdb_bytes = encode_rdb(
+                &[RdbEntry {
+                    db: 0,
+                    key: b"hello".to_vec(),
+                    value: RdbValue::String(b"world".to_vec()),
+                    expire_ms: Some(1_778_889_605_000),
+                }],
+                &[("redis-ver", "7.2.4")],
+            );
+            let (entries, aux) = decode_rdb(&rdb_bytes).expect("supported RDB snapshot");
+            assert_eq!(aux.get("redis-ver").map(String::as_str), Some("7.2.4"));
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].db, 0);
+            assert_eq!(entries[0].key, b"hello");
+            assert_eq!(entries[0].expire_ms, Some(1_778_889_605_000));
+
+            let aof_bytes = encode_aof_stream(&[AofRecord {
+                argv: vec![b"SET".to_vec(), b"hello".to_vec(), b"world".to_vec()],
+            }]);
+            let records = decode_aof_stream(&aof_bytes).expect("complete RESP command stream");
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].argv.len(), 3);
+        }
+
+        // 4. README.md:2552-2565 — fr-runtime strict & hardened execution
+        {
+            use fr_config::RuntimePolicy;
+            use fr_runtime::Runtime;
+
+            let now_ms: u64 = 1_778_889_600_000;
+            for policy in [RuntimePolicy::default(), RuntimePolicy::hardened()] {
+                let mut rt = Runtime::new(policy);
+                let reply =
+                    rt.execute_bytes(b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n", now_ms);
+                assert!(reply.ends_with(b"+OK\r\n"));
+            }
+        }
+    }
 }

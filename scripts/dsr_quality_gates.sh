@@ -33,7 +33,7 @@ verify_live_pairs() {
 }
 
 verify_p0_gates() {
-    local fr="$1" rd="$2" out_dir="$3" gate_bin="${4:-}"
+    local fr="$1" rd="$2" out_dir="$3" gate_bin="${4:-}" raptorq_bin="${5:-}"
     local version fr_hash rd_hash
     mkdir -p "$out_dir"
     version="$(python3 -B -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
@@ -91,6 +91,8 @@ verify_p0_gates() {
         --fr "$fr" --redis "$rd" 2>&1 | tee "$out_dir/maxmemory_eviction_budget.log"
     python3 -B scripts/cluster_admin_parity_gate.py --migration \
         --bin "$fr" --redis-bin "$rd" 2>&1 | tee "$out_dir/cluster_migration.log"
+    python3 -B scripts/blocking_fairness_gate.py \
+        --bin "$fr" --redis-bin "$rd" 2>&1 | tee "$out_dir/blocking_fairness.log"
     python3 -O -B scripts/dsr_v1_verdict.py --self-test \
         --report "$out_dir/dsr_v1_verdict_selftest.json" \
         --jsonl "$out_dir/dsr_v1_verdict_selftest.jsonl" 2>&1 | tee "$out_dir/dsr_v1_verdict_selftest.log"
@@ -104,6 +106,11 @@ verify_p0_gates() {
     python3 -B scripts/phase2c_traceability_gate.py \
         --gate-bin "$gate_bin" --bin "$fr" --redis-bin "$rd" \
         --log-jsonl "$out_dir/phase2c_traceability.jsonl" 2>&1 | tee "$out_dir/phase2c_traceability.log"
+    if [[ -z "$raptorq_bin" || ! -x "$raptorq_bin" ]]; then
+        echo "FAIL: raptorq_artifact_gate binary missing or non-executable (build -p fr-conformance --bin raptorq_artifact_gate)" >&2
+        return 1
+    fi
+    "$raptorq_bin" --output-root "$out_dir/raptorq_durability" --run-id "p0-gate" 2>&1 | tee "$out_dir/raptorq_artifact_gate.log"
 }
 
 if [[ "${1:-}" == "--verify-live-only" ]]; then
@@ -123,7 +130,14 @@ if [[ "${1:-}" == "--verify-p0-gates-only" ]]; then
             break
         fi
     done
-    verify_p0_gates "$2" "$3" "$out_dir" "$gate_bin"
+    raptorq_bin=""
+    for cand in "$ROOT/target/release-perf/raptorq_artifact_gate" "$ROOT/target/release/raptorq_artifact_gate" "$ROOT/target/debug/raptorq_artifact_gate"; do
+        if [[ -x "$cand" ]]; then
+            raptorq_bin="$cand"
+            break
+        fi
+    done
+    verify_p0_gates "$2" "$3" "$out_dir" "$gate_bin" "$raptorq_bin"
     exit 0
 fi
 
@@ -201,7 +215,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     run_rch_cargo build -j 1 --profile release-perf -p fr-server --bin frankenredis
     run_rch_cargo build -j 1 --profile release-perf -p fr-bench --bin fr-bench
     run_rch_cargo build -j 1 --profile release-perf -p fr-fec --bin fr-fec
-    run_rch_cargo build -j 1 --profile release-perf -p fr-conformance --bin phase2c_schema_gate
+    run_rch_cargo build -j 1 --profile release-perf -p fr-conformance --bin phase2c_schema_gate --bin raptorq_artifact_gate
 fi
 
 FR_BIN="$ROOT/target/release-perf/frankenredis"
@@ -243,7 +257,12 @@ if [[ ! -x "$GATE_BIN" ]]; then
     echo "FAIL: phase2c_schema_gate binary missing; build -p fr-conformance --bin phase2c_schema_gate" >&2
     exit 1
 fi
-verify_p0_gates "$FR_BIN" "$REDIS_BIN" "$RUN_DIR/p0_gates" "$GATE_BIN"
+RAPTORQ_BIN="$ROOT/target/release-perf/raptorq_artifact_gate"
+if [[ ! -x "$RAPTORQ_BIN" ]]; then
+    echo "FAIL: raptorq_artifact_gate binary missing; build -p fr-conformance --bin raptorq_artifact_gate" >&2
+    exit 1
+fi
+verify_p0_gates "$FR_BIN" "$REDIS_BIN" "$RUN_DIR/p0_gates" "$GATE_BIN" "$RAPTORQ_BIN"
 
 python3 scripts/rc2_whole_system_qualification.py \
     --fr "$FR_BIN" \

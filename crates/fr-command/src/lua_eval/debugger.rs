@@ -211,7 +211,10 @@ fn render_value(v: &LuaValue, output: &mut String, depth: usize, remaining: &mut
                 render_value(item, output, depth + 1, remaining);
                 separator = "; ";
             }
-            for (key, item) in &t.string_hash {
+            for key in &t.string_keys_order {
+                let Some(item) = t.string_hash.get(key) else {
+                    continue;
+                };
                 if output.len() >= MAX_BYTES || *remaining == 0 {
                     break;
                 }
@@ -603,14 +606,16 @@ impl Session {
                 None => "No such variable.".into(),
             });
         } else {
+            let mut vars = 0usize;
             for scope in &env.scopes[env.local_floor..] {
                 for local in &scope.locals {
                     if let Ok(v) = local.cell.try_borrow() {
                         self.log_value(format!("<value> {} = {}", local.name, value(&v)));
+                        vars += 1;
                     }
                 }
             }
-            if self.logs.is_empty() {
+            if vars == 0 {
                 self.log("No local variables in the current context.".into());
             }
         }
@@ -955,7 +960,12 @@ mod tests {
 
         let hash = LuaTable::new();
         hash.set(LuaValue::Str(b"k".to_vec()), LuaValue::Number(3.0));
-        assert_eq!(value(&LuaValue::Table(hash)), "{[\"k\"]=3}");
+        hash.set(LuaValue::Str(b"a".to_vec()), LuaValue::Number(1.0));
+        hash.set(LuaValue::Str(b"b".to_vec()), LuaValue::Number(2.0));
+        assert_eq!(
+            value(&LuaValue::Table(hash)),
+            "{[\"k\"]=3; [\"a\"]=1; [\"b\"]=2}"
+        );
 
         let cyclic = LuaTable::new();
         cyclic.set(
@@ -1028,6 +1038,15 @@ mod tests {
                 "From top level:",
                 "   4   return f()",
             ]
+        );
+        // Printing all locals with no active locals must still report the empty
+        // context message even when prior log lines are already queued.
+        let empty_env = super::super::Env::new();
+        let empty_globals = super::super::LuaGlobals::from_flat_map(Default::default());
+        s.print(&[], &empty_env, &empty_globals);
+        assert_eq!(
+            s.logs.last().map(String::as_str),
+            Some("No local variables in the current context.")
         );
     }
 
