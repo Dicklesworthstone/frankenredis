@@ -214,11 +214,25 @@ def exercise(binary):
 
         def sentinel_check(label, down):
             status = b"status=sdown" if down else b"status=ok"
-            wait_until(label, lambda: status in sentinel.cmd_ok("INFO", "sentinel"), timeout=12)
+            # Keep the independent INFO check. On timeout report only the
+            # observed states, since raw Sentinel replies identify the primary.
+            counts = {}
+
+            def observed():
+                info = sentinel.cmd_ok("INFO", "sentinel")
+                state = next((s for s in ("ok", "sdown", "odown")
+                              if b"status=" + s.encode() in info), "other")
+                counts[state] = counts.get(state, 0) + 1
+                return status in info
+
+            try:
+                wait_until(label, observed, timeout=12)
+            except TimeoutError as exc:
+                raise TimeoutError(f"{label} timed out with INFO states {counts}") from exc
             row = read(sp)
-            require(row["role"] == "sentinel", "sentinel role")
             check(label, row, "degraded" if down else "healthy",
                   {"monitored_primaries": 1, "primaries_down": int(down)})
+            require(row["role"] == "sentinel", "sentinel role")
 
         sentinel_check("sentinel", False)
         stop_proc(primary)
