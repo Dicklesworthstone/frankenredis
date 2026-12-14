@@ -2,6 +2,10 @@
 //! lent to a single dispatch and consumed by the ordinary EVAL handler after
 //! ACL, arity, transaction, routing and memory admission.
 
+mod isolation;
+
+pub(super) use isolation::IsolationScope;
+
 use super::{Env, LuaAbortReason, LuaFunc, LuaGlobals, LuaState, LuaValue};
 use fr_protocol::{ParserConfig, RespFrame, RespParseError, parse_frame_with_config};
 use std::cell::RefCell;
@@ -56,6 +60,7 @@ pub(crate) fn reject_digest() -> bool {
 
 pub(crate) struct Session {
     stream: TcpStream,
+    pub(super) isolated: bool,
     deadline: Instant,
     source: Vec<String>,
     current: u32,
@@ -83,6 +88,7 @@ pub(crate) fn begin(source: &[u8]) -> Result<Option<(Box<Session>, bool)>, &'sta
         .map_err(|_| "ERR Cannot prepare debugger connection")?;
     let mut session = Box::new(Session {
         stream,
+        isolated,
         deadline: Instant::now() + SESSION_LIMIT,
         source: Vec::new(),
         current: 0,
@@ -107,22 +113,6 @@ pub(crate) fn begin(source: &[u8]) -> Result<Option<(Box<Session>, bool)>, &'sta
         .map(str::to_owned)
         .collect();
     Ok(Some((session, isolated)))
-}
-
-/// The JSON library's settings live on the executor thread. Restore them
-/// when an isolated run finishes, including on an error or abort.
-pub(crate) struct JsonScope(super::CjsonConfig);
-
-impl JsonScope {
-    pub(crate) fn enter() -> Self {
-        Self(super::cjson_config())
-    }
-}
-
-impl Drop for JsonScope {
-    fn drop(&mut self) {
-        super::CJSON_CONFIG.set(self.0);
-    }
 }
 
 fn text(bytes: &[u8]) -> String {

@@ -29146,7 +29146,6 @@ fn eval_cmd(
         let mut isolated = store
             .isolated_script_snapshot()
             .map_err(|message| CommandError::Custom(message.into()))?;
-        let _settings = lua_eval::debugger::JsonScope::enter();
         return eval_body(argv, &mut isolated, now_ms, read_only_script, Some(session));
     }
     eval_body(argv, store, now_ms, read_only_script, debug.map(|d| d.0))
