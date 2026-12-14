@@ -1007,8 +1007,8 @@ struct DirectBulkTelemetry {
 
 /// Generalized zero-re-zero-fill large bulk accumulator for all large write commands
 /// (`SET` with options, `MSET`, `HSET`, `LPUSH`, `RPUSH`, `APPEND`, `SETRANGE`, `RESTORE`).
-/// Streams payload bytes directly through the reusable 64 KiB `LARGE_READ_SCRATCH`
-/// into an exact-capacity `Vec<u8>`, preserving any pipelined trailing frames.
+/// Reads into the destination in 64 KiB windows. Scratch space holds
+/// trailing arguments and any pipelined frames.
 /// (frankenredis-rc2-perf-memory-dlrc-epic-j6rnr.1)
 struct DirectBulkAccumulator {
     argc: usize,
@@ -1288,8 +1288,9 @@ impl ClientConnection {
         }
     }
 
-    /// Retained transport allocations, including input moved out of read_buf
-    /// by the large-SET path. Session-owned state is charged by the runtime.
+    /// Transport charge for maxmemory-clients. Redis reserves the current large
+    /// bulk as soon as its header arrives. Keep that charge even while our buffer
+    /// is growing. A larger recycled allocation is still charged in full.
     fn client_transport_memory_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_sub(std::mem::size_of::<ClientSession>())
@@ -1306,7 +1307,7 @@ impl ClientConnection {
         if let Some(state) = &self.large_set_read {
             bytes = bytes
                 .saturating_add(state.key.capacity())
-                .saturating_add(state.value.capacity());
+                .saturating_add(state.value.capacity().max(state.target_len));
         }
         for command in &self.owned_plain_sets {
             bytes = bytes
@@ -1325,7 +1326,7 @@ impl ClientConnection {
                 bytes = bytes.saturating_add(arg.capacity());
             }
             if let Some(active) = &acc.active_bulk {
-                bytes = bytes.saturating_add(active.data.capacity());
+                bytes = bytes.saturating_add(active.data.capacity().max(active.target_len));
             }
         }
         bytes = bytes.saturating_add(
@@ -9219,6 +9220,35 @@ fn parse_complete_bulk_at(
 
 const DIRECT_ZERO_FILL_STEP: usize = 64 * 1024;
 
+/// A length header alone can reserve one read window. Grow geometrically
+/// with actual progress, capping the final reservation at the payload size.
+fn new_direct_buffer(bulk_len: usize, prefix: &[u8]) -> Vec<u8> {
+    let capacity = prefix
+        .len()
+        .saturating_add(DIRECT_ZERO_FILL_STEP)
+        .min(bulk_len);
+    let mut buf = Vec::with_capacity(capacity);
+    buf.extend_from_slice(prefix);
+    buf
+}
+
+/// Keep initialized bytes across short reads and return the new zero-fill count.
+fn extend_direct_window(buf: &mut Vec<u8>, written: usize, target_len: usize) -> usize {
+    if written < buf.len() || written >= target_len {
+        return 0;
+    }
+    debug_assert_eq!(written, buf.len());
+    let end = written
+        .saturating_add(DIRECT_ZERO_FILL_STEP)
+        .min(target_len);
+    if end > buf.capacity() {
+        let next = buf.capacity().saturating_mul(2).max(end).min(target_len);
+        buf.reserve_exact(next - written);
+    }
+    buf.resize(end, 0);
+    end - written
+}
+
 /// Acquire a destination `Vec<u8>` for a large bulk payload (`bulk_len`), preferring an
 /// already-initialized recycled buffer of compatible capacity (`bulk_len..=bulk_len*2`) so
 /// safe-Rust socket reads incur zero allocation, zero zero-fill, and zero user-space memcpy.
@@ -9237,9 +9267,7 @@ fn take_or_alloc_large_buf(
         }
         *recycled = Some(buf);
     }
-    let mut buf = Vec::with_capacity(bulk_len);
-    buf.extend_from_slice(prefix);
-    (buf, prefix.len())
+    (new_direct_buffer(bulk_len, prefix), prefix.len())
 }
 
 #[cfg(test)]
@@ -9270,7 +9298,7 @@ fn parse_large_plain_set_read_start_with_recycled(
     }
 
     let value_end = value_start.checked_add(value_len)?;
-    if input.len() >= value_end + 2 {
+    if input.len() >= value_end.checked_add(2)? {
         return None;
     }
 
@@ -9329,7 +9357,9 @@ fn parse_direct_bulk_start_with_recycled(
     if !is_direct_bulk_write_command(cmd) {
         return None;
     }
-    let mut completed_args = Vec::with_capacity(argc);
+    // Match Redis processMultibulkBuffer and the buffered RESP parser.
+    // An incomplete request has supplied no storage for the unseen arguments.
+    let mut completed_args = Vec::with_capacity(argc.min(1024));
     completed_args.push(cmd.to_vec());
     cursor = next_cursor;
 
@@ -9344,7 +9374,7 @@ fn parse_direct_bulk_start_with_recycled(
             return None;
         }
         let payload_end = payload_start.checked_add(bulk_len)?;
-        if input.len() >= payload_end + 2 {
+        if input.len() >= payload_end.checked_add(2)? {
             // Complete bulk with invalid trailer: let canonical parser report protocol error.
             return None;
         }
@@ -9396,21 +9426,9 @@ impl DirectBulkAccumulator {
         loop {
             if let Some(active) = self.active_bulk.as_mut() {
                 if active.remaining > 0 {
-                    // Track initialized prefix (`active.data.len()`) separately from
-                    // `active.written` and NEVER truncate on short reads so each payload
-                    // byte is zero-initialized at most once (0 times on recycled buffers).
-                    let init_cap = active.data.len().min(active.target_len);
-                    if active.written >= init_cap {
-                        let next_init = active
-                            .written
-                            .saturating_add(DIRECT_ZERO_FILL_STEP)
-                            .min(active.target_len);
-                        if next_init > active.data.len() {
-                            let added = next_init - active.data.len();
-                            active.data.resize(next_init, 0);
-                            self.zero_fill_bytes = self.zero_fill_bytes.saturating_add(added);
-                        }
-                    }
+                    let added =
+                        extend_direct_window(&mut active.data, active.written, active.target_len);
+                    self.zero_fill_bytes = self.zero_fill_bytes.saturating_add(added);
                     let init_end = active.data.len().min(active.target_len);
                     let payload_avail = init_end - active.written;
                     let has_more_args = self.completed_args.len() + 1 < self.argc;
@@ -9593,8 +9611,8 @@ impl DirectBulkAccumulator {
                             .len()
                             .saturating_sub(payload_start)
                             .min(bulk_len);
-                        let mut data = Vec::with_capacity(bulk_len);
-                        data.extend_from_slice(
+                        let data = new_direct_buffer(
+                            bulk_len,
                             &self.tail_buf[payload_start..payload_start + payload_available],
                         );
                         let mut trailer = [0u8; 2];
@@ -9789,16 +9807,7 @@ fn continue_large_plain_set_read(
                 // initialized length + vectored `readv` for payload + `\r\n` trailer.
                 // Never truncates on short reads -> zero O(chunks^2) re-zero-fill,
                 // zero scratch-to-vec memcpy, and zero zero-fill on recycled buffers.
-                let init_cap = state.value.len().min(state.target_len);
-                if state.written >= init_cap {
-                    let next_init = state
-                        .written
-                        .saturating_add(DIRECT_ZERO_FILL_STEP)
-                        .min(state.target_len);
-                    if next_init > state.value.len() {
-                        state.value.resize(next_init, 0);
-                    }
-                }
+                extend_direct_window(&mut state.value, state.written, state.target_len);
                 let init_end = state.value.len().min(state.target_len);
                 let payload_avail = init_end - state.written;
                 let read_res = if init_end == state.target_len {
@@ -53805,6 +53814,85 @@ mod tests {
     }
 
     #[test]
+    fn direct_upload_reservations_follow_received_arguments_and_payloads() {
+        let cfg = ParserConfig {
+            max_array_len: 100_001,
+            ..ParserConfig::default()
+        };
+        let step = crate::DIRECT_ZERO_FILL_STEP;
+        let set = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4194304\r\n";
+        let state = crate::parse_large_plain_set_read_start(set, &cfg).unwrap();
+        assert!(state.value.capacity() <= step);
+        assert_eq!(state.remaining_value, 4_194_304);
+        let frame = b"*100001\r\n$4\r\nMSET\r\n$1\r\nk\r\n$4194304\r\nstart";
+        let acc = crate::parse_direct_bulk_start(frame, &cfg).unwrap();
+        assert_eq!(acc.argc, 100_001);
+        assert_eq!(acc.completed_args.len(), 2);
+        assert!(acc.completed_args.capacity() <= 1024);
+        let active = acc.active_bulk.unwrap();
+        assert_eq!(active.data, b"start");
+        assert!(active.data.capacity() <= step + 5);
+        assert_eq!(active.remaining, 4_194_304 - 5);
+
+        // After the first large value the second header is parsed from tail_buf.
+        let mut first = b"*5\r\n$4\r\nMSET\r\n$1\r\na\r\n$32768\r\n".to_vec();
+        first.resize(first.len() + 32768, b'a');
+        let mut acc = crate::parse_direct_bulk_start(&first, &cfg).unwrap();
+        let mut tail = b"\r\n$1\r\nb\r\n$4194304\r\nstart".as_slice();
+        assert!(matches!(
+            acc.drive_from_reader(&mut tail, &mut [0; 128], &cfg, 8 * 1024 * 1024),
+            crate::DirectBulkProgress::Closed
+        ));
+        let active = acc.active_bulk.unwrap();
+        assert_eq!(active.written, 5);
+        assert_eq!(&active.data[..5], b"start");
+        assert!(active.data.capacity() <= step + 5);
+        assert_eq!(active.target_len, 4_194_304);
+    }
+
+    #[test]
+    fn direct_windows_do_not_reinitialize_payload_or_overshoot_final_size() {
+        let step = crate::DIRECT_ZERO_FILL_STEP;
+        let target = 2 * step + 9;
+        let mut buf = crate::new_direct_buffer(target, b"abc");
+        let mut offset = 3;
+        for expected in [step, step, 6] {
+            let added = crate::extend_direct_window(&mut buf, offset, target);
+            assert_eq!(added, expected);
+            assert_eq!(buf.len(), offset + added);
+            assert!(buf.capacity() <= target);
+            buf[offset..].fill(42);
+            assert_eq!(crate::extend_direct_window(&mut buf, offset + 1, target), 0);
+            offset += added;
+        }
+        assert_eq!(buf.len(), target);
+        assert_eq!(&buf[..3], b"abc");
+        assert!(buf[3..].iter().all(|&b| b == 42));
+    }
+
+    #[test]
+    fn direct_argument_capacity_is_not_a_command_limit() {
+        let cfg = ParserConfig {
+            max_array_len: 1025,
+            ..ParserConfig::default()
+        };
+        let initial = b"*1025\r\n$5\r\nRPUSH\r\n$1\r\nk\r\n$16384\r\n";
+        let mut acc = crate::parse_direct_bulk_start(initial, &cfg).unwrap();
+        let mut payload = vec![b'x'; 16384];
+        payload.extend_from_slice(b"\r\n");
+        payload.extend_from_slice(&b"$1\r\ny\r\n".repeat(1022));
+        let mut input = payload.as_slice();
+        let crate::DirectBulkProgress::Complete { argv, .. } =
+            acc.drive_from_reader(&mut input, &mut [0; 128], &cfg, 1024 * 1024)
+        else {
+            panic!("valid command must grow past the initial reservation");
+        };
+        assert_eq!(argv.len(), 1025);
+        assert_eq!(argv[2], &payload[..16384]);
+        assert!(argv[3..].iter().all(|arg| arg.as_slice() == b"y"));
+    }
+
+    #[test]
     fn large_plain_set_read_start_defers_complete_small_or_non_set_frames() {
         assert!(
             crate::parse_large_plain_set_read_start(
@@ -69269,7 +69357,7 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
                     } else {
                         conn.large_set_read = Some(crate::LargeSetReadState {
                             key: b"incomplete".to_vec(),
-                            value: Vec::with_capacity(256 * 1024),
+                            value: crate::new_direct_buffer(256 * 1024, b""),
                             written: 0,
                             target_len: 256 * 1024,
                             remaining_value: 256 * 1024,
