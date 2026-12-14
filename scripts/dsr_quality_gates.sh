@@ -77,6 +77,20 @@ verify_p0_gates() {
         --bin "$fr" --redis-bin "$rd" \
         --report "$out_dir/policy_controller.json" \
         --jsonl "$out_dir/policy_controller.jsonl" 2>&1 | tee "$out_dir/policy_controller.log"
+    python3 -O -B scripts/file_access_diagnostics_gate.py \
+        --bin "$fr" --fr-fec "$ROOT/target/release-perf/fr-fec" \
+        --report "$out_dir/file_access_diagnostics.json" \
+        --jsonl "$out_dir/file_access_diagnostics.jsonl" 2>&1 | tee "$out_dir/file_access_diagnostics.log"
+    python3 -O -B scripts/hardened_budget_boundary_gate.py \
+        --bin "$fr" --redis-bin "$rd" \
+        --report "$out_dir/hardened_budget_boundary.json" \
+        --jsonl "$out_dir/hardened_budget_boundary.jsonl" 2>&1 | tee "$out_dir/hardened_budget_boundary.log"
+    python3 -B scripts/lua_debug_differ.py \
+        --bin "$fr" --redis-bin "$rd" 2>&1 | tee "$out_dir/lua_debug.log"
+    python3 -B scripts/maxmemory_eviction_differ.py --check-budget \
+        --fr "$fr" --redis "$rd" 2>&1 | tee "$out_dir/maxmemory_eviction_budget.log"
+    python3 -B scripts/cluster_admin_parity_gate.py --migration \
+        --bin "$fr" --redis-bin "$rd" 2>&1 | tee "$out_dir/cluster_migration.log"
     python3 -O -B scripts/dsr_v1_verdict.py --self-test \
         --report "$out_dir/dsr_v1_verdict_selftest.json" \
         --jsonl "$out_dir/dsr_v1_verdict_selftest.jsonl" 2>&1 | tee "$out_dir/dsr_v1_verdict_selftest.log"

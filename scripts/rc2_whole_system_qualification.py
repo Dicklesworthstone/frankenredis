@@ -921,11 +921,13 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
                 except BaseException as exc:  # noqa: BLE001
                     eval_err.append(exc)
 
-            lt = threading.Thread(target=runaway_lua, daemon=True)
-            lt.start()
+            # Authenticate the control socket before spawning the runaway script so
+            # SCRIPT KILL never races the busy-script AUTH hold.
             killer = RespClient(primary_port, timeout=15.0)
             try:
                 killer.cmd_ok("AUTH", SECRET_PASS)
+                lt = threading.Thread(target=runaway_lua, daemon=True)
+                lt.start()
                 killed = False
                 deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline:

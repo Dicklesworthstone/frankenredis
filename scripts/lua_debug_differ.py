@@ -17,7 +17,8 @@ from rc2_whole_system_qualification import RespClient, encode_resp
 OK = ("+", "OK")
 PROGRAM = "local n = 4\nredis.call('set', 'key', n)\nreturn n"
 CASES = ("off", "invalid", "pipeline", "digest", "first-stop", "inspect",
-         "isolated", "sync", "abort", "breakpoint", "disconnect", "read-only")
+         "isolated", "sync", "abort", "breakpoint", "disconnect", "read-only",
+         "extended")
 
 
 def lines(*values):
@@ -87,6 +88,14 @@ def exercise(case, port, transcript):
         elif case == "breakpoint":
             script = "redis.debug('hi', 3)\nredis.breakpoint()\nreturn 2"
             final = (":", 2)
+        elif case == "extended":
+            script = (
+                "local t = {a = 1}\n"
+                "local r = redis.call('rpush', 'l', 'v1', 'v2')\n"
+                "local arr = redis.call('lrange', 'l', 0, -1)\n"
+                "return r"
+            )
+            final = (":", 2)
         command = "EVAL_RO" if case == "read-only" else "EVAL"
         first = run(c, "initial stop", [command, script, "0"], stop(1, script.splitlines()[0]))
         if first[0] != "*":
@@ -130,10 +139,28 @@ def exercise(case, port, transcript):
             run(c, "Lua breakpoint", ["continue"],
                 lines('<debug> line 1: "hi", 3', "* Stopped at 3, stop reason = redis.breakpoint() called",
                       "-> 3   return 2"))
+        elif case == "extended":
+            check("help header and count", lambda: (lambda r: (r[0], len(r[1]), r[1][0]))(c.cmd("help")),
+                  ("*", 30, ("+", "Redis Lua debugger help:")))
+            run(c, "maxlen default", ["maxlen"], lines("<value> replies are truncated at 256 bytes."))
+            run(c, "maxlen clamp", ["m", "20"], lines("<value> replies are truncated at 60 bytes."))
+            run(c, "maxlen unlimited", ["maxlen", "0"], lines("<value> replies are unlimited."))
+            run(c, "eval expr", ["e", "2 + 3"], lines("<retval> 5"))
+            run(c, "redis ping", ["r", "PING"], lines("<redis> PING", '<reply> "+PONG"'))
+            run(c, "redis set", ["redis", "SET", "key", "4"], lines("<redis> SET key 4", '<reply> "+OK"'))
+            run(c, "step to rpush", ["s"], stop(2, script.splitlines()[1]))
+            run(c, "print hash table", ["p", "t"], lines('<value> {["a"]=1}'))
+            run(c, "step rpush", ["s"],
+                lines("<redis> rpush l v1 v2", "<reply> 2",
+                      "* Stopped at 3, stop reason = step over", f"-> 3   {script.splitlines()[2]}"))
+            run(c, "step lrange aggregate", ["s"],
+                lines("<redis> lrange l 0 -1", '<reply> ["v1","v2"]',
+                      "* Stopped at 4, stop reason = step over", f"-> 4   {script.splitlines()[3]}"))
+            run(c, "trace", ["t"], lines("In top level:", f"-> 4   {script.splitlines()[3]}"))
         run(c, "end marker", ["abort" if case == "abort" else "continue"], lines("<endsession>"))
         check("final result", c.read_reply, final)
         check("closed", lambda: bytes(c.buf) or c.sock.recv(1), b"")
-        expected = b"4" if case in ("sync", "abort") else None
+        expected = b"4" if case in ("sync", "abort", "extended") else None
         run(other, "write visibility", ["GET", "key"], ("$", expected))
         run(connect(), "next script", ["EVAL", "return 2", "0"], (":", 2))
 
