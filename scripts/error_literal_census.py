@@ -65,17 +65,10 @@ ACCEPTED_ABSENT = {
     "Error purging dirty pages": "jemalloc-specific MEMORY PURGE path; fr uses mimalloc",
     "TESTFAILED dense/sparse disagree": "DEBUG-only PFSELFTEST path",
     "TESTFAILED sparse encoding not used": "DEBUG-only PFSELFTEST path",
-    # -- LUA DEBUGGER (LDB). fr accepts SCRIPT DEBUG YES/SYNC/NO and DISCARDS the mode
-    #    (fr-command lib.rs, the arm ending "debugging mode won't actually trigger"): there is no
-    #    ldb session, no forked debug client, and no redis-cli --ldb protocol. Both literals gate
-    #    a session fr never enters. Porting the strings alone would refuse commands on behalf of
-    #    a mode that does nothing -- the reply would be faithful and the behaviour behind it still
-    #    absent, which is worse than answering nothing, because it advertises a feature.
-    "Please use EVAL instead of EVALSHA for debugging":
-        "LDB-only; fr implements no Lua debugger session (SCRIPT DEBUG is accepted and dropped)",
-    "SCRIPT DEBUG must be called outside a pipeline":
-        "LDB-only; same reason. Also needs a notion of pending pipelined input fr does not carry "
-        "into the script layer.",
+    # -- LUA DEBUGGER (LDB). FrankenRedis now implements live SCRIPT DEBUG
+    #    YES/SYNC/NO sessions and emits both `Please use EVAL instead of
+    #    EVALSHA for debugging` and `SCRIPT DEBUG must be called outside a
+    #    pipeline` (both retired from ACCEPTED_ABSENT).
     # -- SCRIPT KILL of a BUSY script. FrankenRedis now emits the write-command
     #    UNKILLABLE error (`Sorry the script already executed write commands...`,
     #    retired from ACCEPTED_ABSENT); the master-replicated busy-script arm
