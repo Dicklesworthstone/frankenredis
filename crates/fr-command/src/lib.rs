@@ -2799,8 +2799,7 @@ pub fn dispatch_argv_with_meta(
     //   5. Write command allow (`scriptVerifyWriteCommandAllow`: RO-script, RO-replica, disk, quorum)
     //   6. OOM (`scriptVerifyOOM`)
     //   7. Cluster state (`scriptVerifyClusterState`)
-    let in_script_context =
-        store.script_nesting_level >= 1 || store.dispatch_client_ctx.in_script;
+    let in_script_context = store.script_nesting_level >= 1 || store.dispatch_client_ctx.in_script;
     let script_gates_eligible = in_script_context
         && pre_resolved_meta.map_or_else(
             || check_full_command_arity(argv).is_ok(),
@@ -13787,9 +13786,8 @@ fn cluster_cmd(
             return Err(cluster_disabled_error());
         }
         let slots_assigned = store.cluster_assigned_slot_count();
-        let (slots_pfail, slots_fail) = store
-            .cluster_bus
-            .slots_pfail_and_fail(&store.cluster_peers);
+        let (slots_pfail, slots_fail) =
+            store.cluster_bus.slots_pfail_and_fail(&store.cluster_peers);
         let slots_ok = slots_assigned.saturating_sub(slots_pfail + slots_fail);
         let cluster_state = if store.cluster_is_down() {
             "fail"
@@ -14576,7 +14574,9 @@ fn cluster_cmd(
                 now_ms,
                 store.cluster_node_timeout_ms,
             );
-            return Ok(RespFrame::Integer(i64::try_from(reports).unwrap_or(i64::MAX)));
+            return Ok(RespFrame::Integer(
+                i64::try_from(reports).unwrap_or(i64::MAX),
+            ));
         }
         return Err(CommandError::Custom(format!("ERR Unknown node {node_id}")));
     }
@@ -92765,12 +92765,24 @@ mod tests {
     fn debug_help_advertised_subcommands_never_return_unknown_subcommand() {
         let mut store = Store::new();
         for argv in [
-            vec![b"DEBUG".to_vec(), b"MALLCTL".to_vec(), b"arenas.narenas".to_vec()],
-            vec![b"DEBUG".to_vec(), b"MALLCTL-STR".to_vec(), b"opt.abort".to_vec()],
+            vec![
+                b"DEBUG".to_vec(),
+                b"MALLCTL".to_vec(),
+                b"arenas.narenas".to_vec(),
+            ],
+            vec![
+                b"DEBUG".to_vec(),
+                b"MALLCTL-STR".to_vec(),
+                b"opt.abort".to_vec(),
+            ],
             vec![b"DEBUG".to_vec(), b"RESTART".to_vec()],
             vec![b"DEBUG".to_vec(), b"RESTART".to_vec(), b"100".to_vec()],
             vec![b"DEBUG".to_vec(), b"CRASH-AND-RECOVER".to_vec()],
-            vec![b"DEBUG".to_vec(), b"CRASH-AND-RECOVER".to_vec(), b"50".to_vec()],
+            vec![
+                b"DEBUG".to_vec(),
+                b"CRASH-AND-RECOVER".to_vec(),
+                b"50".to_vec(),
+            ],
         ] {
             let reply = dispatch_argv(&argv, &mut store, 1).expect("debug subcommand reply");
             assert!(

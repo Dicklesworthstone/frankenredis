@@ -845,13 +845,25 @@ enum CoroutineFrame {
         else_body: Option<Block>,
     },
     /// Resume `while <yielded> do <body> end`.
-    WhileCond { cond: Expr, body: Block },
+    WhileCond {
+        cond: Expr,
+        body: Block,
+    },
     /// Resume `while <cond> do <body> end` after its body completed.
-    WhileAfterBody { cond: Expr, body: Block },
+    WhileAfterBody {
+        cond: Expr,
+        body: Block,
+    },
     /// Resume `repeat <body> until <yielded>` (body scope is still pushed on `env`).
-    RepeatCond { body: Block, cond: Expr },
+    RepeatCond {
+        body: Block,
+        cond: Expr,
+    },
     /// Resume `repeat <body> until <cond>` after its body completed (body scope still pushed).
-    RepeatAfterBody { body: Block, cond: Expr },
+    RepeatAfterBody {
+        body: Block,
+        cond: Expr,
+    },
     /// Resume `for name = start, stop, step do <body> end` after its body completed
     /// (loop scope is still pushed on `env`).
     NumericForAfterBody {
@@ -892,7 +904,10 @@ enum CoroutineFrame {
     /// Expression continuations so yields inside arbitrary compound expressions
     /// (`1 + helper()`, `not helper()`, `f(a, helper())`, `t[helper()]`, `{helper()}`)
     /// resume cleanly with full Lua 5.1 semantics.
-    ExprUnaryOp { op: UnaryOp, inner_expr: Expr },
+    ExprUnaryOp {
+        op: UnaryOp,
+        inner_expr: Expr,
+    },
     ExprBinOpLeft {
         op: BinOp,
         left_expr: Expr,
@@ -904,10 +919,22 @@ enum CoroutineFrame {
         left_expr: Expr,
         right_expr: Expr,
     },
-    ExprField { table_expr: Expr, field: Rc<str> },
-    ExprIndexTable { table_expr: Expr, key_expr: Expr },
-    ExprIndexKey { table: LuaValue, table_expr: Expr },
-    ExprCallAfterFunc { func_expr: Expr, args: Vec<Expr> },
+    ExprField {
+        table_expr: Expr,
+        field: Rc<str>,
+    },
+    ExprIndexTable {
+        table_expr: Expr,
+        key_expr: Expr,
+    },
+    ExprIndexKey {
+        table: LuaValue,
+        table_expr: Expr,
+    },
+    ExprCallAfterFunc {
+        func_expr: Expr,
+        args: Vec<Expr>,
+    },
     ExprCallAfterArg {
         func_expr: Expr,
         func: LuaValue,
@@ -6349,10 +6376,7 @@ impl<'a> LuaState<'a> {
     fn charge_lua_memory(&mut self, bytes: usize) -> Result<(), String> {
         self.memory_bytes = self.memory_bytes.saturating_add(bytes);
         if self.memory_bytes > self.memory_limit_bytes {
-            return Err(self.abort_with_reason(
-                LuaAbortReason::MemoryExceeded,
-                "not enough memory",
-            ));
+            return Err(self.abort_with_reason(LuaAbortReason::MemoryExceeded, "not enough memory"));
         }
         Ok(())
     }
@@ -6782,7 +6806,13 @@ impl<'a> LuaState<'a> {
 
     #[cold]
     #[inline(never)]
-    fn unwind_expr_binop_right(&mut self, left_val: LuaValue, op: &BinOp, left: &Expr, right: &Expr) {
+    fn unwind_expr_binop_right(
+        &mut self,
+        left_val: LuaValue,
+        op: &BinOp,
+        left: &Expr,
+        right: &Expr,
+    ) {
         self.unwinding_frames.push(CoroutineFrame::ExprBinOpRight {
             left_val,
             op: op.clone(),
@@ -6981,32 +7011,32 @@ impl<'a> LuaState<'a> {
                             }
                             Err(err) => return Err(err),
                         };
-                        let arg_vals = match self.eval_expr_list_yieldable(call_args, env, varargs)?
-                        {
-                            ExprListYieldable::Values(v) => v,
-                            ExprListYieldable::Yielded {
-                                prefix,
-                                remaining,
-                                yield_was_last,
-                            } => {
-                                self.unwind_expr_call_after_arg(
-                                    func_expr,
-                                    func,
-                                    call_args,
+                        let arg_vals =
+                            match self.eval_expr_list_yieldable(call_args, env, varargs)? {
+                                ExprListYieldable::Values(v) => v,
+                                ExprListYieldable::Yielded {
                                     prefix,
                                     remaining,
                                     yield_was_last,
-                                );
-                                return Ok(ExprListYieldable::Yielded {
-                                    prefix: vals,
-                                    remaining: Vec::new(),
-                                    yield_was_last: true,
-                                });
-                            }
-                        };
-                        match self.invoke_call_expr(
-                            func_expr, &func, arg_vals, call_args, env, varargs,
-                        ) {
+                                } => {
+                                    self.unwind_expr_call_after_arg(
+                                        func_expr,
+                                        func,
+                                        call_args,
+                                        prefix,
+                                        remaining,
+                                        yield_was_last,
+                                    );
+                                    return Ok(ExprListYieldable::Yielded {
+                                        prefix: vals,
+                                        remaining: Vec::new(),
+                                        yield_was_last: true,
+                                    });
+                                }
+                            };
+                        match self
+                            .invoke_call_expr(func_expr, &func, arg_vals, call_args, env, varargs)
+                        {
                             Ok(results) => vals.extend(results),
                             Err(err) if self.is_active_yield(&err) => {
                                 return Ok(ExprListYieldable::Yielded {
@@ -7019,9 +7049,9 @@ impl<'a> LuaState<'a> {
                         }
                     }
                     Expr::IntrinsicCall(intrinsic, fallback, call_args) => {
-                        match self.eval_intrinsic_call(
-                            *intrinsic, fallback, call_args, env, varargs,
-                        ) {
+                        match self
+                            .eval_intrinsic_call(*intrinsic, fallback, call_args, env, varargs)
+                        {
                             Ok(results) => vals.extend(results),
                             Err(err) if self.is_active_yield(&err) => {
                                 return Ok(ExprListYieldable::Yielded {
@@ -7153,9 +7183,8 @@ impl<'a> LuaState<'a> {
             // inside the iterator function itself raises "attempt to yield
             // across metamethod/C-call boundary", whereas yielding inside the
             // loop body IS permitted.
-            let results = self.with_non_yieldable(|s| {
-                s.call_function(&iter_fn, &mut iter_args, env, varargs)
-            })?;
+            let results = self
+                .with_non_yieldable(|s| s.call_function(&iter_fn, &mut iter_args, env, varargs))?;
             // Update state from mutated args (needed for stateful iterators like gmatch)
             state = iter_args[0].clone();
             let first = results.first().cloned().unwrap_or(LuaValue::Nil);
@@ -7931,7 +7960,12 @@ impl<'a> LuaState<'a> {
                             remaining,
                             yield_was_last,
                         } => {
-                            self.unwind_local_assign_frame(names, prefix, remaining, yield_was_last);
+                            self.unwind_local_assign_frame(
+                                names,
+                                prefix,
+                                remaining,
+                                yield_was_last,
+                            );
                             return Err(LUA_YIELD_SENTINEL.to_string());
                         }
                     }
@@ -8268,7 +8302,9 @@ impl<'a> LuaState<'a> {
                 | LuaValue::Function(_)
                 | LuaValue::WrappedCoroutine(_)) => {
                     let mut args = vec![LuaValue::Table(current.clone()), key, value];
-                    self.with_non_yieldable(|s| s.call_function(&callable, &mut args, env, varargs))?;
+                    self.with_non_yieldable(|s| {
+                        s.call_function(&callable, &mut args, env, varargs)
+                    })?;
                     return Ok(());
                 }
                 other => {
@@ -10029,30 +10065,31 @@ impl<'a> LuaState<'a> {
         }
 
         let prepend_unwound = |state: &mut Self, frames: &mut VecDeque<CoroutineFrame>| {
-            for f in std::mem::take(&mut state.unwinding_frames).into_iter().rev() {
+            for f in std::mem::take(&mut state.unwinding_frames)
+                .into_iter()
+                .rev()
+            {
                 frames.push_front(f);
             }
         };
 
-        let rewrite_and_restore_on_err = |state: &mut Self,
-                                          mut err: String,
-                                          remaining: &VecDeque<CoroutineFrame>|
-         -> String {
-            for frame in remaining {
-                if let CoroutineFrame::LuaCallReturn {
-                    callee_source_label: Some(label),
-                    ..
-                } = frame
-                    && let Some(rest) = err.strip_prefix("user_script:")
-                {
-                    err = format!("{label}:{rest}");
+        let rewrite_and_restore_on_err =
+            |state: &mut Self, mut err: String, remaining: &VecDeque<CoroutineFrame>| -> String {
+                for frame in remaining {
+                    if let CoroutineFrame::LuaCallReturn {
+                        callee_source_label: Some(label),
+                        ..
+                    } = frame
+                        && let Some(rest) = err.strip_prefix("user_script:")
+                    {
+                        err = format!("{label}:{rest}");
+                    }
                 }
-            }
-            state.call_depth = base_call_depth;
-            state.lua_frame_kinds.truncate(base_kind_len);
-            state.current_source_label = outer_source_label.clone();
-            err
-        };
+                state.call_depth = base_call_depth;
+                state.lua_frame_kinds.truncate(base_kind_len);
+                state.current_source_label = outer_source_label.clone();
+                err
+            };
 
         while let Some(frame) = frames.pop_front() {
             if let Err(err) = self.check_script_abort() {
@@ -10067,11 +10104,7 @@ impl<'a> LuaState<'a> {
                     let cf = match signal {
                         ResumeSignal::Flow(ControlFlow::None) => {
                             match self.exec_stmts_with_scope_flag(
-                                &stmts,
-                                next_pc,
-                                pop_scope,
-                                env,
-                                varargs,
+                                &stmts, next_pc, pop_scope, env, varargs,
                             ) {
                                 Ok(cf) => {
                                     if pop_scope {
@@ -10508,7 +10541,8 @@ impl<'a> LuaState<'a> {
                         }
                         Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                     };
-                    match self.run_generic_for_from_iter_vals(&names, iter_vals, &body, env, varargs)
+                    match self
+                        .run_generic_for_from_iter_vals(&names, iter_vals, &body, env, varargs)
                     {
                         Ok(cf) => signal = ResumeSignal::Flow(cf),
                         Err(err) if self.is_active_yield(&err) => {
@@ -10580,9 +10614,7 @@ impl<'a> LuaState<'a> {
                                 mut args,
                                 continuations: deferred,
                             } = *tail;
-                            if non_tail_continuations
-                                .len()
-                                .saturating_add(deferred.len())
+                            if non_tail_continuations.len().saturating_add(deferred.len())
                                 > MAX_HEAP_CALL_CONTINUATIONS
                             {
                                 return Err(rewrite_and_restore_on_err(
@@ -10697,7 +10729,13 @@ impl<'a> LuaState<'a> {
                         }
                         _ => match self.eval_expr(&right_expr, env, varargs) {
                             Ok(rv) => self.finish_binop_values(
-                                &left_expr, &right_expr, lv, &op, rv, env, varargs,
+                                &left_expr,
+                                &right_expr,
+                                lv,
+                                &op,
+                                rv,
+                                env,
+                                varargs,
                             ),
                             Err(err) if self.is_active_yield(&err) => {
                                 let values = self.pending_yield.take().unwrap_or_default();
@@ -10740,7 +10778,13 @@ impl<'a> LuaState<'a> {
                         ResumeSignal::Flow(_) => LuaValue::Nil,
                     };
                     match self.finish_binop_values(
-                        &left_expr, &right_expr, left_val, &op, rv, env, varargs,
+                        &left_expr,
+                        &right_expr,
+                        left_val,
+                        &op,
+                        rv,
+                        env,
+                        varargs,
                     ) {
                         Ok(v) => signal = ResumeSignal::Value(vec![v]),
                         Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
@@ -10877,9 +10921,14 @@ impl<'a> LuaState<'a> {
                         }
                         Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                     };
-                    match self
-                        .invoke_call_expr(&func_expr, &func, arg_vals, &args_exprs, env, varargs)
-                    {
+                    match self.invoke_call_expr(
+                        &func_expr,
+                        &func,
+                        arg_vals,
+                        &args_exprs,
+                        env,
+                        varargs,
+                    ) {
                         Ok(vals) => signal = ResumeSignal::Value(vals),
                         Err(err) if self.is_active_yield(&err) => {
                             let values = self.pending_yield.take().unwrap_or_default();
@@ -11256,12 +11305,7 @@ impl<'a> LuaState<'a> {
         }
     }
 
-    fn eval_binop(
-        &mut self,
-        lv: &LuaValue,
-        op: &BinOp,
-        rv: &LuaValue,
-    ) -> Result<LuaValue, String> {
+    fn eval_binop(&mut self, lv: &LuaValue, op: &BinOp, rv: &LuaValue) -> Result<LuaValue, String> {
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
                 // (frankenredis-4hhz5) Mirror Lua 5.1's
@@ -11309,12 +11353,9 @@ impl<'a> LuaState<'a> {
                 }
                 let a_bytes = concat_bytes(lv)?;
                 let b_bytes = concat_bytes(rv)?;
-                let combined_len = a_bytes
-                    .len()
-                    .checked_add(b_bytes.len())
-                    .ok_or_else(|| {
-                        self.abort_with_reason(LuaAbortReason::MemoryExceeded, "not enough memory")
-                    })?;
+                let combined_len = a_bytes.len().checked_add(b_bytes.len()).ok_or_else(|| {
+                    self.abort_with_reason(LuaAbortReason::MemoryExceeded, "not enough memory")
+                })?;
                 self.charge_lua_memory(combined_len)?;
                 let mut a = Vec::with_capacity(combined_len);
                 a.extend_from_slice(&a_bytes);
@@ -25789,9 +25830,8 @@ mod tests {
                 ])),
                 "{handler}"
             );
-            let count = format!(
-                "return select('#', xpcall(function() error('original') end, {handler}))"
-            );
+            let count =
+                format!("return select('#', xpcall(function() error('original') end, {handler}))");
             assert_eq!(
                 eval_script(count.as_bytes(), &[], &[], &mut store, 0).unwrap(),
                 RespFrame::Integer(2),
@@ -36912,9 +36952,18 @@ end
         assert_eq!(res, RespFrame::Integer(77));
 
         // Userdata without `__len` still errors cleanly.
-        let err = eval_script(b"local u = newproxy(true); return #u", &[], &[], &mut store, 3)
-            .expect_err("userdata without __len must error");
-        assert!(err.contains("attempt to get length of"), "unexpected err: {err}");
+        let err = eval_script(
+            b"local u = newproxy(true); return #u",
+            &[],
+            &[],
+            &mut store,
+            3,
+        )
+        .expect_err("userdata without __len must error");
+        assert!(
+            err.contains("attempt to get length of"),
+            "unexpected err: {err}"
+        );
 
         // 3. collectgarbage("count") & gcinfo() reflect real growing allocations (not hardcoded 32.0).
         let res = eval_script(
@@ -36975,9 +37024,7 @@ end
         // 5. Uncatchable timeout/iteration abort across pcall & xpcall.
         {
             let mut state4 = LuaState::new(&mut store, 8);
-            let iter_pcall = state4.execute(
-                b"return pcall(function() while true do end end)",
-            );
+            let iter_pcall = state4.execute(b"return pcall(function() while true do end end)");
             assert!(
                 matches!(iter_pcall, Err(ref e) if e.contains("maximum iteration count")),
                 "pcall must NOT swallow script timeout/kill abort: {iter_pcall:?}"
