@@ -466,7 +466,9 @@ pub fn is_aof_manifest_basename(file_name: &str) -> bool {
         && !matches!(file_name, "." | "..")
         && !file_name.contains('/')
         && !file_name.contains('\\')
-        && !file_name.bytes().any(|byte| byte == 0 || byte.is_ascii_control())
+        && !file_name
+            .bytes()
+            .any(|byte| byte == 0 || byte.is_ascii_control())
 }
 
 pub fn parse_aof_manifest(input: &str) -> Result<AofManifest, PersistError> {
@@ -9465,7 +9467,8 @@ mod tests {
 
     #[test]
     fn manifest_rejects_duplicate_active_replay_files_and_unsafe_basenames() {
-        let duplicate_incrementals = "file appendonly.1.incr.aof seq 1 type i\nfile appendonly.1.incr.aof seq 2 type i\n";
+        let duplicate_incrementals =
+            "file appendonly.1.incr.aof seq 1 type i\nfile appendonly.1.incr.aof seq 2 type i\n";
         assert_eq!(
             parse_aof_manifest(duplicate_incrementals),
             Err(PersistError::ManifestParseViolation {
@@ -9483,11 +9486,19 @@ mod tests {
         );
         // Superseded history is never replayed, so reusing its filename
         // does not cause duplicate execution.
-        assert!(parse_aof_manifest(
-            "file old.aof seq 1 type h\nfile old.aof seq 2 type i\n"
-        ).is_ok());
-        for name in [".", "..", "bad\\0name", "bad\\tname", "../escape", "dir/file"] {
-            assert!(!is_aof_manifest_basename(name), "{name:?}");
+        assert!(
+            parse_aof_manifest("file old.aof seq 1 type h\nfile old.aof seq 2 type i\n").is_ok()
+        );
+        for name in [
+            ".",
+            "..",
+            "bad\0name",
+            "bad\tname",
+            "dir\\file",
+            "../escape",
+            "dir/file",
+        ] {
+            assert!(!crate::is_aof_manifest_basename(name), "{name:?}");
         }
     }
 
