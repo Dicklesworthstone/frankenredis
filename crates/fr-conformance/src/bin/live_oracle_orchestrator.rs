@@ -326,6 +326,14 @@ fn compute_run_fingerprint(cli: &CliArgs) -> String {
 }
 
 fn fixture_root() -> PathBuf {
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            let candidate = ancestor.join("crates/fr-conformance/fixtures");
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures")
 }
 

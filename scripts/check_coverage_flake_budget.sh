@@ -22,7 +22,8 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || $# -ne 1 ]]; then
   exit 2
 fi
 
-cmd=(cargo run -p fr-conformance --bin live_oracle_budget_orchestrator -- "$1")
+# Always invoke cargo through fail-closed remote rch (AGENTS.md Toolchain policy).
+cmd=(env -u CARGO_TARGET_DIR RCH_REQUIRE_REMOTE=1 rch exec --require-remote -- cargo run -j 1 -p fr-conformance --bin live_oracle_budget_orchestrator -- "$1")
 
 printf 'cmd='
 printf '%q ' "${cmd[@]}"

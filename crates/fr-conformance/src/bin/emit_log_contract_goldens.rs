@@ -20,8 +20,21 @@ fn main() -> ExitCode {
     }
 }
 
+fn resolve_repo_root() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor.join("Cargo.toml").is_file()
+                && ancestor.join("crates/fr-conformance/fixtures").is_dir()
+            {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 fn run() -> Result<(), String> {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo_root = resolve_repo_root();
     let output_dir = repo_root.join("crates/fr-conformance/fixtures/log_contract_v1");
     fs::create_dir_all(&output_dir)
         .map_err(|err| format!("failed to create {}: {err}", output_dir.display()))?;

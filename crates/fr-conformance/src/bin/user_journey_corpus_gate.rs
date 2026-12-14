@@ -165,10 +165,19 @@ fn usage(reason: &str) -> String {
 }
 
 fn default_manifest_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/user_workflow_corpus_v1.json")
+    repo_root().join("crates/fr-conformance/fixtures/user_workflow_corpus_v1.json")
 }
 
 fn repo_root() -> PathBuf {
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor.join("Cargo.toml").is_file()
+                && ancestor.join("crates/fr-conformance/fixtures").is_dir()
+            {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 

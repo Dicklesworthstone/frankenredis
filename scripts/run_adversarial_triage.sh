@@ -23,7 +23,8 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
-cmd=(cargo run -p fr-conformance --bin adversarial_triage_orchestrator -- "$@")
+# Always invoke cargo through fail-closed remote rch (AGENTS.md Toolchain policy).
+cmd=(env -u CARGO_TARGET_DIR RCH_REQUIRE_REMOTE=1 rch exec --require-remote -- cargo run -j 1 -p fr-conformance --bin adversarial_triage_orchestrator -- "$@")
 printf 'cmd='
 printf '%q ' "${cmd[@]}"
 echo

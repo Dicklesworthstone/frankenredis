@@ -230,6 +230,15 @@ fn run() -> Result<ExitCode, String> {
 }
 
 fn default_manifest_path() -> PathBuf {
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            let candidate =
+                ancestor.join("crates/fr-conformance/fixtures/adversarial_corpus_v1.json");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/adversarial_corpus_v1.json")
 }
 
