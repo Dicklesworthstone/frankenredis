@@ -270,15 +270,20 @@ def benchmark_child(action, host, port, pid, binary):
             print(sha256_file(binary))
 
 
-def start(stack, role, binary, digest, debug, env, defaults, *, port=None, extra_args=(),
-          data_dir=None, config=None):
-    work = Path(tempfile.mkdtemp(prefix=f"fr-{role}-"))
+def check_binary_role(role, binary, work, env):
     flag = "--help" if role == "candidate" else "--version"
     info = subprocess.run([binary, flag], cwd=work, env=env, timeout=5,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     pattern = rb"(?i)^frankenredis\b" if role == "candidate" else rb"^Redis server v=7\.2\.4\b"
     if info.returncode or not re.search(pattern, info.stdout):
         raise ValueError(f"{role} wrong binary or version: {binary}")
+    return info.stdout.splitlines()[0].decode("utf-8", "replace")
+
+
+def start(stack, role, binary, digest, debug, env, defaults, *, port=None, extra_args=(),
+          data_dir=None, config=None):
+    work = Path(tempfile.mkdtemp(prefix=f"fr-{role}-"))
+    check_binary_role(role, binary, work, env)
 
     if port is None:
         with socket.socket() as reservation:

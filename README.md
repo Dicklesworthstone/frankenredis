@@ -2190,6 +2190,36 @@ Release candidates run `scripts/upstream_redis_tcl_full.py` directly on a Tcl-eq
 
 Redis also ships separate `runtest-cluster`, `runtest-sentinel`, and `runtest-moduleapi` entrypoints. Those are different evidence classes: cluster/Sentinel own multi-process topologies, while module API tests build and load native Redis C modules. They are not silently counted as passing external-server tests.
 
+#### Diagnosing a stop in the external suite
+
+The full run uses one Tcl client. If a test raises an exception, later units may never start. In a failed report, `last_completed_unit` comes from the last numbered completion. `unfinished_unit` comes from a `Testing` line with no matching completion. `first_error_unit` identifies the first unit that printed an assertion error. These can be three different units. An exception can also leave `error_count` at zero.
+
+To compare the two earliest known blockers, supply a built Redis 7.2.4 tree, Tcl, both server executables and a fresh output directory. Both servers run on loopback. Each invocation gets its own port and data directory.
+
+```bash
+python3 scripts/upstream_redis_tcl_full.py \
+  --upstream legacy_redis_code/redis \
+  --redis-bin legacy_redis_code/redis/src/redis-server \
+  --fr target/release-perf/frankenredis \
+  --diagnose-pair /tmp/redis-tcl-pair --timeout 120
+
+jq -r '.results[] | [.unit, .engine, .status, .passed_assertion_count,
+  .error_count, .responsive_after, .log] | @tsv' /tmp/redis-tcl-pair/diagnostics.json
+```
+
+The default comparison runs four invocations. Both engines get exactly the same named assertions from the pinned tree. Redis's `--only` filter applies to nested tests too, so the expiry probe selects the graph assertion as well as its parent.
+
+| What the log shows | What to investigate |
+|---|---|
+| `unit/type/set` stops at `get_child_pid 0` on both engines | The test starts a background save and needs to find its child process. The external Tcl server descriptor contains a host, port, client and configuration. It lacks the PID used by the managed-server helper. The exception interrupts the test before it checks rehashing and sampling. |
+| `unit/latency-monitor` completes with an assertion error | Redis's test creates a million-member set, sets a 50 ms expiry and checks `LATENCY LATEST`. Inspect the event name. A slow command used to build the set says nothing about whether an individual active expiry cycle crossed the 20 ms threshold. The nested graph test runs only if the parent reaches it. |
+| `timeout` with `responsive_after` true | The Tcl client exceeded its time budget while the original server could still answer `PING` and identify itself through `INFO server`. Read the last successful assertion and the partial transcript. |
+| `ignored_only` | Upstream completed the unit without exercising an assertion. For example, `unit/pubsubshard` has two upstream ignores in external mode. |
+
+For whole units, add `--diagnostic-unit unit/geo --diagnostic-unit unit/functions` to the command and use another fresh directory. This selects those units in place of the named probes. Each result records the executable and source hashes, arguments, elapsed time, assertion errors, Tcl exit status and server status before and after teardown. Paths to the raw Tcl logs are relative to `diagnostics.json`. The runner continues after a failed case. Exit 0 means every requested run passed, 1 means completed runs had assertion failures, and 2 means at least one result was incomplete, inconclusive or had an infrastructure failure.
+
+Paired runs, `--unit-isolate` and `--tags` are diagnostic tools. Their output paths must be fresh. Only the complete unfiltered sequential run can qualify a release.
+
 ### What's inside the bespoke corpus
 
 ```
