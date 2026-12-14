@@ -178,6 +178,13 @@ def cmd_n(sock, n, *args, deadline=10):
     is the only correct shape — see the drain() docstrings in the pub/sub gates.
     """
     sock.sendall(encode_command(args))
+    return read_frames(sock, n, deadline=deadline)
+
+
+def read_frames(sock, n, *, deadline=10):
+    """Read an already sent pipeline, retaining coalesced bytes for comparison."""
+    if n < 1:
+        raise ValueError("expected at least one reply")
     expires_at = time.monotonic() + deadline
     prior_timeout = sock.gettimeout() if hasattr(sock, "gettimeout") else None
     can_set_timeout = hasattr(sock, "settimeout")
@@ -308,6 +315,19 @@ def _self_test() -> int:
         failures.append("known-count reader did not catch the planted wrong reply")
     if not multi_oracle_sock.sent or not multi_wrong_sock.sent:
         failures.append("known-count reader did not send its command")
+
+    for null in (b"*-1\r\n", b"_\r\n"):
+        wire = null + b"+PONG\r\n"
+        for split in range(1, len(wire) + 1):
+            sock = _ChunkedSocket([wire[:split], wire[split:]])
+            if read_frames(sock, 2) != wire or sock.sent:
+                failures.append(f"lost reply order across pipeline split at {split}")
+        try:
+            read_frames(_ChunkedSocket([null, b"+PO"]), 2)
+        except OSError:
+            pass
+        else:
+            failures.append("pipeline accepted a truncated PONG")
 
     try:
         read_frame(_ChunkedSocket([]), deadline=0)

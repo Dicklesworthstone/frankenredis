@@ -19,8 +19,23 @@ import time
 
 import _live_pair as pair
 from _respread import cmd, conn, encode_command, read_frame
-from blocking_fairness_gate import client_id, require, wait_blocked
+from blocking_fairness_gate import NULL_ARRAY, client_id, require, wait_blocked
 from rc2_whole_system_qualification import RespClient
+
+
+# Independent of the two runs, so dropping the same command from both
+# sides cannot produce a complete receipt.
+CASE_IDS = (
+    "blpop_immediate", "brpop_immediate", "blpop_timeout", "brpop_timeout",
+    "blmove_timeout", "brpoplpush_timeout", "blmpop_timeout", "bzpopmin_timeout",
+    "bzmpop_timeout", "blpop_fed", "brpop_fed", "blpop_multi", "blmove_fed",
+    "blmove_dst", "brpoplpush_fed", "blmpop_fed", "bzpopmin_fed", "bzpopmax_fed",
+    "bzmpop_fed", "fifo_first", "fifo_second_timeout", "xread_block_fed",
+    "xread_block_timeout", "cas_aborted", "cas_value_after", "cas_ok",
+    "cas_ok_value", "cas_expired", "cas_unwatch_ok", "multi_wait_queued",
+    "multi_wait_exec", "multi_wait0_queued", "multi_wait0_exec",
+    "multi_waitaof_queued", "multi_waitaof_exec", "multi_set_wait_exec",
+)
 
 
 class Conn:
@@ -30,6 +45,10 @@ class Conn:
     def cmd(self, *a):
         # A null array and a null bulk string are different RESP2 replies.
         return cmd(self.s, *a, deadline=5)
+
+    def expect(self, *args, reply=b"+OK\r\n"):
+        got = self.cmd(*args)
+        require(got == reply, f"{args[0]} setup expected {reply!r}, got {got!r}")
 
 
 def feed_waiters(port, commands, feeder_cmds):
@@ -54,17 +73,18 @@ def blocked_then_feed(port, waiter_cmd, feeder_cmds):
 def run(port, stack):
     r = {}
     c = Conn(stack, port)
-    require(c.cmd("FLUSHALL") == b"+OK\r\n", "FLUSHALL failed")
+    c.expect("FLUSHALL")
 
     # --- immediate (non-blocking) cases ---
-    c.cmd("RPUSH", "l", "a", "b", "c")
+    c.expect("RPUSH", "l", "a", "b", "c", reply=b":3\r\n")
     r["blpop_immediate"] = c.cmd("BLPOP", "l", "0.5")
     r["brpop_immediate"] = c.cmd("BRPOP", "l", "0.5")
-    c.cmd("DEL", "l")
+    c.expect("DEL", "l", reply=b":1\r\n")
     # --- timeout (no data) ---
     r["blpop_timeout"] = c.cmd("BLPOP", "nope", "0.2")
     r["brpop_timeout"] = c.cmd("BRPOP", "nope", "0.2")
     r["blmove_timeout"] = c.cmd("BLMOVE", "nope", "dst", "LEFT", "RIGHT", "0.2")
+    r["brpoplpush_timeout"] = c.cmd("BRPOPLPUSH", "nope", "dst", "0.2")
     r["blmpop_timeout"] = c.cmd("BLMPOP", "0.2", "2", "n1", "n2", "LEFT")
     r["bzpopmin_timeout"] = c.cmd("BZPOPMIN", "nope", "0.2")
     r["bzmpop_timeout"] = c.cmd("BZMPOP", "0.2", "2", "n1", "n2", "MIN")
@@ -98,73 +118,84 @@ def run(port, stack):
     r["fifo_first"] = fifo[0]
     r["fifo_second_timeout"] = fifo[1]
     # --- XREAD BLOCK then fed ---
-    c.cmd("XADD", "strm", "1-1", "f", "v0")
+    c.expect("XADD", "strm", "1-1", "f", "v0", reply=b"$3\r\n1-1\r\n")
     r["xread_block_fed"] = blocked_then_feed(
         port, ("XREAD", "BLOCK", "2000", "STREAMS", "strm", "$"),
         [("XADD", "strm", "2-2", "f", "v1")])
     r["xread_block_timeout"] = c.cmd("XREAD", "BLOCK", "150", "STREAMS", "strm", "$")
     # --- WATCH/MULTI/EXEC CAS: second conn modifies key -> EXEC aborts (nil) ---
     w = Conn(stack, port)
-    w.cmd("SET", "cas", "1")
-    w.cmd("WATCH", "cas")
+    w.expect("SET", "cas", "1")
+    w.expect("WATCH", "cas")
     other = Conn(stack, port)
-    other.cmd("SET", "cas", "2")
-    w.cmd("MULTI")
-    w.cmd("SET", "cas", "3")
+    other.expect("SET", "cas", "2")
+    w.expect("MULTI")
+    w.expect("SET", "cas", "3", reply=b"+QUEUED\r\n")
     r["cas_aborted"] = w.cmd("EXEC")           # nil (watched key changed)
     r["cas_value_after"] = c.cmd("GET", "cas")  # "2"
     # --- WATCH then no modification -> EXEC succeeds ---
     w2 = Conn(stack, port)
-    w2.cmd("SET", "cas2", "1")
-    w2.cmd("WATCH", "cas2")
-    w2.cmd("MULTI")
-    w2.cmd("SET", "cas2", "9")
+    w2.expect("SET", "cas2", "1")
+    w2.expect("WATCH", "cas2")
+    w2.expect("MULTI")
+    w2.expect("SET", "cas2", "9", reply=b"+QUEUED\r\n")
     r["cas_ok"] = w2.cmd("EXEC")               # [OK]
     r["cas_ok_value"] = c.cmd("GET", "cas2")    # "9"
     # --- WATCH key that expires -> EXEC aborts ---
     w3 = Conn(stack, port)
-    w3.cmd("SET", "casx", "1", "PX", "50")
-    w3.cmd("WATCH", "casx")
-    time.sleep(0.12)  # let it expire
-    w3.cmd("MULTI")
-    w3.cmd("GET", "casx")
+    w3.expect("SET", "casx", "1", "PX", "50")
+    w3.expect("WATCH", "casx")
+    # Establish a live watched key. Polling after expiry could trigger
+    # lazy deletion and mask a missing expiration check at EXEC.
+    w3.expect("GET", "casx", reply=b"$1\r\n1\r\n")
+    time.sleep(0.12)
+    w3.expect("MULTI")
+    w3.expect("GET", "casx", reply=b"+QUEUED\r\n")
     r["cas_expired"] = w3.cmd("EXEC")          # redis: nil (expiry counts as touch)
     # --- UNWATCH clears the watch ---
     w4 = Conn(stack, port)
-    w4.cmd("SET", "casu", "1")
-    w4.cmd("WATCH", "casu")
-    w4.cmd("UNWATCH")
+    w4.expect("SET", "casu", "1")
+    w4.expect("WATCH", "casu")
+    w4.expect("UNWATCH")
     other2 = Conn(stack, port)
-    other2.cmd("SET", "casu", "2")
-    w4.cmd("MULTI")
-    w4.cmd("SET", "casu", "3")
+    other2.expect("SET", "casu", "2")
+    w4.expect("MULTI")
+    w4.expect("SET", "casu", "3", reply=b"+QUEUED\r\n")
     r["cas_unwatch_ok"] = w4.cmd("EXEC")       # [OK] (unwatched)
 
     # --- blocking commands inside MULTI must QUEUE and run NON-blocking at EXEC ---
     # (WAIT/WAITAOF must not block the transaction; they return the immediate
     # count/error at EXEC time, never waiting out their timeout.)
     m = Conn(stack, port)
-    m.cmd("MULTI")
+    m.expect("MULTI")
     r["multi_wait_queued"] = m.cmd("WAIT", "1", "250")     # +QUEUED
     r["multi_wait_exec"] = m.cmd("EXEC")                   # [0] immediately
-    m.cmd("MULTI")
+    m.expect("MULTI")
     r["multi_wait0_queued"] = m.cmd("WAIT", "0", "250")
     r["multi_wait0_exec"] = m.cmd("EXEC")                  # [0]
-    m.cmd("MULTI")
+    m.expect("MULTI")
     r["multi_waitaof_queued"] = m.cmd("WAITAOF", "1", "0", "250")
     r["multi_waitaof_exec"] = m.cmd("EXEC")                # [error: numlocal w/o appendonly]
-    m.cmd("MULTI")
-    m.cmd("SET", "wk", "v")
-    m.cmd("WAIT", "2", "250")
+    m.expect("MULTI")
+    m.expect("SET", "wk", "v", reply=b"+QUEUED\r\n")
+    m.expect("WAIT", "2", "250", reply=b"+QUEUED\r\n")
     r["multi_set_wait_exec"] = m.cmd("EXEC")               # [OK, 0]
     return r
+
+
+def check_oracle(results):
+    for key in ("blmove_timeout", "brpoplpush_timeout", "cas_aborted", "cas_expired"):
+        require(results[key] == NULL_ARRAY, f"expected RESP2 null array for {key}")
+    for key in ("cas_ok", "cas_unwatch_ok"):
+        require(results[key] == b"*1\r\n+OK\r\n", f"expected committed transaction for {key}")
 
 
 def main():
     with pair.live_pair() as (fp, rp), ExitStack() as stack:
         o = run(rp, stack)
         f = run(fp, stack)
-        require(len(o) == 35 and list(o) == list(f), "incomplete blocking/CAS comparison")
+        pair.check_cases(CASE_IDS, f, o)
+        check_oracle(o)
     diffs = 0
     for k in o:
         if o[k] != f.get(k):

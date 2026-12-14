@@ -1104,6 +1104,21 @@ The probe also checks [denial evidence](#threat-event-ledger-format). A refusal 
 
 The probe checks the reply, `GET admitted` and the identity `DBSIZE + evicted_keys = 64 + successful writes`. Redis `e837dbb2` returned `OK` and kept `v`. Both modes of FrankenRedis `3b493211` returned an `OOM` error carrying the script digest and line number, and the key was absent. The exact victim count can vary with timer scheduling.
 
+#### Can a queued write still fail?
+
+Yes. `QUEUED` means that the server accepted the command into the transaction. A second client can reduce the memory limit before the first client sends `EXEC`. The [memory probe](scripts/maxmemory_eviction_differ.py) makes that timing explicit. The second connection waits for the queue acknowledgement before changing the limit. A `CONFIG SET` on the first connection would join the transaction and test a different sequence.
+
+| What the client does | Queue reply | Result of `EXEC` |
+|---|---|---|
+| Queue a persistent `SET` while a timed eviction pass can still remove volatile keys | `QUEUED` | A one-element array containing `OK`. Another connection can read the value. |
+| Try the same write when `noeviction` already prevents it | `OOM` | `EXECABORT` citing previous errors. The queue is dirty. |
+| Queue the write first, then lower the limit under `noeviction` | `QUEUED` | `EXECABORT` citing the memory limit. The key stays absent. |
+| Queue a `GET` under the same conditions | `QUEUED` | A one-element array containing the original value. |
+
+Each run starts with 128 keys. In one productive run Redis `e837dbb2` removed 64, then retained 65 keys including the write. FrankenRedis `617d6a5b` removed 32 and retained 97 in both modes. All three accounted for 129 keys. Both modes also matched Redis's admission decisions for the ten direct writes and the script above. A client can rely on the observed transaction result in these cases without assuming that two engines will choose the same number of victims.
+
+**How to check the last deletion.** Three mixed primary and replica pairs start with 64 volatile keys on both sides. A subscriber records each evicted key while the writer stays idle. Once every key has appeared, another write must receive `OOM` because there are no eligible victims left. The writer restores the limit, writes a marker and calls `WAIT`. Waiting on the first successful write alone could leave later background deletions unobserved. The replica must contain exactly the admitted value and the marker, with no local evictions, expirations or resynchronization.
+
 #### When an eviction reaches the client
 
 A client-side cache tracks a small key. The same connection extends a different string by one bit. This is a useful stress test because the command is tiny and the allocation can be large.
@@ -1141,6 +1156,10 @@ python3 -B scripts/tracking_invalidation_lifecycle_gate.py --eviction \
 ```
 
 Redis 7.2.4 met the expectations in all 14 pressure cases. The local executable `77178c6c` met six. It missed the eviction in the ordinary tracked case and delivered the push late in the `INFO` case. The signed executable `f6082e1a` met two, diverged in eleven and could not complete one setup. Check the per-case result before relying on client-side caching under pressure.
+
+**Reading a trace.** The last line names an `events.jsonl` file. Each record links to one process's observations. The byte strings in `frames` are hex encoded. For example, `3a300d0a` decodes to `:0\r\n`. In the tracked case, that frame occurs twice. The first zero is the bit value. The second zero answers `EXISTS volatile-key`. A zero bit alone would also be consistent with losing the entire string, so the recorder checks that `STRLEN big-key` still returns 200,001.
+
+With `CLIENT TRACKING ON REDIRECT`, the read replies stay on the original connection and an invalidation arrives as a Pub/Sub message on a second connection. The recorder keeps `redirect_frames` separate. Each socket has its own `PING` barrier. The order in which the observer reads those sockets tells us nothing about which client received its data first. On a single RESP3 connection the byte order does settle that question. FrankenRedis `617d6a5b` and Redis `e837dbb2` both sent the invalidation before the two zeros and passed all 58 assertions in `unit/tracking`.
 
 #### Following an eviction to a replica
 
@@ -1192,6 +1211,8 @@ The unit of work matters for commands that build intermediate sets. For example,
 The [lifecycle probe](scripts/lazyfree_lifecycle_gate.py) runs 31 operations with the two settings opposed, then reverses them. It drains previous work before sampling. For random pops it combines the reply and the surviving members and checks that every original member occurs exactly once. It also checks the reply type, stored value, deadline behavior and completion count. An independent process runs the large-request checks so a failure there still leaves a usable comparison of the 62 operations.
 
 FrankenRedis executables `3b493211` and `5472ae1b` differed from Redis in 19 of the 62 comparisons in each mode. All 19 involved the completion count. For example, replacing the large set with `SET k x` completed one background release on Redis and zero on both executables. On `f6082e1a` the count differed in 22 cases per mode, including explicit `UNLINK`. These measurements identify binaries by SHA-256 prefix.
+
+On `617d6a5b`, all 62 operations matched Redis `e837dbb2` in each mode. The same run exercised all four primary and replica combinations. A useful distinction is where the decision to defer destruction comes from. A primary configured to release values asynchronously on `DEL` can send an ordinary `DEL` to a replica with that setting off. Only the primary then counts a background completion. An explicit `UNLINK` of the same large set counts on both. The two paths leave the same keys visible, so comparing the keyspace alone would miss the difference.
 
 Snapshot recovery answers a separate question. On `3b493211` and Redis `e837dbb2`, a writer replaced a 100,000-member set either directly or after `UNLINK` and immediately requested `BGSAVE`. All four fresh processes loaded exactly one key containing the replacement. Checking the snapshot alone would have missed the difference in how the servers released the old set.
 
@@ -2267,6 +2288,16 @@ Take an empty `jobs` list and run `BLMOVE jobs running LEFT RIGHT 0.05`. On a no
 Many client libraries decode both RESP2 nulls to the same host value. The [blocking comparisons](scripts/blocking_fairness_gate.py) keep the wire bytes. For a FIFO test a second connection reads `CLIENT LIST ID` and waits for each client's blocked flag before registering the next waiter. A single push must satisfy the oldest waiter. The probe checks the destination list, unblocks the remaining clients and checks that no waiter leaks into the next case. This separates service order from the order in which the test process happens to read its sockets.
 
 Durability barriers use a different completion path. With no replicas and append-only persistence disabled, `WAIT 1 75` times out with the integer `0`. `WAITAOF 0 1 75` returns two counts, `[0, 0]`. The probe issues a write on the same connection as the barrier so the server uses that writer's offset. A pipelined `PING` checks that the count arrives before `PONG`.
+
+#### Why a watched transaction aborts
+
+Suppose one client watches a key containing `1`. A second client stores `2` before the first queues a write of `3`. The first client still sees `QUEUED`. At `EXEC` it receives a null array, and a third connection reads `2`. This tells the caller to reread the current state before retrying. An unchanged watch commits, as does a write after an explicit `UNWATCH`.
+
+Expiration can invalidate a watch without a second writer. The [transaction probe](scripts/blocking_differ.py) verifies the value while the watch is live, lets its deadline pass and queues a read. An extra lookup after the deadline could delete the key lazily and conceal a missing check at `EXEC`. The probe therefore leaves the key alone until the transaction runs.
+
+The live runner requires the 36 named blocking and transaction comparisons as well as the 185 fixture, timeout and fairness comparisons. For each list move it also sends the move and `PING` together. A server that lets `PONG` overtake a timeout could send both correct replies to the wrong requests. The reader checks the bytes in sequence even when they arrive in a single socket read.
+
+On `617d6a5b` both groups matched Redis `e837dbb2`. On signed v0.3.0 `f6082e1a` the groups reported two and thirteen differences respectively. Both groups exercise the same blocked-move behavior, so those counts overlap.
 
 #### Following a fixture across process boundaries
 

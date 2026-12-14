@@ -159,6 +159,14 @@ PRESSURE_CASES = (
 REPLICATED_CASES = ("replicated", "replicated_lazy", "replicated_noeviction")
 
 
+class UnexpectedReply(ValueError):
+    def __init__(self, command, expected, actual):
+        super().__init__(f"{command} precondition failed")
+        self.command = command
+        self.expected = expected
+        self.actual = actual
+
+
 class Wire:
     """Keep surplus frames, including a push and scalar in one TCP segment."""
 
@@ -186,13 +194,15 @@ class Wire:
         self.send(*args)
         result = self.read()
         if expected is not None and result != expected:
-            raise ValueError(f"{args[0]} precondition failed ({result[:1]!r})")
+            raise UnexpectedReply(args[0], expected, result)
         return result
 
-    def through(self, terminal):
+    def through(self, terminal, trace=None):
         frames = []
         for _ in range(16):
             frames.append(self.read())
+            if trace is not None:
+                trace.append(frames[-1].hex())
             if frames[-1] == terminal:
                 return frames
         raise ValueError("reply barrier not reached")
@@ -227,11 +237,19 @@ def check_order(frames, expected, delta, evict):
         return "wrong_eviction_count"
     if frames == expected:
         return "parity_ok"
-    if frames.count(INVALIDATE) > expected.count(INVALIDATE):
+    # GETBIT can return zero for both an empty key and an all-zero value.
+    # Within this barrier only the second integer reply is EXISTS.
+    scalars = [f for f in frames if f.startswith(b":")]
+    if evict and len(scalars) == 2 and scalars[1] == ONE:
+        return "wrong_victim"
+    push = REDIRECT if REDIRECT in expected else INVALIDATE
+    if frames.count(push) > expected.count(push):
         return "duplicate_or_unexpected_push"
-    if INVALIDATE in expected and INVALIDATE not in frames:
-        return "wrong_victim" if any(f.startswith(b">") for f in frames) else "missing_push"
-    if INVALIDATE in expected and frames.index(INVALIDATE) > expected.index(INVALIDATE):
+    if push in expected and push not in frames:
+        if any(f.startswith((b">", b"*3\r\n$7\r\nmessage\r\n")) for f in frames):
+            return "wrong_invalidation"
+        return "missing_push"
+    if push in expected and frames.index(push) > expected.index(push):
         return "late_push"
     return "wrong_order_or_victim"
 
@@ -252,9 +270,15 @@ def check_recorder():
         ([ZERO, INVALIDATE], 1, "late_push"),
         ([ZERO], 1, "missing_push"),
         ([INVALIDATE, INVALIDATE, ZERO], 1, "duplicate_or_unexpected_push"),
+        ([INVALIDATE, ZERO, ONE], 1, "wrong_victim"),
+        ([INVALIDATE.replace(b"volatile-key", b"unwanted-key"), ZERO], 1, "wrong_invalidation"),
     ):
         if check_order(bad, [INVALIDATE, ZERO], delta, True) != reason:
             raise ValueError(f"failed negative control {reason}")
+    for bad, reason in (([PONG], "missing_push"), ([PONG, REDIRECT], "late_push"),
+                        ([REDIRECT, REDIRECT, PONG], "duplicate_or_unexpected_push")):
+        if check_order(bad, [REDIRECT, PONG], 1, True) != reason:
+            raise ValueError(f"failed RESP2 redirect control {reason}")
 
 
 def exercise(port, case, inputs, data, replica_port=None):
@@ -312,6 +336,7 @@ def exercise(port, case, inputs, data, replica_port=None):
         headroom = 2**21 if case in ("headroom", "delete", "forced", "broken_redirect") else 102400
         limit = before["used_memory"] - before["mem_not_counted_for_evict"] + headroom
         policy = "noeviction" if case == "noeviction" else "volatile-random"
+        data.update(limit=limit, headroom=headroom, policy=policy)
         client.command("CONFIG", "SET", "maxmemory", limit)
         client.command("CONFIG", "SET", "maxmemory-policy", policy)
         if case == "no_victim":
@@ -365,18 +390,28 @@ def exercise(port, case, inputs, data, replica_port=None):
             if not survives and case not in ("untracked", "redirect"):
                 expected.insert(0, INVALIDATE)
         client.send("PING")
-        frames = early + client.through(PONG)
+        # The target is a separate TCP stream. Never infer its delivery
+        # time from the order in which the observer drains the sockets.
+        data["expected"] = [f.hex() for f in expected]
+        data["frames"] = [f.hex() for f in early]
+        frames = early + client.through(PONG, data["frames"])
+        if case not in ("delete", "broken_redirect"):
+            scalars = [frame for frame in frames if frame.startswith(b":")]
+            if len(scalars) == 2 and scalars[1] in (ZERO, ONE):
+                data["victim_exists"] = scalars[1] == ONE
         if case == "redirect":
             target.send("PING", "barrier")
             terminal = b"*2\r\n$4\r\npong\r\n$7\r\nbarrier\r\n"
-            frames.extend(target.through(terminal))
-            expected.extend([REDIRECT, terminal])
-        data["frames"] = [f.hex() for f in frames]
-        data["expected"] = [f.hex() for f in expected]
+            redir_expected = [REDIRECT, terminal]
+            data["redirect_expected"] = [f.hex() for f in redir_expected]
+            data["redirect_frames"] = []
+            redir_frames = target.through(terminal, data["redirect_frames"])
         after = data["after"] = client.info()
-        delta = after["evicted_keys"] - before["evicted_keys"]
+        delta = data["evicted_delta"] = after["evicted_keys"] - before["evicted_keys"]
         evict = case not in ("headroom", "noeviction", "no_victim", "delete", "broken_redirect")
         reason = check_order(frames, expected, delta, evict)
+        if case == "redirect" and reason == "parity_ok":
+            reason = check_order(redir_frames, redir_expected, delta, evict)
         if after["expired_keys"] != before["expired_keys"] or after["blocked_clients"]:
             return "expiry_or_blocking"
         if after["maxmemory"] != (1 if case == "forced" else limit):
@@ -384,7 +419,9 @@ def exercise(port, case, inputs, data, replica_port=None):
         if case not in ("delete", "broken_redirect"):
             # A zero GETBIT reply alone cannot distinguish the intended
             # zero-filled string from an eviction of the wrong key.
-            if client.command("STRLEN", "big-key", expected=None) != b":200001\r\n":
+            length = client.command("STRLEN", "big-key", expected=None)
+            data["survivor_length_reply"] = length.hex()
+            if length != b":200001\r\n":
                 return "wrong_victim"
         if case in ("noeviction", "no_victim", "tracked", "headroom"):
             write = client.command("SET", "oom-probe", "x", expected=None)
@@ -403,10 +440,12 @@ def exercise(port, case, inputs, data, replica_port=None):
             replica.send("GET", "volatile-key")
             replica.send("EXISTS", "oom-probe")
             replica.send("PING")
-            observed = replica.through(PONG)
-            data["replica_frames"] = [f.hex() for f in observed]
             value = b"_\r\n" if evict else b"$1\r\nx\r\n"
-            if observed != [b":200001\r\n", ZERO if evict else ONE, value, ZERO, PONG]:
+            expected_replica = [b":200001\r\n", ZERO if evict else ONE, value, ZERO, PONG]
+            data["replica_expected"] = [f.hex() for f in expected_replica]
+            data["replica_frames"] = []
+            observed = replica.through(PONG, data["replica_frames"])
+            if observed != expected_replica:
                 return "wrong_replica_state"
             data["replica_after"] = replica.info()
             if data["replica_after"]["evicted_keys"] or data["replica_after"]["expired_keys"]:
@@ -462,6 +501,13 @@ def eviction():
                         reason = "early_exit"
                 code = int(reason != "parity_ok")
                 compared += 1
+            except UnexpectedReply as exc:
+                # Preserve the specific reply without counting an incomplete
+                # trial as a comparison, whichever engine refused the setup.
+                data.update(command=exc.command, expected_reply=exc.expected.hex(),
+                            actual_reply=exc.actual.hex())
+                reason = "unexpected_oom" if exc.actual.startswith(b"-OOM ") else "precondition_failed"
+                code = 2
             except (ValueError, KeyError, OSError, EOFError, RuntimeError,
                     subprocess.TimeoutExpired) as exc:
                 reason, code = "harness_failure", 2
@@ -469,6 +515,7 @@ def eviction():
             errors = max(errors, code)
             if code:
                 failed.append(f"{case}-{role}={reason}")
+            data["reason_code"] = reason
             with path.open("x") as output:
                 json.dump(data, output, sort_keys=True)
             event = dict(
@@ -477,6 +524,13 @@ def eviction():
                 packet_id="FR-P2C-002", mode="strict", seed=0, verification_path="e2e",
                 revision=revision, candidate_sha256=candidate[1], oracle_sha256=oracle[1],
                 input_digest=inputs.hexdigest(), output_digest=pair.sha256_file(path),
+                state_before=data.get("before"), state_after=data.get("after"),
+                expected_frames={key: data[key] for key in
+                                 ("expected", "redirect_expected", "replica_expected", "expected_reply")
+                                 if key in data},
+                actual_frames={key: data[key] for key in
+                               ("frames", "redirect_frames", "replica_frames", "actual_reply")
+                               if key in data},
                 duration_ms=round((time.monotonic() - begin) * 1000),
                 outcome="fail" if code else "pass", reason_code=reason, exit_code=code,
                 replay_cmd=shlex.join([sys.executable, "-B", __file__, "--eviction",

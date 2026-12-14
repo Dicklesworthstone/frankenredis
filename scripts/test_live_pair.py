@@ -18,6 +18,7 @@ import tomllib
 
 import _live_pair as pair
 import aof_appendonly_cli_restart_gate as aof
+import blocking_differ as cas
 import blocking_fairness_gate as blocking
 import cluster_admin_parity_gate as admin
 import export_rdb
@@ -172,6 +173,15 @@ def check_replication_fixture(work):
 
 
 def check_blocking_fixture(work):
+    if len(set(cas.CASE_IDS)) != pair.GATES["blocking_differ"] or len(cas.CASE_IDS) != 36:
+        raise AssertionError("blocking and WATCH cases must have 36 distinct IDs")
+    aborts = ("blmove_timeout", "brpoplpush_timeout", "cas_aborted", "cas_expired")
+    commits = ("cas_ok", "cas_unwatch_ok")
+    expected = {key: b"*-1\r\n" for key in aborts}
+    expected.update({key: b"*1\r\n+OK\r\n" for key in commits})
+    cas.check_oracle(expected)
+    for key in aborts + commits:
+        must_reject(key, cas.check_oracle, {**expected, key: b"$-1\r\n"})
     cases = blocking.load_cases()
     ids = blocking.case_ids(cases)
     if len(set(ids)) != pair.GATES["blocking_fairness"] or len(ids) != 185:
@@ -538,7 +548,7 @@ def main():
     run("slo_old_output", driver + ["--json-out", reference], 2, "report already exists")
     run("slo_short", driver + ["--paired", "--trials", "4"], 2, "at least five blocks")
     for name in pair.GATES:
-        gate = [sys.executable, "-B", f"scripts/{name}_gate.py"]
+        gate = [sys.executable, "-B", pair.gate_path(name)]
         run(name + "_no_fr", gate + ["--bin", absent, "--redis-bin", rd], 2, "candidate missing")
         run(name + "_no_rd", gate + ["--bin", fr, "--redis-bin", absent], 2, "oracle missing")
     shell = ["bash", "scripts/dsr_quality_gates.sh", "--verify-live-only"]

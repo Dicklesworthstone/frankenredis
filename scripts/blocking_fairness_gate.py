@@ -21,7 +21,7 @@ from contextlib import ExitStack, closing
 import time
 
 import _live_pair as pair
-from _respread import cmd, conn, encode_command, read_frame
+from _respread import cmd, conn, encode_command, read_frame, read_frames
 from rc2_whole_system_qualification import RespClient, parse_info_map
 
 
@@ -225,6 +225,16 @@ def run(port, cases, oracle):
                     else:
                         reply = block(sock, admin, cid, args, mode)
                         expected = NULL_ARRAY if version == 2 else b"_\r\n"
+                        if mode == "natural":
+                            # A PING already buffered when the client blocks
+                            # must resume only after the same timeout reply.
+                            start = time.monotonic()
+                            sock.sendall(encode_command(args) + encode_command(("PING",)))
+                            pipeline = read_frames(sock, 2, deadline=4)
+                            require(time.monotonic() - start + 0.001 >= float(args[-1]),
+                                    f"{name} premature pipelined completion")
+                            require(pipeline == reply + b"+PONG\r\n",
+                                    f"{name} inconsistent pipelined replies {pipeline!r}")
                         if mode == "error":
                             expected = b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n"
                         if mode == "push":

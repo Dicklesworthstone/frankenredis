@@ -342,8 +342,13 @@ GATES = {
     "object_encoding_boundary": 23, "index_range_boundary": 670,
     "reload_encoding_survival": 18, "aof_appendonly_cli_restart": 26,
     "replication_cross_compat": 5, "blocking_fairness": 185,
-    "cluster_admin_parity": 104,
+    "blocking_differ": 36, "cluster_admin_parity": 104,
 }
+
+
+def gate_path(name):
+    filename = "blocking_differ.py" if name == "blocking_differ" else f"{name}_gate.py"
+    return ROOT / "scripts" / filename
 
 
 def verify_output(output, minimum, candidate, oracle, expected_ids=None, starts_per_role=1):
@@ -388,6 +393,9 @@ def run_required():
         if name == "blocking_fairness":
             import blocking_fairness_gate as blocking
             expected = blocking.case_ids(blocking.load_cases())
+        elif name == "blocking_differ":
+            import blocking_differ
+            expected = list(blocking_differ.CASE_IDS)
         elif name == "aof_appendonly_cli_restart":
             import aof_appendonly_cli_restart_gate as aof
             cases = aof.load_cases()
@@ -402,7 +410,7 @@ def run_required():
             import cluster_admin_parity_gate as admin
             expected = admin.case_ids()
         result = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "scripts" / f"{name}_gate.py"),
+            [sys.executable, "-B", str(gate_path(name)),
              "--bin", str(fr), "--redis-bin", str(rd), "--fr-sha256", fhash, "--redis-sha256", rhash],
             cwd=ROOT, capture_output=True, text=True, timeout=90,
         )

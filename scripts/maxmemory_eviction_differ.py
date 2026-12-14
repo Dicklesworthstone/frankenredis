@@ -32,10 +32,10 @@ allocation so its RSS lands near its limit, while fr's is a logical model that o
 index overhead -- so the RSS overshoot ratio is reported for both engines and is the
 honest number for "did maxmemory bound anything".
 
-With --check-budget, compare individual admission decisions at the cycle
-limit, check denial evidence, and observe background work on a passive
-subscriber. All modes require verified executables. A failed comparison
-exits nonzero.
+With --check-budget, compare admission at the cycle limit, inside a script,
+while queueing a transaction and at EXEC. Check denial evidence and observe
+background work on a passive subscriber. All modes require verified
+executables. A failed comparison exits nonzero.
 """
 
 import argparse
@@ -51,6 +51,7 @@ import time
 
 import _live_pair as pair
 from rc2_whole_system_qualification import RespClient, RespError, encode_resp
+from replication_cross_compat_gate import wait_link_up
 
 OOM = ("-", "OOM command not allowed when used memory > 'maxmemory'.")
 OK = ("+", "OK")
@@ -132,7 +133,7 @@ def ledger_events(path):
     raise ValueError(f"missing eviction event in {path}")
 
 
-def pressure_write(client, stack, port, policy, keys):
+def pressure_write(client, stack, port, policy, keys, *, replica=None):
     lower = encode_resp("CONFIG", "SET", "maxmemory", "1")
     write = encode_resp("SET", "denied-key", "denied-value")
     restore = encode_resp("CONFIG", "SET", "maxmemory", "0")
@@ -147,6 +148,11 @@ def pressure_write(client, stack, port, policy, keys):
         for key in sorted(pending):
             if client.cmd("PEXPIRE", key, "600000") != (":", 1):
                 raise ValueError("missing volatile key")
+        if replica is not None:
+            if (client.cmd("WAIT", "1", "3000") != (":", 1)
+                    or replica.cmd("EXISTS", *sorted(pending)) != (":", keys)
+                    or replica.cmd("DBSIZE") != (":", keys)):
+                raise ValueError("replica did not start with the full victim set")
         if client.cmd("CONFIG", "SET", "notify-keyspace-events", "Ee") != OK:
             raise ValueError("cannot enable eviction events")
         listener = stack.enter_context(closing(RespClient(port, timeout=5)))
@@ -163,11 +169,57 @@ def pressure_write(client, stack, port, policy, keys):
                     or fields[2][0] != "$" or fields[2][1] not in pending):
                 raise ValueError(f"unexpected eviction notification: {fields!r}")
             pending.remove(fields[2][1])
+        if replica is not None and client.cmd("SET", "exhausted", "x") != OOM:
+            raise ValueError("expected OOM once the last volatile key was gone")
         client.sock.sendall(restore)
         replies.append(client.read_reply())
     if replies[0] != OK or replies[2] != OK or replies[1] not in (OK, OOM):
         raise ValueError(f"unexpected pressure replies: {replies!r}")
     return replies[1] == OK
+
+
+def replicated_pressure(primary, follower, mode):
+    """Observe online deletes from the admission pass and subsequent idle slices."""
+    role, peer = ("oracle", "candidate") if mode == "redis" else ("candidate", "oracle")
+    extra = () if mode == "redis" else ("--mode", mode)
+    with ExitStack() as stack:
+        _, port = pair.start(stack, role, *primary, False, None, False, extra_args=extra)
+        writer = stack.enter_context(closing(RespClient(port, timeout=5)))
+        if mode == "redis":
+            writer.cmd_ok("CONFIG", "SET", "repl-diskless-sync-delay", "0")
+        _, target = pair.start(stack, peer, *follower, False, None, False,
+                               extra_args=("--replicaof", "127.0.0.1", str(port)))
+        if not wait_link_up(target):
+            raise ValueError(f"{mode} replica did not connect")
+        replica = stack.enter_context(closing(RespClient(target, timeout=5)))
+        if writer.cmd("CONFIG", "SET", "maxmemory-policy", "volatile-lru",
+                      "maxmemory-eviction-tenacity", "0") != OK:
+            raise ValueError("cannot set up replicated pressure")
+        keys = 64
+        pairs = [part for i in range(keys) for part in (f"key-{i}", "v" * 32)]
+        if writer.cmd("MSET", *pairs) != OK:
+            raise ValueError("cannot seed replicated pressure")
+        if not pressure_write(writer, stack, port, "volatile-lru", keys, replica=replica):
+            raise ValueError(f"{mode} rejected the productive write")
+        # WAIT on the admitted write alone could precede later background
+        # deletes. Put a marker after the last notification and restore.
+        if (writer.cmd("SET", "fence", "done") != OK
+                or writer.cmd("WAIT", "1", "3000") != (":", 1)):
+            raise ValueError("missing acknowledgement of post-eviction marker")
+        for client, evictions in ((writer, keys), (replica, 0)):
+            if (client.cmd("GET", "fence") != ("$", b"done")
+                    or client.cmd("GET", "denied-key") != ("$", b"denied-value")
+                    or client.cmd("GET", "exhausted") != ("$", None)
+                    or client.cmd("DBSIZE") != (":", 2)
+                    or info_field(client, "stats", "evicted_keys") != evictions
+                    or info_field(client, "stats", "expired_keys") != 0):
+                raise ValueError(f"{mode} incorrect state on {'primary' if evictions else 'replica'}")
+        if (info_field(writer, "stats", "sync_full") != 1
+                or info_field(writer, "stats", "sync_partial_ok") != 0
+                or not wait_link_up(target)):
+            raise ValueError(f"{mode} disconnected or resynchronized during pressure")
+        print(f"{mode} -> {peer} {keys} evictions, admitted write retained, "
+              "exhausted write refused, marker acknowledged, no resync")
 
 
 def pressure_case(engine, mode, policy, keys, tenacity):
@@ -260,6 +312,69 @@ def script_pressure_case(engine, mode):
         return accepted, evicted, value
 
 
+def transaction_pressure_case(engine, mode, case):
+    """Distinguish a dirty queue from an EXEC refused after a successful queue."""
+    role = "oracle" if mode == "redis" else "candidate"
+    extra = () if mode == "redis" else ("--mode", mode)
+    productive = case == "productive"
+    policy = "volatile-lru" if productive else "noeviction"
+    count = 128
+    with ExitStack() as stack:
+        _, port = pair.start(stack, role, *engine, False, None, False, extra_args=extra)
+        writer = stack.enter_context(closing(RespClient(port, timeout=5)))
+        admin = stack.enter_context(closing(RespClient(port, timeout=5)))
+        if admin.cmd("CONFIG", "SET", "maxmemory-policy", policy,
+                     "maxmemory-eviction-tenacity", "0") != OK:
+            raise ValueError("cannot set up transaction admission")
+        for i in range(count):
+            if writer.cmd("SET", str(i), "data", "PX", "600000") != OK:
+                raise ValueError("cannot seed transaction pressure")
+
+        lower = ("CONFIG", "SET", "maxmemory", "1")
+        restore = ("CONFIG", "SET", "maxmemory", "0")
+        operation = ("GET", "0") if case == "read" else ("SET", "admitted", "v")
+        if case in ("exec", "read"):
+            # A CONFIG sent on the transaction connection would itself be
+            # queued. Change the budget only after observing +QUEUED.
+            if writer.cmd("MULTI") != OK or writer.cmd(*operation) != ("+", "QUEUED"):
+                raise ValueError("failed to queue before applying pressure")
+            if admin.cmd(*lower) != OK:
+                raise ValueError("failed to reduce budget before EXEC")
+            commands = [("EXEC",), restore]
+        else:
+            # Avoid round trips between the first eviction slice and EXEC.
+            commands = [lower, ("MULTI",), operation, ("EXEC",), restore]
+        writer.sock.sendall(b"".join(encode_resp(*args) for args in commands))
+        replies = [writer.read_reply() for _ in commands]
+        value = admin.cmd("GET", "admitted")
+        evicted = info_field(admin, "stats", "evicted_keys")
+        size = admin.cmd("DBSIZE")
+        if (value != ("$", b"v" if productive else None)
+                or size != (":", count + int(productive) - evicted)
+                or not (16 <= evicted <= count if productive else evicted == 0)):
+            raise ValueError(f"{mode}/{case} {replies!r} GET={value!r} "
+                             f"evicted={evicted} size={size!r}")
+        if writer.cmd("MULTI") != OK or writer.cmd("DISCARD") != OK:
+            raise ValueError(f"{mode}/{case} transaction state leaked past EXEC")
+        return replies, evicted, value
+
+
+def check_transactions(candidate, oracle):
+    expected = {
+        "productive": [OK, OK, ("+", "QUEUED"), ("*", [OK]), OK],
+        "queue": [OK, OK, OOM, ("-", "EXECABORT Transaction discarded because of previous errors."), OK],
+        "exec": [("-", f"EXECABORT Transaction discarded because of: {OOM[1]}"), OK],
+        "read": [("*", [("$", b"data")]), OK],
+    }
+    for case, wanted in expected.items():
+        for mode, engine in (("redis", oracle), ("strict", candidate), ("hardened", candidate)):
+            replies, evicted, value = transaction_pressure_case(engine, mode, case)
+            print(f"{mode} MULTI/{case} evicted={evicted} replies={replies!r} GET={value!r}")
+            if replies != wanted:
+                raise ValueError(f"{mode}/{case} expected {wanted!r}, got {replies!r}")
+    return len(expected)
+
+
 def check_budget(candidate, oracle):
     boundary = (EVICTION_CYCLES - 1, EVICTION_CYCLES, EVICTION_CYCLES + 1)
     cases = [("noeviction", 1, None), ("allkeys-lru", 8, None),
@@ -301,7 +416,12 @@ def check_budget(candidate, oracle):
             failures.append(f"{mode} EVAL denied after productive eviction")
     if failures:
         raise ValueError("\n".join(failures))
-    print(f"PASS: {len(cases)} SET cases and one EVAL on Redis and both FrankenRedis modes")
+    transactions = check_transactions(candidate, oracle)
+    replicated_pressure(oracle, candidate, "redis")
+    for mode in ("strict", "hardened"):
+        replicated_pressure(candidate, oracle, mode)
+    print(f"PASS: {len(cases)} SET cases, one EVAL and {transactions} MULTI cases "
+          "on Redis and both FrankenRedis modes, plus 3 mixed replication pairs")
     return 0
 
 
