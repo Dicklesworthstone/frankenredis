@@ -67983,7 +67983,10 @@ replica_announced:{replica_announced}\r\n",
         let scenario = match input.reason_code {
             "protocol_parse_failure" => "protocol_invalid_bulk_length_error_string",
             "auth.noauth_gate_violation" => "fr_p2c_004_u005_noauth_gate_runs_before_dispatch",
-            "auth.bruteforce_backoff_active" => {
+            "auth.noperm_gate_violation" => "acl_per_command_deny_specific_commands",
+            "auth.failed_credentials"
+            | "auth.bruteforce_backoff_armed"
+            | "auth.bruteforce_backoff_active" => {
                 "hardened_auth_backoff_throttles_bounds_memory_and_tls_port_fails_closed"
             }
             "auth.hardened_budget_exhausted_failclosed"
@@ -67997,6 +68000,9 @@ replica_announced:{replica_announced}\r\n",
             "compat_array_len_exceeded" => "compatibility_gate_trips_on_large_array",
             "dispatch.hardened_budget_exhausted_failclosed" => {
                 "rejected_dispatch_bounds_fingerprints_before_reconstruction"
+            }
+            "evict.eviction_loop_contract_violation" => {
+                "maxmemory_pass_propagates_expiry_and_eviction_in_logical_db_order"
             }
             "expireevict.hardened_budget_exhausted_failclosed" => {
                 "hardened_eviction_exhaustion_tracks_actual_admission"

@@ -149,7 +149,9 @@ fn value(v: &LuaValue) -> String {
     }
 }
 
-fn parse(input: &[u8]) -> Result<Option<(Vec<Vec<u8>>, usize)>, &'static str> {
+type ParsedDebugCommand = (Vec<Vec<u8>>, usize);
+
+fn parse(input: &[u8]) -> Result<Option<ParsedDebugCommand>, &'static str> {
     let config = ParserConfig {
         max_bulk_len: MAX_BYTES,
         max_array_len: 128,
