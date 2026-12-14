@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Poll a Redis 7.2 endpoint for a small, read-only operator view. See README."""
 import argparse
+from contextlib import ExitStack
 import ipaddress
 import json
 import math
 import os
 import re
 import socket
+import ssl
 import sys
 import time
 
-from _respread import encode_command
+from _respread import add_tls_options, client_tls_context, encode_command
 
 
 SCHEMA = "fr_status_v1"
@@ -243,7 +245,8 @@ def state_at(sample, now_ms):
     return choice(sample.get("state"), "healthy", "degraded") or "unknown"
 
 
-def poll(address, port, user, password, timeout, max_age, expect_replicas=0):
+def poll(address, port, user, password, timeout, max_age, expect_replicas=0, *,
+         tls_context=None, server_name=None):
     started = time.monotonic()
     deadline = started + timeout
     sampled = time.time_ns() // 1_000_000
@@ -251,9 +254,12 @@ def poll(address, port, user, password, timeout, max_age, expect_replicas=0):
     try:
         ip = ipaddress.ip_address(address)
         family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
+        with socket.socket(family, socket.SOCK_STREAM) as sock, ExitStack() as stack:
             sock.settimeout(remaining(deadline))
             sock.connect((str(ip), port))
+            if tls_context is not None:
+                sock.settimeout(remaining(deadline))
+                sock = stack.enter_context(tls_context.wrap_socket(sock, server_hostname=server_name or str(ip)))
             if user:
                 if not password:
                     raise Unavailable("password_required")
@@ -268,6 +274,10 @@ def poll(address, port, user, password, timeout, max_age, expect_replicas=0):
         reason = str(exc)
     except TimeoutError:
         reason = "timeout"
+    except ssl.SSLCertVerificationError:
+        reason = "tls_verification_failed"
+    except ssl.SSLError:
+        reason = "tls_failed"
     except (OSError, ValueError):
         reason = "unreachable"
     else:
@@ -292,11 +302,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
         epilog="One JSON record per poll. Last state determines exit code "
-               "(0 healthy, 1 degraded, 2 unknown). Use a trusted plaintext endpoint.",
+               "(0 healthy, 1 degraded, 2 unknown). Use --tls or a trusted local endpoint.",
     )
     parser.add_argument("--host", default="127.0.0.1", help="numeric IP address")
     parser.add_argument("--port", type=int, default=6379)
     parser.add_argument("--user", help="ACL user, reads FR_STATUS_PASSWORD from the environment")
+    add_tls_options(parser)
     parser.add_argument("--timeout", type=float, default=2, help="whole poll budget in seconds")
     parser.add_argument("--max-age", type=int, default=15, help="sample lifetime in seconds")
     parser.add_argument("--expect-replicas", type=int, default=0, help="minimum connected on a primary")
@@ -318,10 +329,14 @@ def main(argv=None):
     password = os.environ.get("FR_STATUS_PASSWORD") if args.user else None
     if args.user is not None and (not args.user or not password):
         parser.error("--user requires a nonempty ACL name and FR_STATUS_PASSWORD")
+    try:
+        context = client_tls_context(parser, args)
+    except (OSError, ValueError):
+        parser.error("cannot load TLS trust or client identity")
     attempts = failures = 0
     while True:
         sample = poll(args.host, args.port, args.user, password, args.timeout,
-                      args.max_age, args.expect_replicas)
+                      args.max_age, args.expect_replicas, tls_context=context, server_name=args.server_name)
         attempts += 1
         failures = failures + 1 if sample["state"] == "unknown" else 0
         done = not args.watch or attempts == args.count

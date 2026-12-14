@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Exercise the same comparison programs and dispatcher used by /dsr."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import secrets
+import select
 import shlex
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -281,6 +287,257 @@ def read_report(path):
         raise AssertionError(f"invalid test input or comparison output in {path}: {exc}") from exc
 
 
+async def check_snapshot_framing():
+    # Split the delimiter at every byte, including a partial match in the RDB.
+    marker = b"0123456789abcdef" * 2 + b"01234567"
+    payload = b"REDIS0011\x00\r\n" + marker[:-1] + b"!"
+    header = b"\n\r\n$EOF:" + marker + b"\r\n"
+    for split in range(len(marker) + 1):
+        reader = asyncio.StreamReader()
+        reader.feed_data(header + payload + marker[:split])
+        loop = asyncio.get_running_loop()
+        loop.call_soon(reader.feed_data, marker[split:])
+        loop.call_soon(reader.feed_eof)
+        out = io.BytesIO()
+        if await export_rdb.receive_rdb(reader, out) != "eof" or out.getvalue() != payload:
+            raise AssertionError(f"lost snapshot bytes at delimiter split {split}")
+    for frame in (header + payload + marker, b"$3\r\nabc"):
+        reader = asyncio.StreamReader()
+        reader.feed_data(frame)
+        loop.call_soon(reader.feed_data, b"x")
+        loop.call_soon(reader.feed_eof)
+        try:
+            await export_rdb.receive_rdb(reader, io.BytesIO())
+        except ValueError as exc:
+            if str(exc) != "unexpected bytes after RDB":
+                raise
+        else:
+            raise AssertionError("ignored a suffix delivered separately from the snapshot")
+    for wire in (header + payload + marker[:-1], header + payload + marker + b"x",
+                 b"$3\r\nab", b"$3\r\nabcd", b"$-1\r\n", b"-ERR refused\r\n",
+                 b"$EOF:short\r\n", b"$+1\r\nx"):
+        reader = asyncio.StreamReader()
+        reader.feed_data(wire)
+        reader.feed_eof()
+        try:
+            await export_rdb.receive_rdb(reader, io.BytesIO())
+        except ValueError:
+            continue
+        raise AssertionError("accepted a damaged replication stream")
+
+
+def tls_contexts(work):
+    cert, key = work / "localhost.pem", work / "localhost.key"
+    client_cert, client_key = work / "client.pem", work / "client.key"
+    password = secrets.token_hex(24)
+    request = ["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+               "-x509", "-days", "1"]
+    subprocess.run([*request, "-nodes", "-subj", "/CN=localhost", "-addext",
+                    "subjectAltName=DNS:localhost", "-keyout", key, "-out", cert],
+                   capture_output=True, check=True, timeout=10)
+    subprocess.run([*request, "-subj", "/CN=backup", "-addext", "extendedKeyUsage=clientAuth",
+                    "-passout", "env:FR_TLS_KEY_PASSWORD", "-keyout", client_key, "-out", client_cert],
+                   capture_output=True, check=True, timeout=10, env={**os.environ, "FR_TLS_KEY_PASSWORD": password})
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    mutual = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    mutual.load_cert_chain(cert, key)
+    mutual.load_verify_locations(cafile=client_cert)
+    mutual.verify_mode = ssl.CERT_REQUIRED
+    return ctx, mutual, cert, client_cert, client_key, password
+
+
+@contextlib.contextmanager
+def tls_frontend(ctx, backend_port, *, reject=False):
+    """One loopback TLS connection. Forward bytes to the actual verified server."""
+    def relay():
+        incoming, _ = listener.accept()
+        with incoming:
+            incoming.settimeout(8)
+            try:
+                tls = ctx.wrap_socket(incoming, server_side=True)
+            except ssl.SSLError as exc:
+                if reject:
+                    if (ctx.verify_mode == ssl.CERT_REQUIRED
+                            and exc.reason != "PEER_DID_NOT_RETURN_A_CERTIFICATE"):
+                        raise AssertionError(f"unexpected mutual TLS refusal: {exc.reason}") from exc
+                    return
+                raise
+            with tls:
+                if reject:
+                    raise AssertionError("unexpected handshake for an untrusted endpoint")
+                with socket.create_connection(("127.0.0.1", backend_port), timeout=8) as backend:
+                    while True:
+                        ready = [tls] if tls.pending() else select.select([tls, backend], [], [], 8)[0]
+                        if not ready:
+                            raise TimeoutError("TLS frontend idle")
+                        for source in ready:
+                            chunk = source.recv(16384)
+                            if not chunk:
+                                return
+                            (backend if source is tls else tls).sendall(chunk)
+
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(8)
+        proxy = pool.submit(relay)
+        yield listener.getsockname()[1]
+        proxy.result(timeout=10)
+
+
+def check_tls_status(work, writer, client, port, run, contexts):
+    ctx, mutual, cert, client_cert, client_key, passphrase = contexts
+    password = secrets.token_hex(24)
+    pair.require_ok(client, "ACL", "SETUSER", "observer", "reset", "on",
+                    ">" + password, "+info")
+    for case, state, reason in (("wrong_name", "unknown", "tls_verification_failed"),
+                                ("verified", "healthy", None), ("mutual", "healthy", None),
+                                ("restricted", "unknown", "restricted")):
+        if case == "restricted":
+            pair.require_ok(client, "ACL", "SETUSER", "observer", "-info")
+        label = f"status_{writer}_{case}"
+        endpoint = mutual if case == "mutual" else ctx
+        name = "wrong.invalid" if case == "wrong_name" else "localhost"
+        with tls_frontend(endpoint, port, reject=case == "wrong_name") as front:
+            command = [sys.executable, "-B", "scripts/fr_status.py", "--tls", "--port", front,
+                       "--server-name", name, "--cacert", cert, "--user", "observer"]
+            if case == "mutual":
+                command.extend(["--cert", client_cert, "--key", client_key])
+            run(label, command, 2 if reason else 0, f'"state":"{state}"', auth=password,
+                key_password=passphrase if case == "mutual" else None)
+        path = work / f"{label}.log"
+        row = read_report(path)
+        if (row["reasons"] != ([reason] if reason else [])
+                or (reason and row["metrics"])
+                or (not reason and (row["role"] != "master" or row["metrics"]["connected_clients"] < 1))
+                or any(word in path.read_text() for word in (name, "observer", str(work), "127.0.0.1"))):
+            raise AssertionError(f"unexpected status or leaked metadata in {label}")
+
+
+def check_tls_export(work, writer, client, port, backup, run, contexts):
+    ctx, mutual, cert, client_cert, client_key, passphrase = contexts
+    password = secrets.token_hex(24)
+    pair.require_ok(client, "ACL", "SETUSER", "backup", "reset", "on",
+                    ">" + password, "+replconf", "+sync")
+    snapshots = []
+    for case, name, trust, auth, reason in (
+        ("wrong_name", "wrong.invalid", True, password, "certificate verification failed"),
+        ("untrusted", "localhost", False, password, "certificate verification failed"),
+        ("bad_auth", "localhost", True, secrets.token_hex(24), "AUTH failed"),
+        ("missing_cert", "localhost", True, password, "TLS connection failed"),
+        ("no_replconf", "localhost", True, password, "REPLCONF failed"),
+        ("no_sync", "localhost", True, password, "server refused SYNC"),
+        ("verified", "localhost", True, password, '"sha256"'),
+        ("mutual", "localhost", True, password, '"sha256"'),
+    ):
+        pair.require_ok(client, "ACL", "SETUSER", "backup",
+                        "-replconf" if case == "no_replconf" else "+replconf",
+                        "-sync" if case == "no_sync" else "+sync")
+        label = f"tls_{writer}_{case}"
+        directory = work / label
+        endpoint = mutual if case in ("mutual", "missing_cert") else ctx
+        success = case in ("verified", "mutual")
+        with tls_frontend(endpoint, port, reject=case in ("wrong_name", "untrusted", "missing_cert")) as front:
+            command = [*backup, "--tls", "--server-name", name, "--user", "backup",
+                       "--port", front, "--timeout", "12", "--output-dir", directory]
+            if trust:
+                command.extend(["--cacert", cert])
+            if case == "mutual":
+                command.extend(["--cert", client_cert, "--key", client_key])
+            run(label, command, int(not success), reason, auth=auth,
+                key_password=passphrase if case == "mutual" else None)
+        snapshot = directory / "dump.rdb"
+        if not success and snapshot.exists():
+            raise AssertionError(f"{label} published an unverified snapshot")
+        if success:
+            report = read_report(work / f"{label}.log")
+            if (report.get("server_name") != "localhost"
+                    or report.get("tls_version") not in ("TLSv1.2", "TLSv1.3")
+                    or report.get("framing") != ("length" if writer == "candidate" else "eof")
+                    or report.get("keys_read") != 4 or report.get("rdb_version") != 11
+                    or report.get("sha256") != pair.sha256_file(snapshot)
+                    or report.get("bytes") != snapshot.stat().st_size or report.get("path") != str(snapshot)
+                    or snapshot.stat().st_size <= 2 * 65536
+                    or directory.stat().st_mode & 0o077 or snapshot.stat().st_mode & 0o077):
+                raise AssertionError(f"{writer} unexpected TLS export metadata {report}")
+            snapshots.append((label, snapshot, snapshot.read_bytes()))
+    if len(snapshots) != 2:
+        raise AssertionError("missing a TLS transport")
+    return snapshots
+
+
+def check_tls_startup(work, engine):
+    """Verify that importing a Redis TLS configuration cannot enable plaintext by mistake."""
+    binary, digest = engine
+    pair.check_binary_role("candidate", binary, work, None)
+    if pair.sha256_file(binary) != digest:
+        raise ValueError("candidate changed before TLS startup checks")
+    config = work / "tls.conf"
+    config.write_text("tls-port 6380\n")
+    for mode in ("strict", "hardened"):
+        for source, args in (("file", ["--config", config]), ("cli", ["--tls-port", "6380"])):
+            case = work / f"tls-startup-{mode}-{source}"
+            case.mkdir(mode=0o700)
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                address = reservation.getsockname()
+            argv = [binary, "--bind", address[0], "--port", str(address[1]), "--mode", mode, *args]
+            with pair.child(argv, case, None) as proc:
+                deadline = time.monotonic() + 5
+                while proc.poll() is None:
+                    try:
+                        with socket.create_connection(address, timeout=0.25):
+                            raise AssertionError(f"{case.name} unexpectedly opened a listener")
+                    except ConnectionRefusedError:
+                        pass
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"{case.name} did not reject unsupported TLS")
+                    time.sleep(0.01)
+                log = (case / "server.log").read_bytes()
+                if proc.returncode != 1 or b"wire TLS is delegated" not in log or b"tls-port must be 0" not in log:
+                    raise AssertionError(f"wrong TLS startup refusal in {case}")
+                print(f"REJECTED {case.name} pid={proc.pid} exit=1 sha256={digest}", file=sys.stderr)
+
+        with contextlib.ExitStack() as stack:
+            proc, port = pair.start(stack, "candidate", *engine, False, None, False,
+                                    config=config, extra_args=("--mode", mode, "--tls-port", "0"))
+            client = stack.enter_context(contextlib.closing(pair.RespClient(port)))
+            pair.require_ok(client, "CONFIG", "SET", "tls-port", "0")
+            kind, error = client.cmd("CONFIG", "SET", "tls-port", "6380")
+            if (kind != "-" or "wire TLS is delegated" not in error
+                    or client.cmd_ok("CONFIG", "GET", "tls-port") != [("$", b"tls-port"), ("$", b"0")]
+                    or client.cmd("PING") != ("+", "PONG")):
+                raise AssertionError(f"unexpected tls-port state in {mode}")
+            pair.require_server_pid(client, proc.pid)
+            print(f"TLS {mode} file=6380 cli=0 effective=0 runtime=refused pid={proc.pid}", file=sys.stderr)
+
+
+def check_operator_lifecycle(work, candidate, run):
+    """Keep the live restart, observer ACL and topology checks in qualification."""
+    binary, digest = candidate
+    run("operator_lifecycle", [sys.executable, "-B", "scripts/test_fr_status.py", "--bin", binary],
+        0, '"cluster-assigned"')
+    expected = {
+        "standalone", "info-denied", "access-restored", "primary", "replica",
+        "replica-lost", "replica-returned", "primary-recovered", "sentinel",
+        "sentinel-down", "primary-lost", "disconnected-0", "disconnected-1",
+        "disconnected-2", "restarted", "watch-resumed", "sentinel-recovered",
+        "cluster-denied", "cluster-unassigned", "cluster-assigned",
+    }
+    try:
+        rows = [json.loads(line) for line in (work / "operator_lifecycle.log").read_text().splitlines()
+                if line.startswith("{")]
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"invalid operator observation in {work}") from exc
+    if len(rows) != len(expected) or {r["scenario"] for r in rows} != expected:
+        raise AssertionError("incomplete or duplicate operator observations")
+    for row in rows:
+        if (row["binary_sha256"] != digest or row["observed"] != row["expected"]
+                or row["at_expiry"] != "unknown"):
+            raise AssertionError(f'unexpected operator observation for {row["scenario"]}')
+
+
 def check_client_transfer(work, engines, run):
     """Use the installed Redis client and cold readers, including a real pending entry."""
     cli = export_rdb.tool("redis-cli", os.environ.get("REDIS_CLI"))
@@ -299,6 +556,35 @@ def check_client_transfer(work, engines, run):
             mode=mode, env={"FR_SHA256": digest})
 
     backup = [sys.executable, "-B", "scripts/export_rdb.py", "--redis-check-rdb", checker]
+    asyncio.run(check_snapshot_framing())
+    contexts = tls_contexts(work)
+    _, _, cert, client_cert, client_key, _ = contexts
+    run("tls_no_downgrade", [*backup, "--cacert", cert, "--output-dir", work / "downgrade"],
+        2, "require --tls")
+    run("tls_exclusive", [*backup, "--tls", "--redis-cli", cli, "--output-dir", work / "ambiguous"],
+        2, "not allowed with argument")
+    run("tls_verify_offline", [*backup, "--tls", "--verify", work / "absent"], 2, "requires --output-dir")
+    run("tls_incomplete_identity", [*backup, "--tls", "--cert", client_cert,
+                                    "--output-dir", work / "incomplete-key"], 2, "supplied together")
+    run("tls_locked_key", [*backup, "--tls", "--cert", client_cert, "--key", client_key,
+                           "--output-dir", work / "locked"], 1, "could not load TLS client")
+    stalled = work / "tls-stalled"
+    for label, command, status, reason in (
+        ("tls_stalled", [*backup, "--output-dir", stalled], 3, "timed out"),
+        ("tls_status_stalled", [sys.executable, "-B", "scripts/fr_status.py"], 2, '"reasons":["timeout"]'),
+    ):
+        with socket.socket() as silent:
+            silent.bind(("127.0.0.1", 0))
+            silent.listen(1)
+            silent.settimeout(2)
+            run(label, [*command, "--tls", "--port", silent.getsockname()[1], "--timeout", "1"],
+                status, reason)
+            with silent.accept()[0] as peer:
+                peer.settimeout(2)
+                if peer.recv(1) != b"\x16":
+                    raise AssertionError(f"{label} did not start a TLS handshake")
+    if (stalled / "dump.rdb").exists():
+        raise AssertionError("a stalled handshake published a snapshot")
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         failed = work / "incomplete"
@@ -307,7 +593,9 @@ def check_client_transfer(work, engines, run):
         if (failed / "dump.rdb").exists():
             raise AssertionError("a failed transfer produced a finished snapshot")
     # Cross several read buffers with embedded NUL, CRLF and non-UTF8 bytes.
-    blob = bytes(range(256)) * 300 + b"\x00\r\n\xff"
+    # The repeated prefix alone compresses to under 2 KiB in both engines.
+    blob = (bytes(range(256)) * 300 + b"\x00\r\n\xff"
+            + hashlib.shake_256(b"snapshot-multi-buffer").digest(192 * 1024))
     deadline = int(time.time() * 1000) + 600_000
 
     def expect(client, reply, *args):
@@ -321,6 +609,7 @@ def check_client_transfer(work, engines, run):
         client = stack.enter_context(contextlib.closing(pair.RespClient(port)))
         return server, port, client
 
+    snapshots = []
     for writer in engines:
         directory = work / f"export-{writer}"
         snapshot = directory / "dump.rdb"
@@ -345,11 +634,16 @@ def check_client_transfer(work, engines, run):
             original = snapshot.read_bytes()
             report = read_report(work / f"export_{writer}.log")
             sha = hashlib.sha256(original).hexdigest()
-            if (report != {"path": str(snapshot), "bytes": len(original), "keys_read": 4,
-                           "rdb_version": 11, "sha256": sha}
+            if (len(original) <= 2 * 65536
+                    or report != {"path": str(snapshot), "bytes": len(original), "keys_read": 4,
+                                  "rdb_version": 11, "sha256": sha}
                     or directory.stat().st_mode & 0o077 or snapshot.stat().st_mode & 0o077):
                 raise AssertionError("incorrect snapshot identity, size or permissions")
             run(f"export_{writer}_reuse", command, 1, "destination already exists")
+            snapshots.append((writer, snapshot, original))
+            check_tls_status(work, writer, client, port, run, contexts)
+            snapshots.extend(check_tls_export(work, writer, client, port, backup, run, contexts))
+            pair.require_server_pid(client, server.pid)
         verify = [*backup, "--verify", snapshot, "--sha256"]
         run(f"verify_{writer}", [*verify, sha], 0, sha)
         run(f"verify_{writer}_wrong_digest", [*verify, "0" * 64], 1, "SHA-256 mismatch")
@@ -363,6 +657,8 @@ def check_client_transfer(work, engines, run):
             damaged.write_bytes(data)
             run(f"verify_{writer}_{label}", [*backup, "--verify", damaged], 1, reason)
 
+    for writer, snapshot, original in snapshots:
+        sha = hashlib.sha256(original).hexdigest()
         for reader in engines:
             data = work / f"{writer}-to-{reader}"
             data.mkdir(mode=0o700)
@@ -389,18 +685,25 @@ def check_client_transfer(work, engines, run):
 
 
 def main():
+    # Disposable test identities only, including for servers and OpenSSL.
+    for key in ("REDISCLI_AUTH", "FR_STATUS_PASSWORD", "FR_TLS_KEY_PASSWORD"):
+        os.environ.pop(key, None)
     client_only = sys.argv[1:2] == ["--client-only"]
     (fr, fhash), (rd, rhash) = pair.binaries(sys.argv[2:] if client_only else None)
     work = Path(tempfile.mkdtemp(prefix="test-live-pair-"))
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=pair.ROOT,
                                        text=True, timeout=10).strip()
 
-    def run(label, argv, expected, reason, *, mode="strict", env=None):
+    def run(label, argv, expected, reason, *, mode="strict", env=None, auth=None, key_password=None):
         begin = time.monotonic()
         command = list(map(str, argv))
         replay = ["env", *(f"{k}={v}" for k, v in env.items()), *command] if env else command
         child_env = os.environ.copy()
-        child_env.pop("REDISCLI_AUTH", None)
+        if auth is not None:
+            variable = "FR_STATUS_PASSWORD" if command[2] == "scripts/fr_status.py" else "REDISCLI_AUTH"
+            child_env[variable] = auth
+        if key_password is not None:
+            child_env["FR_TLS_KEY_PASSWORD"] = key_password
         # Candidate paths and environment-supplied tool paths are arguments
         # to a repository script. Only these two launchers are valid here.
         if command[0] == sys.executable and command[1] == "-B":
@@ -413,6 +716,8 @@ def main():
         result = subprocess.run([launcher, *command[1:]], cwd=pair.ROOT, capture_output=True,
                                 timeout=120, env={**child_env, **(env or {})})
         output = result.stdout + result.stderr
+        if any(s and s.encode() in output for s in (auth, key_password)):
+            raise AssertionError(f"{label} exposed credentials")
         ok = (result.returncode == expected and reason.encode() in output
               and (expected == 0 or b"COMPARED " not in output))
         log = work / (label + ".log")
@@ -433,6 +738,8 @@ def main():
             raise SystemExit(f"unexpected {label} result, see {log}")
 
     check_client_transfer(work, {"candidate": (fr, fhash), "oracle": (rd, rhash)}, run)
+    check_tls_startup(work, (fr, fhash))
+    check_operator_lifecycle(work, (fr, fhash), run)
     if client_only:
         return
     check_reader()

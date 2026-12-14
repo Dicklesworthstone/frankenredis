@@ -235,13 +235,20 @@ def exercise(binary):
                               stderr=subprocess.PIPE, bufsize=0) as watcher:
             try:
                 captured = bytearray()
-                deadline = time.monotonic() + 8
+                started = time.monotonic()
+                deadline = started + 8
+                arrivals_ms = []
                 while captured.count(b"\n") < 3:
                     remaining = deadline - time.monotonic()
-                    require(remaining > 0 and select.select([watcher.stdout], [], [], remaining)[0],
-                            "watch stalled")
+                    if remaining <= 0 or not select.select([watcher.stdout], [], [], remaining)[0]:
+                        # Preserve timing evidence even if the child never emits
+                        # a complete record. Raw diagnostics may contain secrets.
+                        raise AssertionError(f"watch stalled after {time.monotonic() - started:.3f}s "
+                                             f"exit={watcher.poll()} bytes={len(captured)} "
+                                             f"arrivals_ms={arrivals_ms}")
                     chunk = os.read(watcher.stdout.fileno(), 8192)
-                    require(chunk and len(captured) < 32768, "missing or excessive watch output")
+                    require(chunk and len(captured) + len(chunk) <= 32768, "missing or excessive watch output")
+                    arrivals_ms.extend([round((time.monotonic() - started) * 1000)] * chunk.count(b"\n"))
                     captured.extend(chunk)
                 primary, port, admin = launch(port)
                 rest, errors = watcher.communicate(timeout=10)

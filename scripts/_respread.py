@@ -45,12 +45,48 @@ Usage:
 Scripts run as `python3 scripts/<gate>.py`, so the scripts directory is
 sys.path[0] and a plain `import _respread` resolves.
 """
+import os
 import socket
+import ssl
 import sys
 import time
 
-__all__ = ["conn", "cmd", "cmd_n", "read_frame", "encode_arg", "encode_command",
-           "frame_len", "assert_seed", "assert_ok"]
+__all__ = ["conn", "cmd", "cmd_n", "read_frame", "read_frames", "encode_arg", "encode_command",
+           "frame_len", "assert_seed", "assert_ok", "add_tls_options", "client_tls_context"]
+
+
+def add_tls_options(parser, *, transport=None):
+    (transport or parser).add_argument("--tls", action="store_true", help="connect through a verified TLS frontend")
+    parser.add_argument("--cacert", help="trusted CA bundle for --tls (default: system roots)")
+    parser.add_argument("--server-name", help="TLS certificate name and SNI (default: --host)")
+    parser.add_argument("--cert", help="PEM client certificate chain for mutual TLS")
+    parser.add_argument("--key", help="PEM client key (passphrase in FR_TLS_KEY_PASSWORD)")
+
+
+def client_tls_context(parser, args):
+    """Resolve client options before connecting. Never downgrade a TLS request."""
+    options = (args.cacert, args.server_name, args.cert, args.key)
+    if not args.tls:
+        if any(value is not None for value in options):
+            parser.error("--cacert, --server-name, --cert and --key require --tls")
+        return None
+    if "" in options or not args.host:
+        parser.error("host, certificate name and TLS paths must be nonempty")
+    if bool(args.cert) != bool(args.key):
+        parser.error("--cert and --key must be supplied together")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if args.cacert:
+        context.load_verify_locations(cafile=args.cacert)
+    else:
+        context.load_default_certs()
+    if args.cert:
+        # A scheduled backup or poll must never block on a password prompt.
+        try:
+            context.load_cert_chain(args.cert, args.key,
+                                    password=lambda: os.environ.get("FR_TLS_KEY_PASSWORD", ""))
+        except ssl.SSLError as exc:
+            raise ValueError("could not load TLS client certificate and key") from exc
+    return context
 
 
 def encode_arg(x):

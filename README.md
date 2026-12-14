@@ -1739,9 +1739,9 @@ Stage 3 records ten attempts per job type. A job that finishes before the second
 
 ### Exporting a live database and checking the entire file
 
-Use the [RDB exporter](scripts/export_rdb.py) to take a point-in-time copy from a running node without shell access to its data directory. It uses the replication connection opened by `redis-cli --rdb`. The server may need to produce a full snapshot, so allow for that work on a busy primary. The file covers the logical databases served by that node. A cluster with multiple primaries needs separate copies and a plan for writes that cross the capture times.
+Use the [RDB exporter](scripts/export_rdb.py) to take a point-in-time copy from a running node without shell access to its data directory. The server may need to produce a full snapshot, so allow for that work on a busy primary. The file covers the logical databases served by that node. A cluster with multiple primaries needs separate copies and a plan for writes that cross the capture times.
 
-The command requires Python 3.11 or later on a Unix host, plus `redis-cli` and `redis-check-rdb` from Redis 7.2.4. It looks in `legacy_redis_code/redis/src` and then on `PATH`. Use `--redis-cli` and `--redis-check-rdb` to select explicit paths. The default endpoint is `127.0.0.1:6379`. For a named ACL user, set `REDISCLI_AUTH` in the client environment and pass `--user`. The connection uses plain TCP. Use a trusted local connection or a protected tunnel.
+The command requires Python 3.11 or later on a Unix host and `redis-check-rdb` from Redis 7.2.4. The default transport uses `redis-cli --rdb` from the same release over plain TCP to `127.0.0.1:6379`. Keep plaintext on a trusted local connection or inside a protected tunnel. The exporter looks in `legacy_redis_code/redis/src` and then on `PATH`. Use `--redis-cli` and `--redis-check-rdb` to select explicit paths. For a named ACL user, set `REDISCLI_AUTH` in the client environment and pass `--user`.
 
 ```bash
 snapshot=$(python3 -B scripts/export_rdb.py --port 6379 --output-dir ./orders-snapshot) || exit 1
@@ -1762,7 +1762,28 @@ Three checks answer different questions.
 
 The JSON result gives the path, size in bytes, RDB version, `keys_read` and SHA-256. A deadline stored in an RDB is absolute. A key counted during verification can already be expired when the server starts. The file also omits writes made after the snapshot, the append-only tail, server configuration and local recovery sidecars. Keep the original persistence files through a tested cutover. Private object types such as hash-field deadlines require a compatible reader and can fail the Redis 7.2.4 check.
 
-To rehearse the transfer on disposable data, run the [live client test](scripts/test_live_pair.py). Each engine exports a snapshot and both engines start cold on separate copies. The test compares binary bytes and an absolute expiration time, checks the same key name in DB 0 and DB 3, acknowledges a pending stream entry exactly once and commits a transaction after restart. It also checks that a wrong digest, damaged checksum, incomplete transfer, extra bytes or reused destination cannot produce a successful result.
+#### Taking a snapshot through a TLS frontend
+
+Suppose a tunnel delivers traffic to a TLS frontend at `127.0.0.1:6380` and the certificate names `cache.example.org`. Use the local address for the connection and the certificate name for verification. Supply `REDISCLI_AUTH` through the backup job's environment. Keep the backup identity separate from a monitoring account. The grants `+replconf +sync` let this client fetch **all databases on the node**, even with no key patterns granted.
+
+```bash
+python3 -B scripts/export_rdb.py --host 127.0.0.1 --port 6380 \
+  --tls --server-name cache.example.org --cacert ./ca.pem \
+  --user backup --output-dir ./orders-tls
+```
+
+The exporter and [status client](#read-only-status-for-operators) share a [Python TLS client context](https://docs.python.org/3/library/ssl.html#ssl.PROTOCOL_TLS_CLIENT). They check the certificate chain and the name before sending Redis credentials. The default name is `--host`. Omitting `--cacert` uses system trust roots. For mutual TLS add `--cert ./client.pem --key ./client.key` together and supply `FR_TLS_KEY_PASSWORD` for an encrypted private key. Neither client prompts for a passphrase or retries in plaintext. Keep the backend isolated and protect the completed backup and any partial file as plaintext data.
+
+With `--tls` the exporter opens the replication connection itself, so a build of `redis-cli` without TLS support works for the local examples. After authentication it advertises `REPLCONF capa eof`, requests `REPLCONF rdb-only 1` and sends `SYNC`. A snapshot-only connection gives the reader a definite stopping point before any subsequent writes. The result includes `server_name`, `tls_version` and `framing`.
+
+| `framing` | How the reader finds the last byte |
+|---|---|
+| `length` | Copy exactly the announced byte count in chunks of at most 64 KiB. A replication bulk ends with the last data byte, without a trailing RESP line break. |
+| `eof` | The server announces a 40-byte delimiter before streaming. Keep the last 39 bytes between reads so a delimiter split across two reads can still match. Write the payload and exclude the delimiter. |
+
+Both paths require the frontend to forward the server's disconnect. A missing delimiter, short read, extra byte or timeout stops publication. The same offline checks then apply to the bytes on disk. A successful handshake alone says nothing about whether the database can be read after a restart.
+
+To rehearse the transfer on disposable data, run the [live client test](scripts/test_live_pair.py) with `openssl` available to create temporary certificates. Two writers, three transports (plaintext, TLS and mutual TLS) and two readers give twelve cold starts on separate copies. The binary value includes 192 KiB of deterministic, hard-to-compress bytes so each transfer spans multiple buffers. The test compares binary bytes and an absolute expiration time, checks the same key name in DB 0 and DB 3, acknowledges a pending stream entry exactly once and commits a transaction after restart. It also checks that a wrong digest, damaged checksum, incomplete transfer, extra bytes or reused destination cannot produce a successful result.
 
 ```bash
 python3 -B scripts/test_live_pair.py --client-only \
@@ -2383,13 +2404,22 @@ python3 -B scripts/fr_status.py --port 6380 --expect-replicas 1 --watch 2 --coun
 
 The second command treats a primary with no connected replica as degraded. Without a declared minimum, a healthy standalone primary and a primary that has lost its only replica can look identical. Check the replica itself for `primary_link_down`. Check Sentinel separately for its view of the primary. A Sentinel down report alone tells you neither that a quorum voted nor which writes reached a promoted replica.
 
-Use an ACL account with `-@all +info` and no key or channel grants. Add `+cluster|info` on a cluster node. `--user` reads the password from `FR_STATUS_PASSWORD`. Without `--user`, the client skips authentication and ignores that environment variable. Use loopback or a trusted local tunnel. The connection carries plaintext, including the authentication exchange.
+Use an ACL account with `-@all +info` and no key or channel grants. Add `+cluster|info` on a cluster node. `--user` reads the password from `FR_STATUS_PASSWORD`. Without `--user`, the client skips authentication and ignores that environment variable. The default connection carries plaintext, including the authentication exchange. Use loopback or a trusted local tunnel for this example.
 
 ```bash
 # Supply FR_STATUS_PASSWORD through the process environment.
 python3 -B scripts/fr_status.py --host 127.0.0.1 --port 6380 --user observer \
   --timeout 2 --max-age 15 --watch 5
 ```
+
+For a TLS frontend, keep `--host` numeric and supply the DNS name on the certificate separately. The [backup example](#taking-a-snapshot-through-a-tls-frontend) describes the shared trust and client certificate options.
+
+```bash
+python3 -B scripts/fr_status.py --host 127.0.0.1 --port 6380 --user observer \
+  --tls --server-name cache.example.org --cacert ./ca.pem --timeout 2
+```
+
+The two-second budget covers connection, handshake and commands together. A certificate mismatch yields `unknown` with reason `tls_verification_failed`. A stalled handshake yields `timeout`. A successful login followed by an ACL refusal of `INFO` yields `restricted`. All three produce empty metrics and exit code 2 for a single poll. A watcher reads the certificate files at startup, so restart it after rotating a client certificate or CA bundle.
 
 Each poll opens a fresh connection, optionally authenticates and requests selected `INFO` sections in one command. A cluster node also receives `CLUSTER INFO`. The client never enumerates keys or retrieves logs. It selects typed fields and omits process identifiers, node addresses, monitored names, credentials, paths and raw errors. The ACL grant itself covers other `INFO` sections too. Protect the account accordingly.
 
@@ -2940,6 +2970,8 @@ Mode bits cover only part of the deployment. Inspect directory access, extended 
 ### Verifying a TLS frontend and idle connections
 
 Keep the plaintext listener bound to loopback or an isolated backend. From a client network, check that the TLS endpoint accepts the expected certificate chain and hostname, that the wrong hostname fails, and that a direct connection to the backend port is unavailable. Test each network path separately. A successful encrypted `PING` through a proxy does not establish that other paths are closed.
+
+Check the executable as well as the configuration. In strict and hardened modes the executable with SHA-256 prefix `617d6a5b` refused a nonzero `tls-port` in a file or on the command line before serving requests. An explicit `--tls-port 0` overrode `tls-port 6380` in the file. A subsequent `CONFIG SET tls-port 6380` failed and `CONFIG GET tls-port` still returned zero. The signed v0.3.0 executable `f6082e1a` opened a listener in the first refusal test. Treat the listener as plaintext in either case.
 
 For a disposable instance, read `CONFIG GET timeout` and set `CONFIG SET timeout 1`. Open two ordinary connections, leave one idle and periodically send `PING` on the other. Expect the idle connection to close while the active one continues receiving `PONG`. Restore the original setting afterward. A value of `0` disables the ordinary idle timeout. Pick a production value that allows for the longest legitimate quiet interval in a client pool. A proxy may have a separate idle timer on each side.
 
