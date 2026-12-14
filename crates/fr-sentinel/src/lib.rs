@@ -624,9 +624,6 @@ impl SentinelState {
     }
 
     pub fn queue_script_job(&mut self, path: String, args: Vec<String>) {
-        if self.scripts_queue.len() >= SENTINEL_SCRIPT_MAX_QUEUE {
-            return;
-        }
         self.scripts_queue.push(ScriptJob {
             path,
             args,
@@ -634,6 +631,17 @@ impl SentinelState {
             pid: None,
             start_time_ms: 0,
         });
+        // sentinelScheduleScriptExecution retains the newest callback and
+        // removes the oldest non-running job, including one awaiting retry.
+        // Running children must stay tracked until they are reaped. The
+        // scheduler's 16-child limit leaves waiting jobs in a full 256-job
+        // queue; even an all-running injected state can safely discard the
+        // newly appended job instead of a running child's record.
+        if self.scripts_queue.len() > SENTINEL_SCRIPT_MAX_QUEUE
+            && let Some(index) = self.scripts_queue.iter().position(|job| job.pid.is_none())
+        {
+            self.scripts_queue.remove(index);
+        }
     }
 
     pub fn record_pubsub_event(&mut self, event_type: &str, event_description: &str) {
@@ -2926,7 +2934,7 @@ sentinel current-epoch 7
     }
 
     #[test]
-    fn notification_queue_bounds_do_not_drop_pubsub_or_modify_existing_jobs() {
+    fn notification_queue_retains_latest_hooks_without_dropping_pubsub() {
         let mut state = SentinelState::new();
         state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
         state.get_master_mut("mymaster").unwrap().notification_script =
@@ -2935,12 +2943,12 @@ sentinel current-epoch 7
             state.queue_notification_script("mymaster", "+new-epoch", &epoch.to_string());
         }
         assert_eq!(state.scripts_queue.len(), SENTINEL_SCRIPT_MAX_QUEUE);
-        assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "0"]);
+        assert_eq!(state.scripts_queue[0].args, vec!["+new-epoch", "10"]);
         assert_eq!(
             state.scripts_queue.last().unwrap().args,
             vec![
                 "+new-epoch".to_string(),
-                (SENTINEL_SCRIPT_MAX_QUEUE - 1).to_string()
+                (SENTINEL_SCRIPT_MAX_QUEUE + 9).to_string()
             ]
         );
         assert!(
@@ -2953,6 +2961,114 @@ sentinel current-epoch 7
             state.drain_pubsub_events().len(),
             SENTINEL_SCRIPT_MAX_QUEUE + 10
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_script_queue_retains_client_reconfiguration_and_running_children() {
+        struct ReapScriptChildren(SentinelState);
+        impl Drop for ReapScriptChildren {
+            fn drop(&mut self) {
+                for child in self.0.running_script_children.values_mut() {
+                    drop(child.stdin.take());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let mut guarded_state = ReapScriptChildren(SentinelState::new());
+        let state = &mut guarded_state.0;
+        state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
+        state.get_master_mut("mymaster").unwrap().client_reconfig_script =
+            Some("/reconfigure".to_string());
+
+        // A child blocked on its input stays alive deterministically. The
+        // guard kills and reaps it even if an assertion fails before cleanup.
+        let child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn running callback");
+        let pid = i64::from(child.id());
+        state.queue_script_job("/bin/cat".to_string(), Vec::new());
+        state.scripts_queue[0].pid = Some(pid);
+        state.scripts_queue[0].start_time_ms = 1_000;
+        state.running_scripts = 1;
+        state.running_script_children.insert(pid, child);
+        for name in ["oldest-retry", "next-retry"] {
+            state.queue_script_job("/notify".to_string(), vec![name.to_string()]);
+            let retry = state.scripts_queue.last_mut().unwrap();
+            retry.retry_count = 2;
+            retry.start_time_ms = 1_000_000;
+        }
+        for index in 3..SENTINEL_SCRIPT_MAX_QUEUE {
+            state.queue_script_job("/notify".to_string(), vec![format!("event-{index}")]);
+        }
+
+        state.queue_client_reconfig_script(
+            "mymaster",
+            "leader",
+            "start",
+            "127.0.0.1",
+            6379,
+            "127.0.0.1",
+            6380,
+        );
+
+        assert_eq!(state.scripts_queue.len(), SENTINEL_SCRIPT_MAX_QUEUE);
+        assert_eq!(state.scripts_queue[0].pid, Some(pid));
+        assert_eq!(state.scripts_queue[0].start_time_ms, 1_000);
+        assert_eq!(state.running_scripts, 1);
+        assert_eq!(state.running_script_children.len(), 1);
+        assert!(
+            state.running_script_children.get_mut(&pid).unwrap().try_wait().unwrap().is_none()
+        );
+        let retry = &state.scripts_queue[1];
+        assert_eq!(retry.args, ["next-retry"]);
+        assert_eq!(retry.retry_count, 2);
+        assert_eq!(retry.start_time_ms, 1_000_000);
+        assert!(retry.pid.is_none());
+        for (job, index) in state.scripts_queue[2..SENTINEL_SCRIPT_MAX_QUEUE - 1]
+            .iter()
+            .zip(3..SENTINEL_SCRIPT_MAX_QUEUE)
+        {
+            assert_eq!(job.args, [format!("event-{index}")]);
+        }
+        let latest = state.scripts_queue.last().unwrap();
+        assert_eq!(latest.path, "/reconfigure");
+        assert_eq!(
+            latest.args,
+            ["mymaster", "leader", "start", "127.0.0.1", "6379", "127.0.0.1", "6380"]
+        );
+        assert!(latest.pid.is_none());
+        assert_eq!(latest.retry_count, 0);
+        assert_eq!(latest.start_time_ms, 0);
+
+        let mut child = state.running_script_children.remove(&pid).unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn all_running_script_queue_remains_bounded_without_discarding_children() {
+        let mut state = SentinelState::new();
+        // The real scheduler caps running jobs below the queue limit. Exercise
+        // a fully occupied injected state as well: only the new job is safe
+        // to discard, and queueing must not panic or forget a child.
+        for index in 0..SENTINEL_SCRIPT_MAX_QUEUE {
+            state.queue_script_job("/running".to_string(), vec![index.to_string()]);
+            state.scripts_queue.last_mut().unwrap().pid = Some(index as i64 + 1);
+        }
+        state.running_scripts = SENTINEL_SCRIPT_MAX_QUEUE;
+        state.queue_script_job("/new".to_string(), Vec::new());
+        assert_eq!(state.scripts_queue.len(), SENTINEL_SCRIPT_MAX_QUEUE);
+        assert_eq!(state.running_scripts, SENTINEL_SCRIPT_MAX_QUEUE);
+        for (index, job) in state.scripts_queue.iter().enumerate() {
+            assert_eq!(job.path, "/running");
+            assert_eq!(job.pid, Some(index as i64 + 1));
+            assert_eq!(job.args, [index.to_string()]);
+        }
     }
 
     #[test]
