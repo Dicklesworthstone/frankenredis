@@ -2515,12 +2515,16 @@ Each poll opens a fresh connection, optionally authenticates and requests select
 | `advertised_version`, `mode`, `role` | Redis protocol compatibility version from the 7.2 series and the reported topology. Identify the actual build separately. |
 | `metrics.used_bytes`, `rss_bytes`, `max_bytes`, `memory_used_pct` | Reported memory and resident bytes. The percentage is `100 × used_memory / maxmemory` when both are positive. A zero limit disables this comparison. The percentage is a pressure indicator, not an eviction prediction. |
 | `evicted_keys_total`, `commands_per_s`, `get_p99_us`, `set_p99_us` | Current server counters, instantaneous rate and server histogram percentiles in microseconds. A restart or statistics reset can lower a counter. The client never subtracts across samples. |
+| `lazyfree_pending_objects`, `lazyfreed_objects` | Objects waiting for background destruction and completed objects since the last counter reset. A batch can account for many objects. |
+| `cached_scripts`, `functions`, `libraries` | Live registrations in `INFO memory`. A library may register multiple functions. Detached entries no longer count as live. |
 | `offset_bytes`, `backlog_bytes`, `backlog_capacity_bytes` | The node's replication offset, retained history length and configured capacity in bytes. Compare offsets only within one replication history. |
 | `max_ack_age_s`, `primary_io_age_s` | Largest reported time since an online replica acknowledged the primary, and seconds since upstream I/O on a replica. Neither measures end-to-end write delay. |
 | `monitored_primaries`, `primaries_down`, `tilt`, `queued_scripts` | Local Sentinel counts and tilt flag. Both subjective and objective down reports contribute to the down count. |
 | `min_usable_sentinels`, `quorums_unreachable`, `majorities_unreachable` | With `--check-quorum`, the smallest usable voter count across monitored primaries and the number of primaries failing each threshold. One primary can contribute to both counts. |
 | `cluster_state`, `assigned_slots` | The contacted node's view of cluster health and assigned slots. |
-| `ledger_write_failures`, `recovery_outcome` | Unavailable from these replies. Check the embedded runtime counter and the recovery proof separately. A successful background save cannot establish that a repair succeeded. |
+| `ledger_enabled`, `ledger_last_write_status` | With `--check-ledger`, whether a file is configured and the outcome of the last nonempty write attempt to that destination. |
+| `ledger_write_failures`, `ledger_unflushed`, `ledger_dropped_unwritten` | With `--check-ledger`, failed attempts, pending events and events evicted before writing. Without that option the failure count is null. |
+| `recovery_outcome` | Unavailable from these replies. Inspect the recovery proof separately. A successful background save cannot establish that a repair succeeded. |
 
 Use `state` and `reasons` together. A fresh complete observation with no detected fault is `healthy` (exit 0). A reported problem such as a failed save, memory at its configured limit, a broken replication link, a syncing replica, Sentinel tilt or failed cluster is `degraded` (exit 1). Denied access, a timeout, lost contact, unsupported versions or missing required measurements produce `unknown` (exit 2). The last sample determines the exit code. Optional or inapplicable measurements can be null or absent. Never substitute zero for them.
 
@@ -2594,6 +2598,30 @@ One watch process spans the primary restart. Its first three failed samples requ
 Hardened mode defaults to `threat-ledger.jsonl` in the working directory. Strict mode needs an explicit path for disk output. Set `--threat-ledger-file /path/to/ledger.jsonl` or `CONFIG SET threat-ledger-file <path>`. An empty value disables the writer. Check the exact name with `CONFIG GET threat-ledger-file`.
 
 The writer batches recorded events in the loop. Rows use `fr_threat_ledger_v1` with timestamps, reason codes, actions and digests. The in-memory window holds at most 10,000 events. A failed open leaves pending events available to the next flush. A long outage can evict unwritten rows. In an embedded runtime, inspect `threat_ledger_write_failures()` and `evidence().dropped_unwritten()` separately. A partial file write followed by a retry can also leave a duplicate or incomplete line.
+
+#### Checking the ledger writer
+
+The server can keep answering `PING` while the ledger file is unwritable. Ask the same process about its writer with an account that can run `INFO`.
+
+```bash
+redis-cli -p 6380 INFO frankenredis
+python3 -B scripts/fr_status.py --port 6380 --check-ledger
+```
+
+The [runtime](crates/fr-runtime/src/lib.rs) emits the `FrankenRedis` section only when explicitly named. Bare `INFO`, `INFO DEFAULT`, `INFO ALL` and `INFO EVERYTHING` keep their ordinary section lists. The poller adds the section to its existing request. Reading it never opens a file, retries an append or returns event text, credentials, paths or operating system errors.
+
+| Observation | State when the other checks pass | Interpretation |
+|---|---|---|
+| Section unavailable or incomplete | `unknown` | The server cannot supply this check. Redis 7.2.4 and FrankenRedis `72c3551d` return no such section. |
+| File disabled | `degraded` | Memory-only recording is valid, but the caller explicitly requires a file writer. |
+| Enabled with last status `none` | `unknown` | No nonempty write has tested the current destination. |
+| Last status `err` | `degraded` | The writer failed. Check the destination and pending count. |
+| Last status `ok` and no lost events | `healthy` | The last append and flush succeeded. This does not certify durability after power loss. |
+| Last status `ok` with lost events | `degraded` | The writer recovered, but earlier events left the memory window before they could be written. |
+
+Failed attempts and lost events count different things. If the same event fails to append three times and succeeds on the fourth attempt, the failure counter stays at three, the pending count falls to zero and the lost count stays at zero. Changing the configured destination resets the last result to `none`. The cumulative counters survive that change for the lifetime of the runtime.
+
+The [operator test](scripts/test_fr_status.py) points the writer at a directory and generates a denied write under a one-byte memory limit. It restores the memory limit, redirects the writer to a regular file and checks that the file contains the pending event exactly once. An independent observer uses only `INFO` throughout the sequence. This test exercises an open failure. A partial write has different retry semantics.
 
 #### Checking a parser incident
 

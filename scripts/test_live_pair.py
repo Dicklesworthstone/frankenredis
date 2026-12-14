@@ -568,6 +568,7 @@ def check_operator_lifecycle(work, candidate, run):
         "cluster-denied", "cluster-unassigned", "cluster-assigned",
         "quorum-wrong-endpoint", "quorum-denied", "quorum-unreachable",
         "quorum-mixed", "quorum-recovered", "quorum-and-primary-down",
+        "ledger-disabled", "ledger-untested", "ledger-failed", "ledger-retried",
     }
     try:
         rows = [json.loads(line) for line in (work / "operator_lifecycle.log").read_text().splitlines()

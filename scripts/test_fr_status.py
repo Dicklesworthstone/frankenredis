@@ -66,6 +66,36 @@ class StatusTests(unittest.TestCase):
         self.assertEqual([fr_status.next_delay(1, n) for n in (1, 2, 3, 10, 10000, 0)],
                          [1, 2, 4, 60, 60, 1])
 
+    def test_ledger_writer_status_is_distinct_from_historical_counters(self):
+        info = dict(redis_version="7.2.4", redis_mode="standalone", role="master",
+                    uptime_in_seconds="1", connected_slaves="0", loading="0",
+                    master_repl_offset="1", used_memory="40", maxmemory="80",
+                    aof_enabled="0", rdb_last_bgsave_status="ok")
+        counters = dict(fr_ledger_enabled="1", fr_ledger_last_write_status="ok",
+                        fr_ledger_write_failures="7", fr_ledger_unflushed="0",
+                        fr_ledger_dropped_unwritten="0")
+        for field in counters:
+            partial = {k: v for k, v in counters.items() if k != field}
+            for bad in (partial, dict(counters, **{field: "private-marker"})):
+                with self.assertRaisesRegex(fr_status.Unavailable, "^incomplete_ledger$"):
+                    fr_status.ledger_metrics(bad)
+        for bad in (dict(counters, fr_ledger_enabled="0"),
+                    dict(counters, fr_ledger_last_write_status="err", fr_ledger_write_failures="0")):
+            with self.assertRaisesRegex(fr_status.Unavailable, "^inconsistent_ledger$"):
+                fr_status.ledger_metrics(bad)
+        self.assertIsNone(fr_status.observations(info, {}, 0)["metrics"]["ledger_write_failures"])
+        for changes, state, reasons in (
+                ({}, "healthy", []),
+                ({"fr_ledger_last_write_status": "none"}, "unknown", ["ledger_untested"]),
+                ({"fr_ledger_enabled": "0", "fr_ledger_last_write_status": "none"},
+                 "degraded", ["ledger_disabled"]),
+                ({"fr_ledger_last_write_status": "err", "fr_ledger_unflushed": "1"},
+                 "degraded", ["ledger_write_failed"]),
+                ({"fr_ledger_dropped_unwritten": "1"}, "degraded", ["ledger_events_lost"])):
+            row = fr_status.observations(info | counters | changes, {}, 0, check_ledger=True)
+            self.assertEqual((row["state"], row["reasons"]), (state, reasons))
+            self.assertEqual(row["metrics"]["ledger_write_failures"], 7)
+
     def test_frame_limits_and_deadline(self):
         for frame, reason in [(b"$262145\r\n", "reply_too_large"),
                               (b"$1\r\naXX", "invalid_reply"),
@@ -144,6 +174,7 @@ def exercise(binary):
     def check(label, row, expected, reference):
         raw = json.dumps(row)
         for secret in (password, user, marker, "private-key", "private-value", "127.0.0.1",
+                       "private-ledger", "evict.eviction_loop_contract_violation",
                        "sentinel.conf", str(binary), "run_id", "master_replid"):
             require(secret not in raw, "unredacted sample")
         now = time.time_ns() // 1_000_000
@@ -217,7 +248,13 @@ def exercise(binary):
             require(verbs == ["AUTH", "INFO"], "unexpected observer command")
         require(row["metrics"]["get_p99_us"] is not None, "seed latency missing")
         memory = parse_info_map(admin.cmd_ok("INFO", "memory"))
-        check("standalone", row, "healthy", {"max_bytes": int(memory["maxmemory"])})
+        check("standalone", row, "healthy",
+              {"max_bytes": int(memory["maxmemory"]),
+               "lazyfree_pending_objects": int(memory["lazyfree_pending_objects"]),
+               "lazyfreed_objects": int(memory["lazyfreed_objects"]),
+               "functions": int(memory["number_of_functions"]),
+               "libraries": int(memory["number_of_libraries"]),
+               "cached_scripts": int(memory["number_of_cached_scripts"])})
         wrong = fr_status.poll("127.0.0.1", port, user, password, 1, 15, check_quorum=True)
         require(wrong["reasons"] == ["expected_sentinel"] and not wrong["metrics"], "wrong endpoint")
         check("quorum-wrong-endpoint", wrong, "unknown", {})
@@ -383,6 +420,52 @@ def exercise(binary):
                 "cluster bootstrap")
         check("cluster-assigned", read(cp), "healthy",
               {"cluster_state": "ok", "assigned_slots": 16384})
+
+    # Keep these checks separate from the replication and Sentinel processes.
+    # The observer has only +info. Only the admin changes the sink and generates
+    # the event, so neither the observation nor polling for recovery can fix it.
+    with ExitStack() as stack:
+        _, port, admin = launch(extra=("--mode", "strict"))
+        directory = Path(tempfile.mkdtemp(prefix="private-ledger-"))
+        path = directory / "events.jsonl"
+
+        def ledger_poll():
+            return fr_status.poll("127.0.0.1", port, user, password, 2, 15, check_ledger=True)
+
+        disabled = ledger_poll()
+        admin.cmd_ok("CONFIG", "SET", "threat-ledger-file", str(directory))
+        untested = ledger_poll()
+        admin.cmd_ok("CONFIG", "SET", "maxmemory", "1")
+        kind, reason = admin.cmd("SET", "private-key", "private-value")
+        admin.cmd_ok("CONFIG", "SET", "maxmemory", "0")
+        require(kind == "-" and reason.startswith("OOM "), "expected a real memory refusal")
+        require(admin.cmd("GET", "private-key") == ("$", None), "denied write became visible")
+        failed = ledger_poll()
+        admin.cmd_ok("CONFIG", "SET", "threat-ledger-file", str(path))
+        wait_until("pending event written", lambda: path.is_file() and path.read_bytes().endswith(b"\n"),
+                   timeout=3)
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+        require([e["reason_code"] for e in events] == ["evict.eviction_loop_contract_violation"],
+                "expected exactly one retried denial")
+        # Also exercise the actual CLI and its exit code on the recovered path.
+        result = subprocess.run(
+            [sys.executable, "-B", str(script), "--port", str(port), "--user", user, "--check-ledger"],
+            env=dict(os.environ, FR_STATUS_PASSWORD=password), capture_output=True, timeout=5)
+        recovered = json.loads(result.stdout)
+        check("ledger-disabled", disabled, "degraded",
+              {"ledger_enabled": False, "ledger_last_write_status": "none"})
+        check("ledger-untested", untested, "unknown",
+              {"ledger_enabled": True, "ledger_last_write_status": "none"})
+        check("ledger-failed", failed, "degraded",
+              {"ledger_last_write_status": "err", "ledger_unflushed": 1})
+        check("ledger-retried", recovered, "healthy",
+              {"ledger_last_write_status": "ok", "ledger_unflushed": 0, "ledger_dropped_unwritten": 0})
+        require(result.returncode == 0 and not result.stderr, "ledger CLI failed after recovery")
+        for sample, reason in ((disabled, "ledger_disabled"), (untested, "ledger_untested"),
+                               (failed, "ledger_write_failed")):
+            require(sample["reasons"] == [reason], "unexpected ledger failure classification")
+        require(recovered["metrics"]["ledger_write_failures"] >=
+                failed["metrics"]["ledger_write_failures"] > 0, "lost write failure history")
 
 
 if __name__ == "__main__":
