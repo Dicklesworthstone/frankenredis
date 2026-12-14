@@ -425,8 +425,12 @@ def exercise_live_boundaries(
                     }
 
                     # Failing ledger sink (directory path) preserves command execution & fail-closed behavior
+                    # even when a threat event attempts to flush to the failing sink.
                     for raw_cmd, expect_prefix in (
                         (resp_cmd("CONFIG", "SET", "threat-ledger-file", str(unwritable_sink)), b"+OK"),
+                        (resp_cmd("CONFIG", "SET", "maxmemory", "1"), b"+OK"),
+                        (resp_cmd("SET", "sink:denied", "Y" * 128), b"-OOM"),
+                        (resp_cmd("CONFIG", "SET", "maxmemory", "0"), b"+OK"),
                         (resp_cmd("SET", "sink:alive", "yes"), b"+OK"),
                         (resp_cmd("GET", "sink:alive"), b"$3\r\nyes"),
                     ):
@@ -441,6 +445,13 @@ def exercise_live_boundaries(
                 check(SECRET_AUTH not in raw_text, f"{mode}: plaintext secret leaked into threat ledger!")
                 events = load_jsonl(ledger)
                 check(all(e.get("confidence") is None for e in events), f"{mode}: non-null confidence invented!")
+                empty_replay = [
+                    e.get("reason_code")
+                    for e in events
+                    if not isinstance(e.get("replay_cmd"), str) or not str(e.get("replay_cmd")).strip()
+                ]
+                if empty_replay:
+                    findings.append(f"{mode}: threat ledger emitted empty replay_cmd for {empty_replay}")
 
                 evict_events = [e for e in events if e.get("action") == "maxmemory_enforcement"]
                 check(bool(evict_events), f"{mode}: missing maxmemory_enforcement threat record")
@@ -448,6 +459,13 @@ def exercise_live_boundaries(
                 if non_fc_evict:
                     findings.append(
                         f"{mode}: maxmemory_enforcement emitted {non_fc_evict[0].get('decision_action')} instead of FailClosed (pre-fix 3b493211 behavior)"
+                    )
+                if mode == "hardened":
+                    backoff_reasons = {e.get("reason_code") for e in events}
+                    check(
+                        "auth.bruteforce_backoff_active" in backoff_reasons
+                        or "auth.bruteforce_backoff_armed" in backoff_reasons,
+                        f"hardened: missing auth backoff ledger event; reasons={sorted(str(r) for r in backoff_reasons)}",
                     )
 
                 mode_results[mode] = {
@@ -463,6 +481,9 @@ def exercise_live_boundaries(
                 }
             finally:
                 stop_server(proc)
+            server_log = tmp_root / f"fr_{mode}.log"
+            server_log_text = server_log.read_text(encoding="utf-8", errors="replace") if server_log.is_file() else ""
+            check(SECRET_AUTH not in server_log_text, f"{mode}: plaintext secret leaked into server log!")
     finally:
         stop_server(rd_proc)
 

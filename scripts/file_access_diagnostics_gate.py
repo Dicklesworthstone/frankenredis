@@ -429,6 +429,11 @@ def exercise_case(
         )
         check(sc.returncode == 0, f"fr-fec generation-bound sidecar failed: {sc.stderr}")
         key_path = fec_dir / ".frankenredis-fec.key"
+        key_mode = stat.S_IMODE(key_path.stat().st_mode)
+        check(
+            (key_mode & 0o077) == 0,
+            f"generated .frankenredis-fec.key must be private (0600), got {oct(key_mode)}",
+        )
         key_material = key_path.read_text(encoding="utf-8", errors="replace").strip()
         orig_rdb_sha = sha256_file(rdb_path)
 
