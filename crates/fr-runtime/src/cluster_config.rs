@@ -799,6 +799,132 @@ mod tests {
             .count()
     }
 
+    fn relearn_voting_topology(runtime: &mut Runtime, now_ms: u64) {
+        use fr_protocol::cluster_bus::{
+            ClusterBusMessage, ClusterBusMessageKind, NODE_PRIMARY, NODE_REPLICA,
+        };
+        assert_eq!(
+            command(runtime, &[b"CLUSTER", b"ADDSLOTSRANGE", b"0", b"8191"]),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let topology = ClusterConfig::parse(&voting_fixture()).unwrap();
+        for peer in topology.peers.values() {
+            let mut message =
+                ClusterBusMessage::new(ClusterBusMessageKind::Pong, peer.node_id.clone());
+            message.flags = if peer.replica_of.is_some() {
+                NODE_REPLICA
+            } else {
+                NODE_PRIMARY
+            };
+            message.replica_of = peer.replica_of.clone();
+            message.ip = Some(peer.ip.parse().unwrap());
+            message.port = peer.port;
+            message.bus_port = peer.bus_port;
+            message.current_epoch = topology.current_epoch;
+            message.extensions.shard_id = Some(peer.shard_id.clone());
+            let owner = peer
+                .replica_of
+                .as_ref()
+                .and_then(|primary| topology.peers.get(primary))
+                .unwrap_or(peer);
+            message.config_epoch = owner.config_epoch;
+            for slot in &owner.slots {
+                message.set_slot(*slot, true).unwrap();
+            }
+            runtime.cluster_bus_on_message(&peer.ip, message, now_ms);
+        }
+        assert_eq!(
+            vote_count(&runtime.cluster_bus_drain_and_apply_actions(now_ms)),
+            0
+        );
+    }
+
+    #[test]
+    fn soft_reset_preserves_same_epoch_vote_refusal_and_hard_reset_starts_a_new_identity() {
+        for explicit_soft in [false, true] {
+            let directory = directory("vote_reset");
+            let path = directory.join("nodes.conf");
+            std::fs::write(&path, voting_fixture()).unwrap();
+            let mut node = runtime(&directory);
+            node.cluster_bus_on_message("127.0.0.3", vote_request(CANDIDATE_A, 23), 1000);
+            assert_eq!(
+                vote_count(&node.cluster_bus_drain_and_apply_actions(1000)),
+                1
+            );
+
+            let reset: &[&[u8]] = if explicit_soft {
+                &[b"CLUSTER", b"RESET", b"SOFT"]
+            } else {
+                &[b"CLUSTER", b"RESET"]
+            };
+            assert_eq!(
+                command(&mut node, reset),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            assert_eq!(node.server.store.cluster_node_id, NODE);
+            assert_eq!(node.server.store.cluster_current_epoch, 23);
+            assert_eq!(node.server.store.cluster_bus.last_vote_epoch, 23);
+            assert_eq!(node.server.cluster_last_vote_epoch, 23);
+            assert!(node.server.store.cluster_peers.is_empty());
+            assert!(node.server.store.cluster_assigned_slots.is_empty());
+            let saved = ClusterConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved.node_id, NODE);
+            assert_eq!(saved.last_vote_epoch, 23);
+
+            // Rebuild membership through the real command and heartbeat paths;
+            // a same-term request must still respect the pre-reset promise.
+            relearn_voting_topology(&mut node, 2000);
+            node.cluster_bus_on_message("127.0.0.4", vote_request(CANDIDATE_B, 23), 3000);
+            assert_eq!(
+                vote_count(&node.cluster_bus_drain_and_apply_actions(3000)),
+                0
+            );
+            node.cluster_bus_on_message("127.0.0.4", vote_request(CANDIDATE_B, 24), 4000);
+            assert_eq!(
+                vote_count(&node.cluster_bus_drain_and_apply_actions(4000)),
+                1
+            );
+            drop(node);
+
+            let mut node = runtime(&directory);
+            node.cluster_bus_on_message("127.0.0.3", vote_request(CANDIDATE_A, 24), 5000);
+            assert_eq!(
+                vote_count(&node.cluster_bus_drain_and_apply_actions(5000)),
+                0
+            );
+            assert_eq!(
+                command(&mut node, &[b"CLUSTER", b"RESET", b"HARD"]),
+                RespFrame::SimpleString("OK".to_string())
+            );
+            let new_identity = node.server.store.cluster_node_id.clone();
+            assert_ne!(new_identity, NODE);
+            assert_eq!(node.server.store.cluster_current_epoch, 0);
+            assert_eq!(node.server.store.cluster_my_config_epoch, 0);
+            assert_eq!(node.server.store.cluster_bus.last_vote_epoch, 0);
+            assert_eq!(node.server.cluster_last_vote_epoch, 0);
+            let saved = ClusterConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved.node_id, new_identity);
+            assert_eq!(saved.current_epoch, 0);
+            assert_eq!(saved.last_vote_epoch, 0);
+
+            // HARD explicitly creates a new voter. Its new identity can make
+            // a fresh promise after it learns the configured cluster again.
+            relearn_voting_topology(&mut node, 6000);
+            node.cluster_bus_on_message("127.0.0.3", vote_request(CANDIDATE_A, 24), 7000);
+            let actions = node.cluster_bus_drain_and_apply_actions(7000);
+            assert_eq!(vote_count(&actions), 1);
+            assert!(actions.iter().any(|action| {
+                matches!(
+                    action,
+                    fr_store::ClusterBusAction::Send { message, .. }
+                        if message.kind
+                            == fr_protocol::cluster_bus::ClusterBusMessageKind::FailoverAuthAck
+                            && message.sender == new_identity
+                )
+            }));
+        }
+    }
+
     #[test]
     fn failover_vote_is_durable_before_ack_and_cannot_be_repeated_after_restart() {
         let directory = directory("vote_restart");
