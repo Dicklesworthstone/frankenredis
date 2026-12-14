@@ -26,7 +26,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _live_pair
-from rc2_whole_system_qualification import ROOT, RespClient
+from rc2_whole_system_qualification import ROOT, RespClient, parse_info_map
 
 # Vary both sentinels per run while preserving the original wire lengths.
 AUTH_SECRET = f"SYNTH_SECRET_AUTH_{secrets.token_hex(4)}_NEVER_LEAK"
@@ -38,6 +38,8 @@ REPLAYS = {
             "fr-server --test tcp_e2e_test tcp_parser_rejections_reach_ledger"),
     AUTH: ("crates/fr-runtime/src/lib.rs",
            "fr-runtime --lib fr_p2c_004_u005_noauth_gate_runs_before_dispatch"),
+    "streamed": ("crates/fr-server/src/main.rs",
+                 "fr-server --bin frankenredis tcp_parser_rejections_reach_ledger_on_direct_reads_without_counting_eof"),
 }
 TEST_PREFIX = "RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 -p "
 
@@ -152,13 +154,14 @@ def fnv64(data: bytes) -> str:
     return f"{value:016x}"
 
 
-def verify_events(rows: list[dict], mode: str, expected: list[tuple[bytes | None, bytes]]) -> None:
-    """Match each buffered framing line and observed error in wire order. None marks a NOAUTH control."""
+def verify_events(rows: list[dict], mode: str, expected: list[tuple[bytes | None, bytes | None]]) -> None:
+    """Match framing lines and errors in wire order. Streamed failures have neither."""
     if len(rows) != len(expected):
         raise AssertionError(f"{mode}: expected {len(expected)} events, got {len(rows)}")
     previous = -1
     for index, (row, (header, reply)) in enumerate(zip(rows, expected, strict=True)):
-        reason = AUTH if header is None else PARSE
+        streamed = reply is None
+        reason = AUTH if header is None and not streamed else PARSE
         location = f"{mode} row {index} ({reason})"
         packet = row.get("packet_id")
         if type(packet) is not int or packet <= previous:
@@ -167,14 +170,17 @@ def verify_events(rows: list[dict], mode: str, expected: list[tuple[bytes | None
         if (row.get("schema_version") != "fr_threat_ledger_v1" or row.get("mode") != mode
                 or row.get("reason_code") != reason):
             raise AssertionError(f"{location}: wrong event")
-        source, target = REPLAYS[reason]
+        source, target = REPLAYS["streamed" if streamed else reason]
         refs = row.get("artifact_refs")
         if row.get("replay_cmd") != TEST_PREFIX + target or not isinstance(refs, list) or source not in refs:
             raise AssertionError(f"{location}: wrong replay target")
-        if row.get("output_digest") != fnv64(reply):
+        if row.get("output_digest") != ("no-reply" if reply is None else fnv64(reply)):
             raise AssertionError(f"{location}: reply fingerprint mismatch")
-        if header is not None:
-            if row.get("input_digest") != f"prefix:{len(header)}:{fnv64(header)}":
+        if reason == PARSE:
+            if streamed:
+                if row.get("input_digest") != "unavailable:streamed" or row.get("reason") != "invalid bulk trailer":
+                    raise AssertionError(f"{location}: wrong streamed failure")
+            elif row.get("input_digest") != f"prefix:{len(header)}:{fnv64(header)}":
                 raise AssertionError(f"{location}: wrong framing prefix")
             state = row.get("state_digest_before")
             if (state != row.get("state_digest_after") or not isinstance(state, str)
@@ -330,6 +336,122 @@ def run_bracketed_scenario(
     }
 
 
+def wait_for_input(admin: RespClient, target: int, *, evictions: int | None = None) -> None:
+    """Wait until a prefix is read or the client is evicted while sending it."""
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        stats = parse_info_map(admin.cmd_ok("INFO", "stats"))
+        if int(stats["total_net_input_bytes"]) >= target:
+            return
+        if evictions is not None and int(stats["evicted_clients"]) > evictions:
+            return
+        time.sleep(0.01)
+    raise AssertionError("upload stalled before the trailer")
+
+
+def run_streamed_scenario(fr_bin: Path, fr_sha: str, mode: str, work: Path) -> dict:
+    data_dir = work / f"streamed_{mode}"
+    data_dir.mkdir()
+    path = data_dir / "events.jsonl"
+    payload = FRAME_SECRET.encode().ljust(256 * 1024, b"z")
+    rejected = completed = abandoned = 0
+    with ExitStack() as stack:
+        _, port = _live_pair.start(
+            stack, "candidate", fr_bin, fr_sha, False, None, False, data_dir=data_dir,
+            extra_args=("--mode", mode, "--threat-ledger-file", str(path)),
+        )
+        admin = stack.enter_context(closing(RespClient(port, timeout=2)))
+        # Exercise the plain SET reader, generic accumulator, and a second large
+        # argument parsed after the first one has already been consumed.
+        for args, lookup, ok in (
+            (("SET", "s"), ("GET", "s"), ("+", "OK")),
+            (("HSET", "h", "f"), ("HGET", "h", "f"), (":", 1)),
+            (("MSET", "first", payload, "second"), ("GET", "second"), ("+", "OK")),
+        ):
+            wire = resp_encode(*args, payload)
+            for ending in ("eof", "bad", "valid"):
+                with closing(RespClient(port, timeout=2)) as writer:
+                    start = int(parse_info_map(admin.cmd_ok("INFO", "stats"))["total_net_input_bytes"])
+                    writer.sock.sendall(wire[:-2])
+                    wait_for_input(admin, start + len(wire) - 2)
+                    if admin.cmd_ok("DBSIZE") != 0:
+                        raise AssertionError(f"{mode}/{args[0]}: incomplete upload mutated a key")
+                    if ending == "valid":
+                        writer.sock.sendall(b"\r\n" + resp_encode("PING"))
+                        if writer.read_reply() != ok or writer.read_reply() != ("+", "PONG"):
+                            raise AssertionError(f"{mode}/{args[0]}: command or pipelined PING lost")
+                        if admin.cmd_ok(*lookup) != payload:
+                            raise AssertionError(f"{mode}/{args[0]}: changed payload")
+                        if args[0] == "MSET" and admin.cmd_ok("GET", "first") != payload:
+                            raise AssertionError(f"{mode}/MSET: changed first argument")
+                        completed += 1
+                        admin.cmd_ok("FLUSHDB", "SYNC")
+                        continue
+                    if ending == "eof":
+                        writer.sock.shutdown(socket.SHUT_WR)
+                        abandoned += 1
+                    else:
+                        writer.sock.sendall(b"xx")
+                        rejected += 1
+                    if writer.sock.recv(1) or admin.cmd_ok("DBSIZE") != 0:
+                        raise AssertionError(f"{mode}/{args[0]}/{ending}: reply or mutation on close")
+                    if ending == "bad":
+                        verify_events(wait_ledger_count(path, rejected), mode, [(None, None)] * rejected)
+                    elif len(read_ledger_rows(path)) != rejected:
+                        raise AssertionError(f"{mode}/{args[0]}: EOF produced an event")
+    rows = read_ledger_rows(path)
+    verify_events(rows, mode, [(None, None)] * rejected)
+    return dict(valid=completed, abandoned=abandoned, rejected=rejected, events=len(rows))
+
+
+def run_partial_mset(role: str, binary: Path, digest: str, work: Path) -> dict:
+    """Separate argument-table capacity from the announced value's eviction charge."""
+    data_dir = work / f"partial_{role}"
+    data_dir.mkdir()
+    observed = {}
+    with ExitStack() as stack:
+        _, port = _live_pair.start(
+            stack, role, binary, digest, False, None, False, data_dir=data_dir,
+            extra_args=("--mode", "strict") if role == "candidate" else (),
+        )
+        admin = stack.enter_context(closing(RespClient(port, timeout=3)))
+        for label, argc, size in (("small", 3, 131072), ("many", 100001, 131072), ("large", 3, 4194304)):
+            admin.cmd_ok("CONFIG", "SET", "maxmemory-clients", "2mb")
+            with closing(RespClient(port, timeout=5)) as writer:
+                client = str(writer.cmd_ok("CLIENT", "ID"))
+                stats = parse_info_map(admin.cmd_ok("INFO", "stats"))
+                prefix = b"*%d\r\n$4\r\nMSET\r\n$1\r\na\r\n$%d\r\n" % (argc, size) + b"x" * 65536
+                writer.sock.sendall(prefix)
+                wait_for_input(admin, int(stats["total_net_input_bytes"]) + len(prefix),
+                               evictions=int(stats["evicted_clients"]))
+                # Observe eviction while the sender is still held at the same prefix.
+                deadline = time.monotonic() + 0.25
+                while True:
+                    alive = bool(admin.cmd_ok("CLIENT", "LIST", "ID", client))
+                    if not alive or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+                after = parse_info_map(admin.cmd_ok("INFO", "stats"))
+                evicted = int(after["evicted_clients"]) - int(stats["evicted_clients"])
+                if admin.cmd_ok("DBSIZE") != 0:
+                    raise AssertionError(f"{role}/{label}: partial MSET became visible")
+                completed = False
+                if alive and label != "large":
+                    # The complete command is allowed to exceed the prefix budget.
+                    admin.cmd_ok("CONFIG", "SET", "maxmemory-clients", "0")
+                    tail = b"x" * (size - 65536) + b"\r\n"
+                    tail += b"$1\r\nb\r\n$1\r\ny\r\n" * ((argc - 3) // 2)
+                    writer.sock.sendall(tail + resp_encode("PING"))
+                    if (writer.read_reply() != ("+", "OK") or writer.read_reply() != ("+", "PONG")
+                            or admin.cmd_ok("GET", "a") != b"x" * size
+                            or admin.cmd_ok("GET", "b") != (b"y" if argc > 3 else None)):
+                        raise AssertionError(f"{role}/{label}: MSET lost data or pipeline alignment")
+                    completed = True
+                    admin.cmd_ok("FLUSHDB", "SYNC")
+                observed[label] = dict(connected=alive, evicted=evicted, completed=completed)
+    return observed
+
+
 def run_unwritable_recovery_scenario(fr_bin: Path, fr_sha: str, work: Path) -> dict:
     """Verify unwritable threat-ledger-file does not crash server and recovers via CONFIG SET."""
     data_dir = work / "unwritable_recovery"
@@ -417,12 +539,8 @@ def run_hardened_array_cap_differential(fr_bin: Path, fr_sha: str, rd_bin: Path,
     return {"hardened_rejected": True, "strict_matches_redis": True, "hardened_parse_rows": len(rows)}
 
 
-def result_digests(expected: dict, observed: dict) -> dict:
-    want = sha256_hex(json.dumps(expected, sort_keys=True).encode())
-    got = sha256_hex(json.dumps(observed, sort_keys=True).encode())
-    if want != got:
-        raise AssertionError(f"unexpected audit result: expected {expected}, observed {observed}")
-    return {"expected_digest": want, "actual_digest": got}
+def result_digest(result: dict) -> str:
+    return sha256_hex(json.dumps(result, sort_keys=True).encode())
 
 
 def run_self_test() -> None:
@@ -490,6 +608,38 @@ def main() -> int:
     verify_replay_targets()
     records: list[dict] = []
 
+    def record(name: str, mode: str, started: float, reason: str, inputs: bytes,
+               before: dict, expected: dict, actual: dict) -> None:
+        want, got = result_digest(expected), result_digest(actual)
+        passed = want == got
+        records.append({
+            "schema_version": "fr_testlog_v1",
+            "ts_utc": utc_now(),
+            "suite_id": "frame_rejection_audit_gate",
+            "test_or_scenario_id": name,
+            "mode": mode,
+            "seed": 0,
+            "revision": revision,
+            "candidate_sha256": fr_sha,
+            "oracle_sha256": rd_sha,
+            "input_digest": sha256_hex(inputs),
+            "expected_digest": want,
+            "actual_digest": got,
+            "state_before": before,
+            "state_after": actual,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "outcome": "pass" if passed else "fail",
+            "reason_code": reason if passed else "frame_audit_mismatch",
+            "exit_code": 0 if passed else 1,
+            "replay_cmd": (f'python3 -B scripts/frame_rejection_audit_gate.py --bin "$FR_BIN" '
+                           f'--fr-sha256 {fr_sha} --redis-bin "$REDIS_BIN" --redis-sha256 {rd_sha}'),
+            "artifact_refs": [str(args.log_jsonl)] if args.log_jsonl else [],
+        })
+        if passed:
+            print(f"PASS {name}: {actual}")
+        else:
+            print(f"FAIL {name}: expected {expected}, observed {actual}")
+
     with ExitStack() as stack:
         if args.work_dir:
             work = args.work_dir.resolve()
@@ -511,80 +661,39 @@ def main() -> int:
             expected = dict(mode=mode, ledger_mode=ledger_mode, file_created=enabled,
                             parser_events=5 if enabled else 0, auth_events=2 if enabled else 0,
                             total_events=7 if enabled else 0)
-            records.append({
-                "schema_version": "fr_testlog_v1",
-                "ts_utc": utc_now(),
-                "suite_id": "frame_rejection_audit_gate",
-                "test_or_scenario_id": f"bracketed_{mode}_{ledger_mode}",
-                "mode": mode,
-                "seed": 0,
-                "revision": revision,
-                "candidate_sha256": fr_sha,
-                "oracle_sha256": rd_sha,
-                "input_digest": sha256_hex(f"{mode}:{ledger_mode}:5_invalid_2_auth_eof_partial".encode()),
-                **result_digests(expected, res),
-                "state_before": {"mode": mode, "ledger_mode": ledger_mode},
-                "state_after": res,
-                "duration_ms": int((time.monotonic() - t0) * 1000),
-                "outcome": "pass",
-                "reason_code": "frame_audit_ok",
-                "exit_code": 0,
-                "replay_cmd": "python3 scripts/frame_rejection_audit_gate.py --bin <candidate-bin> --redis-bin <redis-7.2.4-bin>",
-                "artifact_refs": ["<log-jsonl>"],
-            })
-            print(f"PASS {mode}/{ledger_mode}: {res}")
+            record(f"bracketed_{mode}_{ledger_mode}", mode, t0, "frame_audit_ok",
+                   f"{mode}:{ledger_mode}:5_invalid_2_auth_eof_partial".encode(),
+                   {"mode": mode, "ledger_mode": ledger_mode}, expected, res)
 
         t0 = time.monotonic()
         rec_res = run_unwritable_recovery_scenario(fr_bin, fr_sha, work)
         recovery = {"retried_before_next_request": 1, "recovered_parser_events": 2}
-        records.append({
-            "schema_version": "fr_testlog_v1",
-            "ts_utc": utc_now(),
-            "suite_id": "frame_rejection_audit_gate",
-            "test_or_scenario_id": "unwritable_ledger_recovery",
-            "mode": "hardened",
-            "seed": 0,
-            "revision": revision,
-            "candidate_sha256": fr_sha,
-            "oracle_sha256": rd_sha,
-            "input_digest": sha256_hex(b"unwritable_dir_then_config_set_recovery"),
-            **result_digests(recovery, rec_res),
-            "state_before": {"ledger_writable": False},
-            "state_after": rec_res,
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-            "outcome": "pass",
-            "reason_code": "unwritable_recovery_ok",
-            "exit_code": 0,
-            "replay_cmd": "python3 scripts/frame_rejection_audit_gate.py --bin <candidate-bin> --redis-bin <redis-7.2.4-bin>",
-            "artifact_refs": ["<log-jsonl>"],
-        })
-        print(f"PASS unwritable_recovery: {rec_res}")
+        record("unwritable_ledger_recovery", "hardened", t0, "unwritable_recovery_ok",
+               b"unwritable_dir_then_config_set_recovery", {"ledger_writable": False}, recovery, rec_res)
 
         t0 = time.monotonic()
         cap_res = run_hardened_array_cap_differential(fr_bin, fr_sha, rd_bin, rd_sha, work)
         cap = {"hardened_rejected": True, "strict_matches_redis": True, "hardened_parse_rows": 1}
-        records.append({
-            "schema_version": "fr_testlog_v1",
-            "ts_utc": utc_now(),
-            "suite_id": "frame_rejection_audit_gate",
-            "test_or_scenario_id": "hardened_array_cap_vs_strict_and_redis",
-            "mode": "strict+hardened",
-            "seed": 0,
-            "revision": revision,
-            "candidate_sha256": fr_sha,
-            "oracle_sha256": rd_sha,
-            "input_digest": sha256_hex(b"multibulk_2048"),
-            **result_digests(cap, cap_res),
-            "state_before": {"multibulk_len": 2048},
-            "state_after": cap_res,
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-            "outcome": "pass",
-            "reason_code": "hardened_cap_parity_ok",
-            "exit_code": 0,
-            "replay_cmd": "python3 scripts/frame_rejection_audit_gate.py --bin <candidate-bin> --redis-bin <redis-7.2.4-bin>",
-            "artifact_refs": ["<log-jsonl>"],
-        })
-        print(f"PASS hardened_array_cap: {cap_res}")
+        record("hardened_array_cap_vs_strict_and_redis", "strict+hardened", t0, "hardened_cap_parity_ok",
+               b"multibulk_2048", {"multibulk_len": 2048}, cap, cap_res)
+
+        for mode in ("strict", "hardened"):
+            t0 = time.monotonic()
+            streamed = run_streamed_scenario(fr_bin, fr_sha, mode, work)
+            record(f"streamed_{mode}", mode, t0, "streamed_rejections_ok",
+                   b"SET,HSET,MSET:256KiB:eof,bad,valid", {"payload_bytes": 262144},
+                   dict(valid=3, abandoned=3, rejected=3, events=3), streamed)
+
+        t0 = time.monotonic()
+        reference = run_partial_mset("oracle", rd_bin, rd_sha, work)
+        accepted = dict(connected=True, evicted=0, completed=True)
+        evicted = dict(connected=False, evicted=1, completed=False)
+        if reference != dict(small=accepted, many=accepted, large=evicted):
+            raise AssertionError(f"invalid Redis partial MSET control: {reference}")
+        observed = run_partial_mset("candidate", fr_bin, fr_sha, work)
+        record("partial_mset_client_limit", "strict", t0, "partial_mset_ok",
+               b"2MiB:65536:3/131072,100001/131072,3/4194304", {"redis": reference},
+               reference, observed)
 
         run_self_test()
 
@@ -594,6 +703,8 @@ def main() -> int:
         assert_no_secret_leaks(out_text, "log_jsonl")
         args.log_jsonl.write_text(out_text)
 
+    if any(row["outcome"] != "pass" for row in records):
+        return 1
     print(
         f"PASS — frame rejection & threat-ledger audit gate verified ({len(records)} scenarios, "
         f"candidate={fr_sha[:12]}, oracle={rd_sha[:12]}, 0 secret leaks)"
