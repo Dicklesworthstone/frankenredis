@@ -12918,6 +12918,101 @@ fn tcp_lua_debugger_stops_on_source_and_isolates_only_yes_writes() {
 }
 
 #[test]
+fn tcp_lua_debugger_executes_console_commands_without_bypassing_script_guards() {
+    let port = reserve_port();
+    let _server = spawn_frankenredis(port, None);
+    let logs = |lines: &[&str]| {
+        RespFrame::Array(Some(
+            lines
+                .iter()
+                .map(|line| RespFrame::SimpleString((*line).into()))
+                .collect(),
+        ))
+    };
+    let ok = RespFrame::SimpleString("OK".into());
+    let mut observer = BufferedTcpClient::connect(port);
+    assert_eq!(observer.send_command(&[b"SELECT", b"3"]), ok);
+    for mode in [b"YES".as_slice(), b"SYNC"] {
+        let mut client = BufferedTcpClient::connect(port);
+        assert_eq!(client.send_command(&[b"SELECT", b"3"]), ok);
+        assert_eq!(client.send_command(&[b"SCRIPT", b"DEBUG", mode]), ok);
+        assert_eq!(
+            client.send_command(&[b"EVAL", b"local n = 4\nreturn n", b"0"]),
+            logs(&[
+                "* Stopped at 1, stop reason = step over",
+                "-> 1   local n = 4",
+            ])
+        );
+        assert_eq!(
+            client.send_command(&[b"eval", b"1", b"+", b"2"]),
+            logs(&["<retval> 3"])
+        );
+        assert_eq!(
+            client.send_command(&[b"redis", b"INCRBY", b"counter", b"9007199254740993"]),
+            logs(&[
+                "<redis> INCRBY counter 9007199254740993",
+                "<reply> 9007199254740993",
+            ])
+        );
+        assert_eq!(
+            client.send_command(&[b"e", b"redis.setresp(3)"]),
+            logs(&["<retval> nil"])
+        );
+        assert_eq!(
+            client.send_command(&[b"r", b"MGET", b"missing", b"counter"]),
+            logs(&[
+                "<redis> MGET missing counter",
+                "<reply> [(null),\"9007199254740993\"]",
+            ])
+        );
+        assert_eq!(
+            client.send_command(&[b"next"]),
+            logs(&["* Stopped at 2, stop reason = step over", "-> 2   return n"])
+        );
+        assert_eq!(
+            client.send_command(&[b"print", b"n"]),
+            logs(&["<value> 4"])
+        );
+        assert_eq!(
+            client.send_command(&[b"continue"]),
+            logs(&["<endsession>"])
+        );
+        assert_eq!(client.read_response(), RespFrame::Integer(4));
+        assert_eq!(
+            observer.send_command(&[b"GET", b"counter"]),
+            RespFrame::BulkString((mode == b"SYNC").then(|| b"9007199254740993".to_vec()))
+        );
+    }
+    let mut client = BufferedTcpClient::connect(port);
+    assert_eq!(client.send_command(&[b"SCRIPT", b"DEBUG", b"SYNC"]), ok);
+    assert_eq!(
+        client.send_command(&[b"EVAL_RO", b"return 7", b"0"]),
+        logs(&["* Stopped at 1, stop reason = step over", "-> 1   return 7"])
+    );
+    for command in [
+        vec![b"redis".as_slice(), b"SET", b"forbidden", b"value"],
+        vec![b"eval".as_slice(), b"redis.call('SET','forbidden','value')"],
+    ] {
+        let RespFrame::Array(Some(lines)) = client.send_command(&command) else {
+            panic!("expected debugger diagnostics");
+        };
+        assert!(lines.iter().any(
+            |line| matches!(line, RespFrame::SimpleString(text) if text.contains("read-only"))
+        ));
+    }
+    assert_eq!(
+        client.send_command(&[b"continue"]),
+        logs(&["<endsession>"])
+    );
+    assert_eq!(client.read_response(), RespFrame::Integer(7));
+    assert_eq!(observer.send_command(&[b"SELECT", b"0"]), ok);
+    assert_eq!(
+        observer.send_command(&[b"EXISTS", b"forbidden", b"counter"]),
+        RespFrame::Integer(0)
+    );
+}
+
+#[test]
 fn tcp_lua_debugger_rejects_pending_replies_and_aborts_before_mutation() {
     let port = reserve_port();
     let _server = spawn_frankenredis(port, None);

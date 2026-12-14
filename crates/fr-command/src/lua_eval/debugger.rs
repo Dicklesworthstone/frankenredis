@@ -2,18 +2,19 @@
 //! lent to a single dispatch and consumed by the ordinary EVAL handler after
 //! ACL, arity, transaction, routing and memory admission.
 
-use super::{ControlFlow, Env, LuaAbortReason, LuaGlobals, LuaState, LuaValue};
+use super::{Env, LuaAbortReason, LuaFunc, LuaGlobals, LuaState, LuaValue};
 use fr_protocol::{ParserConfig, RespFrame, RespParseError, parse_frame_with_config};
 use std::cell::RefCell;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const MAX_BYTES: usize = 1 << 20;
 const MAX_LOG_LINES: usize = 1024;
 const MAX_SOURCE_LINES: usize = 65_536;
+const MAX_INSPECTION_ITEMS: usize = 4096;
 const DEFAULT_MAX_LEN: usize = 256;
-const MAX_FORMAT_DEPTH: usize = 10;
 const SESSION_LIMIT: Duration = Duration::from_secs(60);
 
 pub enum Request {
@@ -61,11 +62,11 @@ pub(crate) struct Session {
     breakpoints: Vec<u32>,
     step: bool,
     pub(super) break_next: bool,
-    maxlen: usize,
-    maxlen_hint_sent: bool,
     input: Vec<u8>,
     logs: Vec<String>,
     logged_bytes: usize,
+    maxlen: usize,
+    maxlen_hint_sent: bool,
     detached: bool,
 }
 
@@ -88,11 +89,11 @@ pub(crate) fn begin(source: &[u8]) -> Result<Option<(Box<Session>, bool)>, &'sta
         breakpoints: Vec::new(),
         step: true,
         break_next: false,
-        maxlen: DEFAULT_MAX_LEN,
-        maxlen_hint_sent: false,
         input: Vec::new(),
         logs: Vec::new(),
         logged_bytes: 0,
+        maxlen: DEFAULT_MAX_LEN,
+        maxlen_hint_sent: false,
         detached: false,
     });
     if source.len() > MAX_BYTES
@@ -125,154 +126,214 @@ impl Drop for JsonScope {
 }
 
 fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned()
+    String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).into_owned()
 }
 
 fn value(v: &LuaValue) -> String {
-    value_rec(v, 0)
+    let mut output = String::new();
+    let mut remaining = MAX_INSPECTION_ITEMS;
+    render_value(v, &mut output, 0, &mut remaining);
+    output
 }
 
-fn value_rec(v: &LuaValue, depth: usize) -> String {
-    if depth >= MAX_FORMAT_DEPTH {
-        return "<max recursion level reached! Nested table?>".into();
-    }
-    match v {
-        LuaValue::Str(bytes) => format!("{:?}", text(bytes)),
-        LuaValue::Nil | LuaValue::Bool(_) | LuaValue::Number(_) => text(&v.to_display_string()),
-        LuaValue::Table(t) => {
-            // Never recurse into cycles or run user metamethods while paused.
-            let Ok(t) = t.inner.try_borrow() else {
-                return "<max recursion level reached! Nested table?>".into();
-            };
-            const MAX_ENTRIES: usize = 64;
-            if t.string_hash.is_empty() && t.other_hash.is_empty() {
-                let mut fields = Vec::with_capacity(t.array.len().min(MAX_ENTRIES));
-                for item in t.array.iter().take(MAX_ENTRIES) {
-                    fields.push(value_rec(item, depth + 1));
-                }
-                if t.array.len() > MAX_ENTRIES {
-                    fields.push("...".into());
-                }
-                format!("{{{}}}", fields.join("; "))
-            } else {
-                let mut fields = Vec::new();
-                for (idx, item) in t.array.iter().enumerate() {
-                    if fields.len() >= MAX_ENTRIES {
-                        fields.push("...".into());
-                        return format!("{{{}}}", fields.join("; "));
-                    }
-                    if !matches!(item, LuaValue::Nil) {
-                        fields.push(format!("[{}]={}", idx + 1, value_rec(item, depth + 1)));
-                    }
-                }
-                for key in &t.string_keys_order {
-                    if fields.len() >= MAX_ENTRIES {
-                        fields.push("...".into());
-                        return format!("{{{}}}", fields.join("; "));
-                    }
-                    if let Some(val) = t.string_hash.get(key) {
-                        fields.push(format!("[{:?}]={}", text(key), value_rec(val, depth + 1)));
-                    }
-                }
-                for (key, val) in &t.other_hash {
-                    if fields.len() >= MAX_ENTRIES {
-                        fields.push("...".into());
-                        return format!("{{{}}}", fields.join("; "));
-                    }
-                    fields.push(format!(
-                        "[{}]={}",
-                        value_rec(key, depth + 1),
-                        value_rec(val, depth + 1)
-                    ));
-                }
-                format!("{{{}}}", fields.join("; "))
+fn render_string(bytes: &[u8], output: &mut String) {
+    output.push('"');
+    render_string_contents(bytes, output);
+    output.push('"');
+}
+
+fn render_string_contents(bytes: &[u8], output: &mut String) {
+    use std::fmt::Write as _;
+
+    for &byte in bytes {
+        if output.len() >= MAX_BYTES {
+            break;
+        }
+        match byte {
+            b'\\' => output.push_str("\\\\"),
+            b'"' => output.push_str("\\\""),
+            b'\n' => output.push_str("\\n"),
+            b'\r' => output.push_str("\\r"),
+            b'\t' => output.push_str("\\t"),
+            7 => output.push_str("\\a"),
+            8 => output.push_str("\\b"),
+            32..=126 => output.push(char::from(byte)),
+            _ => {
+                let _ = write!(output, "\\x{byte:02x}");
             }
         }
-        LuaValue::Function(_) | LuaValue::RustFunction(_) => "<function>".into(),
-        _ => "<userdata>".into(),
     }
 }
 
-fn format_resp_human(frame: &RespFrame) -> String {
-    let mut out = String::new();
-    format_resp_human_rec(frame, 0, &mut out, MAX_BYTES);
-    out
-}
+/// Debug inspection must not invoke metamethods, recurse indefinitely through
+/// cycles, or materialize an unbounded copy of the paused script's heap.
+fn render_value(v: &LuaValue, output: &mut String, depth: usize, remaining: &mut usize) {
+    use std::fmt::Write as _;
 
-fn format_resp_human_rec(frame: &RespFrame, depth: usize, out: &mut String, max_bytes: usize) {
-    if out.len() >= max_bytes {
+    if output.len() >= MAX_BYTES || *remaining == 0 {
         return;
     }
-    if depth >= MAX_FORMAT_DEPTH {
-        out.push_str("<max depth>");
+    *remaining -= 1;
+    if depth > 10 {
+        output.push_str("<max recursion level reached!>");
+        return;
+    }
+    match v {
+        LuaValue::Str(bytes) => render_string(bytes, output),
+        LuaValue::Nil | LuaValue::Bool(_) | LuaValue::Number(_) => {
+            output.push_str(&text(&v.to_display_string()));
+        }
+        LuaValue::Table(t) => {
+            let Ok(t) = t.inner.try_borrow() else {
+                output.push_str("<table>");
+                return;
+            };
+            let array_only = t.string_hash.is_empty()
+                && t.other_hash.is_empty()
+                && t.array
+                    .iter()
+                    .take(*remaining)
+                    .all(|v| !matches!(v, LuaValue::Nil));
+            output.push('{');
+            let mut separator = "";
+            for (index, item) in t.array.iter().enumerate() {
+                if output.len() >= MAX_BYTES || *remaining == 0 {
+                    break;
+                }
+                if matches!(item, LuaValue::Nil) {
+                    *remaining -= 1;
+                    continue;
+                }
+                output.push_str(separator);
+                if !array_only {
+                    let _ = write!(output, "[{}]=", index + 1);
+                }
+                render_value(item, output, depth + 1, remaining);
+                separator = "; ";
+            }
+            for (key, item) in &t.string_hash {
+                if output.len() >= MAX_BYTES || *remaining == 0 {
+                    break;
+                }
+                output.push_str(separator);
+                output.push('[');
+                render_string(key, output);
+                output.push_str("]=");
+                render_value(item, output, depth + 1, remaining);
+                separator = "; ";
+            }
+            for (key, item) in &t.other_hash {
+                if output.len() >= MAX_BYTES || *remaining == 0 {
+                    break;
+                }
+                output.push_str(separator);
+                output.push('[');
+                render_value(key, output, depth + 1, remaining);
+                output.push_str("]=");
+                render_value(item, output, depth + 1, remaining);
+                separator = "; ";
+            }
+            output.push('}');
+        }
+        LuaValue::Function(_) | LuaValue::RustFunction(_) => output.push_str("<function>"),
+        _ => output.push_str("<userdata>"),
+    }
+}
+
+fn reply_value(frame: &RespFrame, resp3: bool) -> String {
+    let mut output = String::new();
+    let mut remaining = MAX_INSPECTION_ITEMS;
+    render_reply(frame, &mut output, 0, &mut remaining, resp3);
+    output
+}
+
+pub(super) fn command_reply(result: &Result<RespFrame, String>, resp3: bool) -> String {
+    match result {
+        Ok(frame) => reply_value(frame, resp3),
+        Err(error) => reply_value(&RespFrame::Error(error.clone()), resp3),
+    }
+}
+
+fn render_reply(
+    frame: &RespFrame,
+    output: &mut String,
+    depth: usize,
+    remaining: &mut usize,
+    resp3: bool,
+) {
+    if output.len() >= MAX_BYTES || *remaining == 0 {
+        return;
+    }
+    *remaining -= 1;
+    if depth > 10 {
+        output.push_str("<max recursion level reached!>");
         return;
     }
     match frame {
-        RespFrame::SimpleString(s) => {
-            out.push_str(&format!("{:?}", format!("+{}", text(s.as_bytes()))))
+        RespFrame::SimpleString(s) | RespFrame::Error(s) => {
+            output.push('"');
+            output.push(if matches!(frame, RespFrame::Error(_)) {
+                '-'
+            } else {
+                '+'
+            });
+            render_string_contents(s.as_bytes(), output);
+            output.push('"');
         }
-        RespFrame::Error(e) => out.push_str(&format!("{:?}", format!("-{}", text(e.as_bytes())))),
-        RespFrame::ErrorBytes(b) => out.push_str(&format!("{:?}", format!("-{}", text(b)))),
-        RespFrame::Integer(n) => out.push_str(&n.to_string()),
+        RespFrame::ErrorBytes(s) => {
+            output.push_str("\"-");
+            render_string_contents(s, output);
+            output.push('"');
+        }
+        RespFrame::BulkString(Some(s)) => render_string(s, output),
         RespFrame::BulkString(None)
         | RespFrame::Array(None)
-        | RespFrame::Set(None)
-        | RespFrame::Map(None) => {
-            out.push_str("NULL");
+        | RespFrame::Map(None)
+        | RespFrame::Set(None) => output.push_str(if resp3 { "(null)" } else { "NULL" }),
+        RespFrame::Integer(n) => output.push_str(&n.to_string()),
+        RespFrame::Double(n) => {
+            output.push_str("(double) ");
+            output.push_str(n);
         }
-        RespFrame::BulkString(Some(s)) => out.push_str(&format!("{:?}", text(s))),
-        RespFrame::Array(Some(items)) | RespFrame::Push(items) | RespFrame::Sequence(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                if out.len() >= max_bytes {
-                    out.push_str("...");
+        RespFrame::BigNumber(n) => output.push_str(n),
+        RespFrame::Bool(b) => output.push_str(if *b { "#true" } else { "#false" }),
+        RespFrame::Verbatim(s) => render_string(s.as_bytes(), output),
+        RespFrame::Array(Some(items))
+        | RespFrame::Set(Some(items))
+        | RespFrame::Push(items)
+        | RespFrame::Sequence(items) => {
+            let (start, end) = if matches!(frame, RespFrame::Set(_)) {
+                ("~(", ')')
+            } else {
+                ("[", ']')
+            };
+            output.push_str(start);
+            for (index, item) in items.iter().enumerate() {
+                if output.len() >= MAX_BYTES || *remaining == 0 {
                     break;
                 }
-                format_resp_human_rec(item, depth + 1, out, max_bytes);
-            }
-            out.push(']');
-        }
-        RespFrame::Set(Some(items)) => {
-            out.push_str("~(");
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
+                if index != 0 {
+                    output.push(',');
                 }
-                if out.len() >= max_bytes {
-                    out.push_str("...");
+                render_reply(item, output, depth + 1, remaining, resp3);
+            }
+            output.push(end);
+        }
+        RespFrame::Map(Some(items)) | RespFrame::Attribute(items) => {
+            output.push('{');
+            for (index, (key, item)) in items.iter().enumerate() {
+                if output.len() >= MAX_BYTES || *remaining == 0 {
                     break;
                 }
-                format_resp_human_rec(item, depth + 1, out, max_bytes);
-            }
-            out.push(')');
-        }
-        RespFrame::Map(Some(pairs)) | RespFrame::Attribute(pairs) => {
-            out.push('{');
-            for (idx, (k, v)) in pairs.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
+                if index != 0 {
+                    output.push(',');
                 }
-                if out.len() >= max_bytes {
-                    out.push_str("...");
-                    break;
-                }
-                format_resp_human_rec(k, depth + 1, out, max_bytes);
-                out.push_str(" => ");
-                format_resp_human_rec(v, depth + 1, out, max_bytes);
+                render_reply(key, output, depth + 1, remaining, resp3);
+                output.push_str(" => ");
+                render_reply(item, output, depth + 1, remaining, resp3);
             }
-            out.push('}');
+            output.push('}');
         }
-        RespFrame::Double(d) => {
-            out.push_str("(double) ");
-            out.push_str(&text(d.as_bytes()));
-        }
-        RespFrame::Bool(true) => out.push_str("#true"),
-        RespFrame::Bool(false) => out.push_str("#false"),
-        RespFrame::Verbatim(v) => out.push_str(&format!("{:?}", text(v.as_bytes()))),
-        RespFrame::BigNumber(n) => out.push_str(&text(n.as_bytes())),
     }
 }
 
@@ -352,15 +413,18 @@ impl Session {
         self.logs.push(line.replace(['\r', '\n'], " "));
     }
 
-    fn log_with_maxlen(&mut self, mut entry: String) {
-        let mut trimmed = false;
-        if self.maxlen > 0 && entry.len() > self.maxlen {
-            let cut = entry.floor_char_boundary(self.maxlen);
-            entry.truncate(cut);
-            entry.push_str(" ...");
-            trimmed = true;
+    fn log_value(&mut self, mut line: String) {
+        let limit = if self.maxlen == 0 {
+            MAX_BYTES - 1024
+        } else {
+            self.maxlen.min(MAX_BYTES - 1024)
+        };
+        let trimmed = line.len() > limit;
+        if trimmed {
+            line.truncate(line.floor_char_boundary(limit));
+            line.push_str(" ...");
         }
-        self.log(entry);
+        self.log(line);
         if trimmed && !self.maxlen_hint_sent {
             self.maxlen_hint_sent = true;
             self.log(
@@ -375,30 +439,36 @@ impl Session {
         }
     }
 
-    fn maxlen_cmd(&mut self, args: &[Vec<u8>]) {
-        if let [raw] = args {
-            let parsed = std::str::from_utf8(raw)
-                .ok()
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .unwrap_or(0);
-            let mut newval = if parsed <= 0 {
+    fn maxlen(&mut self, args: &[Vec<u8>]) {
+        if let [arg] = args {
+            // Redis's debugger uses atoi here, including a leading sign and
+            // a numeric prefix. Keep overflow bounded before converting.
+            let raw = String::from_utf8_lossy(arg);
+            let raw = raw.trim_start();
+            let negative = raw.starts_with('-');
+            let digits = raw.trim_start_matches(['+', '-']);
+            let number = digits
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .fold(0usize, |n, b| {
+                    n.saturating_mul(10).saturating_add(usize::from(b - b'0'))
+                });
+            self.maxlen = if number == 0 {
                 0
+            } else if negative {
+                60
             } else {
-                usize::try_from(parsed).unwrap_or(MAX_BYTES).min(MAX_BYTES)
+                number.max(60)
             };
             self.maxlen_hint_sent = true;
-            if newval != 0 && newval <= 60 {
-                newval = 60;
-            }
-            self.maxlen = newval;
         }
-        if self.maxlen > 0 {
+        if self.maxlen == 0 {
+            self.log("<value> replies are unlimited.".into());
+        } else {
             self.log(format!(
                 "<value> replies are truncated at {} bytes.",
                 self.maxlen
             ));
-        } else {
-            self.log("<value> replies are unlimited.".into());
         }
     }
 
@@ -421,50 +491,6 @@ impl Session {
                 self.source_line(call_line);
             }
         }
-    }
-
-    fn eval_cmd(&mut self, args: &[Vec<u8>], vm: &mut LuaState<'_>) -> Result<(), &'static str> {
-        let mut code = Vec::new();
-        for (idx, arg) in args.iter().enumerate() {
-            if idx > 0 {
-                code.push(b' ');
-            }
-            code.extend_from_slice(arg);
-        }
-        let mut expr = Vec::with_capacity(7 + code.len());
-        expr.extend_from_slice(b"return ");
-        expr.extend_from_slice(&code);
-        let block = match super::parse_lua_chunk(&expr) {
-            Ok(b) => b,
-            Err(_) => match super::parse_lua_chunk(&code) {
-                Ok(b) => b,
-                Err(err) => {
-                    self.log(format!("<error> {err}"));
-                    return Ok(());
-                }
-            },
-        };
-        let saved_line = vm.current_line;
-        let mut eval_env = Env::new();
-        let mut varargs = Vec::new();
-        let outcome = vm.exec_block(&block, &mut eval_env, &mut varargs);
-        vm.current_line = saved_line;
-        match outcome {
-            Ok(ControlFlow::Return(vals)) => {
-                let first = vals.first().unwrap_or(&LuaValue::Nil);
-                self.log_with_maxlen(format!("<retval> {}", value(first)));
-            }
-            Ok(_) => {
-                self.log_with_maxlen("<retval> nil".into());
-            }
-            Err(err) => {
-                if vm.is_uncatchable_abort() {
-                    return Err("script stopped");
-                }
-                self.log(format!("<error> {err}"));
-            }
-        }
-        Ok(())
     }
 
     fn flush(&mut self) -> bool {
@@ -572,132 +598,213 @@ impl Session {
                 "KEYS" | "ARGV" => globals.get(name),
                 _ => None,
             };
-            match local.as_deref().or(global) {
-                Some(v) => self.log_with_maxlen(format!("<value> {}", value(v))),
-                None => self.log("No such variable.".into()),
-            }
+            self.log_value(match local.as_deref().or(global) {
+                Some(v) => format!("<value> {}", value(v)),
+                None => "No such variable.".into(),
+            });
         } else {
-            let before = self.logs.len();
             for scope in &env.scopes[env.local_floor..] {
                 for local in &scope.locals {
                     if let Ok(v) = local.cell.try_borrow() {
-                        self.log_with_maxlen(format!("<value> {} = {}", local.name, value(&v)));
+                        self.log_value(format!("<value> {} = {}", local.name, value(&v)));
                     }
                 }
             }
-            if self.logs.len() == before {
+            if self.logs.is_empty() {
                 self.log("No local variables in the current context.".into());
             }
         }
     }
 
     pub(super) fn log_values(&mut self, line: u32, args: &[LuaValue]) {
-        let values = args
-            .iter()
-            .take(32)
-            .map(value)
-            .collect::<Vec<_>>()
-            .join(", ");
-        self.log(format!("<debug> line {line}: {values}"));
+        let mut output = format!("<debug> line {line}: ");
+        let mut remaining = MAX_INSPECTION_ITEMS;
+        for (index, arg) in args.iter().take(32).enumerate() {
+            if output.len() >= MAX_BYTES || remaining == 0 {
+                break;
+            }
+            if index != 0 {
+                output.push_str(", ");
+            }
+            render_value(arg, &mut output, 0, &mut remaining);
+        }
+        self.log_value(output);
     }
 
-    pub(super) fn log_call(&mut self, argv: &[Vec<u8>], result: &Result<RespFrame, String>) {
+    pub(super) fn log_call(
+        &mut self,
+        argv: &[Vec<u8>],
+        result: &Result<RespFrame, String>,
+        resp3: bool,
+    ) {
         if !self.step || self.detached {
             return;
         }
         let args = argv.iter().take(32).map(|a| text(a)).collect::<Vec<_>>();
         self.log(format!("<redis> {}", args.join(" ")));
-        let reply = match result {
-            Ok(frame) => format_resp_human(frame),
-            Err(e) => format!("{:?}", format!("-{}", text(e.as_bytes()))),
-        };
-        self.log_with_maxlen(format!("<reply> {reply}"));
+        let reply = command_reply(result, resp3);
+        self.log_value(format!("<reply> {reply}"));
     }
-}
 
-fn run_repl(
-    dbg_slot: &mut Option<Box<Session>>,
-    vm: &mut LuaState<'_>,
-    env: &Env,
-) -> Result<(), &'static str> {
-    let mut buf = [0; 4096];
-    loop {
-        let Some(dbg) = dbg_slot.as_mut() else {
-            return Ok(());
-        };
-        if dbg.expired() {
-            return Err("timeout during Lua debugging");
+    fn redis(&mut self, args: &[Vec<u8>], vm: &mut LuaState<'_>) -> Result<(), &'static str> {
+        // Reuse the script dispatch boundary: debugger commands have the same
+        // ACL, selected DB, read-only, OOM and propagation rules as redis.call.
+        let previous_reply = vm.debug_console_reply.replace(String::new());
+        let _ = vm.dispatch_script_argv(args, false);
+        let reply =
+            std::mem::replace(&mut vm.debug_console_reply, previous_reply).unwrap_or_default();
+        let args = args
+            .iter()
+            .take(32)
+            .map(|arg| text(arg))
+            .collect::<Vec<_>>();
+        self.log(format!("<redis> {}", args.join(" ")));
+        self.log_value(format!("<reply> {reply}"));
+        if vm.is_uncatchable_abort() {
+            Err("script stopped")
+        } else {
+            Ok(())
         }
-        if vm.script_must_stop() {
+    }
+
+    fn eval(&mut self, args: &[Vec<u8>], vm: &mut LuaState<'_>) -> Result<(), &'static str> {
+        // These caches identify names by their AST allocation addresses. Each
+        // console command owns a temporary chunk, so no cached name may cross
+        // its lifetime and alias a different identifier in the next command.
+        vm.global_cache = [None, None];
+        vm.field_cache = [None, None];
+        let source = args.join(&b' ');
+        if vm.charge_lua_memory(source.len()).is_err() {
             return Err("script stopped");
         }
-        let Some((argv, used)) = parse(&dbg.input)? else {
-            match dbg.stream.read(&mut buf) {
-                Ok(0) => dbg.detached = true,
-                Ok(n) => {
-                    if dbg.input.len() + n > MAX_BYTES {
-                        return Err("max client buffer reached");
-                    }
-                    dbg.input.extend_from_slice(&buf[..n]);
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(_) => dbg.detached = true,
-            }
-            if dbg.detached {
-                return Ok(());
-            }
-            continue;
-        };
-        dbg.input.drain(..used);
-        let (name, args) = argv.split_first().ok_or("protocol error")?;
-        if name.len() > 128 {
-            return Err("protocol error");
-        }
-        match name.to_ascii_lowercase().as_slice() {
-            b"h" | b"help" => dbg.help(),
-            b"s" | b"step" | b"n" | b"next" => {
-                dbg.step = true;
-                return Ok(());
-            }
-            b"c" | b"continue" => return Ok(()),
-            b"a" | b"abort" => return Err("script aborted for user request"),
-            b"m" | b"maxlen" => dbg.maxlen_cmd(args),
-            b"p" | b"print" => dbg.print(args, env, &vm.globals),
-            b"w" | b"whole" => dbg.list(1, MAX_SOURCE_LINES as u32),
-            b"l" | b"list" => {
-                let number = |i: usize| {
-                    args.get(i)
-                        .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
-                };
-                dbg.list(
-                    number(0).filter(|n| *n != 0).unwrap_or(dbg.current),
-                    number(1).unwrap_or(5),
-                );
-            }
-            b"b" | b"break" => dbg.breaks(args),
-            b"t" | b"trace" => dbg.trace(&vm.lua_frame_kinds),
-            b"e" | b"eval" => dbg.eval_cmd(args, vm)?,
-            b"r" | b"redis" if !args.is_empty() => {
-                let prev_step = dbg.step;
-                dbg.step = true;
-                vm.debugger = dbg_slot.take();
-                let _ = vm.dispatch_script_argv(args, true);
-                *dbg_slot = vm.debugger.take();
-                if let Some(d) = dbg_slot.as_mut() {
-                    d.step = prev_step;
-                }
-            }
-            _ => dbg.log(
-                "<error> Unknown Redis Lua debugger command or wrong number of arguments.".into(),
-            ),
-        }
-        if let Some(d) = dbg_slot.as_mut()
-            && !d.flush()
+        let mut expression = b"return ".to_vec();
+        expression.extend_from_slice(&source);
+        let body = match super::parse_lua_chunk_located(&expression)
+            .or_else(|_| super::parse_lua_chunk_located(&source))
         {
-            return Ok(());
+            Ok(body) => body,
+            Err((line, error)) => {
+                self.log_value(format!("<error> ldb_eval:{line}: {error}"));
+                return Ok(());
+            }
+        };
+        // Like Lua's loadbuffer, this is a fresh call frame. It sees KEYS,
+        // ARGV and the sandbox's globals, never the stopped frame's locals.
+        let function = LuaValue::function(LuaFunc {
+            params: Vec::new(),
+            body,
+            is_variadic: true,
+            captured_env: None,
+            env_table: Rc::new(RefCell::new(None)),
+            source_label: Some("ldb_eval".into()),
+            identity: super::next_function_identity(),
+        });
+        let previous_line = vm.current_line;
+        let previous_deadline = vm.debug_execution_deadline.replace(self.deadline);
+        let previous_error = vm.pending_error_value.take();
+        let previous_raw = std::mem::replace(&mut vm.pending_error_is_raw_body, false);
+        vm.next_check_at = 0;
+        // The debugger's protected call is a C-call boundary in Lua 5.1.
+        // A console expression must never suspend the stopped coroutine or
+        // leave continuation frames behind in the surrounding interpreter.
+        let result = vm.with_non_yieldable(|vm| {
+            vm.call_function(&function, &mut [], &mut Env::new(), &mut Vec::new())
+        });
+        // Clear before any return, including typed errors and authoritative
+        // aborts, while the temporary function still owns its identifier text.
+        vm.global_cache = [None, None];
+        vm.field_cache = [None, None];
+        let error_value = vm.pending_error_value.take();
+        vm.pending_error_value = previous_error;
+        vm.pending_error_is_raw_body = previous_raw;
+        vm.current_line = previous_line;
+        vm.debug_execution_deadline = previous_deadline;
+        if vm.is_uncatchable_abort() {
+            return Err("script stopped");
+        }
+        match result {
+            Ok(values) => self.log_value(format!(
+                "<retval> {}",
+                value(values.first().unwrap_or(&LuaValue::Nil))
+            )),
+            Err(error) if error == super::LUA_TYPED_ERROR_SENTINEL => {
+                self.log_value(format!(
+                    "<error> {}",
+                    value(error_value.as_ref().unwrap_or(&LuaValue::Nil))
+                ));
+            }
+            Err(error) => self.log_value(format!("<error> {error}")),
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, vm: &mut LuaState<'_>, env: &Env) -> Result<(), &'static str> {
+        let mut buf = [0; 4096];
+        loop {
+            if self.expired() {
+                return Err("timeout during Lua debugging");
+            }
+            if vm.script_must_stop() {
+                return Err("script stopped");
+            }
+            let Some((argv, used)) = parse(&self.input)? else {
+                match self.stream.read(&mut buf) {
+                    Ok(0) => self.detached = true,
+                    Ok(n) => {
+                        if self.input.len() + n > MAX_BYTES {
+                            return Err("max client buffer reached");
+                        }
+                        self.input.extend_from_slice(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => self.detached = true,
+                }
+                if self.detached {
+                    return Ok(());
+                }
+                continue;
+            };
+            self.input.drain(..used);
+            let (name, args) = argv.split_first().ok_or("protocol error")?;
+            if name.len() > 128 {
+                return Err("protocol error");
+            }
+            match name.to_ascii_lowercase().as_slice() {
+                b"h" | b"help" => self.help(),
+                b"s" | b"step" | b"n" | b"next" => {
+                    self.step = true;
+                    return Ok(());
+                }
+                b"c" | b"continue" => return Ok(()),
+                b"a" | b"abort" => return Err("script aborted for user request"),
+                b"p" | b"print" => self.print(args, env, &vm.globals),
+                b"e" | b"eval" => self.eval(args, vm)?,
+                b"r" | b"redis" if !args.is_empty() => self.redis(args, vm)?,
+                b"m" | b"maxlen" => self.maxlen(args),
+                b"w" | b"whole" => self.list(1, MAX_SOURCE_LINES as u32),
+                b"l" | b"list" => {
+                    let number = |i: usize| {
+                        args.get(i)
+                            .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
+                    };
+                    self.list(
+                        number(0).filter(|n| *n != 0).unwrap_or(self.current),
+                        number(1).unwrap_or(5),
+                    );
+                }
+                b"b" | b"break" => self.breaks(args),
+                b"t" | b"trace" => self.trace(&vm.lua_frame_kinds),
+                _ => self.log(
+                    "<error> Unknown Redis Lua debugger command or wrong number of arguments."
+                        .into(),
+                ),
+            }
+            if !self.flush() {
+                return Ok(());
+            }
         }
     }
 }
@@ -714,40 +821,36 @@ impl Drop for Session {
 impl LuaState<'_> {
     #[inline(never)]
     pub(super) fn debug_statement(&mut self, env: &Env) -> Result<(), String> {
-        let Some(dbg) = self.debugger.take() else {
+        let Some(mut dbg) = self.debugger.take() else {
             return Ok(());
         };
         let line = self.current_line;
         let breakpoint = dbg.breakpoints.contains(&line);
         let mut result = Ok(());
-        let mut dbg_slot = Some(dbg);
-        if let Some(d) = dbg_slot.as_mut()
-            && !d.detached
-            && (d.step || breakpoint || d.break_next)
-        {
-            let reason = if d.break_next {
+        if !dbg.detached && (dbg.step || breakpoint || dbg.break_next) {
+            let reason = if dbg.break_next {
                 "redis.breakpoint() called"
             } else if breakpoint {
                 "break point"
             } else {
                 "step over"
             };
-            d.step = false;
-            d.break_next = false;
-            d.current = line;
+            dbg.step = false;
+            dbg.break_next = false;
+            dbg.current = line;
             // Leave room for both stop records even if a loop filled the
             // buffer with redis.debug calls before reaching the breakpoint.
-            while d.logs.len() > MAX_LOG_LINES - 2 || d.logged_bytes > MAX_BYTES - 4352 {
-                let Some(last) = d.logs.pop() else {
+            while dbg.logs.len() > MAX_LOG_LINES - 2 || dbg.logged_bytes > MAX_BYTES - 4352 {
+                let Some(last) = dbg.logs.pop() else {
                     break;
                 };
-                d.logged_bytes -= last.len();
+                dbg.logged_bytes -= last.len();
             }
-            d.log(format!("* Stopped at {line}, stop reason = {reason}"));
-            d.source_line(line);
-            if !d.flush() {
-                d.detached = true;
-            } else if let Err(error) = run_repl(&mut dbg_slot, self, env) {
+            dbg.log(format!("* Stopped at {line}, stop reason = {reason}"));
+            dbg.source_line(line);
+            if !dbg.flush() {
+                dbg.detached = true;
+            } else if let Err(error) = dbg.wait(self, env) {
                 result = if self.is_uncatchable_abort() {
                     Err(self.stop_error.clone())
                 } else {
@@ -755,85 +858,92 @@ impl LuaState<'_> {
                 };
             }
         }
-        self.debugger = dbg_slot;
+        self.debugger = Some(dbg);
         result
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{LuaState, LuaTable, LuaValue};
     use super::{
-        DEFAULT_MAX_LEN, LDB_HELP_LINES, Request, Session, dispatch, format_resp_human, parse,
-        pending_replies, reject_digest, value,
+        LDB_HELP_LINES, Request, Session, begin, dispatch, parse, pending_replies, reject_digest,
+        reply_value, value,
     };
-    use crate::lua_eval::{LuaTable, LuaValue};
     use fr_protocol::RespFrame;
+    use fr_store::Store;
     use std::net::{TcpListener, TcpStream};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    fn test_session(source: &[&str]) -> Session {
+    fn console() -> (Box<Session>, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stream = TcpStream::connect(addr).unwrap();
-        let _accepted = listener.accept().unwrap();
-        Session {
-            stream,
-            deadline: Instant::now() + Duration::from_secs(60),
-            source: source.iter().map(|s| (*s).to_string()).collect(),
-            current: 2,
-            breakpoints: Vec::new(),
-            step: true,
-            break_next: false,
-            maxlen: DEFAULT_MAX_LEN,
-            maxlen_hint_sent: false,
-            input: Vec::new(),
-            logs: Vec::new(),
-            logged_bytes: 0,
-            detached: true,
-        }
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stream = listener.accept().unwrap().0;
+        let mut session = None;
+        dispatch(
+            Request::Eval {
+                isolated: false,
+                stream: Some(stream),
+            },
+            || {
+                session = begin(b"return 1").unwrap().map(|(session, _)| session);
+                RespFrame::Integer(1)
+            },
+        );
+        let mut session = session.unwrap();
+        // These tests inspect queued console output without driving the REPL.
+        // Disable only the end-of-session socket write during teardown.
+        session.detached = true;
+        (session, peer)
     }
 
     #[test]
-    fn format_resp_human_covers_scalars_aggregates_and_depth_limit() {
+    fn reply_value_covers_scalars_aggregates_and_depth_limit() {
         assert_eq!(
-            format_resp_human(&RespFrame::SimpleString("OK".into())),
+            reply_value(&RespFrame::SimpleString("OK".into()), false),
             "\"+OK\""
         );
         assert_eq!(
-            format_resp_human(&RespFrame::Error("ERR boom".into())),
+            reply_value(&RespFrame::Error("ERR boom".into()), false),
             "\"-ERR boom\""
         );
-        assert_eq!(format_resp_human(&RespFrame::Integer(42)), "42");
-        assert_eq!(format_resp_human(&RespFrame::BulkString(None)), "NULL");
-        assert_eq!(format_resp_human(&RespFrame::Bool(true)), "#true");
-        assert_eq!(format_resp_human(&RespFrame::Bool(false)), "#false");
+        assert_eq!(reply_value(&RespFrame::Integer(42), false), "42");
+        assert_eq!(reply_value(&RespFrame::BulkString(None), false), "NULL");
+        assert_eq!(reply_value(&RespFrame::Bool(true), true), "#true");
+        assert_eq!(reply_value(&RespFrame::Bool(false), true), "#false");
         assert_eq!(
-            format_resp_human(&RespFrame::Double("1.5".into())),
+            reply_value(&RespFrame::Double("1.5".into()), true),
             "(double) 1.5"
         );
         assert_eq!(
-            format_resp_human(&RespFrame::Array(Some(vec![
-                RespFrame::Integer(1),
-                RespFrame::BulkString(Some(b"hi".to_vec())),
-            ]))),
+            reply_value(
+                &RespFrame::Array(Some(vec![
+                    RespFrame::Integer(1),
+                    RespFrame::BulkString(Some(b"hi".to_vec())),
+                ])),
+                false,
+            ),
             "[1,\"hi\"]"
         );
         assert_eq!(
-            format_resp_human(&RespFrame::Set(Some(vec![RespFrame::Integer(7)]))),
+            reply_value(&RespFrame::Set(Some(vec![RespFrame::Integer(7)])), true),
             "~(7)"
         );
         assert_eq!(
-            format_resp_human(&RespFrame::Map(Some(vec![(
-                RespFrame::BulkString(Some(b"k".to_vec())),
-                RespFrame::Integer(9),
-            )]))),
+            reply_value(
+                &RespFrame::Map(Some(vec![(
+                    RespFrame::BulkString(Some(b"k".to_vec())),
+                    RespFrame::Integer(9),
+                )])),
+                true,
+            ),
             "{\"k\" => 9}"
         );
         let mut deep = RespFrame::Integer(1);
         for _ in 0..16 {
             deep = RespFrame::Array(Some(vec![deep]));
         }
-        assert!(format_resp_human(&deep).contains("<max depth>"));
+        assert!(reply_value(&deep, false).contains("<max recursion level reached!>"));
     }
 
     #[test]
@@ -862,8 +972,13 @@ mod tests {
 
     #[test]
     fn maxlen_help_and_nested_trace_match_upstream_behavior() {
-        let mut s = test_session(&["local function f()", "  return 1", "end", "return f()"]);
-        s.maxlen_cmd(&[]);
+        let (mut s, _peer) = console();
+        s.source = ["local function f()", "  return 1", "end", "return f()"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        s.current = 2;
+        s.maxlen(&[]);
         assert_eq!(
             s.logs.last().map(String::as_str),
             Some("<value> replies are truncated at 256 bytes.")
@@ -872,7 +987,7 @@ mod tests {
         s.logged_bytes = 0;
 
         let long_entry = format!("<value> {}", "x".repeat(300));
-        s.log_with_maxlen(long_entry);
+        s.log_value(long_entry);
         assert_eq!(s.logs.len(), 2);
         assert!(s.logs[0].ends_with(" ..."));
         assert!(s.logs[1].contains("Use 'maxlen 0'"));
@@ -880,17 +995,17 @@ mod tests {
         s.logged_bytes = 0;
 
         // Hint is sent only once per session.
-        s.log_with_maxlen(format!("<value> {}", "y".repeat(300)));
+        s.log_value(format!("<value> {}", "y".repeat(300)));
         assert_eq!(s.logs.len(), 1);
         s.logs.clear();
         s.logged_bytes = 0;
 
-        s.maxlen_cmd(&[b"20".to_vec()]);
+        s.maxlen(&[b"20".to_vec()]);
         assert_eq!(
             s.logs.last().map(String::as_str),
             Some("<value> replies are truncated at 60 bytes.")
         );
-        s.maxlen_cmd(&[b"0".to_vec()]);
+        s.maxlen(&[b"0".to_vec()]);
         assert_eq!(
             s.logs.last().map(String::as_str),
             Some("<value> replies are unlimited.")
@@ -914,6 +1029,263 @@ mod tests {
                 "   4   return f()",
             ]
         );
+    }
+
+    #[test]
+    fn debugger_eval_uses_a_fresh_callframe_and_preserves_script_state() {
+        let (mut session, _peer) = console();
+        let mut store = Store::new();
+        let mut vm = LuaState::new(&mut store, 0);
+        vm.execute(b"return 1").unwrap();
+        vm.set_keys_argv(
+            vec![LuaValue::Str(b"key".to_vec())],
+            vec![LuaValue::Str(b"arg".to_vec())],
+        );
+        vm.current_line = 23;
+        for (source, expected) in [
+            ("1 + 2", "<retval> 3"),
+            ("return KEYS[1] .. ARGV[1]", "<retval> \"keyarg\""),
+            ("local n = 7", "<retval> nil"),
+            ("{1, {2, 3}}", "<retval> {1; {2; 3}}"),
+            (
+                "redis.call('SET', KEYS[1], 'console')",
+                "<retval> {[\"ok\"]=\"OK\"}",
+            ),
+        ] {
+            session
+                .eval(&[source.as_bytes().to_vec()], &mut vm)
+                .unwrap();
+            assert_eq!(session.logs.pop().as_deref(), Some(expected), "{source}");
+            assert_eq!(vm.current_line, 23);
+            assert!(vm.debug_execution_deadline.is_none());
+        }
+        session.eval(&[b"n".to_vec()], &mut vm).unwrap();
+        assert!(
+            session
+                .logs
+                .pop()
+                .unwrap()
+                .contains("nonexistent global variable 'n'")
+        );
+        session
+            .eval(&[b"this is not Lua".to_vec()], &mut vm)
+            .unwrap();
+        assert!(
+            session
+                .logs
+                .pop()
+                .unwrap()
+                .starts_with("<error> ldb_eval:1:")
+        );
+        session
+            .eval(&[b"error({why=7})".to_vec()], &mut vm)
+            .unwrap();
+        assert!(session.logs.pop().unwrap().starts_with("<error>"));
+        assert!(vm.pending_error_value.is_none());
+        assert!(!vm.is_uncatchable_abort());
+        assert_eq!(vm.store.get(b"key", 0).unwrap(), Some(b"console".to_vec()));
+    }
+
+    #[test]
+    fn debugger_eval_drops_temporary_identifier_caches_between_commands() {
+        let (mut session, _peer) = console();
+        let mut store = Store::new();
+        let mut vm = LuaState::new(&mut store, 0);
+        assert!(matches!(
+            vm.execute(b"return assert(math.abs(-7))").unwrap(),
+            LuaValue::Number(7.0)
+        ));
+        // Real global and field reads populate both identity caches. Console
+        // parsing must not inherit entries from an earlier temporary chunk.
+        assert!(vm.global_cache.iter().any(Option::is_some));
+        assert!(vm.field_cache.iter().any(Option::is_some));
+
+        for (source, expected) in [
+            (
+                "rawget(math, 'pi') > 3 and math.log(1) == 0",
+                "<retval> true",
+            ),
+            ("assert(math.abs(-11))", "<retval> 11"),
+            ("error({n=math.abs(-13)})", "<error> {[\"n\"]=13}"),
+            ("math.log(1)", "<retval> 0"),
+        ] {
+            session
+                .eval(&[source.as_bytes().to_vec()], &mut vm)
+                .unwrap();
+            assert_eq!(session.logs.pop().as_deref(), Some(expected), "{source}");
+            // assert/rawget and abs/log have equal-length names. Their AST
+            // allocations may be reused, but a stale cache hit must never
+            // substitute the old builtin. Check the lifetime invariant too,
+            // so this regression does not depend on allocator reuse timing.
+            assert!(vm.global_cache.iter().all(Option::is_none), "{source}");
+            assert!(vm.field_cache.iter().all(Option::is_none), "{source}");
+        }
+
+        vm.execute(b"return assert(math.abs(-7))").unwrap();
+        session.eval(&[b"return ?".to_vec()], &mut vm).unwrap();
+        assert!(
+            session
+                .logs
+                .pop()
+                .unwrap()
+                .starts_with("<error> ldb_eval:1:")
+        );
+        assert!(vm.global_cache.iter().all(Option::is_none));
+        assert!(vm.field_cache.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn debugger_commands_obey_read_only_and_uncatchable_deadline_guards() {
+        let (mut session, _peer) = console();
+        session.detached = false;
+        let mut store = Store::new();
+        store.script_read_only = true;
+        let mut vm = LuaState::new(&mut store, 0);
+        vm.execute(b"return 1").unwrap();
+        session
+            .redis(
+                &[b"SET".to_vec(), b"key".to_vec(), b"value".to_vec()],
+                &mut vm,
+            )
+            .unwrap();
+        assert!(
+            session
+                .logs
+                .iter()
+                .any(|s| s.contains("Write commands are not allowed from read-only scripts"))
+        );
+        assert!(!vm.store.exists_no_stat(b"key", 0));
+        session
+            .eval(&[b"redis.call('SET','key','value')".to_vec()], &mut vm)
+            .unwrap();
+        assert!(!vm.store.exists_no_stat(b"key", 0));
+        session.deadline = Instant::now();
+        assert!(
+            session
+                .eval(
+                    &[b"pcall(function() while true do end end)".to_vec()],
+                    &mut vm
+                )
+                .is_err()
+        );
+        assert!(vm.is_uncatchable_abort());
+        assert!(vm.stop_error.contains("timeout during Lua debugging"));
+        session.detached = true;
+    }
+
+    #[test]
+    fn debugger_redis_preserves_native_integer_and_null_array_replies() {
+        let (mut session, _peer) = console();
+        let mut store = Store::new();
+        store.dispatch_client_ctx.db_index = 3;
+        let mut vm = LuaState::new(&mut store, 0);
+        vm.execute(b"return 1").unwrap();
+        session
+            .redis(
+                &[
+                    b"INCRBY".to_vec(),
+                    b"counter".to_vec(),
+                    b"9007199254740993".to_vec(),
+                ],
+                &mut vm,
+            )
+            .unwrap();
+        assert_eq!(session.logs.last().unwrap(), "<reply> 9007199254740993");
+        assert!(!vm.store.exists_no_stat(b"counter", 0));
+        assert_eq!(
+            vm.store
+                .get(&fr_store::encode_db_key(3, b"counter"), 0)
+                .unwrap(),
+            Some(b"9007199254740993".to_vec())
+        );
+        vm.resp_version = 3;
+        session
+            .redis(
+                &[b"MGET".to_vec(), b"missing".to_vec(), b"counter".to_vec()],
+                &mut vm,
+            )
+            .unwrap();
+        assert_eq!(
+            session.logs.last().unwrap(),
+            "<reply> [(null),\"9007199254740993\"]"
+        );
+        assert!(vm.debug_console_reply.is_none());
+    }
+
+    #[test]
+    fn debugger_eval_cannot_suspend_the_stopped_coroutine() {
+        let (mut session, _peer) = console();
+        let mut store = Store::new();
+        let mut vm = LuaState::new(&mut store, 0);
+        let LuaValue::Coroutine(coroutine) = vm
+            .execute(b"return coroutine.create(function() return 7 end)")
+            .unwrap()
+        else {
+            panic!("expected a coroutine");
+        };
+        vm.current_coroutine = Some(coroutine.clone());
+        session
+            .eval(&[b"coroutine.yield(42)".to_vec()], &mut vm)
+            .unwrap();
+        assert!(
+            session
+                .logs
+                .last()
+                .unwrap()
+                .contains("attempt to yield across metamethod/C-call boundary")
+        );
+        assert!(vm.pending_yield.is_none());
+        assert!(vm.unwinding_frames.is_empty());
+        assert_eq!(vm.non_yieldable_depth, 0);
+        vm.current_coroutine = None;
+        assert!(matches!(
+            vm.resume_coroutine(&coroutine, &[]).unwrap().as_slice(),
+            [LuaValue::Bool(true), LuaValue::Number(7.0)]
+        ));
+    }
+
+    #[test]
+    fn debugger_inspection_is_binary_safe_and_bounded_for_cycles_and_long_values() {
+        assert_eq!(
+            value(&LuaValue::Str(vec![0, b'\n', 255, b'"', b'\\'])),
+            "\"\\x00\\n\\xff\\\"\\\\\""
+        );
+        let table = LuaTable::new();
+        table.set(
+            LuaValue::Str(b"self".to_vec()),
+            LuaValue::Table(table.clone()),
+        );
+        let cyclic = value(&LuaValue::Table(table.clone()));
+        assert!(cyclic.contains("<max recursion level reached!>"));
+        assert!(cyclic.len() < 512);
+        table.set(LuaValue::Str(b"self".to_vec()), LuaValue::Nil);
+        assert_eq!(
+            reply_value(
+                &RespFrame::Array(Some(vec![
+                    RespFrame::Integer(3),
+                    RespFrame::BulkString(Some(b"x".to_vec()))
+                ])),
+                false
+            ),
+            "[3,\"x\"]"
+        );
+        let (mut session, _peer) = console();
+        session.maxlen(&[b"20".to_vec()]);
+        assert_eq!(session.maxlen, 60);
+        session.logs.clear();
+        session.logged_bytes = 0;
+        session.log_value(format!(
+            "<value> {}",
+            value(&LuaValue::Str(vec![b'x'; 300]))
+        ));
+        assert_eq!(session.logs[0].len(), 64);
+        assert!(session.logs[0].ends_with(" ..."));
+        session.maxlen(&[b"0".to_vec()]);
+        session.log_value(format!(
+            "<value> {}",
+            value(&LuaValue::Str(vec![b'x'; 300]))
+        ));
+        assert_eq!(session.logs.last().unwrap().len(), 310);
     }
 
     #[test]

@@ -846,27 +846,34 @@ enum CoroutineFrame {
     },
     /// Resume `while <yielded> do <body> end`.
     WhileCond {
+        line: u32,
         cond: Expr,
         body: Block,
     },
     /// Resume `while <cond> do <body> end` after its body completed.
     WhileAfterBody {
+        line: u32,
         cond: Expr,
         body: Block,
     },
     /// Resume `repeat <body> until <yielded>` (body scope is still pushed on `env`).
     RepeatCond {
+        line: u32,
+        condition_line: u32,
         body: Block,
         cond: Expr,
     },
     /// Resume `repeat <body> until <cond>` after its body completed (body scope still pushed).
     RepeatAfterBody {
+        line: u32,
+        condition_line: u32,
         body: Block,
         cond: Expr,
     },
     /// Resume `for name = start, stop, step do <body> end` after its body completed
     /// (loop scope is still pushed on `env`).
     NumericForAfterBody {
+        line: u32,
         name: String,
         stop: f64,
         step: f64,
@@ -875,6 +882,7 @@ enum CoroutineFrame {
     },
     /// Resume `for <names> in <iter_exprs> do <body> end` after `<iter_exprs>` yielded.
     GenericForIter {
+        line: u32,
         names: Vec<String>,
         prefix: Vec<LuaValue>,
         remaining: Vec<Expr>,
@@ -884,6 +892,7 @@ enum CoroutineFrame {
     /// Resume `for <names> in ... do <body> end` after its body completed
     /// (iteration scope is still pushed on `env`).
     GenericForAfterBody {
+        line: u32,
         names: Vec<String>,
         iter_fn: LuaValue,
         state: LuaValue,
@@ -2745,7 +2754,7 @@ pub enum Stmt {
     NumericFor(Rc<str>, Expr, Expr, Option<Expr>, Block),
     GenericFor(Vec<String>, Vec<Expr>, Block),
     While(Expr, Block),
-    Repeat(Block, Expr),
+    Repeat(Block, Expr, u32),
     DoBlock(Block),
     Return(Vec<Expr>),
     Break,
@@ -3004,9 +3013,10 @@ impl Parser {
         let body_result = self.parse_block();
         self.loop_depth -= 1;
         let body = body_result?;
+        let condition_line = self.cur_line();
         self.check_match(&Token::Until, "repeat", opener_line)?;
         let cond = self.parse_expr()?;
-        Ok(Stmt::Repeat(body, cond))
+        Ok(Stmt::Repeat(body, cond, condition_line))
     }
 
     fn parse_for(&mut self) -> Result<Stmt, String> {
@@ -3690,7 +3700,7 @@ impl LocalResolver {
                 self.resolve_expr(cond);
                 self.resolve_child_block(body);
             }
-            Stmt::Repeat(body, cond) => {
+            Stmt::Repeat(body, cond, _) => {
                 self.enter_scope();
                 self.resolve_stmts(body);
                 self.resolve_expr(cond);
@@ -4002,6 +4012,11 @@ const DEFAULT_LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 pub struct LuaState<'a> {
     pub store: &'a mut Store,
     debugger: Option<Box<debugger::Session>>,
+    /// Interactive eval temporarily lends the Session out of the VM. Its
+    /// execution deadline must remain active while that expression runs.
+    debug_execution_deadline: Option<Instant>,
+    /// Preserve the native Redis reply for an interactive debugger command.
+    debug_console_reply: Option<String>,
     pub now_ms: u64,
     globals: LuaGlobals,
     /// (frankenredis-j02x9) Set to true at the start of execute(); once
@@ -4244,6 +4259,10 @@ pub struct LuaState<'a> {
     /// the real line into the `user_script:N:` error prefix at the uncaught-
     /// error boundary (default 1 == upstream chunk start). (frankenredis-m7oy8)
     current_line: u32,
+    /// Last delivered debugger line event. Lua emits line hooks on a new
+    /// source line, function entry, or a loop back edge, not for every
+    /// statement separated by a semicolon on one source line.
+    debug_last_line: Option<u32>,
     /// True iff exec_stmt is currently dispatching a bare
     /// Stmt::Expression (a stmt that's a single discarded-result
     /// expression). Combined with nested_exec_stmts_depth == 0,
@@ -6393,7 +6412,11 @@ impl<'a> LuaState<'a> {
         }
         // Continue and a disconnected client both leave the command loop.
         // Keep the session deadline in force while the script runs freely.
-        if self.debugger.as_ref().is_some_and(|dbg| dbg.expired()) {
+        if self.debugger.as_ref().is_some_and(|dbg| dbg.expired())
+            || self
+                .debug_execution_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             let _ =
                 self.abort_with_reason(LuaAbortReason::Debugger, "timeout during Lua debugging");
             return true;
@@ -6552,6 +6575,8 @@ impl<'a> LuaState<'a> {
             globals,
             globals_locked: false,
             debugger: None,
+            debug_execution_deadline: None,
+            debug_console_reply: None,
             registered_functions: Vec::new(),
             registered_callbacks: Vec::new(),
             resp_version: 2,
@@ -6587,6 +6612,7 @@ impl<'a> LuaState<'a> {
             busy_command: &[],
             load_deadline: None,
             current_line: 1,
+            debug_last_line: None,
             rng_seed,
             lua_random,
             script_started_at: None,
@@ -6937,6 +6963,18 @@ impl<'a> LuaState<'a> {
         self.exec_stmts_with_scope_flag(stmts, 0, false, env, varargs)
     }
 
+    fn debug_line(&mut self, line: u32, back_edge: bool, env: &mut Env) -> Result<(), String> {
+        if self.debugger.is_none() {
+            return Ok(());
+        }
+        self.current_line = line;
+        if !back_edge && self.debug_last_line == Some(line) {
+            return Ok(());
+        }
+        self.debug_last_line = Some(line);
+        self.debug_statement(env)
+    }
+
     fn exec_stmts_with_scope_flag(
         &mut self,
         stmts: &[(u32, Stmt)],
@@ -6955,7 +6993,7 @@ impl<'a> LuaState<'a> {
                 break;
             }
             if self.debugger.is_some()
-                && let Err(error) = self.debug_statement(env)
+                && let Err(error) = self.debug_line(*line, false, env)
             {
                 outcome = Err(error);
                 break;
@@ -7145,6 +7183,7 @@ impl<'a> LuaState<'a> {
     /// the coroutine resume path.
     fn run_generic_for_from_iter_vals(
         &mut self,
+        line: u32,
         names: &[String],
         iter_vals: Vec<LuaValue>,
         body: &[(u32, Stmt)],
@@ -7154,17 +7193,21 @@ impl<'a> LuaState<'a> {
         let iter_fn = iter_vals.first().cloned().unwrap_or(LuaValue::Nil);
         let state = iter_vals.get(1).cloned().unwrap_or(LuaValue::Nil);
         let control = iter_vals.get(2).cloned().unwrap_or(LuaValue::Nil);
-        self.run_generic_for_loop(names, iter_fn, state, control, body, env, varargs)
+        self.run_generic_for_loop(
+            line, names, iter_fn, state, control, body, false, env, varargs,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_generic_for_loop(
         &mut self,
+        line: u32,
         names: &[String],
         iter_fn: LuaValue,
         mut state: LuaValue,
         mut control: LuaValue,
         body: &[(u32, Stmt)],
+        mut back_edge: bool,
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
@@ -7176,6 +7219,9 @@ impl<'a> LuaState<'a> {
             self.iterations += 1;
             if self.iterations >= self.next_check_at && self.script_must_stop() {
                 return Err(self.stop_error.clone());
+            }
+            if self.debugger.is_some() {
+                self.debug_line(line, back_edge, env)?;
             }
             let mut iter_args = vec![state.clone(), control.clone()];
             // Lua 5.1 `lvm.c::OP_TFORLOOP` invokes the generic-for iterator
@@ -7211,6 +7257,7 @@ impl<'a> LuaState<'a> {
                 Ok(cf) => cf,
                 Err(err) if self.is_active_yield(&err) => {
                     self.push_unwind_frame(CoroutineFrame::GenericForAfterBody {
+                        line,
                         names: names.to_vec(),
                         iter_fn,
                         state,
@@ -7234,6 +7281,7 @@ impl<'a> LuaState<'a> {
                 ControlFlow::TailCall(tc) => return Ok(ControlFlow::TailCall(tc)),
                 ControlFlow::None => {}
             }
+            back_edge = true;
         }
         Ok(ControlFlow::None)
     }
@@ -7474,8 +7522,10 @@ impl<'a> LuaState<'a> {
     #[inline(never)]
     fn exec_while_stmt(
         &mut self,
+        line: u32,
         cond: &Expr,
         body: &[(u32, Stmt)],
+        mut back_edge: bool,
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
@@ -7484,10 +7534,14 @@ impl<'a> LuaState<'a> {
             if self.iterations >= self.next_check_at && self.script_must_stop() {
                 return Err(self.stop_error.clone());
             }
+            if self.debugger.is_some() {
+                self.debug_line(line, back_edge, env)?;
+            }
             let cv = match self.eval_expr(cond, env, varargs) {
                 Ok(cv) => cv,
                 Err(err) if self.is_active_yield(&err) => {
                     self.push_unwind_frame(CoroutineFrame::WhileCond {
+                        line,
                         cond: cond.clone(),
                         body: body.to_vec(),
                     });
@@ -7508,6 +7562,7 @@ impl<'a> LuaState<'a> {
                 Ok(ControlFlow::None) => {}
                 Err(err) if self.is_active_yield(&err) => {
                     self.push_unwind_frame(CoroutineFrame::WhileAfterBody {
+                        line,
                         cond: cond.clone(),
                         body: body.to_vec(),
                     });
@@ -7515,16 +7570,21 @@ impl<'a> LuaState<'a> {
                 }
                 Err(err) => return Err(err),
             }
+            back_edge = true;
         }
         Ok(ControlFlow::None)
     }
 
     /// (frankenredis-lua-call-depth-ug22x) See `exec_while_stmt`: same reason, same cycle.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn exec_repeat_stmt(
         &mut self,
+        line: u32,
+        condition_line: u32,
         body: &[(u32, Stmt)],
         cond: &Expr,
+        mut back_edge: bool,
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
@@ -7533,6 +7593,9 @@ impl<'a> LuaState<'a> {
             if self.iterations >= self.next_check_at && self.script_must_stop() {
                 return Err(self.stop_error.clone());
             }
+            if self.debugger.is_some() {
+                self.debug_line(line, back_edge, env)?;
+            }
             env.push_scope();
             let cf = match self.exec_stmts(body, env, varargs) {
                 Ok(cf) => cf,
@@ -7540,6 +7603,8 @@ impl<'a> LuaState<'a> {
                     // Keep body scope live on `env` until `RepeatAfterBody` evaluates `cond`
                     // or pops it on `break`/`return`.
                     self.push_unwind_frame(CoroutineFrame::RepeatAfterBody {
+                        line,
+                        condition_line,
                         body: body.to_vec(),
                         cond: cond.clone(),
                     });
@@ -7568,12 +7633,20 @@ impl<'a> LuaState<'a> {
                 }
                 ControlFlow::None => {}
             }
+            if self.debugger.is_some()
+                && let Err(err) = self.debug_line(condition_line, false, env)
+            {
+                env.pop_scope();
+                return Err(err);
+            }
             let cv = match self.eval_expr(cond, env, varargs) {
                 Ok(cv) => cv,
                 Err(err) if self.is_active_yield(&err) => {
                     // Body scope stays pushed so `cond` sees body locals across resume;
                     // `RepeatCond` pops it once `cond` resolves.
                     self.push_unwind_frame(CoroutineFrame::RepeatCond {
+                        line,
+                        condition_line,
                         body: body.to_vec(),
                         cond: cond.clone(),
                     });
@@ -7588,6 +7661,7 @@ impl<'a> LuaState<'a> {
             if cv.is_truthy() {
                 break;
             }
+            back_edge = true;
         }
         Ok(ControlFlow::None)
     }
@@ -7602,6 +7676,7 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
+        let line = self.current_line;
         let iter_vals = if self.current_coroutine.is_some() {
             match self.eval_expr_list_yieldable(iter_exprs, env, varargs)? {
                 ExprListYieldable::Values(v) => v,
@@ -7611,6 +7686,7 @@ impl<'a> LuaState<'a> {
                     yield_was_last,
                 } => {
                     self.push_unwind_frame(CoroutineFrame::GenericForIter {
+                        line,
                         names: names.to_vec(),
                         prefix,
                         remaining,
@@ -7623,13 +7699,14 @@ impl<'a> LuaState<'a> {
         } else {
             self.eval_expr_list(iter_exprs, env, varargs)?
         };
-        self.run_generic_for_from_iter_vals(names, iter_vals, body, env, varargs)
+        self.run_generic_for_from_iter_vals(line, names, iter_vals, body, env, varargs)
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn exec_numeric_for_loop_from(
         &mut self,
+        line: u32,
         name: &str,
         stop: f64,
         step: f64,
@@ -7639,6 +7716,7 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
+        let mut back_edge = scope_open;
         loop {
             self.iterations += 1;
             if self.iterations >= self.next_check_at && self.script_must_stop() {
@@ -7646,6 +7724,14 @@ impl<'a> LuaState<'a> {
                     env.pop_scope();
                 }
                 return Err(self.stop_error.clone());
+            }
+            if self.debugger.is_some()
+                && let Err(err) = self.debug_line(line, back_edge, env)
+            {
+                if scope_open {
+                    env.pop_scope();
+                }
+                return Err(err);
             }
             if (step > 0.0 && current > stop) || (step < 0.0 && current < stop) {
                 break;
@@ -7663,6 +7749,7 @@ impl<'a> LuaState<'a> {
                     // Keep loop scope live on `env` until `NumericForAfterBody` finishes
                     // or pops it on `break`/`return`.
                     self.push_unwind_frame(CoroutineFrame::NumericForAfterBody {
+                        line,
                         name: name.to_string(),
                         stop,
                         step,
@@ -7692,6 +7779,7 @@ impl<'a> LuaState<'a> {
                 ControlFlow::None => {}
             }
             current += step;
+            back_edge = true;
         }
         if scope_open {
             env.pop_scope();
@@ -7711,6 +7799,7 @@ impl<'a> LuaState<'a> {
         env: &mut Env,
         varargs: &mut Vec<LuaValue>,
     ) -> Result<ControlFlow, String> {
+        let line = self.current_line;
         let s = self
             .eval_expr(start, env, varargs)?
             .to_number()
@@ -7732,7 +7821,7 @@ impl<'a> LuaState<'a> {
         {
             return result;
         }
-        self.exec_numeric_for_loop_from(name.as_ref(), e, st, body, s, false, env, varargs)
+        self.exec_numeric_for_loop_from(line, name.as_ref(), e, st, body, s, false, env, varargs)
     }
 
     fn exec_if_branches(
@@ -8016,8 +8105,18 @@ impl<'a> LuaState<'a> {
             Stmt::If(branches, else_body) => {
                 self.exec_if_branches(branches, else_body, env, varargs)
             }
-            Stmt::While(cond, body) => self.exec_while_stmt(cond, body, env, varargs),
-            Stmt::Repeat(body, cond) => self.exec_repeat_stmt(body, cond, env, varargs),
+            Stmt::While(cond, body) => {
+                self.exec_while_stmt(self.current_line, cond, body, false, env, varargs)
+            }
+            Stmt::Repeat(body, cond, condition_line) => self.exec_repeat_stmt(
+                self.current_line,
+                *condition_line,
+                body,
+                cond,
+                false,
+                env,
+                varargs,
+            ),
             // (frankenredis-lua-call-depth-ug22x) EXTRACTED, and the note that stood here
             // was WRONG about magnitude. It said this arm was "why" exec_stmt costs 1264 B.
             // Measured after moving it out: exec_stmt 1264 -> 1136, so NumericFor accounted for
@@ -10317,7 +10416,7 @@ impl<'a> LuaState<'a> {
                         Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                     }
                 }
-                CoroutineFrame::WhileCond { cond, body } => {
+                CoroutineFrame::WhileCond { line, cond, body } => {
                     let cond_val = match signal {
                         ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
                         ResumeSignal::Flow(_) => LuaValue::Nil,
@@ -10336,7 +10435,7 @@ impl<'a> LuaState<'a> {
                                 signal = ResumeSignal::Flow(ControlFlow::TailCall(tc));
                             }
                             Ok(ControlFlow::None) => {
-                                match self.exec_while_stmt(&cond, &body, env, varargs) {
+                                match self.exec_while_stmt(line, &cond, &body, true, env, varargs) {
                                     Ok(cf) => signal = ResumeSignal::Flow(cf),
                                     Err(err) if self.is_active_yield(&err) => {
                                         let values = self.pending_yield.take().unwrap_or_default();
@@ -10353,7 +10452,11 @@ impl<'a> LuaState<'a> {
                             }
                             Err(err) if self.is_active_yield(&err) => {
                                 let values = self.pending_yield.take().unwrap_or_default();
-                                frames.push_front(CoroutineFrame::WhileAfterBody { cond, body });
+                                frames.push_front(CoroutineFrame::WhileAfterBody {
+                                    line,
+                                    cond,
+                                    body,
+                                });
                                 prepend_unwound(self, &mut frames);
                                 self.call_depth = base_call_depth;
                                 self.lua_frame_kinds.truncate(base_kind_len);
@@ -10364,7 +10467,7 @@ impl<'a> LuaState<'a> {
                         }
                     }
                 }
-                CoroutineFrame::WhileAfterBody { cond, body } => match signal {
+                CoroutineFrame::WhileAfterBody { line, cond, body } => match signal {
                     ResumeSignal::Flow(ControlFlow::Break) => {
                         signal = ResumeSignal::Flow(ControlFlow::None);
                     }
@@ -10375,7 +10478,7 @@ impl<'a> LuaState<'a> {
                         signal = ResumeSignal::Flow(ControlFlow::TailCall(tc));
                     }
                     ResumeSignal::Flow(ControlFlow::None) | ResumeSignal::Value(_) => {
-                        match self.exec_while_stmt(&cond, &body, env, varargs) {
+                        match self.exec_while_stmt(line, &cond, &body, true, env, varargs) {
                             Ok(cf) => signal = ResumeSignal::Flow(cf),
                             Err(err) if self.is_active_yield(&err) => {
                                 let values = self.pending_yield.take().unwrap_or_default();
@@ -10389,7 +10492,12 @@ impl<'a> LuaState<'a> {
                         }
                     }
                 },
-                CoroutineFrame::RepeatCond { body, cond } => {
+                CoroutineFrame::RepeatCond {
+                    line,
+                    condition_line,
+                    body,
+                    cond,
+                } => {
                     let cond_val = match signal {
                         ResumeSignal::Value(v) => v.into_iter().next().unwrap_or(LuaValue::Nil),
                         ResumeSignal::Flow(_) => LuaValue::Nil,
@@ -10398,7 +10506,15 @@ impl<'a> LuaState<'a> {
                     if cond_val.is_truthy() {
                         signal = ResumeSignal::Flow(ControlFlow::None);
                     } else {
-                        match self.exec_repeat_stmt(&body, &cond, env, varargs) {
+                        match self.exec_repeat_stmt(
+                            line,
+                            condition_line,
+                            &body,
+                            &cond,
+                            true,
+                            env,
+                            varargs,
+                        ) {
                             Ok(cf) => signal = ResumeSignal::Flow(cf),
                             Err(err) if self.is_active_yield(&err) => {
                                 let values = self.pending_yield.take().unwrap_or_default();
@@ -10412,7 +10528,12 @@ impl<'a> LuaState<'a> {
                         }
                     }
                 }
-                CoroutineFrame::RepeatAfterBody { body, cond } => match signal {
+                CoroutineFrame::RepeatAfterBody {
+                    line,
+                    condition_line,
+                    body,
+                    cond,
+                } => match signal {
                     ResumeSignal::Flow(ControlFlow::Break) => {
                         env.pop_scope();
                         signal = ResumeSignal::Flow(ControlFlow::None);
@@ -10426,11 +10547,22 @@ impl<'a> LuaState<'a> {
                         signal = ResumeSignal::Flow(ControlFlow::TailCall(tc));
                     }
                     ResumeSignal::Flow(ControlFlow::None) | ResumeSignal::Value(_) => {
+                        if self.debugger.is_some()
+                            && let Err(err) = self.debug_line(condition_line, false, env)
+                        {
+                            env.pop_scope();
+                            return Err(rewrite_and_restore_on_err(self, err, &frames));
+                        }
                         let cv = match self.eval_expr(&cond, env, varargs) {
                             Ok(cv) => cv,
                             Err(err) if self.is_active_yield(&err) => {
                                 let values = self.pending_yield.take().unwrap_or_default();
-                                frames.push_front(CoroutineFrame::RepeatCond { body, cond });
+                                frames.push_front(CoroutineFrame::RepeatCond {
+                                    line,
+                                    condition_line,
+                                    body,
+                                    cond,
+                                });
                                 prepend_unwound(self, &mut frames);
                                 self.call_depth = base_call_depth;
                                 self.lua_frame_kinds.truncate(base_kind_len);
@@ -10446,7 +10578,15 @@ impl<'a> LuaState<'a> {
                         if cv.is_truthy() {
                             signal = ResumeSignal::Flow(ControlFlow::None);
                         } else {
-                            match self.exec_repeat_stmt(&body, &cond, env, varargs) {
+                            match self.exec_repeat_stmt(
+                                line,
+                                condition_line,
+                                &body,
+                                &cond,
+                                true,
+                                env,
+                                varargs,
+                            ) {
                                 Ok(cf) => signal = ResumeSignal::Flow(cf),
                                 Err(err) if self.is_active_yield(&err) => {
                                     let values = self.pending_yield.take().unwrap_or_default();
@@ -10464,6 +10604,7 @@ impl<'a> LuaState<'a> {
                     }
                 },
                 CoroutineFrame::NumericForAfterBody {
+                    line,
                     name,
                     stop,
                     step,
@@ -10485,7 +10626,7 @@ impl<'a> LuaState<'a> {
                     ResumeSignal::Flow(ControlFlow::None) | ResumeSignal::Value(_) => {
                         let next_val = current + step;
                         match self.exec_numeric_for_loop_from(
-                            &name, stop, step, &body, next_val, true, env, varargs,
+                            line, &name, stop, step, &body, next_val, true, env, varargs,
                         ) {
                             Ok(cf) => signal = ResumeSignal::Flow(cf),
                             Err(err) if self.is_active_yield(&err) => {
@@ -10501,6 +10642,7 @@ impl<'a> LuaState<'a> {
                     }
                 },
                 CoroutineFrame::GenericForIter {
+                    line,
                     names,
                     prefix,
                     remaining,
@@ -10527,6 +10669,7 @@ impl<'a> LuaState<'a> {
                         }) => {
                             let values = self.pending_yield.take().unwrap_or_default();
                             frames.push_front(CoroutineFrame::GenericForIter {
+                                line,
                                 names,
                                 prefix,
                                 remaining,
@@ -10541,9 +10684,9 @@ impl<'a> LuaState<'a> {
                         }
                         Err(err) => return Err(rewrite_and_restore_on_err(self, err, &frames)),
                     };
-                    match self
-                        .run_generic_for_from_iter_vals(&names, iter_vals, &body, env, varargs)
-                    {
+                    match self.run_generic_for_from_iter_vals(
+                        line, &names, iter_vals, &body, env, varargs,
+                    ) {
                         Ok(cf) => signal = ResumeSignal::Flow(cf),
                         Err(err) if self.is_active_yield(&err) => {
                             let values = self.pending_yield.take().unwrap_or_default();
@@ -10557,6 +10700,7 @@ impl<'a> LuaState<'a> {
                     }
                 }
                 CoroutineFrame::GenericForAfterBody {
+                    line,
                     names,
                     iter_fn,
                     state,
@@ -10576,7 +10720,7 @@ impl<'a> LuaState<'a> {
                         }
                         ResumeSignal::Flow(ControlFlow::None) | ResumeSignal::Value(_) => {
                             match self.run_generic_for_loop(
-                                &names, iter_fn, state, control, &body, env, varargs,
+                                line, &names, iter_fn, state, control, &body, true, env, varargs,
                             ) {
                                 Ok(cf) => signal = ResumeSignal::Flow(cf),
                                 Err(err) if self.is_active_yield(&err) => {
@@ -11194,6 +11338,9 @@ impl<'a> LuaState<'a> {
         let previous_non_yieldable_depth = std::mem::replace(&mut self.non_yieldable_depth, 0);
         let previous_bare_stmt = std::mem::replace(&mut self.inside_bare_expression_stmt, false);
         self.lua_frame_kinds.push((true, self.current_line));
+        if self.debugger.is_some() {
+            self.debug_last_line = None;
+        }
 
         let run_result = if is_initial {
             let mut initial_frames = VecDeque::with_capacity(1);
@@ -11983,6 +12130,9 @@ impl<'a> LuaState<'a> {
             } else {
                 self.current_source_label.clone()
             };
+            if self.debugger.is_some() {
+                self.debug_last_line = None;
+            }
             let result = self.exec_stmts(&lua_func.body, &mut new_env, &mut func_varargs);
             if let Err(yield_err) = result {
                 if self.is_active_yield(&yield_err) {
@@ -15958,7 +16108,13 @@ impl<'a> LuaState<'a> {
         self.store.dispatch_client_ctx.resp_protocol_version = saved_resp_version;
         self.store.dispatch_client_ctx.in_script = saved_in_script;
         if let Some(debugger) = &mut self.debugger {
-            debugger.log_call(argv, &command_result);
+            debugger.log_call(argv, &command_result, self.resp_version == 3);
+        }
+        if self.debug_console_reply.is_some() {
+            self.debug_console_reply = Some(debugger::command_reply(
+                &command_result,
+                self.resp_version == 3,
+            ));
         }
         // The expired RESTORE ... REPLACE branch removes the old key and must
         // propagate that deletion, even if a later statement fails. Consume its
@@ -21387,6 +21543,173 @@ pub fn compile_check(script: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Exercise the same Session socket protocol as a server-side EVAL. The
+    /// client always steps, or aborts at a bounded stop count for empty loops.
+    fn stepped_debug_script(source: &[u8], abort_at: Option<usize>) -> (RespFrame, Vec<u32>) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let driver = std::thread::spawn(move || {
+            let mut input = Vec::new();
+            let mut stops = Vec::new();
+            loop {
+                let frame = loop {
+                    match fr_protocol::parse_frame_with_config(
+                        &input,
+                        &fr_protocol::ParserConfig::default(),
+                    ) {
+                        Ok(parsed) => {
+                            input.drain(..parsed.consumed);
+                            break parsed.frame;
+                        }
+                        Err(fr_protocol::RespParseError::Incomplete) => {
+                            let mut bytes = [0; 4096];
+                            let read = client.read(&mut bytes).expect("debugger reply");
+                            assert_ne!(read, 0, "debugger closed without end marker");
+                            input.extend_from_slice(&bytes[..read]);
+                        }
+                        Err(err) => panic!("invalid debugger reply: {err:?}"),
+                    }
+                };
+                let RespFrame::Array(Some(lines)) = frame else {
+                    panic!("expected debugger log array");
+                };
+                let mut stopped = false;
+                for line in lines {
+                    let RespFrame::SimpleString(text) = line else {
+                        panic!("expected debugger log line");
+                    };
+                    if text == "<endsession>" {
+                        return stops;
+                    }
+                    if let Some(position) = text.strip_prefix("* Stopped at ") {
+                        stops.push(position.split(',').next().unwrap().parse::<u32>().unwrap());
+                        assert!(stops.len() <= 128, "debugger failed to make progress");
+                        stopped = true;
+                    }
+                }
+                if stopped {
+                    let command = if abort_at == Some(stops.len()) {
+                        b"abort".as_slice()
+                    } else {
+                        b"step".as_slice()
+                    };
+                    let bytes =
+                        RespFrame::Array(Some(vec![RespFrame::BulkString(Some(command.to_vec()))]))
+                            .to_bytes();
+                    client.write_all(&bytes).unwrap();
+                }
+            }
+        });
+        let mut store = Store::new();
+        let (reply, consumed) = super::debugger::dispatch(
+            super::debugger::Request::Eval {
+                isolated: false,
+                stream: Some(server),
+            },
+            || {
+                let (session, _) = super::debugger::begin(source).unwrap().unwrap();
+                super::eval_compiled_script_inner(
+                    super::compile_lua_chunk_cached(source).unwrap(),
+                    &[],
+                    &[],
+                    &mut store,
+                    0,
+                    false,
+                    Some(session),
+                )
+                .unwrap_or_else(RespFrame::Error)
+            },
+        );
+        assert!(consumed);
+        (reply, driver.join().expect("debugger driver"))
+    }
+
+    #[test]
+    fn debugger_steps_source_lines_and_enters_same_line_functions() {
+        let (reply, stops) = stepped_debug_script(b"local a = 1; a = a + 1\nreturn a", None);
+        assert_eq!(reply, RespFrame::Integer(2));
+        assert_eq!(stops, [1, 2]);
+
+        let (reply, stops) =
+            stepped_debug_script(b"local function f() return 7 end; return f()", None);
+        assert_eq!(reply, RespFrame::Integer(7));
+        assert_eq!(stops, [1, 1], "function entry emits a line hook");
+    }
+
+    #[test]
+    fn debugger_steps_loop_back_edges_and_until_conditions() {
+        for source in [
+            b"local n = 0\nwhile n < 2 do n = n + 1 end\nreturn n".as_slice(),
+            b"local n = 0\nfor i = 1, 2 do n = n + 1 end\nreturn n",
+            b"local n = 0\nfor _, v in ipairs({1, 2}) do n = n + v end\nreturn n - 1",
+            b"local n = 0\nrepeat n = n + 1 until n == 2\nreturn n",
+        ] {
+            let (reply, stops) = stepped_debug_script(source, None);
+            assert_eq!(reply, RespFrame::Integer(2));
+            assert!(
+                stops.iter().filter(|&&line| line == 2).count() >= 2,
+                "{stops:?}"
+            );
+            assert_eq!(stops.last(), Some(&3));
+        }
+        let (reply, stops) = stepped_debug_script(
+            b"local n = 0\nrepeat\n n = n + 1\nuntil n == 2\nreturn n",
+            None,
+        );
+        assert_eq!(reply, RespFrame::Integer(2));
+        assert_eq!(stops.iter().filter(|&&line| line == 4).count(), 2);
+    }
+
+    #[test]
+    fn debugger_keeps_loop_lines_across_coroutine_yields() {
+        for loop_body in [
+            "while n < 2 do\n n = n + 1\n coroutine.yield(n)\nend",
+            "for i = 1, 2 do\n n = i\n coroutine.yield(n)\nend",
+            "for _, i in ipairs({1, 2}) do\n n = i\n coroutine.yield(n)\nend",
+            "repeat\n n = n + 1\n coroutine.yield(n)\nuntil n == 2",
+        ] {
+            let source = format!(
+                "local co = coroutine.create(function()\nlocal n = 0\n{loop_body}\nreturn n\nend)\nlocal ok, a = coroutine.resume(co)\nlocal ok, b = coroutine.resume(co)\nlocal ok, c = coroutine.resume(co)\nreturn {{a, b, c}}"
+            );
+            let (reply, stops) = stepped_debug_script(source.as_bytes(), None);
+            assert_eq!(
+                reply,
+                RespFrame::Array(Some(vec![
+                    RespFrame::Integer(1),
+                    RespFrame::Integer(2),
+                    RespFrame::Integer(2),
+                ]))
+            );
+            assert!(
+                stops.iter().filter(|&&line| line == 3).count() >= 2,
+                "{loop_body}: {stops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn debugger_can_abort_empty_same_line_loops() {
+        for source in [b"while true do end".as_slice(), b"repeat until false"] {
+            let (reply, stops) = stepped_debug_script(source, Some(3));
+            assert_eq!(stops, [1, 1, 1]);
+            assert!(
+                matches!(reply, RespFrame::Error(ref err) if err.contains("script aborted for user request")),
+                "{reply:?}"
+            );
+        }
+    }
 
     /// tests/unit/scripting.tcl "JSON smoke test": the lua_cjson setters Redis exposes exist,
     /// return their setting, persist across scripts, and drive encode/decode.
