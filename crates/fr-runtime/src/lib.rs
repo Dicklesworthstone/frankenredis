@@ -67981,7 +67981,9 @@ replica_announced:{replica_announced}\r\n",
             "unavailable".into()
         };
         let scenario = match input.reason_code {
-            "protocol_parse_failure" => "protocol_invalid_bulk_length_error_string",
+            "protocol_parse_failure" | "invalid_command_frame" => {
+                "protocol_invalid_bulk_length_error_string"
+            }
             "auth.noauth_gate_violation" => "fr_p2c_004_u005_noauth_gate_runs_before_dispatch",
             "auth.noperm_gate_violation" => "acl_per_command_deny_specific_commands",
             "auth.failed_credentials"
@@ -67997,15 +67999,21 @@ replica_announced:{replica_announced}\r\n",
             "persist.disk_error_write_denied" => {
                 "misconf_denies_the_write_and_leaves_the_read_alone"
             }
-            "compat_array_len_exceeded" => "compatibility_gate_trips_on_large_array",
+            "compat_array_len_exceeded" | "compat_bulk_len_exceeded" | "too_many_arguments" => {
+                "compatibility_gate_trips_on_large_array"
+            }
             "dispatch.hardened_budget_exhausted_failclosed" => {
                 "rejected_dispatch_bounds_fingerprints_before_reconstruction"
             }
-            "evict.eviction_loop_contract_violation" => {
+            "evict.eviction_loop_contract_violation" | "evict.safety_gate_contract_violation" => {
                 "maxmemory_pass_propagates_expiry_and_eviction_in_logical_db_order"
             }
-            "expireevict.hardened_budget_exhausted_failclosed" => {
+            "expireevict.hardened_budget_exhausted_failclosed"
+            | "expireevict.hardened_nonallowlisted_rejected" => {
                 "hardened_eviction_exhaustion_tracks_actual_admission"
+            }
+            code if code.starts_with("tls.") || code.starts_with("tlscfg.") => {
+                "fr_p2c_009_u013_strict_mode_rejects_unsafe_tls_config_and_records_event"
             }
             _ => "",
         };
