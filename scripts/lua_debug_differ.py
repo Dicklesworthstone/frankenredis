@@ -8,14 +8,20 @@ Each case gets fresh sockets, fixed synthetic values and finite read deadlines.
 from contextlib import ExitStack, closing
 import hashlib
 import json
+from pathlib import Path
 import sys
+import tempfile
 import time
 
 import _live_pair as pair
-from rc2_whole_system_qualification import RespClient, encode_resp
+from rc2_whole_system_qualification import RespClient, RespError, encode_resp, parse_info_map
 
 OK = ("+", "OK")
 PROGRAM = "local n = 4\nredis.call('set', 'key', n)\nreturn n"
+WRITE_CASES = {
+    "off": b"4", "isolated": None, "sync": b"4", "abort": b"4", "disconnect": b"4", "extended": b"4",
+}
+LIST_CONTENTS = ("*", [("$", b"v1"), ("$", b"v2")])
 # Source, exact stop sequence, final integer. Redis's line hook follows
 # executable instructions, including backward jumps and function entry.
 STEPPING = {
@@ -87,6 +93,8 @@ def exercise(case, port, transcript):
             run(c, "disarm", ["SCRIPT", "DEBUG", "NO"], OK)
             run(c, "normal result", ["EVAL", "return 7", "0"], (":", 7))
             run(c, "connection stays open", ["PING"], ("+", "PONG"))
+            run(c, "ordinary write", ["EVAL", PROGRAM, "0"], (":", 4))
+            run(other, "write visibility", ["GET", "key"], ("$", b"4"))
             return
         if case == "digest":
             run(c, "digest", ["EVALSHA", "a" * 40, "0"],
@@ -157,14 +165,18 @@ def exercise(case, port, transcript):
             run(c, "named local", ["p", "n"], lines("<value> 3"))
             run(c, "unknown local", ["p", "missing"], lines("No such variable."))
             run(c, "remove breakpoint", ["b", "-3"], lines("Breakpoint removed."))
-        elif case == "abort":
+        elif case in ("abort", "isolated"):
             run(c, "step", ["step"], stop(2, PROGRAM.splitlines()[1]))
             run(c, "print", ["p", "n"], lines("<value> 4"))
             run(c, "step over write", ["next"],
                 lines("<redis> set key 4", '<reply> "+OK"', "* Stopped at 3, stop reason = step over",
                       "-> 3   return n"))
-            digest = hashlib.sha1(script.encode(), usedforsecurity=False).hexdigest()
-            final = ("-", f"ERR script aborted for user request script: {digest}, on @user_script:3.")
+            if case == "isolated":
+                run(c, "private write", ["redis", "GET", "key"],
+                    lines("<redis> GET key", '<reply> "4"'))
+            else:
+                digest = hashlib.sha1(script.encode(), usedforsecurity=False).hexdigest()
+                final = ("-", f"ERR script aborted for user request script: {digest}, on @user_script:3.")
         elif case == "breakpoint":
             run(c, "Lua breakpoint", ["continue"],
                 lines('<debug> line 1: "hi", 3', "* Stopped at 3, stop reason = redis.breakpoint() called",
@@ -192,9 +204,61 @@ def exercise(case, port, transcript):
             return  # A further stop here would block the final read.
         check("final result", c.read_reply, final)
         check("closed", lambda: bytes(c.buf) or c.sock.recv(1), b"")
-        expected = b"4" if case in ("sync", "abort", "extended") else None
-        run(other, "write visibility", ["GET", "key"], ("$", expected))
+        run(other, "write visibility", ["GET", "key"], ("$", WRITE_CASES.get(case)))
+        if case == "extended":
+            run(other, "list visibility", ["LRANGE", "l", "0", "-1"], LIST_CONTENTS)
         run(connect(), "next script", ["EVAL", "return 2", "0"], (":", 2))
+
+
+def exercise_replicated(case, port, transcript, role, engine):
+    with ExitStack() as stack:
+        replica, follower = pair.start(
+            stack, role, *engine, False, None, False,
+            extra_args=("--replicaof", "127.0.0.1", str(port)))
+        writer = stack.enter_context(closing(RespClient(port, timeout=4)))
+        reader = stack.enter_context(closing(RespClient(follower, timeout=4)))
+        deadline = time.monotonic() + 12
+        while True:
+            info = parse_info_map(reader.cmd_ok("INFO", "replication"))
+            if (info.get("master_link_status") == "up" and info.get("master_port") == str(port)
+                    and info.get("role") == "slave"):
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("replica failed to follow the debugger primary")
+            time.sleep(0.03)
+
+        # A missing key after YES proves nothing if the replica never caught
+        # up. Bracket the session with acknowledged writes on a separate socket.
+        run = transcript.execute
+
+        def verify_marker(phase, expected):
+            run(writer, phase + " marker", ["SET", "marker", phase], OK)
+            run(writer, phase + " ack", ["WAIT", "1", "2500"], (":", 1))
+            run(reader, phase + " replica marker", ["GET", "marker"], ("$", phase.encode()))
+            run(reader, phase + " replica key", ["GET", "key"], ("$", expected))
+
+        verify_marker("before", None)
+        exercise(case, port, transcript)
+        verify_marker("after", WRITE_CASES[case])
+        if case == "extended":
+            run(reader, "replica list", ["LRANGE", "l", "0", "-1"], LIST_CONTENTS)
+        if replica.poll() is not None:
+            raise RuntimeError(f"replica exited {replica.returncode}")
+
+
+def check_replay(case, transcript, role, engine, directory, args):
+    with ExitStack() as stack:
+        # A different DB filename prevents an incidental snapshot from
+        # satisfying the AOF checks. No replica participates in this boot.
+        proc, port = pair.start(stack, role, *engine, False, None, True, data_dir=directory,
+                                extra_args=(*args, "--dbfilename", "unused.rdb"))
+        with closing(RespClient(port, timeout=3)) as client:
+            transcript.execute(client, "replayed marker", ["GET", "marker"], ("$", b"after"))
+            transcript.execute(client, "replayed key", ["GET", "key"], ("$", WRITE_CASES[case]))
+            if case == "extended":
+                transcript.execute(client, "replayed list", ["LRANGE", "l", "0", "-1"], LIST_CONTENTS)
+        if proc.poll() is not None:
+            raise RuntimeError(f"replay process exited {proc.returncode}")
 
 
 def encode(value):
@@ -207,24 +271,41 @@ def main():
     for case in CASES:
         for role, engine in (("oracle", oracle), ("candidate", candidate)):
             transcript = Transcript()
+            directory, args = None, ()
+            if case in WRITE_CASES:
+                directory = Path(tempfile.mkdtemp(prefix=f"ldb-{role}-{case}-"))
+                args = ("--dir", str(directory), "--appendonly", "yes", "--appendfsync", "always")
+                if role == "oracle":
+                    args += ("--repl-diskless-sync-delay", "0")
+                else:
+                    args += ("--save", "")
             with ExitStack() as stack:
-                proc, port = pair.start(stack, role, *engine, False, None, False)
+                proc, port = pair.start(stack, role, *engine, False, None, directory is not None,
+                                        data_dir=directory, extra_args=args)
                 try:
-                    exercise(case, port, transcript)
-                except (OSError, EOFError, ValueError, RuntimeError) as exc:
+                    if directory is None:
+                        exercise(case, port, transcript)
+                    else:
+                        exercise_replicated(case, port, transcript, role, engine)
+                except (OSError, EOFError, ValueError, RuntimeError, RespError) as exc:
                     transcript.errors.append(f"{type(exc).__name__}: {exc}")
                 status = proc.poll()
                 if status is not None:
                     transcript.errors.append(f"server exited {status}")
-                if not transcript.events:
-                    transcript.errors.append("empty session")
-                if transcript.errors:
-                    failures.append(f"{role}/{case}")
-                frames = [(e["action"], e["observed"]) for e in transcript.events]
-                print(encode(dict(case=case, role=role, pid=proc.pid, sha256=engine[1],
-                                  status="running" if status is None else status,
-                                  transcript_sha256=hashlib.sha256(encode(frames).encode()).hexdigest(),
-                                  events=transcript.events, failures=transcript.errors)), flush=True)
+            if not transcript.events:
+                transcript.errors.append("empty session")
+            if status is None and directory is not None:
+                try:
+                    check_replay(case, transcript, role, engine, directory, args)
+                except (OSError, EOFError, ValueError, RuntimeError, RespError) as exc:
+                    transcript.errors.append(f"replay {type(exc).__name__}: {exc}")
+            if transcript.errors:
+                failures.append(f"{role}/{case}")
+            frames = [(e["action"], e["observed"]) for e in transcript.events]
+            print(encode(dict(case=case, role=role, pid=proc.pid, sha256=engine[1],
+                              status="running" if status is None else status,
+                              transcript_sha256=hashlib.sha256(encode(frames).encode()).hexdigest(),
+                              events=transcript.events, failures=transcript.errors)), flush=True)
     if failures:
         raise SystemExit("FAIL: " + ", ".join(failures))
     print(f"PASS: {len(CASES)} interactive and control cases per executable")

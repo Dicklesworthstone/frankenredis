@@ -631,6 +631,21 @@ The 24-case wire comparison groups 13 session cases with 11 cases for stepping a
 
 Both FrankenRedis executables fail the complete comparison. An identical final integer can hide a different sequence of stops. Run the comparison against the binary you intend to deploy.
 
+##### Which writes survive a debugging session
+
+The six write cases in the session group follow the same key through a primary, a live replica and a restart from the append-only file. Each case uses an empty data directory. All three executables in the table produced these results.
+
+| Action | What a second connection, the replica and the restarted primary read |
+|---|---|
+| Disarm with `NO` and run the script normally | `key` contains `4` |
+| Step over `SET key 4` in `YES` and read it from the debugger | `key` is absent, even though the debugger read `4` |
+| Continue a `SYNC` script to completion | `key` contains `4` |
+| Abort `SYNC` after stepping over the write | `key` contains `4` despite the script error |
+| Disconnect at the first `SYNC` stop | The script finishes and `key` contains `4` |
+| Issue `SET` from the console and execute `RPUSH` in the script | `key` contains `4` and `l` holds exactly `v1`, `v2` in order |
+
+An empty replica could give a misleading pass for `YES`. A separate connection writes a marker before and after the session, waits for one replica acknowledgment with `WAIT`, then reads each marker directly from the replica. The restart runs alone with `appendfsync always` and a fresh snapshot filename. It must recover the final marker even when `key` should be absent. The list check also catches a duplicate replay that a repeated `SET` would hide. This exercise covers an orderly restart. It does not simulate power loss.
+
 ### Event loop discipline: DLRC in practice (`fr-eventloop`)
 
 **What the server runs.** The [mio loop](crates/fr-server/src/main.rs) validates accepts and reads and calls the active-expiration planner through the runtime. It passes the deferred listener and token counts to `plan_tick` for the poll timeout. The phase diagram below describes the separate `fr-eventloop::run_tick` model.
