@@ -164,7 +164,23 @@ def sentinel_quorums(sock, deadline, info):
     return results
 
 
-def observations(info, cluster, expect_replicas, *, quorums=None):
+def ledger_metrics(info):
+    """Keep ledger paths, event contents and server-supplied errors out of samples."""
+    enabled = choice(info.get("fr_ledger_enabled"), "0", "1")
+    last = choice(info.get("fr_ledger_last_write_status"), "none", "ok", "err")
+    failures = number(info.get("fr_ledger_write_failures"))
+    pending = number(info.get("fr_ledger_unflushed"))
+    dropped = number(info.get("fr_ledger_dropped_unwritten"))
+    if None in (enabled, last, failures, pending, dropped):
+        raise Unavailable("incomplete_ledger")
+    if (enabled == "0" and last != "none") or (last == "err" and not failures):
+        raise Unavailable("inconsistent_ledger")
+    return dict(ledger_enabled=enabled == "1", ledger_last_write_status=last,
+                ledger_write_failures=failures, ledger_unflushed=pending,
+                ledger_dropped_unwritten=dropped)
+
+
+def observations(info, cluster, expect_replicas, *, quorums=None, check_ledger=False):
     """Project typed values only. Raw server strings can contain sensitive data."""
     version = info.get("redis_version", "")
     if not re.fullmatch(r"7\.2\.[0-9]{1,3}", version):
@@ -187,16 +203,31 @@ def observations(info, cluster, expect_replicas, *, quorums=None):
         "rss_bytes": count("used_memory_rss") or None,
         "max_bytes": count("maxmemory"),
         "evicted_keys_total": count("evicted_keys"),
+        "lazyfree_pending_objects": count("lazyfree_pending_objects"),
+        "lazyfreed_objects": count("lazyfreed_objects"),
+        "cached_scripts": count("number_of_cached_scripts"),
+        "functions": count("number_of_functions"),
+        "libraries": count("number_of_libraries"),
         "commands_per_s": count("instantaneous_ops_per_sec"),
         "get_p99_us": percentile(info.get("latency_percentiles_usec_get", "")),
         "set_p99_us": percentile(info.get("latency_percentiles_usec_set", "")),
-        # Neither the ledger writer nor the recovery proof is exported by INFO.
+        # A normal Redis INFO reply does not contain these observations.
         "ledger_write_failures": None,
         "recovery_outcome": None,
     }
     missing, faults = [], []
     if metrics["uptime_s"] is None:
         missing.append("missing_uptime")
+    if check_ledger:
+        metrics.update(ledger_metrics(info))
+        if not metrics["ledger_enabled"]:
+            faults.append("ledger_disabled")
+        elif metrics["ledger_last_write_status"] == "none":
+            missing.append("ledger_untested")
+        elif metrics["ledger_last_write_status"] == "err":
+            faults.append("ledger_write_failed")
+        if metrics["ledger_dropped_unwritten"]:
+            faults.append("ledger_events_lost")
     if mode == "sentinel":
         masters = count("sentinel_masters")
         tilt = choice(info.get("sentinel_tilt"), "0", "1")
@@ -309,7 +340,7 @@ def state_at(sample, now_ms):
 
 
 def poll(address, port, user, password, timeout, max_age, expect_replicas=0, *,
-         tls_context=None, server_name=None, check_quorum=False):
+         tls_context=None, server_name=None, check_quorum=False, check_ledger=False):
     started = time.monotonic()
     deadline = started + timeout
     sampled = time.time_ns() // 1_000_000
@@ -327,12 +358,14 @@ def poll(address, port, user, password, timeout, max_age, expect_replicas=0, *,
                 if not password:
                     raise Unavailable("password_required")
                 request(sock, deadline, ("AUTH", user.encode(), password.encode()))
-            info = fields(request(sock, deadline, INFO))
+            sections = INFO + ("frankenredis",) if check_ledger else INFO
+            info = fields(request(sock, deadline, sections))
             quorums = sentinel_quorums(sock, deadline, info) if check_quorum else None
             cluster = {}
             if info.get("redis_mode") == "cluster":
                 cluster = fields(request(sock, deadline, ("CLUSTER", "INFO")))
-            view = observations(info, cluster, expect_replicas, quorums=quorums)
+            view = observations(info, cluster, expect_replicas, quorums=quorums,
+                                check_ledger=check_ledger)
             remaining(deadline)
     except Unavailable as exc:
         reason = str(exc)
@@ -378,6 +411,8 @@ def main(argv=None):
     topology.add_argument("--expect-replicas", type=int, default=0, help="minimum connected on a primary")
     topology.add_argument("--check-quorum", action="store_true",
                           help="require Sentinel and check failover authorization for every monitored primary")
+    parser.add_argument("--check-ledger", action="store_true",
+                        help="require FrankenRedis ledger counters and a successful file write")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="poll repeatedly, minimum 1s")
     parser.add_argument("--count", type=int, help="stop after this many polls with --watch")
     args = parser.parse_args(argv)
@@ -404,7 +439,7 @@ def main(argv=None):
     while True:
         sample = poll(args.host, args.port, args.user, password, args.timeout,
                       args.max_age, args.expect_replicas, tls_context=context, server_name=args.server_name,
-                      check_quorum=args.check_quorum)
+                      check_quorum=args.check_quorum, check_ledger=args.check_ledger)
         attempts += 1
         failures = failures + 1 if sample["state"] == "unknown" else 0
         done = not args.watch or attempts == args.count

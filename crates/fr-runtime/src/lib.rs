@@ -5150,6 +5150,36 @@ mod threat_ledger_tests {
     }
 
     #[test]
+    fn ledger_info_is_explicit_and_never_exposes_events() {
+        let mut runtime = Runtime::default_strict();
+        runtime.server.evidence.record(event("private-test-event"));
+        for section in [None, Some("default"), Some("all"), Some("everything")] {
+            let mut args = vec![b"INFO".to_vec()];
+            if let Some(name) = section {
+                args.push(name.as_bytes().to_vec());
+            }
+            let reply = runtime.handle_info_command(&args, 1).unwrap();
+            let RespFrame::BulkString(Some(data)) = reply else {
+                panic!("expected INFO bulk reply");
+            };
+            assert!(!String::from_utf8_lossy(&data).contains("fr_ledger_"));
+        }
+        let expected = "# FrankenRedis\r\nfr_ledger_enabled:0\r\nfr_ledger_last_write_status:none\r\n\
+                        fr_ledger_write_failures:0\r\nfr_ledger_unflushed:1\r\nfr_ledger_dropped_unwritten:0\r\n";
+        let args = [b"INFO".to_vec(), b"FrankenRedis".to_vec()];
+        assert_eq!(
+            runtime.handle_info_command(&args, 2).unwrap(),
+            RespFrame::BulkString(Some(expected.as_bytes().to_vec()))
+        );
+        runtime.session.resp_protocol_version = 3;
+        assert_eq!(
+            runtime.handle_info_command(&args, 3).unwrap(),
+            RespFrame::Verbatim(expected.to_owned())
+        );
+        assert_eq!(runtime.evidence().unflushed().len(), 1);
+    }
+
+    #[test]
     fn parser_ledger_retries_after_open_failure() {
         let mut runtime = Runtime::default_strict();
         let directory = std::env::temp_dir();
@@ -5158,6 +5188,17 @@ mod threat_ledger_tests {
         assert_eq!(runtime.flush_threat_ledger(), 0);
         assert_eq!(runtime.threat_ledger_write_failures(), 1);
         assert_eq!(runtime.evidence().unflushed().len(), 1);
+        let args = [b"INFO".to_vec(), b"frankenredis".to_vec()];
+        runtime.set_threat_ledger_path(Some(directory.clone()));
+        let RespFrame::BulkString(Some(data)) = runtime.handle_info_command(&args, 2).unwrap()
+        else {
+            panic!("expected ledger section");
+        };
+        assert_eq!(
+            data,
+            b"# FrankenRedis\r\nfr_ledger_enabled:1\r\nfr_ledger_last_write_status:err\r\n\
+              fr_ledger_write_failures:1\r\nfr_ledger_unflushed:1\r\nfr_ledger_dropped_unwritten:0\r\n"
+        );
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5168,8 +5209,11 @@ mod threat_ledger_tests {
             std::process::id()
         ));
         runtime.set_threat_ledger_path(Some(path.clone()));
+        assert_eq!(runtime.server.threat_ledger_last_write_ok, None);
         assert_eq!(runtime.flush_threat_ledger(), 1);
         assert_eq!(runtime.flush_threat_ledger(), 0);
+        assert_eq!(runtime.server.threat_ledger_last_write_ok, Some(true));
+        assert_eq!(runtime.threat_ledger_write_failures(), 1);
         let text = std::fs::read_to_string(path).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("\"reason_code\":\"protocol_parse_failure\""));
@@ -5309,6 +5353,8 @@ pub struct ServerState {
     /// appends evidence rows; `None` keeps the ledger in memory only.
     threat_ledger_path: Option<std::path::PathBuf>,
     threat_ledger_write_failures: u64,
+    /// Outcome of the last nonempty append to the currently configured file.
+    threat_ledger_last_write_ok: Option<bool>,
     auth_state: AuthState,
     auth_backoff: AuthBackoffTracker,
     tls_state: TlsRuntimeState,
@@ -5707,6 +5753,7 @@ impl Default for ServerState {
             evidence: EvidenceLedger::default(),
             threat_ledger_path: None,
             threat_ledger_write_failures: 0,
+            threat_ledger_last_write_ok: None,
             auth_state: AuthState::default(),
             auth_backoff: AuthBackoffTracker::default(),
             tls_state: TlsRuntimeState::default(),
@@ -10907,7 +10954,10 @@ impl Runtime {
     }
 
     pub fn set_threat_ledger_path(&mut self, path: Option<std::path::PathBuf>) {
-        self.server.threat_ledger_path = path;
+        if self.server.threat_ledger_path != path {
+            self.server.threat_ledger_last_write_ok = None;
+            self.server.threat_ledger_path = path;
+        }
     }
 
     /// Append every evidence event recorded since the last successful write
@@ -10941,6 +10991,7 @@ impl Runtime {
                 file.write_all(payload.as_bytes())?;
                 file.flush()
             });
+        self.server.threat_ledger_last_write_ok = Some(written.is_ok());
         match written {
             Ok(()) => {
                 self.server.evidence.mark_flushed(count);
@@ -62054,7 +62105,7 @@ impl Runtime {
             .get("lazyfree-lazy-user-flush")
             .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
         if let Some(path) = next_threat_ledger_path {
-            self.server.threat_ledger_path = path;
+            self.set_threat_ledger_path(path);
         }
         RespFrame::SimpleString("OK".to_string())
     }
@@ -65385,6 +65436,31 @@ eventloop_cmd_per_cycle_max:{}\r\n\r\n",
                 self.server.eventloop_cmd_per_cycle_max,
             );
             info.extend_from_slice(debug_section.as_bytes());
+        }
+        // Keep the extension out of bare INFO, DEFAULT, ALL and EVERYTHING.
+        // This read never attempts a flush or exposes a filename or event.
+        if sections
+            .iter()
+            .any(|section| section.eq_ignore_ascii_case("frankenredis"))
+        {
+            let last = match self.server.threat_ledger_last_write_ok {
+                None => "none",
+                Some(true) => "ok",
+                Some(false) => "err",
+            };
+            let ledger = format!(
+                "# FrankenRedis\r\n\
+fr_ledger_enabled:{}\r\n\
+fr_ledger_last_write_status:{last}\r\n\
+fr_ledger_write_failures:{}\r\n\
+fr_ledger_unflushed:{}\r\n\
+fr_ledger_dropped_unwritten:{}\r\n\r\n",
+                u8::from(self.threat_ledger_path().is_some()),
+                self.threat_ledger_write_failures(),
+                self.server.evidence.unflushed().len(),
+                self.server.evidence.dropped_unwritten(),
+            );
+            info.extend_from_slice(ledger.as_bytes());
         }
         if info.is_empty() {
             return Ok(RespFrame::BulkString(Some(Vec::new())));
