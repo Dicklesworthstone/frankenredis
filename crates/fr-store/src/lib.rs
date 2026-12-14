@@ -58601,7 +58601,7 @@ mod tests {
                 let Value::Stream(stream) = &entry.value else {
                     unreachable!()
                 };
-                assert!(stream.lazyfree_effort() <= LAZYFREE_THRESHOLD);
+                assert!(stream.lazyfree_effort() <= crate::LAZYFREE_THRESHOLD);
                 assert!(store.expensive_to_free(b"dst", entry));
                 assert_eq!(
                     store.stream_groups[b"dst".as_slice()][b"g".as_slice()]
