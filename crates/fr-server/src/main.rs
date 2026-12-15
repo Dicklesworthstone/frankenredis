@@ -1150,6 +1150,55 @@ impl Drop for ClientConnection {
     }
 }
 
+/// Compute unbuffered bytes already announced by an incomplete RESP multibulk
+/// `$<len>\r\n` header sitting in `read_buf` (including short `< 8 KiB` reads
+/// and non-direct commands such as `SADD`/`SETEX`). Returns `0` for empty
+/// buffers, inline commands, or already-complete frames.
+fn announced_pending_bulk_bytes(buf: &[u8]) -> usize {
+    const MAX_ANNOUNCED_BULK: usize = 512 * 1024 * 1024;
+    if buf.first() != Some(&b'*') {
+        return 0;
+    }
+    let Some(header_end) = buf.windows(2).position(|w| w == b"\r\n") else {
+        return 0;
+    };
+    let Ok(argc_str) = std::str::from_utf8(&buf[1..header_end]) else {
+        return 0;
+    };
+    let Ok(argc) = argc_str.parse::<usize>() else {
+        return 0;
+    };
+    let mut pos = header_end + 2;
+    let mut pending = 0usize;
+    for _ in 0..argc {
+        if pos >= buf.len() || buf[pos] != b'$' {
+            break;
+        }
+        let rest = &buf[pos + 1..];
+        let Some(len_rel_end) = rest.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let Ok(len_str) = std::str::from_utf8(&rest[..len_rel_end]) else {
+            break;
+        };
+        let Ok(bulk_len) = len_str.parse::<isize>() else {
+            break;
+        };
+        pos = pos + 1 + len_rel_end + 2;
+        if bulk_len < 0 {
+            continue;
+        }
+        let declared = (bulk_len as usize).min(MAX_ANNOUNCED_BULK);
+        let available = buf.len().saturating_sub(pos);
+        if available < declared.saturating_add(2) {
+            pending = pending.saturating_add(declared.saturating_sub(available));
+            break;
+        }
+        pos = pos.saturating_add(declared).saturating_add(2);
+    }
+    pending
+}
+
 impl ClientConnection {
     #[cfg(test)]
     fn new(stream: TcpStream, session: ClientSession, now_ms: u64) -> Self {
@@ -1357,6 +1406,9 @@ impl ClientConnection {
         }
         for reply in self.sharded_replies.pending.values() {
             bytes = bytes.saturating_add(reply.capacity());
+        }
+        if self.large_set_read.is_none() && self.direct_bulk_read.is_none() {
+            bytes = bytes.saturating_add(announced_pending_bulk_bytes(&self.read_buf));
         }
         bytes
     }
@@ -6548,14 +6600,30 @@ fn main() -> ExitCode {
     if sentinel_mode {
         let _ = runtime.execute_startup_config_directive(b"protected-mode", b"no", now_ms());
     }
-    // Validate the effective TLS port after normal file/CLI precedence. An
-    // explicit --tls-port 0 can disable a TLS port in an imported redis.conf.
-    let effective_tls_port = cli_passthrough
-        .iter()
-        .rev()
-        .chain(file_passthrough.iter().rev())
-        .find(|(name, _)| name.eq_ignore_ascii_case("tls-port"))
-        .map(|(_, value)| value.as_str());
+    // Validate effective TLS directives after normal file/CLI precedence.
+    // An explicit CLI override (e.g. --tls-port 0, --tls-replication no, or
+    // --tls-cert-file "") can neutralize an imported redis.conf directive,
+    // while any effective active native-TLS directive from EITHER file or CLI
+    // fails closed at startup instead of silently downgrading to plaintext.
+    let is_fail_closed_tls_directive = |name: &str| -> bool {
+        name.eq_ignore_ascii_case("tls-port")
+            || name.eq_ignore_ascii_case("tls-replication")
+            || name.eq_ignore_ascii_case("tls-cluster")
+            || name.eq_ignore_ascii_case("cluster-announce-tls-port")
+            || name.eq_ignore_ascii_case("tls-cert-file")
+            || name.eq_ignore_ascii_case("tls-key-file")
+            || name.eq_ignore_ascii_case("tls-ca-cert-file")
+            || name.eq_ignore_ascii_case("tls-ca-cert-dir")
+            || name.eq_ignore_ascii_case("tls-client-cert-file")
+            || name.eq_ignore_ascii_case("tls-client-key-file")
+    };
+    let mut effective_tls_directives: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for (name, value) in file_passthrough.iter().chain(cli_passthrough.iter()) {
+        if is_fail_closed_tls_directive(name) {
+            effective_tls_directives.insert(name.to_ascii_lowercase(), value.clone());
+        }
+    }
     for (source, name, value) in effective_persistence
         .config_aof_name_directives
         .iter()
@@ -6571,7 +6639,12 @@ fn main() -> ExitCode {
                 .map(|(n, v)| ("command line", n.as_str(), v.as_str())),
         )
     {
-        if name.eq_ignore_ascii_case("tls-port") && Some(value) != effective_tls_port {
+        if is_fail_closed_tls_directive(name)
+            && effective_tls_directives
+                .get(&name.to_ascii_lowercase())
+                .map(String::as_str)
+                != Some(value)
+        {
             continue;
         }
         // (frankenredis-fyi51) Startup directives go through the STARTUP entry
@@ -6584,7 +6657,7 @@ fn main() -> ExitCode {
         let reply =
             runtime.execute_startup_config_directive(name.as_bytes(), value.as_bytes(), now_ms());
         if let RespFrame::Error(err) = reply {
-            if source == "command line" || name.eq_ignore_ascii_case("tls-port") {
+            if source == "command line" || is_fail_closed_tls_directive(name) {
                 eprintln!("error: {source}: '{name} {value}': {err}");
                 return ExitCode::from(1);
             }
@@ -7705,11 +7778,10 @@ fn main() -> ExitCode {
         // (for example, after replica input or active expiration). Never retry
         // it into success before checking the output barrier's failure latch.
         enforce_aof_reply_barrier(&mut runtime);
-        // (frankenredis-rc-threat-ledger-persist) The hardened-mode threat
-        // ledger reaches disk here; before this call the events lived only in
-        // memory and no operator could read them.
-        runtime.flush_threat_ledger();
         let aof_duration_us = now_unix_time().us.saturating_sub(aof_started_us);
+        // (frankenredis-rc-threat-ledger-persist) Keep threat-ledger I/O outside
+        // `eventloop_duration_aof_sum` so ledger stalls never pollute AOF timing.
+        runtime.flush_threat_ledger();
 
         // Deliver pending Pub/Sub messages to subscribed clients.
         deliver_pubsub_messages(
@@ -74586,5 +74658,25 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
         assert_eq!(write_cache, None);
         assert_eq!(read_cache, None);
         assert_eq!(rt.execute_bytes(get_pkt, 18), b"$3\r\ndb0\r\n".to_vec());
+    }
+
+    #[test]
+    fn rc4_22_announced_pending_bulk_bytes_charges_short_headers() {
+        // 30-byte < 8 KiB MSET/SET/SADD/SETEX headers must charge the full announced bulk.
+        let mset_hdr = b"*3\r\n$4\r\nMSET\r\n$1\r\na\r\n$4194304\r\n";
+        assert_eq!(super::announced_pending_bulk_bytes(mset_hdr), 4_194_304);
+        let sadd_hdr = b"*3\r\n$4\r\nSADD\r\n$1\r\na\r\n$4194304\r\n";
+        assert_eq!(super::announced_pending_bulk_bytes(sadd_hdr), 4_194_304);
+        let setex_hdr = b"*4\r\n$5\r\nSETEX\r\n$1\r\na\r\n$2\r\n60\r\n$4194304\r\n";
+        assert_eq!(super::announced_pending_bulk_bytes(setex_hdr), 4_194_304);
+        // Partial payload subtracts bytes already accounted for in read_buf.capacity().
+        let partial = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1000\r\nabcdef";
+        assert_eq!(super::announced_pending_bulk_bytes(partial), 994);
+        // Complete commands and empty buffers add zero pending charge.
+        assert_eq!(super::announced_pending_bulk_bytes(b""), 0);
+        assert_eq!(
+            super::announced_pending_bulk_bytes(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"),
+            0
+        );
     }
 }

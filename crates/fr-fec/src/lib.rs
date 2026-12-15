@@ -1088,7 +1088,8 @@ pub fn load_existing_generation_auth_key(
             key_path.display()
         ));
     }
-    let bytes = std::fs::read(&key_path)
+    let bytes = fr_config::SensitiveFile::Key
+        .read(&key_path)
         .map_err(|err| format!("read generation auth key {}: {err}", key_path.display()))?;
     if bytes.len() < 32 {
         return Err(format!(

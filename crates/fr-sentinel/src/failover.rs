@@ -950,13 +950,8 @@ fn evaluate_wait_start(state: &mut SentinelState, master_name: &str, my_runid: &
                 epoch: failover_epoch,
             });
         }
-        crate::consensus::tally_leader_votes(
-            my_runid,
-            sentinel_count,
-            quorum,
-            votes.iter(),
-        )
-        .is_winner
+        crate::consensus::tally_leader_votes(my_runid, sentinel_count, quorum, votes.iter())
+            .is_winner
     };
     let won = forced || elected;
     let announce_hostnames = state.announce_hostnames;
@@ -2172,7 +2167,11 @@ mod tests {
         );
         state.tilt = true;
         assert!(failover_step(&mut state, "m1", resumed).is_empty());
-        assert!(state.masters["m1"].sentinels["10.0.0.20:26379"].leader.is_some());
+        assert!(
+            state.masters["m1"].sentinels["10.0.0.20:26379"]
+                .leader
+                .is_some()
+        );
         state.tilt = false;
         assert!(failover_step(&mut state, "m1", resumed).is_empty());
         let master = &state.masters["m1"];
@@ -2200,7 +2199,10 @@ mod tests {
             resumed + 1,
         );
         assert!(failover_step(&mut state, "m1", resumed + 1).is_empty());
-        assert_eq!(state.masters["m1"].failover_state, FailoverState::SelectSlave);
+        assert_eq!(
+            state.masters["m1"].failover_state,
+            FailoverState::SelectSlave
+        );
         apply_replica_probe(
             state.get_master_mut("m1").unwrap(),
             "10.0.0.11:6379",

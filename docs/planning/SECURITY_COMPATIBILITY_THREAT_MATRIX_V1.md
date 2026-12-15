@@ -75,7 +75,7 @@ Only these are valid in hardened mode:
 - `MetadataSanitization`
 
 Hard constraints:
-- No allowlisted category may alter externally visible command semantics.
+- No allowlisted category may alter externally visible command semantics for valid requests in `Strict` mode; in `Hardened` mode, `ResourceClamp` may explicitly reject abusive/clamped requests (including `*2048+` oversized array clamps and per-peer brute-force `AUTH`/`HELLO AUTH` throttling `-ERR AUTH rate limited; retry after N ms` after `AUTH_BACKOFF_FREE_ATTEMPTS` consecutive failures, plus saturated-table overflow throttling) with a structured threat-ledger event while keeping `Strict` mode byte-identical to Redis 7.2.4 (`-WRONGPASS`).
 - Any non-allowlisted deviation is an automatic fail-closed condition.
 
 ## 6. Compatibility Drift Gates

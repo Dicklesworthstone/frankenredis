@@ -84,10 +84,16 @@ impl LazyFree {
     }
 
     /// Retire an idle thread before the runtime's single-threaded fork check.
-    /// If there is work, leave the guard to select its synchronous fallback.
-    pub fn retire_if_idle(&mut self) {
+    /// Returns `true` if a worker thread was actually joined so the caller can
+    /// briefly wait for kernel `/proc/self/status` `Threads:` accounting to
+    /// settle after `clear_child_tid` wakeup. If there is pending work, leave
+    /// the guard to select its synchronous fallback.
+    pub fn retire_if_idle(&mut self) -> bool {
         if self.worker.is_some() && self.snapshot().pending == 0 {
             self.join();
+            true
+        } else {
+            false
         }
     }
 

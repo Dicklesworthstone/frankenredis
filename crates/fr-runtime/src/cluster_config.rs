@@ -620,6 +620,8 @@ impl ClusterConfigFile {
         if !published.metadata()?.is_file() {
             return Err(invalid("cluster configuration must be a regular file"));
         }
+        fr_config::SensitiveFile::Cluster.inspect(&published);
+        fr_config::SensitiveFile::Cluster.inspect_parent_dir(&path);
         let mut bytes = Vec::new();
         (&published)
             .take(MAX_CONFIG_BYTES + 1)

@@ -62,9 +62,14 @@ def _enc(a):
     return o
 
 
+from _live_pair import RawRespReader
+
+
 class Client:
     def __init__(self, port):
         self.s = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.s.settimeout(30)
+        self.reader = RawRespReader(self.s)
 
     def __enter__(self):
         return self
@@ -77,28 +82,18 @@ class Client:
 
     def cmd(self, *a):
         self.s.sendall(_enc(a))
-        time.sleep(0.01)
-        return self.s.recv(1 << 20)
+        return self.reader.read_frame()
 
     def pipe(self, cmds):
-        buf = b"".join(_enc(c) for c in cmds)
-        self.s.sendall(buf)
-        time.sleep(0.02)  # let the batch's replies land so the drain below clears them
-        # Best-effort NON-BLOCKING drain: we only need the commands executed (data
-        # loaded), not the replies. Counting CRLFs is wrong — a bulk reply (e.g. the
-        # XADD id "$15\r\n...\r\n") carries 2 CRLFs, so a count-based drain under-reads
-        # for the stream type, the reply buffer fills across batches, and the server
-        # back-pressures our sends into a deadlock. Drain whatever is available without
-        # parsing; the server self-paces and we discard the rest when the conn drops.
-        self.s.setblocking(False)
-        try:
-            while True:
-                if not self.s.recv(1 << 20):
-                    break
-        except (BlockingIOError, OSError):
-            pass
-        finally:
-            self.s.setblocking(True)
+        # Send in bounded chunks and drain exact RESP frames so reply buffers
+        # never back-pressure and no unread replies leak into the next cmd().
+        batch_size = 512
+        for start in range(0, len(cmds), batch_size):
+            batch = cmds[start : start + batch_size]
+            buf = b"".join(_enc(c) for c in batch)
+            self.s.sendall(buf)
+            for _ in range(len(batch)):
+                self.reader.read_frame()
 
     def info_mem(self):
         r = self.cmd("INFO", "memory").decode(errors="replace")

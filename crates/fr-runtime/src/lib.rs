@@ -144,6 +144,9 @@ enum AuthBackoffKey {
 #[derive(Debug, Clone, Copy, Default)]
 struct AuthBackoffEntry {
     consecutive_failures: u32,
+    // Last observed failure timestamp for pre-threshold LRU ordering so 1..4
+    // failure entries are never prematurely evicted ahead of expired cooldowns.
+    last_seen_ms: u64,
     // A deadline just beyond u64::MAX must still protect the last tick.
     blocked_until_ms: u128,
 }
@@ -151,38 +154,91 @@ struct AuthBackoffEntry {
 #[derive(Debug, Clone, Default)]
 struct AuthBackoffTracker {
     entries: HashMap<AuthBackoffKey, AuthBackoffEntry>,
-    // Exactly one record per peer, including peers in the free window.
-    // A full table can reclaim one expired slot without walking every client
-    // or choosing a victim based on randomized hash iteration order.
+    // Active/expired cooldown entries (blocked_until_ms > 0) ordered by deadline
+    // then key so eviction reclaims expired cooldowns deterministically.
     deadlines: BTreeSet<(u128, AuthBackoffKey)>,
+    // Pre-threshold entries (1..AUTH_BACKOFF_FREE_ATTEMPTS-1 failures) ordered
+    // by (last_seen_ms, key) so normal peer churn cannot reset active pre-threshold
+    // attackers ahead of expired cooldowns.
+    pre_threshold: BTreeSet<(u64, AuthBackoffKey)>,
+    // Degraded fail-closed overflow throttle when all AUTH_BACKOFF_MAX_PEERS
+    // slots are actively cooling down so peer #4,097 cannot brute-force without
+    // bound while active peers remain protected.
+    overflow_failures: u32,
+    overflow_blocked_until_ms: u128,
 }
 
 impl AuthBackoffTracker {
     fn remaining_backoff_ms(&self, key: AuthBackoffKey, now_ms: u64) -> Option<u64> {
-        let entry = self.entries.get(&key)?;
-        let remaining = entry.blocked_until_ms.saturating_sub(u128::from(now_ms));
-        (remaining != 0).then(|| {
-            u64::try_from(remaining)
-                .unwrap_or(u64::MAX)
-                .min(AUTH_BACKOFF_MAX_DELAY_MS)
-        })
+        if let Some(entry) = self.entries.get(&key) {
+            let remaining = entry.blocked_until_ms.saturating_sub(u128::from(now_ms));
+            return (remaining != 0).then(|| {
+                u64::try_from(remaining)
+                    .unwrap_or(u64::MAX)
+                    .min(AUTH_BACKOFF_MAX_DELAY_MS)
+            });
+        }
+        if self.entries.len() >= AUTH_BACKOFF_MAX_PEERS
+            && self.overflow_blocked_until_ms > u128::from(now_ms)
+            && self
+                .deadlines
+                .first()
+                .is_some_and(|&(deadline, _)| deadline > u128::from(now_ms))
+        {
+            let remaining = self
+                .overflow_blocked_until_ms
+                .saturating_sub(u128::from(now_ms));
+            return (remaining != 0).then(|| {
+                u64::try_from(remaining)
+                    .unwrap_or(u64::MAX)
+                    .min(AUTH_BACKOFF_MAX_DELAY_MS)
+            });
+        }
+        None
     }
 
-    /// None means every slot is actively cooling down. The failed login
-    /// keeps its original denial without cancelling another peer's defense.
+    /// None means every slot is actively cooling down. Active peer defenses
+    /// remain intact while overflow attempts accumulate a degraded backoff floor.
     fn record_failure(&mut self, key: AuthBackoffKey, now_ms: u64) -> Option<(u32, u64)> {
         if let Some(previous) = self.entries.get(&key) {
-            self.deadlines.remove(&(previous.blocked_until_ms, key));
+            if previous.blocked_until_ms > 0 {
+                self.deadlines.remove(&(previous.blocked_until_ms, key));
+            } else {
+                self.pre_threshold.remove(&(previous.last_seen_ms, key));
+            }
         } else if self.entries.len() >= AUTH_BACKOFF_MAX_PEERS {
-            let &(deadline, victim) = self.deadlines.first()?;
-            if deadline > u128::from(now_ms) {
+            let evicted = if let Some(&(deadline, victim)) = self.deadlines.first()
+                && deadline <= u128::from(now_ms)
+            {
+                self.deadlines.pop_first();
+                self.entries.remove(&victim);
+                true
+            } else if let Some(&(seen_ms, victim)) = self.pre_threshold.first()
+                && seen_ms.saturating_add(AUTH_BACKOFF_BASE_MS) <= now_ms
+            {
+                self.pre_threshold.pop_first();
+                self.entries.remove(&victim);
+                true
+            } else {
+                false
+            };
+            if !evicted {
+                self.overflow_failures = self.overflow_failures.saturating_add(1);
+                if self.overflow_failures >= AUTH_BACKOFF_FREE_ATTEMPTS {
+                    let shift = (self.overflow_failures - AUTH_BACKOFF_FREE_ATTEMPTS).min(7);
+                    let delay_ms = AUTH_BACKOFF_BASE_MS
+                        .saturating_mul(1u64 << shift)
+                        .min(AUTH_BACKOFF_MAX_DELAY_MS);
+                    self.overflow_blocked_until_ms = u128::from(now_ms) + u128::from(delay_ms);
+                }
                 return None;
             }
-            self.deadlines.pop_first();
-            self.entries.remove(&victim);
+            self.overflow_failures = 0;
+            self.overflow_blocked_until_ms = 0;
         }
         let entry = self.entries.entry(key).or_default();
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_seen_ms = now_ms;
         let delay_ms = if entry.consecutive_failures >= AUTH_BACKOFF_FREE_ATTEMPTS {
             let shift = (entry.consecutive_failures - AUTH_BACKOFF_FREE_ATTEMPTS).min(7);
             AUTH_BACKOFF_BASE_MS
@@ -196,13 +252,23 @@ impl AuthBackoffTracker {
         } else {
             u128::from(now_ms) + u128::from(delay_ms)
         };
-        self.deadlines.insert((entry.blocked_until_ms, key));
+        if entry.blocked_until_ms > 0 {
+            self.deadlines.insert((entry.blocked_until_ms, key));
+        } else {
+            self.pre_threshold.insert((entry.last_seen_ms, key));
+        }
         Some((entry.consecutive_failures, delay_ms))
     }
 
     fn record_success(&mut self, key: AuthBackoffKey) {
         if let Some(entry) = self.entries.remove(&key) {
-            self.deadlines.remove(&(entry.blocked_until_ms, key));
+            if entry.blocked_until_ms > 0 {
+                self.deadlines.remove(&(entry.blocked_until_ms, key));
+            } else {
+                self.pre_threshold.remove(&(entry.last_seen_ms, key));
+            }
+            self.overflow_failures = 0;
+            self.overflow_blocked_until_ms = 0;
         }
     }
 
@@ -2341,7 +2407,6 @@ const CONFIG_STATIC_PARAMS: &[(&str, &str)] = &[
     ("cluster-require-full-coverage", "yes"),
     ("cluster-replica-no-failover", "no"),
     ("disable-thp", "yes"),
-    ("dynamic-hz", "yes"),
     ("replica-announced", "yes"),
     // Defrag (createIntConfig). (br-frankenredis-cfgmemvalue)
     ("active-defrag-max-scan-fields", "1000"),
@@ -4862,6 +4927,10 @@ pub const THREAT_LEDGER_SCHEMA_VERSION: &str = "fr_threat_ledger_v1";
 /// directory like `dump.rdb`; `CONFIG SET threat-ledger-file ""` disables it.
 pub const DEFAULT_THREAT_LEDGER_FILE: &str = "threat-ledger.jsonl";
 
+/// Default maximum size (64 MiB) before `flush_threat_ledger` rotates the active
+/// ledger file to `<path>.1` so hostile traffic cannot exhaust disk space.
+pub const DEFAULT_THREAT_LEDGER_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Upper bound on evidence events kept in memory.
 ///
 /// (frankenredis-rc-threat-ledger-persist) The ledger was an unbounded `Vec`
@@ -4987,10 +5056,10 @@ impl EvidenceLedger {
                 self.events.len() - EVIDENCE_LEDGER_MAX_EVENTS + EVIDENCE_LEDGER_MAX_EVENTS / 10;
             let kept = self.events.len() - excess;
             if self.unflushed > kept {
-                self.dropped_unwritten = self
-                    .dropped_unwritten
-                    .saturating_add((self.unflushed - kept) as u64);
+                let newly_dropped = (self.unflushed - kept) as u64;
+                self.dropped_unwritten = self.dropped_unwritten.saturating_add(newly_dropped);
                 self.unflushed = kept;
+                warn_threat_ledger_dropped_unwritten(self.dropped_unwritten);
             }
             self.events.drain(..excess);
         }
@@ -5019,6 +5088,31 @@ impl EvidenceLedger {
     #[must_use]
     pub fn total_recorded(&self) -> u64 {
         self.total_recorded
+    }
+}
+
+/// Emit a lock-free, rate-limited stderr warning (at most once per 60 seconds)
+/// whenever unwritten threat-ledger events are evicted from RAM. Never prints
+/// filenames, secrets, or raw event fields.
+fn warn_threat_ledger_dropped_unwritten(total_dropped: u64) {
+    use std::io::Write as _;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    static NEXT_ALLOWED_SEC: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<Instant> = OnceLock::new();
+    let now = START.get_or_init(Instant::now).elapsed().as_secs();
+    if NEXT_ALLOWED_SEC
+        .try_update(Relaxed, Relaxed, |deadline| {
+            (now >= deadline).then_some(now.saturating_add(60))
+        })
+        .is_ok()
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning threat_ledger reason=events_dropped_unwritten total_dropped={total_dropped} review threat-ledger-file"
+        );
     }
 }
 
@@ -5352,7 +5446,10 @@ pub struct ServerState {
     /// (frankenredis-rc-threat-ledger-persist) Where `flush_threat_ledger`
     /// appends evidence rows; `None` keeps the ledger in memory only.
     threat_ledger_path: Option<std::path::PathBuf>,
+    threat_ledger_max_bytes: u64,
     threat_ledger_write_failures: u64,
+    threat_ledger_failure_streak: u32,
+    threat_ledger_retry_after: Option<std::time::Instant>,
     /// Outcome of the last nonempty append to the currently configured file.
     threat_ledger_last_write_ok: Option<bool>,
     auth_state: AuthState,
@@ -5752,7 +5849,10 @@ impl Default for ServerState {
             debug_reload_snapshot: None,
             evidence: EvidenceLedger::default(),
             threat_ledger_path: None,
+            threat_ledger_max_bytes: DEFAULT_THREAT_LEDGER_MAX_BYTES,
             threat_ledger_write_failures: 0,
+            threat_ledger_failure_streak: 0,
+            threat_ledger_retry_after: None,
             threat_ledger_last_write_ok: None,
             auth_state: AuthState::default(),
             auth_backoff: AuthBackoffTracker::default(),
@@ -9275,28 +9375,14 @@ impl Runtime {
                 .insert("nodename".to_string(), nodename.clone());
             changed = true;
         }
-        if let Some(tls_port) = self
+        if self
             .server
-            .config_overrides
-            .get("cluster-announce-tls-port")
-            .and_then(|value| value.parse::<u16>().ok())
-            .filter(|&port| port != 0)
+            .store
+            .cluster_node_auxiliary
+            .remove("tls-port")
+            .is_some()
         {
-            let formatted = tls_port.to_string();
-            if self
-                .server
-                .store
-                .cluster_node_auxiliary
-                .get("tls-port")
-                .map(String::as_str)
-                != Some(formatted.as_str())
-            {
-                self.server
-                    .store
-                    .cluster_node_auxiliary
-                    .insert("tls-port".to_string(), formatted);
-                changed = true;
-            }
+            changed = true;
         }
         changed
     }
@@ -10968,53 +11054,111 @@ impl Runtime {
     pub fn set_threat_ledger_path(&mut self, path: Option<std::path::PathBuf>) {
         if self.server.threat_ledger_path != path {
             self.server.threat_ledger_last_write_ok = None;
+            self.server.threat_ledger_retry_after = None;
+            self.server.threat_ledger_failure_streak = 0;
             self.server.threat_ledger_path = path;
         }
     }
 
+    pub fn set_threat_ledger_max_bytes(&mut self, max_bytes: u64) {
+        self.server.threat_ledger_max_bytes = max_bytes;
+    }
+
     /// Append every evidence event recorded since the last successful write
     /// to the ledger file, one JSON object per line. Returns the number of rows
-    /// written. A write failure leaves the rows pending for the next call and
-    /// is counted, so a broken disk neither loses the in-memory window nor
-    /// stalls the event loop. fr-server calls this once per loop iteration,
-    /// next to the AOF flush.
+    /// written. Opens the target file (with `0600` permissions on Unix) BEFORE
+    /// serializing any pending events, enforces bounded rotation (`max_bytes`),
+    /// syncs written lines with `sync_data`, tracks per-line progress to avoid
+    /// duplicate lines on partial `ENOSPC` failure, and backs off retries on
+    /// repeated errors (reset immediately by `set_threat_ledger_path`).
     pub fn flush_threat_ledger(&mut self) -> usize {
+        use std::io::Write as _;
+
         let Some(path) = self.server.threat_ledger_path.clone() else {
             return 0;
         };
-        let (payload, count) = {
-            let pending = self.server.evidence.unflushed();
-            if pending.is_empty() {
+        if self.server.evidence.unflushed().is_empty() {
+            return 0;
+        }
+        if let Some(retry_after) = self.server.threat_ledger_retry_after
+            && std::time::Instant::now() < retry_after
+        {
+            return 0;
+        }
+
+        // Bounded rotation before opening for append so hostile traffic cannot
+        // grow the threat ledger unboundedly on disk.
+        let max_bytes = self.server.threat_ledger_max_bytes;
+        if max_bytes > 0
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() >= max_bytes
+        {
+            let mut rotated = path.as_os_str().to_os_string();
+            rotated.push(".1");
+            let _ = std::fs::rename(&path, std::path::PathBuf::from(rotated));
+        }
+
+        // Open BEFORE serializing any events so an unwritable path pays zero
+        // serialization/allocation cost.
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_opts.mode(0o600);
+        }
+        let mut file = match open_opts.open(&path) {
+            Ok(file) => file,
+            Err(_) => {
+                self.record_threat_ledger_write_failure();
                 return 0;
             }
-            let mut payload = String::with_capacity(pending.len() * 512);
-            for event in pending {
-                payload.push_str(&event.to_json_line());
-                payload.push('\n');
-            }
-            (payload, pending.len())
         };
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut file| {
-                use std::io::Write as _;
-                file.write_all(payload.as_bytes())?;
-                file.flush()
-            });
-        self.server.threat_ledger_last_write_ok = Some(written.is_ok());
-        match written {
-            Ok(()) => {
-                self.server.evidence.mark_flushed(count);
-                count
+        fr_config::SensitiveFile::Ledger.inspect(&file);
+        fr_config::SensitiveFile::Ledger.inspect_parent_dir(&path);
+
+        let total_pending = self.server.evidence.unflushed().len();
+        let mut committed = 0usize;
+        let mut write_failed = false;
+        let mut line_buf = String::with_capacity(512);
+        for idx in 0..total_pending {
+            line_buf.clear();
+            let event = &self.server.evidence.unflushed()[idx];
+            line_buf.push_str(&event.to_json_line());
+            line_buf.push('\n');
+            if file.write_all(line_buf.as_bytes()).is_err() {
+                write_failed = true;
+                break;
             }
-            Err(_) => {
-                self.server.threat_ledger_write_failures =
-                    self.server.threat_ledger_write_failures.saturating_add(1);
-                0
-            }
+            committed += 1;
         }
+        if committed > 0 && (file.flush().is_err() || file.sync_data().is_err()) {
+            write_failed = true;
+        }
+        if committed > 0 {
+            self.server.evidence.mark_flushed(committed);
+        }
+        if write_failed {
+            self.record_threat_ledger_write_failure();
+        } else {
+            self.server.threat_ledger_last_write_ok = Some(true);
+            self.server.threat_ledger_failure_streak = 0;
+            self.server.threat_ledger_retry_after = None;
+        }
+        committed
+    }
+
+    fn record_threat_ledger_write_failure(&mut self) {
+        self.server.threat_ledger_last_write_ok = Some(false);
+        self.server.threat_ledger_write_failures =
+            self.server.threat_ledger_write_failures.saturating_add(1);
+        let shift = self.server.threat_ledger_failure_streak.min(7);
+        self.server.threat_ledger_failure_streak =
+            self.server.threat_ledger_failure_streak.saturating_add(1);
+        let backoff_ms = 50u64.saturating_mul(1u64 << shift).min(5_000);
+        self.server.threat_ledger_retry_after =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(backoff_ms));
     }
 
     /// Writes to the ledger file that failed (each failure is retried on the
@@ -14143,6 +14287,58 @@ impl Runtime {
 
     pub fn set_masterauth(&mut self, masterauth: Option<Vec<u8>>) {
         self.apply_masterauth_update(masterauth);
+    }
+
+    /// Reject any directive attempting to enable native wire TLS (which is
+    /// delegated to external TLS proxies) and route the attempted activation
+    /// through `Runtime::apply_tls_config` so a real `tlscfg.*` threat-ledger
+    /// event is recorded without disclosing filesystem paths or secrets.
+    fn reject_unsupported_native_tls_directive(
+        &mut self,
+        canonical: &str,
+        attempted_port: Option<u16>,
+        detail: &str,
+        now_ms: u64,
+    ) -> RespFrame {
+        let mut candidate = TlsConfig::default();
+        match canonical {
+            "tls-port" => candidate.tls_port = attempted_port.or(Some(6380)),
+            "cluster-announce-tls-port" => {
+                candidate.cluster_announce_tls_port = attempted_port.or(Some(6380));
+            }
+            "tls-cert-file" | "tls-client-cert-file" => {
+                candidate.tls_port = Some(6380);
+                candidate.cert_file = Some(format!("<{canonical}>"));
+            }
+            "tls-key-file" | "tls-client-key-file" => {
+                candidate.tls_port = Some(6380);
+                candidate.key_file = Some(format!("<{canonical}>"));
+            }
+            "tls-ca-cert-file" | "tls-ca-cert-dir" => {
+                candidate.tls_port = Some(6380);
+                candidate.ca_file = Some(format!("<{canonical}>"));
+            }
+            _ => {
+                // tls-replication / tls-cluster enabled without native TLS transport.
+                candidate.tls_port = Some(6380);
+            }
+        }
+        if self.apply_tls_config(candidate, now_ms).is_ok() {
+            // Defense in depth: native wire TLS is never activated in-process.
+            self.server.tls_state = TlsRuntimeState::default();
+            let err = TlsCfgError::OperationalKnobContractViolation(format!(
+                "{canonical}: {detail}"
+            ));
+            let pref = preferred_tls_deviation_for_error(&err);
+            self.record_tls_config_event(
+                now_ms,
+                next_packet_id(),
+                canonical.as_bytes().to_vec(),
+                &err,
+                pref,
+            );
+        }
+        config_set_failed(canonical, detail)
     }
 
     pub fn apply_tls_config(
@@ -55120,14 +55316,22 @@ impl Runtime {
             return false;
         };
         let meta = fr_command::resolve_command_meta(argv);
+        let special = classify_runtime_special_command(cmd);
+        let resp2 = self.session.resp_protocol_version != 3;
         meta.arity_ok
             && meta.canonical.is_some_and(|name| {
                 fr_command::command_table_row_is_visible(name, &self.server.store)
             })
-            && !self.needs_command_auth(classify_runtime_special_command(cmd))
+            && !self.needs_command_auth(special)
             && self
                 .acl_permission_error(argv, Some(meta.parent_arity_ok))
                 .is_none()
+            && self
+                .reject_write_on_readonly_replica(argv, special, Some(meta))
+                .is_none()
+            && !(resp2
+                && self.is_in_subscription_mode()
+                && !Self::pubsub_command_allowed_in_subscription_mode(special, argv))
     }
 
     /// Check whether the active pause covers this command's effective flags.
@@ -56973,6 +57177,9 @@ impl Runtime {
                     if eq_ascii_token(sub, b"CONFIG-REWRITE-FORCE-ALL") && argv.len() == 2 {
                         return Ok(self.handle_debug_config_rewrite_force_all());
                     }
+                    if eq_ascii_token(sub, b"CLIENT-EVICTION") && argv.len() == 2 {
+                        return Ok(self.handle_debug_client_eviction_command());
+                    }
                 }
             }
             6 => match pack_cmd_u64(command) {
@@ -58795,7 +59002,13 @@ impl Runtime {
             entries.push(RespFrame::BulkString(Some(
                 b"maxmemory-eviction-tenacity".to_vec(),
             )));
-            entries.push(RespFrame::BulkString(Some(b"10".to_vec())));
+            entries.push(RespFrame::BulkString(Some(
+                self.server
+                    .config_overrides
+                    .get("maxmemory-eviction-tenacity")
+                    .map_or_else(|| b"10".as_slice(), String::as_bytes)
+                    .to_vec(),
+            )));
             entries.push(RespFrame::BulkString(Some(b"maxmemory-clients".to_vec())));
             entries.push(RespFrame::BulkString(Some(
                 self.server
@@ -58835,7 +59048,13 @@ impl Runtime {
                 "lazyfree-lazy-user-del",
             ] {
                 entries.push(RespFrame::BulkString(Some(key.as_bytes().to_vec())));
-                entries.push(RespFrame::BulkString(Some(b"no".to_vec())));
+                entries.push(RespFrame::BulkString(Some(
+                    self.server
+                        .config_overrides
+                        .get(key)
+                        .map_or_else(|| b"no".as_slice(), String::as_bytes)
+                        .to_vec(),
+                )));
             }
             return;
         }
@@ -61322,6 +61541,16 @@ impl Runtime {
                                 next_rdb_compression = Some(s.eq_ignore_ascii_case("yes"));
                             } else if canonical == "rdbchecksum" {
                                 next_rdb_checksum = Some(s.eq_ignore_ascii_case("yes"));
+                            } else if matches!(canonical, "tls-replication" | "tls-cluster")
+                                && s.eq_ignore_ascii_case("yes")
+                            {
+                                let detail = format!(
+                                    "wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
+                                     {canonical} must be no"
+                                );
+                                return self.reject_unsupported_native_tls_directive(
+                                    canonical, None, &detail, now_ms,
+                                );
                             }
                         }
                         _ => {
@@ -61396,10 +61625,21 @@ impl Runtime {
                     match parse_i64_arg(value_bytes) {
                         Ok(v) if (0..=65535).contains(&v) => {
                             if canonical == "tls-port" && v != 0 {
-                                return config_set_failed(
+                                return self.reject_unsupported_native_tls_directive(
                                     canonical,
+                                    Some(v as u16),
                                     "wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
                                      tls-port must be 0",
+                                    now_ms,
+                                );
+                            }
+                            if canonical == "cluster-announce-tls-port" && v != 0 {
+                                return self.reject_unsupported_native_tls_directive(
+                                    canonical,
+                                    Some(v as u16),
+                                    "wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
+                                     cluster-announce-tls-port must be 0",
+                                    now_ms,
                                 );
                             }
                         }
@@ -61499,6 +61739,24 @@ impl Runtime {
                             ),
                         );
                     }
+                }
+                if matches!(
+                    canonical,
+                    "tls-cert-file"
+                        | "tls-key-file"
+                        | "tls-ca-cert-file"
+                        | "tls-ca-cert-dir"
+                        | "tls-client-cert-file"
+                        | "tls-client-key-file"
+                ) && !value_bytes.is_empty()
+                {
+                    let detail = format!(
+                        "wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
+                         {canonical} must be empty"
+                    );
+                    return self.reject_unsupported_native_tls_directive(
+                        canonical, None, &detail, now_ms,
+                    );
                 }
                 if canonical == "save" {
                     // (frankenredis-uxn6b) Mirror upstream
@@ -62054,15 +62312,7 @@ impl Runtime {
             } else if param == "cluster-announce-bus-port" {
                 cluster_announce_updated = true;
             } else if param == "cluster-announce-tls-port" {
-                let port = value.parse::<u16>().unwrap_or(0);
-                if port == 0 {
-                    self.server.store.cluster_node_auxiliary.remove("tls-port");
-                } else {
-                    self.server
-                        .store
-                        .cluster_node_auxiliary
-                        .insert("tls-port".to_string(), port.to_string());
-                }
+                self.server.store.cluster_node_auxiliary.remove("tls-port");
                 cluster_announce_updated = true;
             } else if param == "cluster-announce-hostname" {
                 self.server.store.cluster_node_hostname =
@@ -63279,14 +63529,108 @@ impl Runtime {
     /// upstream starts it from `serverCron`, which is the same position in the loop. The body is
     /// moved verbatim; the admission checks now live at the caller, because the scheduled path
     /// has already passed them.
+    /// Upstream `debug.c:968-988` (`DEBUG CLIENT-EVICTION`) + `server.c:850-892`.
+    /// Reports live log2 memory usage buckets for eviction-eligible clients when
+    /// `maxmemory-clients` is enabled, or `ERR maxmemory-clients is disabled.` when 0.
+    fn handle_debug_client_eviction_command(&self) -> RespFrame {
+        use std::fmt::Write as _;
+
+        const CLIENT_MEM_USAGE_BUCKET_MIN_LOG: u32 = 15;
+        const CLIENT_MEM_USAGE_BUCKET_MAX_LOG: u32 = 33;
+        const CLIENT_MEM_USAGE_BUCKETS: usize =
+            (1 + CLIENT_MEM_USAGE_BUCKET_MAX_LOG - CLIENT_MEM_USAGE_BUCKET_MIN_LOG) as usize;
+
+        if self.client_eviction_limit_bytes() == 0 {
+            return RespFrame::Error("ERR maxmemory-clients is disabled.".to_string());
+        }
+
+        let mut bucket_mem = [0usize; CLIENT_MEM_USAGE_BUCKETS];
+        let mut bucket_clients = [0usize; CLIENT_MEM_USAGE_BUCKETS];
+        let current_id = self.session.client_id;
+        let all_sessions = self
+            .server
+            .client_sessions
+            .values()
+            .filter(move |s| s.client_id != current_id)
+            .chain(std::iter::once(&self.session));
+
+        for session in all_sessions {
+            let id = session.client_id;
+            if session.client_no_evict
+                || self.server.pending_client_kills.contains(&id)
+                || (self.is_replica(id) && !self.server.monitor_clients.contains(&id))
+            {
+                continue;
+            }
+            let transport_bytes = session
+                .qbuf_bytes
+                .saturating_add(session.qbuf_free_bytes)
+                .saturating_add(session.reply_buffer_size.max(session.output_buffer_bytes));
+            let mem = self.client_memory_usage_bytes(session, transport_bytes);
+            let bits = usize::BITS - mem.leading_zeros();
+            let idx = bits
+                .clamp(
+                    CLIENT_MEM_USAGE_BUCKET_MIN_LOG,
+                    CLIENT_MEM_USAGE_BUCKET_MAX_LOG,
+                )
+                .saturating_sub(CLIENT_MEM_USAGE_BUCKET_MIN_LOG) as usize;
+            bucket_mem[idx] = bucket_mem[idx].saturating_add(mem);
+            bucket_clients[idx] = bucket_clients[idx].saturating_add(1);
+        }
+
+        let mut bucket_info = String::with_capacity(CLIENT_MEM_USAGE_BUCKETS * 64);
+        for j in 0..CLIENT_MEM_USAGE_BUCKETS {
+            if j == 0 {
+                let _ = write!(bucket_info, "bucket          0");
+            } else {
+                let low = 1u64 << ((j as u32) - 1 + CLIENT_MEM_USAGE_BUCKET_MIN_LOG);
+                let _ = write!(bucket_info, "bucket {low:>10}");
+            }
+            if j == CLIENT_MEM_USAGE_BUCKETS - 1 {
+                let _ = write!(bucket_info, "+            : ");
+            } else {
+                let high = (1u64 << ((j as u32) + CLIENT_MEM_USAGE_BUCKET_MIN_LOG)) - 1;
+                let _ = write!(bucket_info, " - {high:>10}: ");
+            }
+            let _ = writeln!(
+                bucket_info,
+                "tot-mem: {:>10}, clients: {}",
+                bucket_mem[j], bucket_clients[j]
+            );
+        }
+        RespFrame::Verbatim(bucket_info)
+    }
+
+    #[cfg(unix)]
+    fn prepare_single_threaded_for_fork(&mut self) -> std::io::Result<()> {
+        let retired = self.server.store.retire_idle_lazyfree_worker();
+        if retired {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+            loop {
+                if verify_single_threaded_for_fork_checked().is_ok() {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::yield_now();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        verify_single_threaded_for_fork_checked()
+    }
+
     #[allow(unsafe_code)]
     fn spawn_rdb_bgsave(&mut self, now_ms: u64) -> RespFrame {
         self.server.rdb_last_bgsave_try_sec = Some(now_ms / 1000);
         self.server.store.stat_rdb_saves = self.server.store.stat_rdb_saves.saturating_add(1);
         let snapshot_dirty = self.server.store.dirty;
-        self.server.store.retire_idle_lazyfree_worker();
+        #[cfg(not(unix))]
+        {
+            let _ = self.server.store.retire_idle_lazyfree_worker();
+        }
         #[cfg(unix)]
-        if let Err(error) = verify_single_threaded_for_fork_checked() {
+        if let Err(error) = self.prepare_single_threaded_for_fork() {
             self.server.fork_guard_fallbacks = self.server.fork_guard_fallbacks.saturating_add(1);
             eprintln!("warn: background RDB save is synchronous: {error}");
             return self.save_rdb_without_fork(now_ms, snapshot_dirty);
@@ -63303,17 +63647,19 @@ impl Runtime {
                 }
                 0 => {
                     reset_child_signal_handlers();
-                    // Forked child: RDB only — see persist_snapshot_to_disk's
-                    // write_aof note (frankenredis-ol9tz).
-                    let result = self.persist_snapshot_to_disk(now_ms, true, false);
+                    // Guard against unexpected panic unwinding across parent stack
+                    // frames and drop guards in the forked child.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.persist_snapshot_to_disk(now_ms, true, false)
+                    }));
+                    let exit_code = match outcome {
+                        Ok(Ok(())) => 0,
+                        Ok(Err(_)) | Err(_) => 1,
+                    };
                     // Exit via _exit, NOT std::process::exit: the child must not
                     // run the parent's atexit handlers or flush the inherited
-                    // Rust/C stdio buffers (which would duplicate any buffered
-                    // parent log output). The RDB is already fully written +
-                    // flushed inside persist_snapshot_to_disk (its File drops
-                    // before return), so an immediate _exit is safe. Mirrors
-                    // upstream redis server.c::exitFromChild. (frankenredis-bgforkexit)
-                    libc::_exit(if result.is_ok() { 0 } else { 1 });
+                    // Rust/C stdio buffers. Mirrors upstream server.c::exitFromChild.
+                    libc::_exit(exit_code);
                 }
                 pid => {
                     self.server.rdb_bgsave_pid = Some(pid);
@@ -64161,8 +64507,7 @@ impl Runtime {
             with_sidecar: self.server.rdb_fec_enabled,
             target,
         };
-        self.server.store.retire_idle_lazyfree_worker();
-        if let Err(error) = verify_single_threaded_for_fork_checked() {
+        if let Err(error) = self.prepare_single_threaded_for_fork() {
             self.server.fork_guard_fallbacks = self.server.fork_guard_fallbacks.saturating_add(1);
             eprintln!("warn: background AOF rewrite is synchronous: {error}");
             // Keep the same rotated recovery bridge and publication protocol as
@@ -64194,10 +64539,16 @@ impl Runtime {
             }
             0 => {
                 reset_child_signal_handlers();
-                let result = self.write_background_aof_base(&rewrite, now_ms);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.write_background_aof_base(&rewrite, now_ms)
+                }));
+                let exit_code = match outcome {
+                    Ok(Ok(())) => 0,
+                    Ok(Err(_)) | Err(_) => 1,
+                };
                 // SAFETY: all snapshot files are closed/synced before return;
                 // no inherited runtime cleanup may run in the forked child.
-                unsafe { libc::_exit(if result.is_ok() { 0 } else { 1 }) }
+                unsafe { libc::_exit(exit_code) }
             }
             pid => {
                 self.server.aof_rewrite_pid = Some(pid);
@@ -124330,10 +124681,24 @@ sentinel announce-port 26380
                     ..fr_store::ClusterPeer::default()
                 },
             );
-            runtime.server.store.cluster_bus.peer_runtime.entry(id.to_string()).or_default().pfail = true;
+            runtime
+                .server
+                .store
+                .cluster_bus
+                .peer_runtime
+                .entry(id.to_string())
+                .or_default()
+                .pfail = true;
         }
         runtime.refresh_cluster_rejoin_fence(10_000);
-        runtime.server.store.cluster_bus.peer_runtime.get_mut("first").unwrap().pfail = false;
+        runtime
+            .server
+            .store
+            .cluster_bus
+            .peer_runtime
+            .get_mut("first")
+            .unwrap()
+            .pfail = false;
         runtime.refresh_cluster_rejoin_fence(10_001);
         let _ = runtime.take_cluster_topology_change();
         let down = RespFrame::Error("CLUSTERDOWN The cluster is down".to_string());
@@ -124341,10 +124706,17 @@ sentinel announce-port 26380
             runtime.execute_frame(command(&[b"SET", b"key", b"forbidden"]), 10_002),
             down
         );
-        assert_eq!(runtime.blocked_cluster_redirect(&[b"key".to_vec()], false), Some(down));
+        assert_eq!(
+            runtime.blocked_cluster_redirect(&[b"key".to_vec()], false),
+            Some(down)
+        );
         assert_eq!(
             runtime.execute_frame(
-                command(&[b"EVAL", b"return redis.pcall('SET','key','forbidden').err", b"0"]),
+                command(&[
+                    b"EVAL",
+                    b"return redis.pcall('SET','key','forbidden').err",
+                    b"0"
+                ]),
                 10_003,
             ),
             RespFrame::BulkString(Some(
@@ -124371,13 +124743,19 @@ sentinel announce-port 26380
         let mut replacement = fr_store::Store::new();
         super::preserve_store_load_context(&mut replacement, &runtime.server.store);
         assert_eq!(replacement.cluster_bus.last_minority_time_ms, Some(10_000));
-        assert!(replacement.cluster_is_down(), "dataset loading must retain the fence");
+        assert!(
+            replacement.cluster_is_down(),
+            "dataset loading must retain the fence"
+        );
 
         runtime.refresh_cluster_rejoin_fence(10_699);
         assert!(runtime.server.store.cluster_is_down());
         assert!(!runtime.take_cluster_topology_change());
         runtime.refresh_cluster_rejoin_fence(10_700);
-        assert!(runtime.take_cluster_topology_change(), "timer expiry must wake blocked clients");
+        assert!(
+            runtime.take_cluster_topology_change(),
+            "timer expiry must wake blocked clients"
+        );
         assert_eq!(
             runtime.execute_frame(command(&[b"SET", b"key", b"recovered"]), 10_701),
             RespFrame::SimpleString("OK".to_string())
@@ -126590,12 +126968,20 @@ mod rdb_key_integrity_tests {
                     b"cluster-announce-human-nodename",
                     b"shard-a",
                     b"cluster-announce-tls-port",
-                    b"7443",
+                    b"0",
                 ]),
                 16
             ),
             RespFrame::SimpleString("OK".to_string())
         );
+        // Nonzero cluster-announce-tls-port must fail closed while native wire TLS is delegated.
+        assert!(matches!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"cluster-announce-tls-port", b"7443"]),
+                16
+            ),
+            RespFrame::Error(ref e) if e.contains("wire TLS is delegated")
+        ));
         let RespFrame::BulkString(Some(nodes_bytes)) =
             rt.execute_frame(command(&[b"CLUSTER", b"NODES"]), 17)
         else {
@@ -126605,6 +126991,10 @@ mod rdb_key_integrity_tests {
         assert!(
             nodes.contains("10.20.30.40:7100@17100,node1.example"),
             "unexpected CLUSTER NODES output: {nodes}"
+        );
+        assert!(
+            !nodes.contains("tls-port="),
+            "CLUSTER NODES must not advertise tls-port: {nodes}"
         );
         assert_eq!(
             rt.server
@@ -126620,7 +127010,7 @@ mod rdb_key_integrity_tests {
                 .cluster_node_auxiliary
                 .get("tls-port")
                 .map(String::as_str),
-            Some("7443")
+            None
         );
         rt.server.store.cluster_enabled = false;
 
@@ -127340,5 +127730,260 @@ mod rdb_key_integrity_tests {
             rt.server.store.last_debug_log.as_deref(),
             Some("dlrc-parity-probe")
         );
+    }
+
+    #[test]
+    fn rc4_7_live_config_wildcards_debug_client_eviction_and_pre_pause_rejections() {
+        let mut rt = Runtime::default_strict();
+        rt.set_enable_debug_command("yes");
+
+        // 1. CONFIG GET lazyfree* and maxmemory* reflect live CONFIG SET updates.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"lazyfree-lazy-user-del", b"yes"]),
+                10
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"maxmemory-eviction-tenacity", b"25"]),
+                11
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let RespFrame::Array(Some(lf)) =
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"lazyfree*"]), 12)
+        else {
+            panic!("expected lazyfree* array");
+        };
+        let lf_pairs: Vec<(String, String)> = lf
+            .chunks_exact(2)
+            .map(|c| match (&c[0], &c[1]) {
+                (RespFrame::BulkString(Some(k)), RespFrame::BulkString(Some(v))) => (
+                    String::from_utf8_lossy(k).into_owned(),
+                    String::from_utf8_lossy(v).into_owned(),
+                ),
+                other => panic!("unexpected pair: {other:?}"),
+            })
+            .collect();
+        assert!(
+            lf_pairs
+                .iter()
+                .any(|(k, v)| k == "lazyfree-lazy-user-del" && v == "yes"),
+            "lazyfree* returned stale hardcoded value: {lf_pairs:?}"
+        );
+        let RespFrame::Array(Some(mm)) =
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"maxmemory*"]), 13)
+        else {
+            panic!("expected maxmemory* array");
+        };
+        assert_eq!(mm[0], RespFrame::BulkString(Some(b"maxmemory-eviction-tenacity".to_vec())));
+        assert_eq!(mm[1], RespFrame::BulkString(Some(b"25".to_vec())));
+
+        // 2. CONFIG GET * contains dynamic-hz exactly once (no duplicate).
+        let RespFrame::Array(Some(all_cfg)) =
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"*"]), 14)
+        else {
+            panic!("expected CONFIG GET * array");
+        };
+        let dyn_hz_count = all_cfg
+            .chunks_exact(2)
+            .filter(|c| c[0] == RespFrame::BulkString(Some(b"dynamic-hz".to_vec())))
+            .count();
+        assert_eq!(dyn_hz_count, 1, "dynamic-hz must not be duplicated");
+
+        // 3. DEBUG CLIENT-EVICTION reports disabled when 0, live 19 buckets when enabled.
+        assert_eq!(
+            rt.execute_frame(command(&[b"DEBUG", b"CLIENT-EVICTION"]), 15),
+            RespFrame::Error("ERR maxmemory-clients is disabled.".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"10mb"]), 16),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        let RespFrame::Verbatim(buckets) =
+            rt.execute_frame(command(&[b"DEBUG", b"CLIENT-EVICTION"]), 17)
+        else {
+            panic!("expected Verbatim bucket report");
+        };
+        assert_eq!(buckets.lines().count(), 19);
+        assert!(buckets.contains("bucket          0 -      32767:"));
+        assert!(buckets.contains("clients: 1"));
+
+        // 4. Pre-pause admission rejects read-only replica writes and RESP2 Pub/Sub writes.
+        let set_cmd = vec![b"SET".to_vec(), b"k".to_vec(), b"v".to_vec()];
+        assert!(rt.can_postpone_client_command(&set_cmd));
+        rt.server.replication_runtime_state.role = crate::ReplicationRoleState::Replica {
+            host: "127.0.0.1".to_string(),
+            port: 6379,
+            state: "connected",
+        };
+        rt.server.replica_read_only = true;
+        assert!(
+            !rt.can_postpone_client_command(&set_cmd),
+            "read-only replica write must reject immediately rather than pause"
+        );
+        rt.server.replication_runtime_state.role = crate::ReplicationRoleState::Master;
+        let _ = rt.execute_frame(command(&[b"SUBSCRIBE", b"ch"]), 18);
+        rt.session.resp_protocol_version = 2;
+        assert!(
+            !rt.can_postpone_client_command(&set_cmd),
+            "RESP2 subscribed client write must reject immediately rather than pause"
+        );
+        rt.session.resp_protocol_version = 3;
+        assert!(
+            rt.can_postpone_client_command(&set_cmd),
+            "RESP3 subscribed client may still execute normal writes"
+        );
+    }
+
+    #[test]
+    fn rc4_4_tls_directives_fail_closed_and_emit_tlscfg_ledger_events() {
+        let mut rt = Runtime::default_hardened();
+        // Inert defaults remain accepted.
+        for (k, v) in [
+            ("tls-port", "0"),
+            ("tls-replication", "no"),
+            ("tls-cluster", "no"),
+            ("cluster-announce-tls-port", "0"),
+            ("tls-cert-file", ""),
+            ("tls-key-file", ""),
+            ("tls-ca-cert-file", ""),
+        ] {
+            assert_eq!(
+                rt.execute_frame(command(&[b"CONFIG", b"SET", k.as_bytes(), v.as_bytes()]), 100),
+                RespFrame::SimpleString("OK".to_string()),
+                "inert default {k}={v} must stay accepted"
+            );
+        }
+        // Active TLS-enabling directives fail closed and record tlscfg.* events without path leaks.
+        for (idx, (k, v)) in [
+            ("tls-port", "6380"),
+            ("tls-replication", "yes"),
+            ("tls-cluster", "yes"),
+            ("cluster-announce-tls-port", "7443"),
+            ("tls-cert-file", "/secret/private/server.crt"),
+            ("tls-key-file", "/secret/private/server.key"),
+            ("tls-ca-cert-file", "/secret/private/ca.crt"),
+            ("tls-ca-cert-dir", "/secret/private/certs"),
+            ("tls-client-cert-file", "/secret/private/client.crt"),
+            ("tls-client-key-file", "/secret/private/client.key"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = rt.evidence().events().len();
+            let reply = rt.execute_frame(
+                command(&[b"CONFIG", b"SET", k.as_bytes(), v.as_bytes()]),
+                200 + idx as u64,
+            );
+            assert!(
+                matches!(reply, RespFrame::Error(ref e) if e.contains("wire TLS is delegated")),
+                "active TLS directive {k}={v} must fail closed, got {reply:?}"
+            );
+            assert_eq!(rt.evidence().events().len(), before + 1);
+            let ev = &rt.evidence().events()[before];
+            assert!(
+                ev.reason_code.starts_with("tlscfg."),
+                "expected tlscfg.* reason code, got {}",
+                ev.reason_code
+            );
+            assert!(
+                !ev.to_json_line().contains("/secret/private"),
+                "ledger event leaked filesystem path"
+            );
+        }
+        // Malformed validation wording remains byte-exact.
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"SET", b"tls-replication", b"maybe"]), 300),
+            super::config_set_failed("tls-replication", "argument must be 'yes' or 'no'")
+        );
+    }
+
+    #[test]
+    fn rc4_5_threat_ledger_mode_0600_rotation_and_backoff() {
+        let mut rt = Runtime::default_hardened();
+        let dir = std::env::temp_dir().join(format!(
+            "fr-rc4-5-ledger-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unwritable directory backs off retries so repeated ticks don't hammer open().
+        rt.set_threat_ledger_path(Some(dir.clone()));
+        rt.record_streamed_protocol_error("bad frame 1", 1);
+        assert_eq!(rt.flush_threat_ledger(), 0);
+        assert_eq!(rt.threat_ledger_write_failures(), 1);
+        // Immediate second tick stays in retry backoff window.
+        assert_eq!(rt.flush_threat_ledger(), 0);
+        assert_eq!(rt.threat_ledger_write_failures(), 1);
+
+        // 2. Changing path resets backoff immediately, creates file with 0600, and rotates cleanly.
+        let ledger_path = dir.join("threat-ledger.jsonl");
+        rt.set_threat_ledger_path(Some(ledger_path.clone()));
+        rt.set_threat_ledger_max_bytes(128);
+        assert_eq!(rt.flush_threat_ledger(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&ledger_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "threat ledger must be 0600, got {:o}", mode & 0o777);
+        }
+        // Second flush triggers rotation since first line exceeds 128 bytes.
+        rt.record_streamed_protocol_error("bad frame 2", 2);
+        assert_eq!(rt.flush_threat_ledger(), 1);
+        let rotated_path = dir.join("threat-ledger.jsonl.1");
+        assert!(rotated_path.is_file(), "expected rotated .1 backup ledger");
+        assert_eq!(std::fs::read_to_string(&ledger_path).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(&rotated_path).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn rc4_22_auth_backoff_protects_pre_threshold_and_throttles_overflow() {
+        use crate::{AUTH_BACKOFF_FREE_ATTEMPTS, AUTH_BACKOFF_MAX_PEERS, AuthBackoffKey};
+
+        let mut tracker = crate::AuthBackoffTracker::default();
+        // 1. Fill table with 1 pre-threshold peer (2 failures at t=1000) and 4095 expired cooldowns.
+        let pre_peer = AuthBackoffKey::Client(999_999);
+        assert_eq!(tracker.record_failure(pre_peer, 1_000), Some((1, 0)));
+        assert_eq!(tracker.record_failure(pre_peer, 1_000), Some((2, 0)));
+        for id in 0..(AUTH_BACKOFF_MAX_PEERS - 1) {
+            let key = AuthBackoffKey::Client(id as u64);
+            for _ in 0..AUTH_BACKOFF_FREE_ATTEMPTS {
+                assert!(tracker.record_failure(key, 500).is_some());
+            }
+        }
+        // At t=1_000, the 4095 cooldowns from t=500 have expired (deadline=750 <= 1000),
+        // while pre_peer is fresh. New peer must evict an expired cooldown, NOT pre_peer!
+        let newcomer = AuthBackoffKey::Client(888_888);
+        assert_eq!(tracker.record_failure(newcomer, 1_000), Some((1, 0)));
+        assert_eq!(
+            tracker.record_failure(pre_peer, 1_000),
+            Some((3, 0)),
+            "fresh pre-threshold peer must not lose its failure count"
+        );
+
+        // 2. Fill all 4096 slots with active cooldowns at t=2_000 (deadline=2_250).
+        let mut full = crate::AuthBackoffTracker::default();
+        for id in 0..AUTH_BACKOFF_MAX_PEERS {
+            let key = AuthBackoffKey::Client(id as u64);
+            for _ in 0..AUTH_BACKOFF_FREE_ATTEMPTS {
+                assert!(full.record_failure(key, 2_000).is_some());
+            }
+        }
+        let overflow_peer = AuthBackoffKey::Client(777_777);
+        for _ in 0..AUTH_BACKOFF_FREE_ATTEMPTS {
+            assert_eq!(full.record_failure(overflow_peer, 2_100), None);
+        }
+        assert!(
+            full.remaining_backoff_ms(overflow_peer, 2_100).is_some(),
+            "peer #4097 must hit degraded overflow throttle instead of unlimited guesses"
+        );
+        assert_eq!(full.len(), AUTH_BACKOFF_MAX_PEERS);
     }
 }

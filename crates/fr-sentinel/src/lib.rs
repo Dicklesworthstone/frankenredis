@@ -2937,8 +2937,10 @@ sentinel current-epoch 7
     fn notification_queue_retains_latest_hooks_without_dropping_pubsub() {
         let mut state = SentinelState::new();
         state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
-        state.get_master_mut("mymaster").unwrap().notification_script =
-            Some("/notify".to_string());
+        state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .notification_script = Some("/notify".to_string());
         for epoch in 0..SENTINEL_SCRIPT_MAX_QUEUE + 10 {
             state.queue_notification_script("mymaster", "+new-epoch", &epoch.to_string());
         }
@@ -2979,8 +2981,10 @@ sentinel current-epoch 7
         let mut guarded_state = ReapScriptChildren(SentinelState::new());
         let state = &mut guarded_state.0;
         state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
-        state.get_master_mut("mymaster").unwrap().client_reconfig_script =
-            Some("/reconfigure".to_string());
+        state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .client_reconfig_script = Some("/reconfigure".to_string());
 
         // A child blocked on its input stays alive deterministically. The
         // guard kills and reaps it even if an assertion fails before cleanup.
@@ -3022,7 +3026,13 @@ sentinel current-epoch 7
         assert_eq!(state.running_scripts, 1);
         assert_eq!(state.running_script_children.len(), 1);
         assert!(
-            state.running_script_children.get_mut(&pid).unwrap().try_wait().unwrap().is_none()
+            state
+                .running_script_children
+                .get_mut(&pid)
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none()
         );
         let retry = &state.scripts_queue[1];
         assert_eq!(retry.args, ["next-retry"]);
@@ -3039,7 +3049,15 @@ sentinel current-epoch 7
         assert_eq!(latest.path, "/reconfigure");
         assert_eq!(
             latest.args,
-            ["mymaster", "leader", "start", "127.0.0.1", "6379", "127.0.0.1", "6380"]
+            [
+                "mymaster",
+                "leader",
+                "start",
+                "127.0.0.1",
+                "6379",
+                "127.0.0.1",
+                "6380"
+            ]
         );
         assert!(latest.pid.is_none());
         assert_eq!(latest.retry_count, 0);
@@ -3075,8 +3093,10 @@ sentinel current-epoch 7
     fn tilt_events_remain_global_pubsub_events_without_script_callbacks() {
         let mut state = SentinelState::new();
         state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
-        state.get_master_mut("mymaster").unwrap().notification_script =
-            Some("/notify".to_string());
+        state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .notification_script = Some("/notify".to_string());
         state.check_tilt(1000);
         state.check_tilt(1000 + TILT_TRIGGER_MS + 1);
         let start = state.tilt_start_time;

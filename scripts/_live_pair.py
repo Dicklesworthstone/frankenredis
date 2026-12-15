@@ -42,6 +42,68 @@ def receive(sock, size):
     return chunk
 
 
+class RawRespReader:
+    """Exact RESP2/RESP3 raw-frame reader without fixed sleeps or recv truncation."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = bytearray()
+
+    def _fill_until(self, needle):
+        while True:
+            idx = self.buf.find(needle)
+            if idx != -1:
+                return idx
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("connection closed before a complete RESP frame")
+            self.buf.extend(chunk)
+
+    def _read_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(65536, n - len(self.buf)))
+            if not chunk:
+                raise EOFError("connection closed mid-bulk RESP payload")
+            self.buf.extend(chunk)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def _read_line(self):
+        idx = self._fill_until(b"\r\n")
+        out = bytes(self.buf[: idx + 2])
+        del self.buf[: idx + 2]
+        return out
+
+    def read_frame(self):
+        line = self._read_line()
+        prefix = line[:1]
+        if prefix in (b"+", b"-", b":", b"_", b",", b"#", b"("):
+            return line
+        if prefix in (b"$", b"!", b"="):
+            n = int(line[1:-2])
+            if n < 0:
+                return line
+            return line + self._read_exact(n + 2)
+        if prefix in (b"*", b"~", b">"):
+            n = int(line[1:-2])
+            if n < 0:
+                return line
+            parts = [line]
+            for _ in range(n):
+                parts.append(self.read_frame())
+            return b"".join(parts)
+        if prefix == b"%":
+            n = int(line[1:-2])
+            if n < 0:
+                return line
+            parts = [line]
+            for _ in range(n * 2):
+                parts.append(self.read_frame())
+            return b"".join(parts)
+        return line
+
+
 def require_ok(client, *args):
     reply = client.cmd(*args)
     if reply != ("+", "OK"):
@@ -175,7 +237,44 @@ def check_report_binaries(directory):
     verdict = rf"PASS: [1-9]\d* live comparisons, candidate={candidate} oracle={oracle}"
     if not lines or not re.fullmatch(verdict, lines[-1]) or candidate == oracle:
         raise ValueError("live comparison binary mismatch")
-    check_migration_report(directory / "p0_gates/redis_migration", candidate, oracle)
+    p0 = directory / "p0_gates"
+    check_migration_report(p0 / "redis_migration", candidate, oracle)
+    # Bind every P0/P1 JSON report present under p0_gates/ to the staged binaries.
+    cold = p0 / "cold_upgrade_durability.json"
+    if cold.is_file():
+        rep = read_object(cold)
+        ids = rep.get("identities", {})
+        if (rep.get("verdict") != "PASS"
+                or ids.get("candidate_sha256") != candidate
+                or ids.get("redis_724_sha256") != oracle):
+            raise ValueError("cold_upgrade_durability.json unsuccessful or binary mismatch")
+    cfg = p0 / "config_defaults.json"
+    if cfg.is_file():
+        rep = read_object(cfg)
+        if (rep.get("exit_code") != 0
+                or rep.get("failure_count") != 0
+                or rep.get("candidate_sha256") != candidate
+                or rep.get("oracle_sha256") != oracle):
+            raise ValueError("config_defaults.json unsuccessful or binary mismatch")
+    for name in ("policy_controller.json", "hardened_budget_boundary.json"):
+        rp = p0 / name
+        if rp.is_file():
+            rep = read_object(rp)
+            if (rep.get("verdict") != "PASS"
+                    or rep.get("fr_binary_sha256") != candidate
+                    or rep.get("redis_binary_sha256") != oracle):
+                raise ValueError(f"{name} unsuccessful or binary mismatch")
+    fad = p0 / "file_access_diagnostics.json"
+    if fad.is_file():
+        rep = read_object(fad)
+        if rep.get("verdict") != "PASS" or rep.get("binary_sha256") != candidate:
+            raise ValueError("file_access_diagnostics.json unsuccessful or binary mismatch")
+    for name in ("slo_recompute_audit.json", "dsr_v1_verdict_selftest.json"):
+        rp = p0 / name
+        if rp.is_file():
+            rep = read_object(rp)
+            if rep.get("verdict") != "PASS":
+                raise ValueError(f"{name} unsuccessful")
     for name in ("rc2_whole_system_qualification", "memory_calibration_gate"):
         report = read_object(directory / f"{name}_report.json")
         if (report.get("all_passed") is not True

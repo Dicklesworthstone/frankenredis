@@ -1755,8 +1755,10 @@ slave0:10.0.0.10,6379,online
     fn hello_notifies_epoch_and_configuration_warnings_but_not_discovery_notice() {
         let mut state = SentinelState::new();
         state.monitor("mymaster", "127.0.0.1", 6379, 2).unwrap();
-        state.get_master_mut("mymaster").unwrap().notification_script =
-            Some("/notify".to_string());
+        state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .notification_script = Some("/notify".to_string());
         let peer = "a".repeat(40);
         let hello = HelloMessage {
             sentinel_ip: "10.0.0.2".to_string(),
@@ -1770,8 +1772,7 @@ slave0:10.0.0.10,6379,online
         };
         let action = process_hello_message(&state, &hello, 1000);
         apply_discovery_action(&mut state, action, 1000);
-        let peer_description =
-            format!("sentinel {peer} 10.0.0.2 26379 @ mymaster 127.0.0.1 6379");
+        let peer_description = format!("sentinel {peer} 10.0.0.2 26379 @ mymaster 127.0.0.1 6379");
         let events = state.drain_pubsub_events();
         assert_eq!(
             events,

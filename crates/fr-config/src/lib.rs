@@ -10,6 +10,9 @@ pub enum SensitiveFile {
     Sentinel,
     Acl,
     Persistence,
+    Ledger,
+    Cluster,
+    Key,
 }
 
 #[cfg(unix)]
@@ -20,6 +23,7 @@ enum AccessWarning {
     OtherWrite,
     UnexpectedGroupRead,
     OtherRead,
+    ParentDirWritable,
     MetadataUnavailable,
 }
 
@@ -29,7 +33,7 @@ impl SensitiveFile {
         #[cfg(unix)]
         match file.metadata() {
             Ok(metadata) => self.inspect_metadata(&metadata),
-            Err(_) => self.warn(AccessWarning::MetadataUnavailable),
+            Err(_) => self.warn_keyed(0, 0, AccessWarning::MetadataUnavailable),
         }
         #[cfg(not(unix))]
         {
@@ -46,17 +50,47 @@ impl SensitiveFile {
         }
     }
 
+    /// Inspect parent directory permissions for world-writable non-sticky
+    /// hazards (`mode & 0o002 != 0 && mode & 0o1000 == 0`). Never prints the
+    /// directory path or UID.
+    pub fn inspect_parent_dir(self, path: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            if let Ok(metadata) = std::fs::metadata(parent)
+                && metadata.is_dir()
+                && is_world_writable_non_sticky_dir(metadata.mode())
+            {
+                self.warn_keyed(
+                    metadata.dev(),
+                    metadata.ino(),
+                    AccessWarning::ParentDirWritable,
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+    }
+
     #[cfg(unix)]
     fn inspect_metadata(self, metadata: &std::fs::Metadata) {
         use std::os::unix::fs::MetadataExt;
         if metadata.is_file() {
+            let dev = metadata.dev();
+            let ino = metadata.ino();
             check_access(
                 metadata.mode(),
                 metadata.uid(),
                 metadata.gid(),
                 rustix::process::geteuid().as_raw(),
                 rustix::process::getegid().as_raw(),
-                |reason| self.warn(reason),
+                |reason| self.warn_keyed(dev, ino, reason),
             );
         }
     }
@@ -64,6 +98,7 @@ impl SensitiveFile {
     pub fn open(self, path: &std::path::Path) -> std::io::Result<std::fs::File> {
         let file = std::fs::File::open(path)?;
         self.inspect(&file);
+        self.inspect_parent_dir(path);
         Ok(file)
     }
 
@@ -76,21 +111,23 @@ impl SensitiveFile {
     }
 
     #[cfg(unix)]
-    fn warn(self, reason: AccessWarning) {
+    fn warn_keyed(self, dev: u64, ino: u64, reason: AccessWarning) {
         use std::io::Write;
         use std::sync::OnceLock;
         use std::sync::atomic::AtomicU64;
         use std::time::Instant;
 
-        // A fixed number of slots regardless of file count. No lock is held
-        // across a fork, a diagnostic write or a configuration reload.
-        const CLASSES: usize = SensitiveFile::Persistence as usize + 1;
-        const REASONS: usize = AccessWarning::MetadataUnavailable as usize + 1;
-        static NEXT: [[AtomicU64; REASONS]; CLASSES] =
-            [const { [const { AtomicU64::new(0) }; REASONS] }; CLASSES];
+        // Fixed-size lock-free, allocation-free, fork-safe rate-limit table
+        // keyed by (class, dev, ino, reason) so two distinct insecure files in
+        // the same class BOTH emit warnings while repeated opens of the SAME
+        // file inode remain suppressed for 60s without disclosing paths or UIDs.
+        const SLOTS: usize = 64;
+        static KEYS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+        static NEXT: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
         static START: OnceLock<Instant> = OnceLock::new();
         let now = START.get_or_init(Instant::now).elapsed().as_secs();
-        if !claim_warning(&NEXT[self as usize][reason as usize], now) {
+        let key = file_access_slot_key(self, dev, ino, reason);
+        if !claim_keyed_warning(&KEYS, &NEXT, key, now) {
             return;
         }
         let class = match self {
@@ -98,6 +135,9 @@ impl SensitiveFile {
             Self::Sentinel => "sentinel",
             Self::Acl => "acl",
             Self::Persistence => "persistence",
+            Self::Ledger => "ledger",
+            Self::Cluster => "cluster",
+            Self::Key => "key",
         };
         let (code, advice) = match reason {
             AccessWarning::UnexpectedOwner => {
@@ -109,6 +149,10 @@ impl SensitiveFile {
                 ("unexpected_group_read", "verify the service group")
             }
             AccessWarning::OtherRead => ("other_read", "restrict public reads"),
+            AccessWarning::ParentDirWritable => (
+                "parent_dir_writable",
+                "restrict parent directory writes or set sticky bit",
+            ),
             AccessWarning::MetadataUnavailable => ("metadata_unavailable", "check access manually"),
         };
         let _ = writeln!(
@@ -116,6 +160,55 @@ impl SensitiveFile {
             "warning file_access class={class} reason={code} {advice}"
         );
     }
+}
+
+#[cfg(unix)]
+fn is_world_writable_non_sticky_dir(mode: u32) -> bool {
+    (mode & 0o002) != 0 && (mode & 0o1000) == 0
+}
+
+#[cfg(unix)]
+fn file_access_slot_key(class: SensitiveFile, dev: u64, ino: u64, reason: AccessWarning) -> u64 {
+    // Non-zero FNV-1a 64-bit mix over (class, dev, ino, reason).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for word in [class as u64, reason as u64, dev, ino] {
+        h ^= word;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+#[cfg(unix)]
+fn claim_keyed_warning(
+    keys: &[std::sync::atomic::AtomicU64],
+    next: &[std::sync::atomic::AtomicU64],
+    key: u64,
+    now: u64,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = keys.len();
+    let start = (key as usize) % n;
+    for probe in 0..n {
+        let idx = (start + probe) % n;
+        let cur = keys[idx].load(Relaxed);
+        if cur == key {
+            return claim_warning(&next[idx], now);
+        }
+        if cur == 0 {
+            if keys[idx].compare_exchange(0, key, Relaxed, Relaxed).is_ok() {
+                return claim_warning(&next[idx], now);
+            }
+            if keys[idx].load(Relaxed) == key {
+                return claim_warning(&next[idx], now);
+            }
+        }
+    }
+    // Table saturated: reuse the primary hashed slot once its 60s window expires.
+    if claim_warning(&next[start], now) {
+        keys[start].store(key, Relaxed);
+        return true;
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -2068,6 +2161,45 @@ mod tests {
         assert!(!super::claim_warning(&first, 59));
         assert!(super::claim_warning(&first, 60));
         assert!(!super::claim_warning(&first, 61));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rc4_5_keyed_file_access_allows_distinct_inodes_and_checks_parent_dir() {
+        use super::{
+            AccessWarning, SensitiveFile, claim_keyed_warning, file_access_slot_key,
+            is_world_writable_non_sticky_dir,
+        };
+        use std::sync::atomic::AtomicU64;
+
+        let keys: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+        let next: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+        let k_rdb = file_access_slot_key(
+            SensitiveFile::Persistence,
+            1,
+            1001,
+            AccessWarning::OtherRead,
+        );
+        let k_aof = file_access_slot_key(
+            SensitiveFile::Persistence,
+            1,
+            1002,
+            AccessWarning::OtherRead,
+        );
+        let k_ledger =
+            file_access_slot_key(SensitiveFile::Ledger, 1, 1003, AccessWarning::OtherWrite);
+        assert_ne!(k_rdb, k_aof);
+        // Two distinct insecure files in the same class BOTH emit immediately.
+        assert!(claim_keyed_warning(&keys, &next, k_rdb, 0));
+        assert!(claim_keyed_warning(&keys, &next, k_aof, 0));
+        assert!(claim_keyed_warning(&keys, &next, k_ledger, 0));
+        // Repeated opens of the SAME inode stay suppressed for 60s, then reopen.
+        assert!(!claim_keyed_warning(&keys, &next, k_rdb, 59));
+        assert!(claim_keyed_warning(&keys, &next, k_rdb, 60));
+        // Parent dir hazard: world-writable without sticky bit warns; /tmp (01777) & 0700 stay quiet.
+        assert!(is_world_writable_non_sticky_dir(0o40777));
+        assert!(!is_world_writable_non_sticky_dir(0o41777));
+        assert!(!is_world_writable_non_sticky_dir(0o40700));
     }
 
     #[test]

@@ -41,13 +41,17 @@ WRITES = [
 ]
 
 
+from _live_pair import RawRespReader
+
+
 def conn(p):
     s = socket.create_connection(("127.0.0.1", p), timeout=5)
     s.settimeout(1.5)
-    return s
+    return (s, RawRespReader(s))
 
 
-def send(s, *a):
+def send(c, *a):
+    s, _ = c
     o = b"*%d\r\n" % len(a)
     for x in a:
         x = x if isinstance(x, bytes) else str(x).encode()
@@ -55,11 +59,27 @@ def send(s, *a):
     s.sendall(o)
 
 
-def rd(s):
+def rd(c):
+    _, r = c
     try:
-        return s.recv(1 << 20)
+        return r.read_frame()
     except Exception:
         return b""
+
+
+def drain_frames(c, idle_timeout=0.35):
+    s, r = c
+    prev = s.gettimeout()
+    s.settimeout(idle_timeout)
+    frames = []
+    try:
+        while True:
+            frames.append(r.read_frame())
+    except (socket.timeout, TimeoutError, EOFError):
+        pass
+    finally:
+        s.settimeout(prev)
+    return b"".join(frames)
 
 
 def keyevents(p):
@@ -70,17 +90,16 @@ def keyevents(p):
     rd(c)
     sub = conn(p)
     send(sub, "PSUBSCRIBE", "__keyevent@0__:*")
-    time.sleep(0.3)
     rd(sub)
     for args in WRITES:
         send(c, *args)
         rd(c)
-        time.sleep(0.02)
-    time.sleep(0.3)
-    raw = rd(sub)
+    raw = drain_frames(sub)
     # Restore config so a suite run leaves the shared server unpolluted.
     send(c, "CONFIG", "SET", "notify-keyspace-events", "")
     rd(c)
+    c[0].close()
+    sub[0].close()
     return re.findall(rb"__keyevent@0__:([a-z_]+)\r", raw)
 
 

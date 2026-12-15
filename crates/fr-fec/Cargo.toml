@@ -5,6 +5,7 @@ edition = "2024"
 description = "RaptorQ-Everywhere durability sidecar: systematic FEC encode/scrub/decode for FrankenRedis evidence artifacts (spec §9/§19)."
 
 [dependencies]
+fr-config = { path = "../fr-config" }
 raptorq.workspace = true
 raptorq_v1.workspace = true
 serde.workspace = true

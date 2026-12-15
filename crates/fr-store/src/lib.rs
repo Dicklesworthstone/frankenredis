@@ -15478,10 +15478,10 @@ impl Store {
         })
     }
 
-    pub fn retire_idle_lazyfree_worker(&mut self) {
-        if let Some(queue) = &mut self.lazy_free {
-            queue.retire_if_idle();
-        }
+    pub fn retire_idle_lazyfree_worker(&mut self) -> bool {
+        self.lazy_free
+            .as_deref_mut()
+            .is_some_and(lazyfree::LazyFree::retire_if_idle)
     }
 
     fn pending_lazyfree_bytes(&self) -> usize {

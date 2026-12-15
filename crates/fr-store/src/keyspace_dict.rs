@@ -1110,9 +1110,7 @@ impl<V> KeyDict<V> {
                 }
                 self.free.push(cur);
                 self.count -= 1;
-                self.heap_key_bytes = self
-                    .heap_key_bytes
-                    .saturating_sub(removed.key.heap_bytes());
+                self.heap_key_bytes = self.heap_key_bytes.saturating_sub(removed.key.heap_bytes());
                 self.rebuild_first_byte_bits_for_bucket(b);
                 self.maybe_shrink();
                 return Some(removed.value);

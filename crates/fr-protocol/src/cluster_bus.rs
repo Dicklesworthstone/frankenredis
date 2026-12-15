@@ -1387,7 +1387,10 @@ mod tests {
         assert_eq!(encoded.len(), CLUSTER_BUS_HEADER_LEN + 40);
         assert_eq!(u16::from_be_bytes([encoded[12], encoded[13]]), 3);
         assert_eq!(&encoded[CLUSTER_BUS_HEADER_LEN..], PEER.as_bytes());
-        assert_eq!(parse_cluster_bus_frame(&encoded).unwrap().unwrap().0, fail_msg);
+        assert_eq!(
+            parse_cluster_bus_frame(&encoded).unwrap().unwrap().0,
+            fail_msg
+        );
 
         // PUBLISH (type 4) & PUBLISHSHARD (type 10): 2256 + 8 + ch + msg
         for (kind, wire_id) in [
@@ -1406,7 +1409,10 @@ mod tests {
                 encoded.len(),
                 CLUSTER_BUS_HEADER_LEN + 8 + b"shard:chan:{42}".len() + b"hello cluster".len()
             );
-            assert_eq!(parse_cluster_bus_frame(&encoded).unwrap().unwrap().0, pub_msg);
+            assert_eq!(
+                parse_cluster_bus_frame(&encoded).unwrap().unwrap().0,
+                pub_msg
+            );
         }
 
         // Header-only failover/handover frames: FAILOVER_AUTH_REQUEST (5), ACK (6), MFSTART (8)
@@ -1425,7 +1431,10 @@ mod tests {
             let encoded = encode_cluster_bus_frame(&hdr_msg).unwrap();
             assert_eq!(encoded.len(), CLUSTER_BUS_HEADER_LEN);
             assert_eq!(u16::from_be_bytes([encoded[12], encoded[13]]), wire_id);
-            assert_eq!(parse_cluster_bus_frame(&encoded).unwrap().unwrap().0, hdr_msg);
+            assert_eq!(
+                parse_cluster_bus_frame(&encoded).unwrap().unwrap().0,
+                hdr_msg
+            );
         }
     }
 

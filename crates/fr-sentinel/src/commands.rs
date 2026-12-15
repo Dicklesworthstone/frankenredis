@@ -3392,8 +3392,10 @@ mod tests {
     fn sentinel_set_notifications_preserve_partial_success_and_redact_passwords() {
         let mut state = SentinelState::new();
         state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
-        state.get_master_mut("mymaster").unwrap().notification_script =
-            Some("/notify".to_string());
+        state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .notification_script = Some("/notify".to_string());
 
         let reply = dispatch_sentinel_command(
             &mut state,
@@ -3500,8 +3502,10 @@ mod tests {
     fn sentinel_vote_notifications_are_emitted_only_for_new_epoch_and_vote() {
         let mut state = SentinelState::new();
         state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
-        state.get_master_mut("mymaster").unwrap().notification_script =
-            Some("/notify".to_string());
+        state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .notification_script = Some("/notify".to_string());
         let candidate = "b".repeat(40);
         for now in [1000, 2000] {
             assert_eq!(
@@ -3522,8 +3526,10 @@ mod tests {
     fn sentinel_reset_and_remove_notify_the_configured_master_once() {
         let mut state = SentinelState::new();
         state.monitor("mymaster", "127.0.0.1", 6379, 1).unwrap();
-        state.get_master_mut("mymaster").unwrap().notification_script =
-            Some("/notify".to_string());
+        state
+            .get_master_mut("mymaster")
+            .unwrap()
+            .notification_script = Some("/notify".to_string());
         assert_eq!(
             dispatch_sentinel_command(&mut state, &[b"RESET", b"mymaster"]),
             RespFrame::Integer(1)

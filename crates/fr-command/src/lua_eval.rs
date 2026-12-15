@@ -321,7 +321,9 @@ fn lua_gc_register_cell(cell: &Rc<RefCell<LuaValue>>) {
 
 fn lua_gc_register_coroutine(inner: &Rc<RefCell<LuaCoroutineInner>>) {
     LUA_GC_REGISTRY.with(|registry| {
-        registry.borrow_mut().push(LuaGcHandle::Coroutine(Rc::downgrade(inner)));
+        registry
+            .borrow_mut()
+            .push(LuaGcHandle::Coroutine(Rc::downgrade(inner)));
     });
 }
 
@@ -398,9 +400,8 @@ impl LuaGcReachable {
                         }
                         let inner = table.inner.borrow();
                         pending.extend(inner.array.iter().cloned().map(LuaGraphEdge::Value));
-                        pending.extend(
-                            inner.string_hash.values().cloned().map(LuaGraphEdge::Value),
-                        );
+                        pending
+                            .extend(inner.string_hash.values().cloned().map(LuaGraphEdge::Value));
                         for (key, value) in &inner.other_hash {
                             pending.push(LuaGraphEdge::Value(key.clone()));
                             pending.push(LuaGraphEdge::Value(value.clone()));
@@ -413,7 +414,9 @@ impl LuaGcReachable {
                         if let Some(captured) = &function.captured_env {
                             for scope in captured {
                                 pending.extend(
-                                    scope.iter().map(|(_, cell)| LuaGraphEdge::Cell(cell.clone())),
+                                    scope
+                                        .iter()
+                                        .map(|(_, cell)| LuaGraphEdge::Cell(cell.clone())),
                                 );
                             }
                         }
@@ -427,7 +430,10 @@ impl LuaGcReachable {
                         }
                     }
                     LuaValue::Coroutine(coroutine) | LuaValue::WrappedCoroutine(coroutine) => {
-                        if self.coroutines.insert(Rc::as_ptr(&coroutine.inner) as usize) {
+                        if self
+                            .coroutines
+                            .insert(Rc::as_ptr(&coroutine.inner) as usize)
+                        {
                             coroutine.inner.borrow().retained_edges(&mut pending);
                         }
                     }
@@ -511,7 +517,10 @@ fn lua_gc_break_cycles<'h>(handles: impl Iterator<Item = &'h LuaGcHandle>) {
             LuaGcHandle::Coroutine(weak) => {
                 if let Some(coroutine) = weak.upgrade() {
                     let reachable = reachable.get_or_insert_with(lua_gc_shared_reachable);
-                    if reachable.coroutines.contains(&(Rc::as_ptr(&coroutine) as usize)) {
+                    if reachable
+                        .coroutines
+                        .contains(&(Rc::as_ptr(&coroutine) as usize))
+                    {
                         continue;
                     }
                     if let Ok(mut inner) = coroutine.try_borrow_mut() {
@@ -807,7 +816,10 @@ enum LuaGraphEdge {
 fn lua_env_retained_edges(env: &Env, pending: &mut Vec<LuaGraphEdge>) {
     for scope in env.scopes.iter().chain(&env.scope_pool) {
         pending.extend(
-            scope.locals.iter().map(|binding| LuaGraphEdge::Cell(binding.cell.clone())),
+            scope
+                .locals
+                .iter()
+                .map(|binding| LuaGraphEdge::Cell(binding.cell.clone())),
         );
     }
     if let Some(table) = &env.global_env {
@@ -817,7 +829,9 @@ fn lua_env_retained_edges(env: &Env, pending: &mut Vec<LuaGraphEdge>) {
 
 impl LuaCoroutineInner {
     fn retained_edges(&self, pending: &mut Vec<LuaGraphEdge>) {
-        pending.push(LuaGraphEdge::Value(LuaValue::Function(Box::new(self.func.clone()))));
+        pending.push(LuaGraphEdge::Value(LuaValue::Function(Box::new(
+            self.func.clone(),
+        ))));
         if let Some(env) = &self.env {
             lua_env_retained_edges(env, pending);
         }
@@ -830,7 +844,12 @@ impl LuaCoroutineInner {
                 | CoroutineFrame::GenericForIter { prefix, .. } => {
                     pending.extend(prefix.iter().cloned().map(LuaGraphEdge::Value));
                 }
-                CoroutineFrame::GenericForAfterBody { iter_fn, state, control, .. } => {
+                CoroutineFrame::GenericForAfterBody {
+                    iter_fn,
+                    state,
+                    control,
+                    ..
+                } => {
                     for value in [iter_fn, state, control] {
                         pending.push(LuaGraphEdge::Value(value.clone()));
                     }
@@ -843,9 +862,11 @@ impl LuaCoroutineInner {
                 } => {
                     lua_env_retained_edges(caller_env, pending);
                     pending.extend(caller_varargs.iter().cloned().map(LuaGraphEdge::Value));
-                    pending.extend(non_tail_continuations.iter().map(|frame| {
-                        LuaGraphEdge::Value(frame.left.clone())
-                    }));
+                    pending.extend(
+                        non_tail_continuations
+                            .iter()
+                            .map(|frame| LuaGraphEdge::Value(frame.left.clone())),
+                    );
                 }
                 CoroutineFrame::ExprBinOpRight { left_val, .. } => {
                     pending.push(LuaGraphEdge::Value(left_val.clone()));
@@ -857,7 +878,9 @@ impl LuaCoroutineInner {
                     pending.push(LuaGraphEdge::Value(func.clone()));
                     pending.extend(prefix.iter().cloned().map(LuaGraphEdge::Value));
                 }
-                CoroutineFrame::ExprMethodAfterArg { obj, func, prefix, .. } => {
+                CoroutineFrame::ExprMethodAfterArg {
+                    obj, func, prefix, ..
+                } => {
                     pending.push(LuaGraphEdge::Value(obj.clone()));
                     pending.push(LuaGraphEdge::Value(func.clone()));
                     pending.extend(prefix.iter().cloned().map(LuaGraphEdge::Value));

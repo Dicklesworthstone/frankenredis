@@ -1013,10 +1013,10 @@ impl UpstreamStreamSkeleton {
     /// and consumer group metadata.
     #[must_use]
     pub fn heap_bytes_len(&self) -> usize {
-        let mut total = self
-            .nodes
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(u64, u64, Vec<u8>)>());
+        let mut total =
+            self.nodes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(u64, u64, Vec<u8>)>());
         for (_, _, blob) in &self.nodes {
             total = total.saturating_add(blob.capacity());
         }

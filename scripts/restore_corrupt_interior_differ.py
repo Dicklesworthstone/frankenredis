@@ -72,21 +72,24 @@ def refoot(payload):
     return body + crc64(body).to_bytes(8, "little")
 
 
+from _live_pair import RawRespReader
+
+
 def conn(p):
     s = socket.create_connection(("127.0.0.1", p), timeout=5)
     s.settimeout(3)
-    return s
+    return (s, RawRespReader(s))
 
 
-def cmd(s, *a):
+def cmd(c, *a):
+    s, r = c
     o = b"*%d\r\n" % len(a)
     for x in a:
         x = x if isinstance(x, bytes) else str(x).encode()
         o += b"$%d\r\n%s\r\n" % (len(x), x)
     s.sendall(o)
-    time.sleep(0.004)
     try:
-        return s.recv(1 << 20)
+        return r.read_frame()
     except Exception as e:
         return ("EXC", str(e))
 

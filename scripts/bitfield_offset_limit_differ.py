@@ -15,13 +15,15 @@ bitcount_bitpos_range_differ in the suite.
 
 Usage: bitfield_offset_limit_differ.py <oracle_port> <fr_port>
 """
-import socket, sys, time
+import socket, sys
+from _live_pair import RawRespReader
 def conn(p):
-    s=socket.create_connection(("127.0.0.1",p),timeout=20); s.settimeout(20); return s
-def cmd(s,*a):
+    s=socket.create_connection(("127.0.0.1",p),timeout=20); s.settimeout(20); return (s, RawRespReader(s))
+def cmd(c,*a):
+    s, r = c
     o=b"*%d\r\n"%len(a)
     for x in a: x=x if isinstance(x,bytes) else str(x).encode(); o+=b"$%d\r\n%s\r\n"%(len(x),x)
-    s.sendall(o); time.sleep(0.02); return s.recv(1<<20)
+    s.sendall(o); return r.read_frame()
 def short(r): return r[:r.index(b"\r\n")] if b"\r\n" in r else r[:60]
 def main():
     op=int(sys.argv[1]) if len(sys.argv)>1 else 16399

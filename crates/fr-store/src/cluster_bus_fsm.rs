@@ -205,10 +205,7 @@ pub enum ClusterBusAction {
         port: u16,
     },
     /// Master received `MFSTART` and paused client writes until `until_ms`.
-    PauseWritesForManualFailover {
-        replica_id: String,
-        until_ms: u64,
-    },
+    PauseWritesForManualFailover { replica_id: String, until_ms: u64 },
     /// Persist updated `nodes.conf`.
     SaveConfig,
 }
@@ -262,8 +259,10 @@ impl ClusterBusRuntimeState {
     }
 
     pub fn forget_node(&mut self, node_id: &str, now_ms: u64) {
-        self.forgotten_nodes
-            .insert(node_id.to_string(), now_ms.saturating_add(CLUSTER_FORGET_BAN_MS));
+        self.forgotten_nodes.insert(
+            node_id.to_string(),
+            now_ms.saturating_add(CLUSTER_FORGET_BAN_MS),
+        );
         self.peer_runtime.remove(node_id);
         self.peer_slot_bitmaps.remove(node_id);
         self.election.votes.remove(node_id);
@@ -272,14 +271,12 @@ impl ClusterBusRuntimeState {
     #[must_use]
     pub fn count_failure_reports(&self, node_id: &str, now_ms: u64, node_timeout_ms: u64) -> usize {
         let ttl = node_timeout_ms.saturating_mul(2).max(1);
-        self.peer_runtime
-            .get(node_id)
-            .map_or(0, |rt| {
-                rt.fail_reports
-                    .values()
-                    .filter(|&&ts| now_ms.saturating_sub(ts) <= ttl)
-                    .count()
-            })
+        self.peer_runtime.get(node_id).map_or(0, |rt| {
+            rt.fail_reports
+                .values()
+                .filter(|&&ts| now_ms.saturating_sub(ts) <= ttl)
+                .count()
+        })
     }
 
     #[must_use]
@@ -458,11 +455,7 @@ pub fn bitmap_to_slots(bitmap: &[u8; CLUSTER_SLOT_BITMAP_LEN]) -> BTreeSet<u16> 
 }
 
 fn parse_ip_opt(ip: &str) -> Option<IpAddr> {
-    if ip.is_empty() {
-        None
-    } else {
-        ip.parse().ok()
-    }
+    if ip.is_empty() { None } else { ip.parse().ok() }
 }
 
 fn self_flags(view: &ClusterBusView<'_>) -> u16 {
@@ -896,14 +889,27 @@ fn reconcile_slots_for_primary(
                 *view.my_config_epoch,
                 view.assigned_slots,
             );
-            emit_send(view, Some(claimant_id.to_string()), sip.to_string(), sbus, upd);
+            emit_send(
+                view,
+                Some(claimant_id.to_string()),
+                sip.to_string(),
+                sbus,
+                upd,
+            );
         }
         for owner_id in stale_peer_owners {
             if let Some(owner) = view.peers.get(&owner_id).cloned()
                 && !owner.slots.is_empty()
             {
-                let upd = build_update_message(view, &owner.node_id, owner.config_epoch, &owner.slots);
-                emit_send(view, Some(claimant_id.to_string()), sip.to_string(), sbus, upd);
+                let upd =
+                    build_update_message(view, &owner.node_id, owner.config_epoch, &owner.slots);
+                emit_send(
+                    view,
+                    Some(claimant_id.to_string()),
+                    sip.to_string(),
+                    sbus,
+                    upd,
+                );
             }
         }
     }
@@ -941,7 +947,9 @@ fn check_promote_peer_to_fail(view: &mut ClusterBusView<'_>, target_id: &str, no
         let mut fail_msg = build_base_message(view, ClusterBusMessageKind::Fail);
         fail_msg.fail_node_id = Some(target_id.to_string());
         emit_broadcast(view, fail_msg);
-        view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+        view.runtime
+            .pending_actions
+            .push(ClusterBusAction::SaveConfig);
     }
 }
 
@@ -992,7 +1000,9 @@ fn promote_self_to_primary(view: &mut ClusterBusView<'_>, new_epoch: u64, now_ms
             old_primary_id,
             new_config_epoch: new_epoch,
         });
-    view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+    view.runtime
+        .pending_actions
+        .push(ClusterBusAction::SaveConfig);
 }
 
 fn begin_failover_election(view: &mut ClusterBusView<'_>, now_ms: u64, force_ack: bool) {
@@ -1006,7 +1016,9 @@ fn begin_failover_election(view: &mut ClusterBusView<'_>, now_ms: u64, force_ack
     view.runtime.election.force_ack = force_ack;
     view.runtime.election.votes.clear();
     view.runtime.election.manual_waiting_pause = false;
-    view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+    view.runtime
+        .pending_actions
+        .push(ClusterBusAction::SaveConfig);
 
     let mut req = build_base_message(view, ClusterBusMessageKind::FailoverAuthRequest);
     if force_ack {
@@ -1035,7 +1047,8 @@ pub fn cluster_bus_meet(
         .find(|p| p.ip == ip && p.port == port)
         .map(|p| p.node_id.clone());
     if let Some(peer_id) = already_known {
-        let msg = build_gossip_message(view, ClusterBusMessageKind::Meet, Some(&peer_id), now_ms, 0);
+        let msg =
+            build_gossip_message(view, ClusterBusMessageKind::Meet, Some(&peer_id), now_ms, 0);
         emit_send(view, Some(peer_id), ip, bus_port, msg);
         return;
     }
@@ -1166,7 +1179,9 @@ pub fn cluster_bus_on_message(
         && (should_learn || view.peers.contains_key(&msg.sender))
     {
         *view.current_epoch = msg.current_epoch;
-        view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+        view.runtime
+            .pending_actions
+            .push(ClusterBusAction::SaveConfig);
     }
 
     if msg.kind == ClusterBusMessageKind::FailoverAuthRequest {
@@ -1287,9 +1302,7 @@ pub fn cluster_bus_on_message(
     }
 
     match msg.kind {
-        ClusterBusMessageKind::Ping
-        | ClusterBusMessageKind::Pong
-        | ClusterBusMessageKind::Meet => {
+        ClusterBusMessageKind::Ping | ClusterBusMessageKind::Pong | ClusterBusMessageKind::Meet => {
             // Reconcile primary slot bitmap (skip O(slots) work when cached bitmap + epoch match).
             if msg.replica_of.is_none() {
                 let cache_hit = view
@@ -1395,7 +1408,10 @@ pub fn cluster_bus_on_message(
             }
 
             // Reply with PONG on PING or MEET.
-            if matches!(msg.kind, ClusterBusMessageKind::Ping | ClusterBusMessageKind::Meet) {
+            if matches!(
+                msg.kind,
+                ClusterBusMessageKind::Ping | ClusterBusMessageKind::Meet
+            ) {
                 let extra = if view.runtime.paused_for_mf_until_ms > now_ms {
                     MESSAGE_PAUSED
                 } else {
@@ -1426,13 +1442,7 @@ pub fn cluster_bus_on_message(
                     *view.current_epoch = upd.config_epoch;
                 }
                 let slots = bitmap_to_slots(&upd.slots);
-                if reconcile_slots_for_primary(
-                    view,
-                    &upd.node_id,
-                    upd.config_epoch,
-                    &slots,
-                    None,
-                ) {
+                if reconcile_slots_for_primary(view, &upd.node_id, upd.config_epoch, &slots, None) {
                     topology_changed = true;
                 }
             }
@@ -1524,7 +1534,9 @@ pub fn cluster_bus_on_message(
             }
             // Persist lastVoteEpoch even if currentEpoch and all peer metadata
             // were already known. The host must complete this before ACK leaves.
-            view.runtime.pending_actions.push(ClusterBusAction::SaveConfig);
+            view.runtime
+                .pending_actions
+                .push(ClusterBusAction::SaveConfig);
             let mut ack = build_base_message(view, ClusterBusMessageKind::FailoverAuthAck);
             ack.current_epoch = msg.current_epoch;
             emit_send(view, Some(msg.sender), sender_ip, sender_bus_port, ack);
@@ -1553,9 +1565,7 @@ pub fn cluster_bus_on_message(
             }
         }
         ClusterBusMessageKind::MfStart => {
-            if view.replica_of.is_none()
-                && msg.replica_of.as_deref() == Some(view.node_id)
-            {
+            if view.replica_of.is_none() && msg.replica_of.as_deref() == Some(view.node_id) {
                 let until_ms = now_ms.saturating_add(MANUAL_FAILOVER_PAUSE_MS);
                 view.runtime.paused_for_mf_until_ms = until_ms;
                 view.runtime
@@ -1775,13 +1785,8 @@ pub fn cluster_bus_tick(view: &mut ClusterBusView<'_>, now_ms: u64) {
             if rt.ping_sent_ms <= rt.pong_received_ms {
                 rt.ping_sent_ms = now_ms;
             }
-            let msg = build_gossip_message(
-                view,
-                ClusterBusMessageKind::Ping,
-                Some(&peer_id),
-                now_ms,
-                0,
-            );
+            let msg =
+                build_gossip_message(view, ClusterBusMessageKind::Ping, Some(&peer_id), now_ms, 0);
             emit_send(view, Some(peer_id.clone()), peer_ip, peer_bus_port, msg);
         }
 
@@ -1931,7 +1936,10 @@ mod tests {
         let actions = cluster_bus_drain_actions(&mut node.as_view());
         assert_eq!(node.runtime.last_vote_epoch, 10);
         assert_eq!(vote_count(&actions), 1);
-        assert!(matches!(actions.first(), Some(ClusterBusAction::SaveConfig)));
+        assert!(matches!(
+            actions.first(),
+            Some(ClusterBusAction::SaveConfig)
+        ));
 
         cluster_bus_on_message(
             &mut node.as_view(),
@@ -1939,7 +1947,10 @@ mod tests {
             vote_request(5, 10, false),
             1_001,
         );
-        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+        assert_eq!(
+            vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+            0
+        );
         cluster_bus_on_message(
             &mut node.as_view(),
             "127.0.0.1",
@@ -1949,7 +1960,10 @@ mod tests {
         let actions = cluster_bus_drain_actions(&mut node.as_view());
         assert_eq!(node.runtime.last_vote_epoch, 11);
         assert_eq!(vote_count(&actions), 1);
-        assert!(matches!(actions.first(), Some(ClusterBusAction::SaveConfig)));
+        assert!(matches!(
+            actions.first(),
+            Some(ClusterBusAction::SaveConfig)
+        ));
     }
 
     #[test]
@@ -1963,8 +1977,14 @@ mod tests {
                 vote_request(4, 10, force),
                 0,
             );
-            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
-            assert_eq!(node.runtime.peer_runtime[&id(2)].last_failover_vote_ms, Some(0));
+            assert_eq!(
+                vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+                1
+            );
+            assert_eq!(
+                node.runtime.peer_runtime[&id(2)].last_failover_vote_ms,
+                Some(0)
+            );
 
             cluster_bus_on_message(
                 &mut node.as_view(),
@@ -1977,7 +1997,10 @@ mod tests {
             assert!(actions.contains(&ClusterBusAction::SaveConfig));
             assert_eq!(node.current_epoch, 11);
             assert_eq!(node.runtime.last_vote_epoch, 10);
-            assert_eq!(node.runtime.peer_runtime[&id(2)].last_failover_vote_ms, Some(0));
+            assert_eq!(
+                node.runtime.peer_runtime[&id(2)].last_failover_vote_ms,
+                Some(0)
+            );
 
             // Rejected attempts neither consume the newer epoch's vote nor
             // extend the primary's cooldown; its exact deadline is admissible.
@@ -1987,22 +2010,34 @@ mod tests {
                 vote_request(5, 11, force),
                 4_000,
             );
-            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
-            assert_eq!(node.runtime.peer_runtime[&id(2)].last_failover_vote_ms, Some(4_000));
+            assert_eq!(
+                vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+                1
+            );
+            assert_eq!(
+                node.runtime.peer_runtime[&id(2)].last_failover_vote_ms,
+                Some(4_000)
+            );
             cluster_bus_on_message(
                 &mut node.as_view(),
                 "127.0.0.1",
                 vote_request(4, 12, force),
                 3_999,
             );
-            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+            assert_eq!(
+                vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+                0
+            );
             cluster_bus_on_message(
                 &mut node.as_view(),
                 "127.0.0.1",
                 vote_request(4, 12, force),
                 8_000,
             );
-            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+            assert_eq!(
+                vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+                1
+            );
         }
     }
 
@@ -2023,7 +2058,10 @@ mod tests {
             vote_request(4, 10, false),
             10_000,
         );
-        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+        assert_eq!(
+            vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+            1
+        );
 
         let mut request = vote_request(6, 11, false);
         request.replica_of = Some(id(3));
@@ -2031,9 +2069,18 @@ mod tests {
         request.set_slot(2, false).unwrap();
         request.set_slot(4, true).unwrap();
         cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 10_001);
-        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
-        assert_eq!(node.runtime.peer_runtime[&id(2)].last_failover_vote_ms, Some(10_000));
-        assert_eq!(node.runtime.peer_runtime[&id(3)].last_failover_vote_ms, Some(10_001));
+        assert_eq!(
+            vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+            1
+        );
+        assert_eq!(
+            node.runtime.peer_runtime[&id(2)].last_failover_vote_ms,
+            Some(10_000)
+        );
+        assert_eq!(
+            node.runtime.peer_runtime[&id(3)].last_failover_vote_ms,
+            Some(10_001)
+        );
 
         cluster_bus_on_message(
             &mut node.as_view(),
@@ -2041,7 +2088,10 @@ mod tests {
             vote_request(5, 12, false),
             10_002,
         );
-        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+        assert_eq!(
+            vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+            0
+        );
         assert_eq!(node.runtime.last_vote_epoch, 11);
     }
 
@@ -2055,7 +2105,10 @@ mod tests {
         request.set_slot(2, false).unwrap();
         request.set_slot(1, true).unwrap();
         cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request.clone(), 1_000);
-        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+        assert_eq!(
+            vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+            1
+        );
         assert_eq!(node.runtime.local_primary_vote_time_ms, Some(1_000));
 
         node.runtime.reset();
@@ -2063,9 +2116,15 @@ mod tests {
         assert_eq!(node.runtime.local_primary_vote_time_ms, Some(1_000));
         request.current_epoch = 11;
         cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request.clone(), 4_999);
-        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+        assert_eq!(
+            vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+            0
+        );
         cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 5_000);
-        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+        assert_eq!(
+            vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+            1
+        );
         assert_eq!(node.runtime.local_primary_vote_time_ms, Some(5_000));
     }
 
@@ -2100,7 +2159,10 @@ mod tests {
                 node.runtime.peer_runtime.get_mut(&id(2)).unwrap().fail = false;
             }
             cluster_bus_on_message(&mut node.as_view(), "127.0.0.1", request, 1_000);
-            assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+            assert_eq!(
+                vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+                1
+            );
 
             // A live primary can vote for its own established replica during
             // manual failover, while ordinary failure detection must refuse it.
@@ -2156,14 +2218,20 @@ mod tests {
             vote_request(4, 19, true),
             2_000,
         );
-        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 0);
+        assert_eq!(
+            vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+            0
+        );
         cluster_bus_on_message(
             &mut node.as_view(),
             "127.0.0.1",
             vote_request(4, 21, true),
             10_000,
         );
-        assert_eq!(vote_count(&cluster_bus_drain_actions(&mut node.as_view())), 1);
+        assert_eq!(
+            vote_count(&cluster_bus_drain_actions(&mut node.as_view())),
+            1
+        );
     }
 
     #[test]
@@ -2178,7 +2246,10 @@ mod tests {
         )
         .unwrap();
         let actions = cluster_bus_drain_actions(&mut candidate.as_view());
-        assert!(matches!(actions.first(), Some(ClusterBusAction::SaveConfig)));
+        assert!(matches!(
+            actions.first(),
+            Some(ClusterBusAction::SaveConfig)
+        ));
         assert!(actions.iter().any(|action| matches!(
             action,
             ClusterBusAction::Broadcast(message)
@@ -2403,13 +2474,15 @@ mod tests {
                         ClusterBusAction::Send {
                             bus_port, message, ..
                         } => {
-                            let wire = encode_cluster_bus_frame(&message).expect("encode bus frame");
+                            let wire =
+                                encode_cluster_bus_frame(&message).expect("encode bus frame");
                             if let Some(dst) = nodes.iter().position(|n| n.bus_port == bus_port) {
                                 in_flight.push((dst, nodes[idx].ip.clone(), wire));
                             }
                         }
                         ClusterBusAction::Broadcast(message) => {
-                            let wire = encode_cluster_bus_frame(&message).expect("encode broadcast");
+                            let wire =
+                                encode_cluster_bus_frame(&message).expect("encode broadcast");
                             for dst in 0..3 {
                                 if dst != idx {
                                     in_flight.push((dst, nodes[idx].ip.clone(), wire.clone()));
@@ -2430,7 +2503,12 @@ mod tests {
         }
 
         for n in &nodes {
-            assert_eq!(n.peers.len(), 2, "node {} did not converge full mesh", n.node_id);
+            assert_eq!(
+                n.peers.len(),
+                2,
+                "node {} did not converge full mesh",
+                n.node_id
+            );
             assert!(n.runtime.stats.total_sent() > 0);
             assert!(n.runtime.stats.total_received() > 0);
         }

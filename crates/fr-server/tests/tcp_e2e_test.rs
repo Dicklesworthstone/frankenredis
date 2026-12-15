@@ -12969,14 +12969,8 @@ fn tcp_lua_debugger_executes_console_commands_without_bypassing_script_guards() 
             client.send_command(&[b"next"]),
             logs(&["* Stopped at 2, stop reason = step over", "-> 2   return n"])
         );
-        assert_eq!(
-            client.send_command(&[b"print", b"n"]),
-            logs(&["<value> 4"])
-        );
-        assert_eq!(
-            client.send_command(&[b"continue"]),
-            logs(&["<endsession>"])
-        );
+        assert_eq!(client.send_command(&[b"print", b"n"]), logs(&["<value> 4"]));
+        assert_eq!(client.send_command(&[b"continue"]), logs(&["<endsession>"]));
         assert_eq!(client.read_response(), RespFrame::Integer(4));
         assert_eq!(
             observer.send_command(&[b"GET", b"counter"]),
@@ -13000,10 +12994,7 @@ fn tcp_lua_debugger_executes_console_commands_without_bypassing_script_guards() 
             |line| matches!(line, RespFrame::SimpleString(text) if text.contains("read-only"))
         ));
     }
-    assert_eq!(
-        client.send_command(&[b"continue"]),
-        logs(&["<endsession>"])
-    );
+    assert_eq!(client.send_command(&[b"continue"]), logs(&["<endsession>"]));
     assert_eq!(client.read_response(), RespFrame::Integer(7));
     assert_eq!(observer.send_command(&[b"SELECT", b"0"]), ok);
     assert_eq!(
@@ -13132,7 +13123,11 @@ return 1"#,
             client.stream.shutdown(std::net::Shutdown::Both).unwrap();
             drop(client);
         } else {
-            let command = if exit == "abort" { b"abort".as_slice() } else { b"continue".as_slice() };
+            let command = if exit == "abort" {
+                b"abort".as_slice()
+            } else {
+                b"continue".as_slice()
+            };
             assert_eq!(client.send_command(&[command]), ended);
             let reply = client.read_response();
             match exit {

@@ -343,11 +343,7 @@ pub fn apply_peer_reply(
 /// Redis forgets a peer's remote down report and ballot after five ask periods,
 /// even when the master is healthy or the peer is disconnected. These are
 /// cached reports, distinct from the local ballot persisted on the master.
-pub(crate) fn expire_peer_reports(
-    master: &mut SentinelRedisInstance,
-    now: u64,
-    ask_period: u64,
-) {
+pub(crate) fn expire_peer_reports(master: &mut SentinelRedisInstance, now: u64, ask_period: u64) {
     let vote_ttl = ask_period.saturating_mul(5);
     for peer in master.sentinels.values_mut() {
         if now.saturating_sub(peer.last_master_down_reply_time) > vote_ttl {
@@ -472,7 +468,11 @@ mod tests {
         for now in [999, deadline] {
             expire_peer_reports(&mut master, now, ask_period);
             assert_eq!(peer_leader_votes(&master).len(), 1);
-            assert!(master.sentinels["peer"].flags.contains(InstanceFlags::MASTER_DOWN));
+            assert!(
+                master.sentinels["peer"]
+                    .flags
+                    .contains(InstanceFlags::MASTER_DOWN)
+            );
             assert!(
                 evaluate_o_down_with_ask_period(&master, &votes, now, ask_period)
                     .should_mark_o_down
@@ -481,7 +481,11 @@ mod tests {
 
         expire_peer_reports(&mut master, deadline + 1, ask_period);
         assert!(peer_leader_votes(&master).is_empty());
-        assert!(!master.sentinels["peer"].flags.contains(InstanceFlags::MASTER_DOWN));
+        assert!(
+            !master.sentinels["peer"]
+                .flags
+                .contains(InstanceFlags::MASTER_DOWN)
+        );
         assert_eq!(master.sentinels["peer"].leader_epoch, 7);
         assert_eq!(master.sentinels["peer"].last_master_down_reply_time, 1_000);
         assert_eq!(master.leader.as_deref(), Some("local-ballot"));

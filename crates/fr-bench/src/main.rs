@@ -3240,8 +3240,7 @@ mod tests {
         assert!(
             !noisy_aa.within_2pct_band,
             "wide CI [{}, {}] must not pass within_2pct_band",
-            noisy_aa.ci95_low,
-            noisy_aa.ci95_high
+            noisy_aa.ci95_low, noisy_aa.ci95_high
         );
 
         assert!(regression_pct(1000, 1079) <= SLO_TTL_MAX_REGRESSION_PCT);
