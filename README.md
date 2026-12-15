@@ -191,10 +191,10 @@ the whole story, and the repository's own evidence documents (`docs/RELEASE_READ
 
 | Surface | FrankenRedis ÷ Redis 7.2.4 | Source |
 |---|---:|---|
-| Resident memory, 1M short string keys (fresh process, kernel VmRSS delta) | 1.17x | 2026-09-02 probe (40B `Entry` / 24B `Value` landed; small-collection `PackedBlob` tracked in `j6rnr.3`) |
-| Resident memory, small collections (100k ten-field hashes / 20k fifty-member zsets / 20k fifty-member sets / small streams) | 1.08x–1.24x (down from 2.3x–2.9x in Sep 2026) | Live Dec 2026 probe after `KeyspaceDict` + `CompactStrSet` + `PackedStreamLog`; `PackedBlob` sub-Redis target (`<= 0.95x`) tracked in `j6rnr.3` |
-| `SET` with 64 KB–256 KB values | ~0.956x (up from 0.12x–0.42x) | Pre-bridge live probe; `LARGE_READ_SCRATCH` eliminates `O(chunks^2)` zero-fill, full `DirectBulkAccumulator` + release-perf A/B tracked in `j6rnr.1` |
-| Collection `RESTORE` decode | 0.61x | NEGATIVE_EVIDENCE 2026-08-16, with CI and A/A null; single-pass zero-copy decode tracked in `j6rnr.2` |
+| Resident memory, 1M short string keys (fresh process, kernel VmRSS delta) | 1.17x | 2026-09-02 probe (40B `Entry` / 24B `Value` landed; small-collection `PackedBlob` landed in closed `j6rnr.3`; Dec 13 `memory_calibration_gate.py` measured `delta_RssAnon` `0.8915x`, `post_VmRSS` `0.93x–1.09x`) |
+| Resident memory, small collections (100k ten-field hashes / 20k fifty-member zsets / 20k fifty-member sets / small streams) | 1.08x–1.24x (down from 2.3x–2.9x in Sep 2026) | Live Dec 2026 probe after `KeyspaceDict` + `CompactStrSet` + `PackedStreamLog`; `PackedBlob` landed (`j6rnr.3` closed; Dec 13 `memory_calibration_gate.py` measured `delta_RssAnon` `0.36x–0.92x`) |
+| `SET` with 64 KB–256 KB values | ~0.956x (up from 0.12x–0.42x) | Pre-bridge live probe; `LARGE_READ_SCRATCH` and `DirectBulkAccumulator` landed (`j6rnr.1` closed; quiet-host release-perf ratification tracked in `j6rnr.5` / `vibu6`) |
+| Collection `RESTORE` decode | 0.61x | NEGATIVE_EVIDENCE 2026-08-16, with CI and A/A null; single-pass zero-copy decode landed (`j6rnr.2` closed; quiet-host ratification tracked in `j6rnr.5` / `vibu6`) |
 | `FCALL` dispatch (instructions per op) | ~1.33x more | perf_negative_evidence_ledger, closed as dispatch layering |
 
 The scorecards' ratcheted matrix reads 7 wins / 6 losses / 2 neutral on its stable cells with a
@@ -321,10 +321,10 @@ Performance work is gated on showing that observable behavior didn't change. Eac
 | Crate | Role |
 |---|---|
 | [`fr-protocol`](crates/fr-protocol) | RESP2 parser/encoder; RESP3 inbound parsing with downconversion; CRLF-injection sanitization; configurable bulk/array/recursion limits. |
-| [`fr-command`](crates/fr-command) | Command dispatch (`dispatch_argv`) for 231 distinct commands and a custom Lua 5.1 evaluator (`lua_eval.rs`). Largest crate by far. |
-| [`fr-store`](crates/fr-store) | In-memory data engine: `Value::{String,Hash,List,Set,SortedSet,Stream}`; `Entry` with TTL, LFU counter, modification count, encoding-promotion flags; positional `SCAN`/`HSCAN`/`SSCAN`/`ZSCAN` cursors; hash field TTL storage. |
+| [`fr-command`](crates/fr-command) | Command dispatch (`dispatch_argv`) for 231 `CommandId` variants (241 default standalone `COMMAND COUNT` / 242 Redis 7.2.4 top-level names including `SENTINEL` + 3 opt-in 7.4 `HEXPIRE`/`HTTL`/`HPERSIST` = 245 `COMMAND_TABLE` rows, 150 subcommands) and a custom Lua 5.1 evaluator (`lua_eval.rs`). Largest crate by far. |
+| [`fr-store`](crates/fr-store) | In-memory data engine: `Value::{String,Hash,List,Set,SortedSet,Stream}`; `Entry` with TTL, LFU counter, modification count, encoding-promotion flags; reverse-binary `KeyDict::scan` (`SCAN`/`HSCAN`/`SSCAN`/`ZSCAN`) cursors; hash field TTL storage. |
 | [`fr-expire`](crates/fr-expire) | `evaluate_expiry(now_ms, expires_at_ms)` with i64-clamp semantics, used by both lazy access paths and the active-expire cycle. |
-| [`fr-persist`](crates/fr-persist) | AOF record codec + manifest, RDB v11 encoder/decoder with LZF and CRC64, standalone listpack decoder for upstream macro-node entries, and optional RaptorQ `.envelope.json` / `.symbols` sidecar generation. Primary files are validated without automatic sidecar replacement. |
+| [`fr-persist`](crates/fr-persist) | AOF record codec + manifest, RDB v11 encoder/decoder with LZF and CRC64, standalone listpack decoder for upstream macro-node entries, optional RaptorQ `.envelope.json` / `.symbols` / `.generation.json` sidecar generation, and opt-in startup preflight repair (`rdb-fec yes`, `crates/fr-persist/src/startup_recovery.rs`). |
 | [`fr-fec`](crates/fr-fec) | RaptorQ (RFC 6330) forward-error-correction sidecar envelope, primary SHA-256 `source_hash` binding, multi-block repair symbol codec, integrity scrub reports, decode proofs, and `.corrupt` backup preservation. |
 | [`fr-repl`](crates/fr-repl) | Replication handshake FSM (`Init → PingSeen → AuthSeen → ReplconfSeen → PsyncSent → Online`), PSYNC decisioning, `ReplProgress` offset/ACK tracking, `WAIT`/`WAITAOF` evaluator. |
 | [`fr-config`](crates/fr-config) | `Mode::{Strict,Hardened}`, `ThreatClass` taxonomy with decision actions, TLS configuration, encoding thresholds. |
@@ -2094,7 +2094,7 @@ The eighth node in `orphan-rejoin` keeps A covered so C is the only possible des
 
 **Before a planned restart**, compare the parent IDs on every node with the records in the former owner's `nodes.conf`. In one Redis 7.2.4 run, D already reported B as its primary while A still recorded D as a replica of A. Restarting A immediately failed because the saved topology contained a replica chain. The probe waits up to 12 seconds for agreement and then restarts the process. That check covers a settled handoff. An interruption mid-transfer remains a separate recovery risk.
 
-The Redis 7.2.4 executable `e837dbb2` passed all eight scenarios. FrankenRedis `3b493211` passed the four controls. It refused the two enabled final-slot transfers and left C without a replica in both `orphan` and `orphan-rejoin`. These identifiers are binary SHA-256 prefixes. Verify the executable intended for deployment with the same command. Replication is asynchronous, so seeing a value after a successful handoff gives no guarantee that every acknowledged write survives a partition.
+The Redis 7.2.4 executable `e837dbb2` passed all eight scenarios. Historical binary `3b493211` passed the four controls and failed final-slot/`orphan`/`orphan-rejoin`, whereas subsequent builds (e.g. `72c3551d` and current `main` `98894cde`) passed all eight scenarios live via `scripts/cluster_admin_parity_gate.py --migration`. Verify the executable intended for deployment with the same command. Replication is asynchronous, so seeing a value after a successful handoff gives no guarantee that every acknowledged write survives a partition.
 
 ---
 
@@ -2996,7 +2996,7 @@ Honest list of what FrankenRedis does *not* do today. The roadmap below tracks c
 2. **Benchmark saturation.** `fr-bench` already supports concurrent clients. Demonstrate spare client capacity at pipeline depth 1 with a live Redis control before drawing a server throughput conclusion.
 3. **Sentinel.** Repeat quorum elections with split votes and recover peer state from fresh processes.
 4. **Recovery.** Verify legacy and current sidecars across interrupted writes, repair, active-tail replay and a second restart.
-5. **Operator visibility.** The [read-only dashboard adapter](#read-only-status-for-operators) consumes existing wire telemetry. Recovery outcomes and ledger write failures still need an operator-facing source. The [runtime adapter evaluation](docs/planning/UPGRADE_LOG.md) explains why Asupersync and the `fr-runtime::ecosystem` traits are outside the server design.
+5. **Operator visibility.** The [read-only dashboard adapter](#read-only-status-for-operators) consumes existing wire telemetry including `INFO frankenredis` ledger failure/drop counters (`scripts/fr_status.py --check-ledger`); startup recovery outcomes remain an open operator-visibility extension. The [runtime adapter evaluation](docs/planning/UPGRADE_LOG.md) explains why Asupersync and the `fr-runtime::ecosystem` traits are outside the server design.
 
 Wire-level TLS is not on this list on purpose: it was decided as a scope exclusion (bead `xzdbc`, closed WONTFIX on 2026-05-25) and stays delegated to the operational layer, as the Limitations section says.
 
@@ -3428,7 +3428,7 @@ Pointers to the literature and to related projects whose decisions FrankenRedis 
 - **Geohash.** G. M. Morton, *"A computer-oriented geodetic data base and a new technique in file sequencing"* (IBM 1966); the Z-order curve / bit-interleaving idea Redis applies to spatial indexing.
 - **CRC64.** Jones polynomial as adapted in `redis/src/crc64.c`; the Reed-Solomon-style polynomial-arithmetic background is covered in Koopman & Chakravarty, *"32-Bit Cyclic Redundancy Codes for Internet Applications"* (DSN 2002).
 - **LZF compression.** Marc Lehmann's pure-stream variant (LibLZF). The format predates LZ4 and is what RDB uses on disk.
-- **RaptorQ.** RFC 6330, *"RaptorQ Forward Error Correction Scheme for Object Delivery"* (Luby et al., 2011). Used in `crates/fr-fec` for `.raptorq.json` durability sidecars.
+- **RaptorQ.** RFC 6330, *"RaptorQ Forward Error Correction Scheme for Object Delivery"* (Luby et al., 2011). Used in `crates/fr-fec` for `.envelope.json` / `.symbols` / `.generation.json` durability sidecars.
 
 ### Comparable clean-room reimplementations
 
@@ -3448,13 +3448,13 @@ Pointers to the literature and to related projects whose decisions FrankenRedis 
 
 ## Repository statistics
 
-Source counts below use tracked files at `87836fac0`. They include inline tests and exclude separate integration tests, examples, benches, generated build outputs and vendored Redis.
+Source counts below use tracked files at `a7daf708c` (2026-12-14). They include inline tests and exclude separate integration tests, examples, benches, generated build outputs and vendored Redis.
 
 | What | Count |
 |---|---|
 | Crates in the workspace | 16 |
-| Rust files under `crates/*/src` including subdirectories | 51 |
-| Lines in those tracked Rust files | 539,821 |
+| Rust files under `crates/*/src` including subdirectories | 54 |
+| Lines in those tracked Rust files | 552,309 |
 | Conformance fixture cases | 5,076 |
 | Conformance fixture suite files | 44 |
 | Upstream Redis Tcl fast hard gate | 72 selected assertions |

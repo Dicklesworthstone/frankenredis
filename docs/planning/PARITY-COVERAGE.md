@@ -19,7 +19,7 @@
 
 All 241 Redis 7.2.4 base commands are implemented:
 
-### Connection (7)
+### Connection (8)
 - [x] AUTH (fr-runtime)
 - [x] CLIENT (fr-command + fr-runtime)
 - [x] ECHO
@@ -29,7 +29,7 @@ All 241 Redis 7.2.4 base commands are implemented:
 - [x] RESET
 - [x] SELECT
 
-### Server (31)
+### Server (30)
 - [x] ACL (fr-runtime, 13 subcommands)
 - [x] BGREWRITEAOF
 - [x] BGSAVE
@@ -198,7 +198,7 @@ All 241 Redis 7.2.4 base commands are implemented:
 - [x] ZUNION
 - [x] ZUNIONSTORE
 
-### Hashes (17)
+### Hashes (16)
 - [x] HDEL
 - [x] HEXISTS
 - [x] HGET
@@ -263,7 +263,7 @@ All 241 Redis 7.2.4 base commands are implemented:
 - [x] SUNSUBSCRIBE
 - [x] UNSUBSCRIBE
 
-### Keys (26)
+### Keys (27)
 - [x] COPY
 - [x] DEL
 - [x] DUMP
@@ -311,7 +311,7 @@ These are intentional divergences where FrankenRedis behavior is more correct or
 | Feature | Redis Version | Status |
 |---------|---------------|--------|
 | HEXPIRE/HTTL/HPERSIST | 7.4 | Wired behind boot-only `--enable-hash-field-ttl yes` (default `no` for 7.2.4 parity) |
-| Multi-node cluster | 7.2.4 | Static primary/replica topology, `MOVED`/`ASK`, live slot migration shipped; live cluster-bus gossip/failover in progress (`ri7xn`) |
+| Multi-node cluster | 7.2.4 | Static primary/replica topology, `MOVED`/`ASK`, live slot migration, and cluster-bus gossip/failover/orphan migration shipped (`ri7xn` closed; `cluster_admin_parity_gate.py --migration` green on `72c3551d`/`98894cde`); remaining restart/hostname/reset edge cases tracked in `rc3-7xfds.15/.16` & `rc4-skw3a.19` |
 | TLS termination | Transport | Intentionally excluded (`xzdbc` WONTFIX); nonzero `tls-port` fails closed; use `stunnel`/`spiped`/proxy |
 
 ## Verification
@@ -323,14 +323,14 @@ RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 -p fr-c
 # Run full workspace tests (fail-closed rch)
 RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo test -j 2 --workspace
 
-# Run fuzz targets
-cargo +nightly fuzz list
+# List fuzz targets (fail-closed rch)
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo +nightly fuzz list
 ```
 
 ## Audit Method
 
-1. Extracted 241 base commands from Redis 7.2.4 documentation
+1. Extracted 242 Redis 7.2.4 top-level commands (241 default standalone `COMMAND COUNT` + `SENTINEL`, plus 3 opt-in 7.4 `HEXPIRE`/`HTTL`/`HPERSIST` = 245 `COMMAND_TABLE` rows)
 2. Cross-referenced against fr-command dispatch table and fr-runtime handlers
-3. Verified subcommand coverage (130 subcommands across 17 parent commands)
+3. Verified subcommand coverage (150/150 subcommands across 16 parent commands via `scripts/command_arity_gate.py`)
 4. Confirmed aliases: SLAVEOF→REPLICAOF, GEORADIUS_RO→GEORADIUS, RESTORE-ASKING→RESTORE
 5. Confirmed fr-runtime handling: AUTH, HELLO, ACL, MULTI/EXEC/DISCARD, WATCH/UNWATCH, SYNC, ASKING

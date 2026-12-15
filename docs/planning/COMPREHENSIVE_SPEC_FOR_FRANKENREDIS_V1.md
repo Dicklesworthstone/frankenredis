@@ -22,12 +22,12 @@ Legacy oracle:
 
 Exemplar reference:
 
-- Original design exemplar: `COMPREHENSIVE_SPEC_FOR_FRANKENSQLITE_V1_REFERENCE.md` (external sibling-repo reference from `/dp/frankensqlite`; not stored in this repository root).
+- Original design exemplar: [`COMPREHENSIVE_SPEC_FOR_FRANKENSQLITE_V1_REFERENCE.md`](COMPREHENSIVE_SPEC_FOR_FRANKENSQLITE_V1_REFERENCE.md) (vendored under `docs/planning/`).
 
-> **Implementation Status Reconciliation (2026-12-11):** This document is the V1 architectural specification. Key deltas reconciled against the live 16-crate workspace:
+> **Implementation Status Reconciliation (2026-12-14):** This document is the V1 architectural specification. Key deltas reconciled against the live 16-crate workspace:
 > - **Crate count:** 16 workspace crates (`fr-fec`, `fr-sentinel`, `fr-bench`, `fr-simd`, `fr-uring` added to the initial 11).
 > - **Hash convention (§19):** `fr-fec` standardizes on `"sha256:..."` (matching ELF and benchmark ledger digests across the repository) rather than `"blake3:..."`.
-> - **RaptorQ sidecars (§19 / §24):** Implemented in `crates/fr-fec` (`frankenredis_fec_envelope/v1` and chunked `v2`, HMAC-SHA256 `.generation.json`, scrub/decode proofs, offline `--repair-rdb`/`--repair-aof`); `1.8.1 -> 2.x` migration and rolling AOF FEC tracked in `q3l7y` / Issue #1.
+> - **RaptorQ sidecars (§19 / §24):** Dual-codec `2.x` (`raptorq 2.0.2` default + read-only legacy `raptorq_v1 1.8.1`), HMAC-SHA256 `.generation.json`, startup preflight repair, offline `--repair-rdb`/`--repair-aof`, and rolling segmented AOF FEC have shipped (`q3l7y` closed); checked-in scrub & Phase 2C path fixes remain tracked in `frankenredis-rc4-skw3a.15`.
 > - **Asupersync / FrankenTUI (§23):** Asupersync was evaluated and rejected in [`docs/planning/UPGRADE_LOG.md`](UPGRADE_LOG.md) because `fr-server` uses a deterministic single-threaded `mio` loop with no async runtime; the unused placeholder `fr-runtime::ecosystem` stub traits were removed.
 > - **CI / Release gates (§20):** Verification and releases run exclusively through fail-closed `rch` and **`/dsr`** (never GitHub Actions).
 
@@ -295,16 +295,16 @@ Mitigations:
 
 ## 17. Performance Budgets and SLO Targets
 
-| Path | Workload Class | Budget | Disposition (updated 2026-12-12) |
+| Path | Workload Class | Budget | Disposition (updated 2026-12-14 under `frankenredis-rc4-skw3a.11`) |
 |---|---|---|---|
 | RESP parse hot path | mixed 128B-4KB frames | p95 <= 120 us | SUPERSEDED by the measured-vs-incumbent E2E latency doctrine (`RELEASE_READINESS_SCORECARD`): user-visible latency is measured E2E by `fr-bench`. |
-| command dispatch + store | mixed key workloads across parity-target command families | p95 <= 1.5 ms | ENFORCED via Gate G5 (`scripts/benchmark_gate.sh` PASS: `set/get/mixed/incr` p95 `698–831 us`) and `fr-bench --slo-mode command-mix` (`p95 = 1.47 ms` at P=16, `0.83 ms` at P=1). |
-| single-node throughput | mixed read/write command sets across parity target | >= 150k ops/s | UNBLOCKED & MEASURED (`fr-bench --client-threads 4 --slo-mode command-mix`, ELF `5e99e0e8...`): P=16 **742,958 ops/s** (`1.153x` vs live Redis 7.2.4 `644,638 ops/s`, 4.95x budget); P=1 `74,031–77,933 ops/s` (`0.968–1.028x` vs Redis, multi-threaded client breaks single-core ceiling). Measured on contended host (`loadavg 8.8–13.7`); quiet-host confirmation remains tracked under `frankenredis-vibu6`. |
-| expiration sweep overhead | TTL-heavy workload | p95 regression <= +8% | UNBLOCKED & MEASURED (`fr-bench --slo-mode ttl-regression`): FR **857,812 ops/s**, `624 us -> 792 us` (`+26.92%`, contended host) vs live Redis 7.2.4 `711,273 ops/s`, `965 us -> 1,048 us` (`+8.60%`). FR's TTL-bearing p95 (`792 us`) is lower than Redis's non-TTL baseline (`965 us`) and `1.206x` faster, though relative % exceeds `+8%` under host load (Redis also exceeds `+8%`); quiet-host confirmation tracked under `frankenredis-vibu6`. |
-| AOF append overhead | write-heavy workload | p95 regression <= +12% | UNBLOCKED & MEASURED (`fr-bench --slo-mode aof-regression`, `appendfsync everysec`): after eliminating the `O(N^2)` `trim_replication_backlog` drain and adding `aof_fast_buf`, FR jumped **9.61x** from `86.5k` (`+581%`) to **830,747 ops/s**, `679 us -> 813 us` (`+19.73%`), vs live Redis 7.2.4 `581,663 ops/s`, `856 us -> 1,334 us` (`+55.84%`). FR with AOF is `1.428x` faster than Redis with AOF and lower p95 than Redis without AOF; quiet-host relative-% confirmation tracked under `frankenredis-vibu6`. |
-| replication catch-up | primary/replica benchmark across parity target paths | lag p95 <= 250 ms | UNBLOCKED & PASSING (`fr-bench --slo-mode repl-lag`, 500-write bursts): FR **1.570 ms** p95 (159x under 250 ms limit; live Redis 7.2.4 `1.059 ms`). |
-| memory footprint | mixed E2E workload | peak RSS regression <= +10% | ENFORCED: `scripts/benchmark_gate.sh` (VmHWM check) + `scripts/memory_calibration_gate.py --enforce` PASS across all 6 workloads vs live Redis 7.2.4 (`delta_RssAnon` `0.3639x–0.9169x`; `used_memory / RssAnon` `0.9856–0.9930`; `maxmemory 64mb` `peak_anon 0.9798x` vs Redis, 0 OOM). |
-| tail stability | all benchmark families | p99 regression <= +10% | ENFORCED: `FR_BENCH_P99_REGRESSION_PCT=10` in `scripts/benchmark_gate.sh` PASS (`-98.0%` to `-98.6%` p99 vs checked-in baselines; lower p99 than live Redis 7.2.4 on all 18 paired workloads). |
+| command dispatch + store | mixed key workloads across parity-target command families | p95 <= 1.5 ms | PARTIAL — `scripts/benchmark_gate.sh` currently checks only 4 of 6 families (`set/get/mixed/incr`, missing `hset/lpush/zadd`) and is not yet wired into `scripts/dsr_quality_gates.sh` (`frankenredis-rc4-skw3a.9`). |
+| single-node throughput | mixed read/write command sets across parity target | >= 150k ops/s | UNRATIFIED (Dec 12 `5e99e0e8` diagnostic run invalidated by `scripts/slo_recompute_audit_gate.py`: `host_quiet=false`, `loadavg 8.8–13.7`, 17/18 matrix A/A nulls out of `[0.98, 1.02]`). Quiet-host paired ratification required on `frankenredis-rc2-perf-memory-dlrc-epic-j6rnr.5` (blocking `v0.4.0` release `6je5y.3`) and `frankenredis-vibu6`. |
+| expiration sweep overhead | TTL-heavy workload | p95 regression <= +8% | FAILED ON DEC 12 DIAGNOSTIC (`+26.92%` > `+8%` on contended host `5e99e0e8`, out-of-band A/A nulls); quiet-host re-measurement & closure required on `j6rnr.5` / `vibu6`. |
+| AOF append overhead | write-heavy workload | p95 regression <= +12% | FAILED ON DEC 12 DIAGNOSTIC (`+19.73%` > `+12%` on contended host `5e99e0e8`, out-of-band A/A nulls, despite substantial throughput improvement after `aof_fast_buf`); quiet-host re-measurement & closure required on `j6rnr.5` / `vibu6`. |
+| replication catch-up | primary/replica benchmark across parity target paths | lag p95 <= 250 ms | DIAGNOSTIC PASS (`1.570 ms` p95 on Dec 12 `5e99e0e8`, out-of-band Redis A/A `0.9562`); quiet-host re-confirmation required on `j6rnr.5`. |
+| memory footprint | mixed E2E workload | peak RSS regression <= +10% | PARTIAL — `scripts/memory_calibration_gate.py --enforce` passed `delta_RssAnon` (`0.3639x–0.9169x`, `used_memory / RssAnon` `0.9856–0.9930`) on ELF `3b493211`, while `scripts/benchmark_gate.sh` VmHWM check remains record-only unless `FR_BENCH_BASELINE_RSS_KB` is set and is not wired into `/dsr` (`frankenredis-rc4-skw3a.9`). |
+| tail stability | all benchmark families | p99 regression <= +10% | PARTIAL — Dec 12 `5e99e0e8` 18-cell matrix was retracted (`17/18` A/A nulls out of band); Gate G5 6-family enforcement in `/dsr` is tracked under `frankenredis-rc4-skw3a.9` and quiet-host ratification under `j6rnr.5`. |
 
 Amendment note (2026-09-05, bead rc-spec-slo-budget-enforcement-d3c6y, owner sign-off recorded):
 the absolute budgets above predate the measured-vs-incumbent methodology and none of them was
@@ -449,7 +449,7 @@ Extended conformance coverage in this batch:
 | Adaptive Radix Tree for keyspace indexing | 5 | 3 | 3 | 5.0 | queue for post-baseline implementation |
 | Flat Combining for command-queue contention | 4 | 3 | 3 | 4.0 | queue after multi-client benchmark exists |
 | S3-FIFO eviction policy for memory pressure | 4 | 4 | 2 | 8.0 | prioritize once eviction path lands |
-| RaptorQ sidecars for conformance/benchmark artifacts | 5 | 4 | 2 | 10.0 | implemented in `fr-fec` (`v1`/`v2`, HMAC `.generation.json`); `1.8.1->2.x` migration in `q3l7y` |
+| RaptorQ sidecars for conformance/benchmark artifacts | 5 | 4 | 2 | 10.0 | shipped in `fr-fec` (`raptorq 2.0.2` default + read-only `raptorq_v1 1.8.1` dual-codec, HMAC `.generation.json`, `q3l7y` closed); checked-in scrub & Phase 2C path fixes tracked in `frankenredis-rc4-skw3a.15` |
 | e-values/conformal calibration for adaptive controller | 3 | 3 | 3 | 3.0 | add after first adaptive controller exists |
 
 All scores satisfy threshold (`>= 2.0`), but only one lever is permitted per optimization change.

@@ -9,12 +9,12 @@ Thin wrapper around the Rust orchestrator:
   cargo run -p fr-conformance --bin raptorq_artifact_orchestrator -- [options]
 
 Options:
-  --runner <local|rch>   Execution backend override (default from FR_RAPTORQ_RUNNER)
-  [other options]        Forwarded to raptorq_artifact_gate
+  [options]              Forwarded to raptorq_artifact_orchestrator / raptorq_artifact_gate
   -h, --help             Show this help
 
-Runner knobs (env):
-  FR_RAPTORQ_RUNNER      local (default) or rch
+Execution policy:
+  Always executes cargo via fail-closed remote rch (RCH_REQUIRE_REMOTE=1,
+  CARGO_TARGET_DIR unset) per AGENTS.md Toolchain policy.
 USAGE
 }
 

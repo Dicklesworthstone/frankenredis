@@ -271,34 +271,37 @@ def main():
     for case in CASES:
         for role, engine in (("oracle", oracle), ("candidate", candidate)):
             transcript = Transcript()
-            directory, args = None, ()
-            if case in WRITE_CASES:
-                directory = Path(tempfile.mkdtemp(prefix=f"ldb-{role}-{case}-"))
-                args = ("--dir", str(directory), "--appendonly", "yes", "--appendfsync", "always")
-                if role == "oracle":
-                    args += ("--repl-diskless-sync-delay", "0")
-                else:
-                    args += ("--save", "")
-            with ExitStack() as stack:
-                proc, port = pair.start(stack, role, *engine, False, None, directory is not None,
-                                        data_dir=directory, extra_args=args)
-                try:
-                    if directory is None:
-                        exercise(case, port, transcript)
+            with ExitStack() as outer_stack:
+                directory, args = None, ()
+                if case in WRITE_CASES:
+                    directory = Path(outer_stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix=f"ldb-{role}-{case}-")
+                    ))
+                    args = ("--dir", str(directory), "--appendonly", "yes", "--appendfsync", "always")
+                    if role == "oracle":
+                        args += ("--repl-diskless-sync-delay", "0")
                     else:
-                        exercise_replicated(case, port, transcript, role, engine)
-                except (OSError, EOFError, ValueError, RuntimeError, RespError) as exc:
-                    transcript.errors.append(f"{type(exc).__name__}: {exc}")
-                status = proc.poll()
-                if status is not None:
-                    transcript.errors.append(f"server exited {status}")
-            if not transcript.events:
-                transcript.errors.append("empty session")
-            if status is None and directory is not None:
-                try:
-                    check_replay(case, transcript, role, engine, directory, args)
-                except (OSError, EOFError, ValueError, RuntimeError, RespError) as exc:
-                    transcript.errors.append(f"replay {type(exc).__name__}: {exc}")
+                        args += ("--save", "")
+                with ExitStack() as stack:
+                    proc, port = pair.start(stack, role, *engine, False, None, directory is not None,
+                                            data_dir=directory, extra_args=args)
+                    try:
+                        if directory is None:
+                            exercise(case, port, transcript)
+                        else:
+                            exercise_replicated(case, port, transcript, role, engine)
+                    except (OSError, EOFError, ValueError, RuntimeError, RespError) as exc:
+                        transcript.errors.append(f"{type(exc).__name__}: {exc}")
+                    status = proc.poll()
+                    if status is not None:
+                        transcript.errors.append(f"server exited {status}")
+                if not transcript.events:
+                    transcript.errors.append("empty session")
+                if status is None and directory is not None:
+                    try:
+                        check_replay(case, transcript, role, engine, directory, args)
+                    except (OSError, EOFError, ValueError, RuntimeError, RespError) as exc:
+                        transcript.errors.append(f"replay {type(exc).__name__}: {exc}")
             if transcript.errors:
                 failures.append(f"{role}/{case}")
             frames = [(e["action"], e["observed"]) for e in transcript.events]

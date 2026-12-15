@@ -85,9 +85,9 @@ def main():
     args = ap.parse_args()
     fr = os.path.abspath(args.bin); redis = os.path.abspath(args.redis_bin)
     if not os.path.exists(fr):
-        print(f"SKIP: fr binary not found at {fr}"); return 0
+        print(f"FAIL: fr binary not found at {fr}", file=sys.stderr); return 2
     if not os.path.exists(redis):
-        print(f"SKIP: redis-server not found at {redis}"); return 0
+        print(f"FAIL: redis-server not found at {redis}", file=sys.stderr); return 2
 
     rdir = tempfile.mkdtemp(prefix="fr_slowlogtrunc_")
     fp, rp = free_port(), free_port()

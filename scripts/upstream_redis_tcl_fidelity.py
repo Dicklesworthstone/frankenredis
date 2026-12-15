@@ -190,26 +190,50 @@ def run_self_test(upstream: Path) -> int:
             dst = copy_root / tcl.relative_to(upstream)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(tcl, dst)
-        assert verify_upstream(copy_root) == "content_tree_sha256"
+        mode = verify_upstream(copy_root)
+        if mode != "content_tree_sha256":
+            raise RuntimeError(f"self-test expected content_tree_sha256, got {mode!r}")
         # Planted negative: mutate 1 byte of test_helper.tcl and confirm fail-closed.
         helper = copy_root / "tests" / "test_helper.tcl"
         helper.write_bytes(helper.read_bytes() + b"\n# tamper\n")
         try:
             verify_upstream(copy_root)
         except RuntimeError as exc:
-            assert "content-tree SHA-256" in str(exc), f"unexpected error: {exc}"
+            if "content-tree SHA-256" not in str(exc):
+                raise RuntimeError(f"unexpected error: {exc}") from exc
             print("self-test: planted-negative tamper check rejected as expected")
             return 0
         raise RuntimeError("self-test FAILED: tampered upstream tree was accepted!")
 
 
-def resp_ping(port: int) -> bool:
+def resp_ping_and_pid(port: int, expected_pid: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5) as sock:
-            sock.sendall(b"*1\r\n$4\r\nPING\r\n")
             sock.settimeout(0.5)
-            return sock.recv(64).startswith(b"+PONG")
-    except OSError:
+            sock.sendall(b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n")
+            buf = bytearray()
+            while b"\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    return False
+                buf.extend(chunk)
+            idx = buf.find(b"\r\n")
+            header = bytes(buf[:idx])
+            if not header.startswith(b"$"):
+                return False
+            body_len = int(header[1:])
+            need = idx + 2 + body_len + 2
+            while len(buf) < need:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    return False
+                buf.extend(chunk)
+            body = bytes(buf[idx + 2 : idx + 2 + body_len]).decode("latin-1")
+            for line in body.splitlines():
+                if line.startswith("process_id:"):
+                    return int(line.split(":", 1)[1].strip()) == expected_pid
+            return False
+    except (OSError, ValueError):
         return False
 
 
@@ -218,10 +242,10 @@ def wait_ready(proc: subprocess.Popen[bytes], port: int) -> None:
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(f"FrankenRedis exited before listening (rc={proc.returncode})")
-        if resp_ping(port):
+        if resp_ping_and_pid(port, proc.pid):
             return
         time.sleep(0.1)
-    raise RuntimeError(f"FrankenRedis did not become ready on port {port}")
+    raise RuntimeError(f"FrankenRedis did not become ready on port {port} with pid {proc.pid}")
 
 
 def parse_passed(output: str) -> list[str]:

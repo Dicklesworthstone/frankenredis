@@ -64,8 +64,8 @@ def one(port, test):
 
 def main():
     if not os.path.exists(BENCH):
-        print(f"redis-benchmark not found at {BENCH}; pass --bench PATH")
-        return 0
+        print(f"FAIL: redis-benchmark not found at {BENCH}; pass --bench PATH", file=sys.stderr)
+        return 2
     try:
         la = open("/proc/loadavg").read().split()[0]
     except OSError:

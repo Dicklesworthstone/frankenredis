@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import glob
 import json
 import os
@@ -509,7 +510,8 @@ def check_rule_8_banned_contradictions(root: Path) -> List[Violation]:
 
 def check_rule_9_scorecard_provenance(root: Path) -> List[Violation]:
     """Every newly added KEEP section (dated >= 2026-12-10) in scorecards must carry
-    both an ELF SHA-256 provenance digest and an A/A null CI reference."""
+    both an ELF SHA-256 provenance digest and valid A/A null CI bounds in [0.98, 1.02]
+    on a quiet host (host_quiet != false, no failed SLO budgets)."""
     violations: List[Violation] = []
     for rel in (
         "docs/RELEASE_READINESS_SCORECARD.md",
@@ -519,7 +521,6 @@ def check_rule_9_scorecard_provenance(root: Path) -> List[Violation]:
         if not p.exists():
             continue
         txt = _read_text(p)
-        # Split on level-2 headings while tracking offsets
         headings = list(re.finditer(r"^##\s+(.+)$", txt, re.M))
         for idx, h in enumerate(headings):
             start = h.start()
@@ -531,7 +532,15 @@ def check_rule_9_scorecard_provenance(root: Path) -> List[Violation]:
             date_str = date_m.group(0)
             if date_str < "2026-12-10":
                 continue
-            if not re.search(r"\bKEEP\b", section):
+            # Only treat the section as an active KEEP verdict when its Verdict/Decision
+            # line asserts KEEP (not when a retracted section says "previously marked KEEP").
+            verdict_is_keep = bool(
+                re.search(
+                    r"(?im)^[-*]\s*\*{0,2}(?:Verdict|Decision):\*{0,2}\s*\*{0,2}KEEP\b",
+                    section,
+                )
+            )
+            if not verdict_is_keep:
                 continue
             has_sha = bool(
                 re.search(r"(?:sha256|SHA-256|ELF)[^\n]*[0-9a-f]{12,64}", section, re.I)
@@ -539,19 +548,31 @@ def check_rule_9_scorecard_provenance(root: Path) -> List[Violation]:
             has_aa = bool(re.search(r"A/A\s*null", section, re.I)) and bool(
                 re.search(r"\bCI\b|\[[0-9.]+,\s*[0-9.]+\]", section)
             )
-            if not (has_sha and has_aa):
-                missing = []
-                if not has_sha:
-                    missing.append("ELF SHA-256")
-                if not has_aa:
-                    missing.append("A/A null CI")
+            problems: List[str] = []
+            if not has_sha:
+                problems.append("missing ELF SHA-256")
+            if not has_aa:
+                problems.append("missing A/A null CI")
+            if re.search(r"host_quiet\s*=\s*false", section, re.I):
+                problems.append("host_quiet=false violates BENCH_METHODOLOGY §8")
+            if re.search(r"\b(?:slo\s+budget\s+failed|failed\s+slo|slo\s*:\s*fail|all-8-slo.*fail)\b", section, re.I):
+                problems.append("failed SLO budget in KEEP entry")
+            # Parse explicit A/A null ratios in KEEP sections and reject any outside [0.98, 1.02].
+            for aa_line in section.splitlines():
+                if not re.search(r"A/A\s*null", aa_line, re.I):
+                    continue
+                for m in re.finditer(r"(?:A/A\s*null|Redis)\s+`?([0-9]+\.[0-9]+)`?", aa_line, re.I):
+                    val = float(m.group(1))
+                    if not (0.98 <= val <= 1.02):
+                        problems.append(f"out-of-band A/A null {val:.4f} outside [0.98, 1.02]")
+            if problems:
                 violations.append(
                     Violation(
                         rule_id="R9_SCORECARD_PROVENANCE",
                         file=rel,
                         line=_line_of_offset(txt, start),
-                        expected="new KEEP entry (>= 2026-12-10) carries ELF SHA-256 and A/A null CI provenance",
-                        observed=f"section `{h.group(1).strip()}` missing {', '.join(missing)}",
+                        expected="new KEEP entry (>= 2026-12-10) carries ELF SHA-256, quiet host, and in-band [0.98, 1.02] A/A null CI",
+                        observed=f"section `{h.group(1).strip()}`: {'; '.join(problems)}",
                     )
                 )
     return violations
@@ -613,6 +634,100 @@ def tracked_inventory(root: Path) -> dict:
         return {"status": "unverified", "reason": str(error)}
 
 
+def check_rule_11_inventory_sync(root: Path) -> List[Violation]:
+    """Verify README.md Rust src file count and PARITY-COVERAGE.md section bullet counts."""
+    violations: List[Violation] = []
+    rs_files = sorted((root / "crates").glob("*/src/**/*.rs"))
+    readme_path = root / "README.md"
+    if rs_files and readme_path.exists():
+        txt = _read_text(readme_path)
+        m = re.search(
+            r"\|\s*Rust files under `crates/\*/src` including subdirectories\s*\|\s*(\d+)\s*\|",
+            txt,
+        )
+        if m:
+            claimed = int(m.group(1))
+            if claimed != len(rs_files):
+                violations.append(
+                    Violation(
+                        rule_id="R11_INVENTORY_SYNC",
+                        file="README.md",
+                        line=_line_of_offset(txt, m.start()),
+                        expected=f"{len(rs_files)} Rust files under crates/*/src",
+                        observed=f"README claims {claimed}",
+                    )
+                )
+    parity_path = root / "docs/planning/PARITY-COVERAGE.md"
+    if parity_path.exists():
+        ptxt = _read_text(parity_path)
+        cur_header: Optional[Tuple[int, str, int]] = None
+        cur_count = 0
+
+        def flush_section() -> None:
+            if cur_header is not None and cur_count != cur_header[2]:
+                violations.append(
+                    Violation(
+                        rule_id="R11_INVENTORY_SYNC",
+                        file="docs/planning/PARITY-COVERAGE.md",
+                        line=cur_header[0],
+                        expected=f"### {cur_header[1]} ({cur_count})",
+                        observed=f"### {cur_header[1]} ({cur_header[2]}) has {cur_count} bullets",
+                    )
+                )
+
+        for lineno, line in enumerate(ptxt.splitlines(), 1):
+            hm = re.match(r"^###\s+(.+?)\s+\((\d+)\)\s*$", line)
+            if hm:
+                flush_section()
+                cur_header = (lineno, hm.group(1), int(hm.group(2)))
+                cur_count = 0
+            elif line.startswith("## "):
+                flush_section()
+                cur_header = None
+            elif cur_header is not None and re.match(r"^-\s+\[[ xX]\]\s+", line):
+                cur_count += 1
+        flush_section()
+    return violations
+
+
+CROSS_DOC_STALE_CLAIMS = (
+    ("docs/planning/FEATURE_PARITY.md", "acl_order", r"\bdeny[- ]first (?:precedence|acl|rule)|explicit deny\s*>\s*explicit allow"),
+    ("docs/planning/FEATURE_PARITY.md", "positional_scan", r"\bpositional\s+scan\b"),
+    ("SENTINEL_SPEC.md", "sentinel_state_rs", r"crates/fr-sentinel/src/state\.rs"),
+    ("SENTINEL_SPEC.md", "sentinel_phase5_open", r"peer-vote consensus and phase 5 open"),
+    ("UPGRADE_LOG.md", "raptorq_181_pending", r"raptorq.*(?:remains at.*1\.8\.1|1\.8\.1\s+pending)"),
+    ("scripts/README.md", "ci_fidelity_workflow", r"\b(?:main ci fidelity workflow|github actions ci workflow)\b"),
+    ("fuzz/README.md", "bare_cargo_fuzz", r"^\s*cargo\s+\+nightly\s+fuzz\b"),
+    ("artifacts/durability/RAPTORQ_DEFERRED_NOTE.md", "raptorq_disabled", r"automatic generation-safe database recovery remains disabled"),
+    ("README.md", "readme_no_auto_repair", r"without automatic sidecar replacement"),
+    ("README.md", "readme_positional_scan", r"\bpositional\s+scan\b"),
+    ("README.md", "readme_raptorq_json_ext", r"\.raptorq\.json\b"),
+)
+
+
+def check_rule_12_cross_doc_claims(root: Path) -> List[Violation]:
+    """Catch retired falsehoods across planning, Sentinel, upgrade, fuzz, scripts, and durability docs."""
+    violations: List[Violation] = []
+    for rel, claim, pattern in CROSS_DOC_STALE_CLAIMS:
+        p = root / rel
+        if not p.exists():
+            continue
+        txt = _read_text(p)
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            plain = line.lower().replace("**", "").replace("`", "")
+            if re.search(pattern, plain):
+                violations.append(
+                    Violation(
+                        rule_id="R12_CROSS_DOC_CLAIMS",
+                        file=rel,
+                        line=lineno,
+                        expected=f"remove retired claim `{claim}`",
+                        observed=line.strip(),
+                    )
+                )
+    return violations
+
+
 ALL_CHECKS = [
     ("R1_WORKSPACE_CRATES", check_rule_1_workspace_crates),
     ("R2_UNSAFE_COUNTS", check_rule_2_unsafe_counts),
@@ -624,6 +739,8 @@ ALL_CHECKS = [
     ("R8_BANNED_CONTRADICTIONS", check_rule_8_banned_contradictions),
     ("R9_SCORECARD_PROVENANCE", check_rule_9_scorecard_provenance),
     ("R10_CAPABILITY_SCOPE", check_rule_10_capability_scope),
+    ("R11_INVENTORY_SYNC", check_rule_11_inventory_sync),
+    ("R12_CROSS_DOC_CLAIMS", check_rule_12_cross_doc_claims),
 ]
 
 
@@ -640,11 +757,17 @@ def _copy_minimal_fixture_repo(src_root: Path, dst_root: Path) -> None:
         "Cargo.toml",
         "README.md",
         "AGENTS.md",
+        "SENTINEL_SPEC.md",
+        "UPGRADE_LOG.md",
         ".gitignore",
         "docs/THREAT_MODEL.md",
         "docs/RELEASE_READINESS_SCORECARD.md",
         "docs/perf_domination_scorecard.md",
+        "docs/planning/FEATURE_PARITY.md",
+        "docs/planning/PARITY-COVERAGE.md",
+        "scripts/README.md",
         "fuzz/README.md",
+        "artifacts/durability/RAPTORQ_DEFERRED_NOTE.md",
         "crates/fr-bench/src/main.rs",
     ]
     for rel in direct_files:
@@ -772,9 +895,69 @@ def run_self_test(repo_root: Path) -> int:
             p = w / "docs" / "perf_domination_scorecard.md"
             p.write_text(
                 _read_text(p)
-                + "\n## 2026-12-11 synthetic unverified claim\n- Decision: **KEEP** (no sha or null)\n",
+                + "\n## 2026-12-11 synthetic unverified claim\n- **Decision:** **KEEP** (no sha or null)\n",
                 encoding="utf-8",
             )
+
+        def m_r9_oob(w: Path) -> None:
+            p = w / "docs" / "perf_domination_scorecard.md"
+            p.write_text(
+                _read_text(p)
+                + "\n## 2026-12-14 planted out-of-band KEEP\n"
+                + "- **Decision:** **KEEP**\n"
+                + "- **ELF SHA-256:** `5e99e0e8c125a754088ff8e94795b755`\n"
+                + "- **Host:** `host_quiet=false`\n"
+                + "- **Dual A/A null:** FR A/A null `1.0486` CI `[0.9763, 1.0795]`\n",
+                encoding="utf-8",
+            )
+
+        def m_r9_release_slo(w: Path) -> None:
+            p = w / "docs" / "RELEASE_READINESS_SCORECARD.md"
+            p.write_text(
+                _read_text(p)
+                + "\n## 2026-12-14 planted release KEEP with failed SLO\n"
+                + "- **Verdict:** **KEEP**\n"
+                + "- **ELF SHA-256:** `5e99e0e8c125a754088ff8e94795b755`\n"
+                + "- **A/A null:** Redis `0.9598` CI `[0.94, 0.98]` — SLO budget failed\n",
+                encoding="utf-8",
+            )
+
+        def m_r11(w: Path) -> None:
+            p = w / "docs" / "planning" / "PARITY-COVERAGE.md"
+            p.write_text(
+                _read_text(p).replace("### Connection (8)", "### Connection (7)"),
+                encoding="utf-8",
+            )
+
+        def m_r11_files(w: Path) -> None:
+            p = w / "README.md"
+            p.write_text(
+                re.sub(
+                    r"(\|\s*Rust files under `crates/\*/src` including subdirectories\s*\|\s*)\d+",
+                    r"\g<1>999",
+                    _read_text(p),
+                ),
+                encoding="utf-8",
+            )
+
+        def m_r12(w: Path) -> None:
+            p = w / "docs" / "planning" / "FEATURE_PARITY.md"
+            p.write_text(
+                _read_text(p) + "\nUses deny-first precedence for ACL evaluation.\n",
+                encoding="utf-8",
+            )
+
+        def m_r12_multi(w: Path) -> None:
+            for rel, line in (
+                ("UPGRADE_LOG.md", "\nraptorq 1.8.1 pending upgrade.\n"),
+                ("README.md", "\nRuns without automatic sidecar replacement and positional SCAN.\n"),
+                ("fuzz/README.md", "\ncargo +nightly fuzz run fuzz_resp_parser\n"),
+                ("scripts/README.md", "\nRuns in the main CI fidelity workflow.\n"),
+                ("SENTINEL_SPEC.md", "\nSee crates/fr-sentinel/src/state.rs.\n"),
+            ):
+                p = w / rel
+                if p.exists():
+                    p.write_text(_read_text(p) + line, encoding="utf-8")
 
         cases = [
             ("R1_WORKSPACE_CRATES", m_r1),
@@ -786,17 +969,42 @@ def run_self_test(repo_root: Path) -> int:
             ("R7_RCH_FAIL_CLOSED", m_r7),
             ("R8_BANNED_CONTRADICTIONS", m_r8),
             ("R9_SCORECARD_PROVENANCE", m_r9),
+            ("R9_SCORECARD_PROVENANCE", m_r9_oob),
+            ("R9_SCORECARD_PROVENANCE", m_r9_release_slo),
+            ("R11_INVENTORY_SYNC", m_r11),
+            ("R11_INVENTORY_SYNC", m_r11_files),
+            ("R12_CROSS_DOC_CLAIMS", m_r12),
+            ("R12_CROSS_DOC_CLAIMS", m_r12_multi),
         ]
 
         results = []
         all_ok = True
-        for rule_id, fn in cases:
-            caught, vs = mutate_and_verify(rule_id, fn)
+        for case_idx, (rule_id, fn) in enumerate(cases):
+            work = Path(td) / f"case_{case_idx}_{rule_id}"
+            shutil.copytree(base, work)
+            fn(work)
+            vs = [v for v in run_all_checks(work) if v.rule_id == rule_id]
+            caught = len(vs) > 0
             if rule_id == "R7_RCH_FAIL_CLOSED":
                 caught = {v.observed for v in vs} == {
                     "cargo build --release", "rch exec -- cargo fmt --check",
                     "rch exec --job -- cargo fmt --all -- --check",
                 }
+            if fn is m_r9_oob:
+                obs = " ".join(v.observed for v in vs)
+                caught = caught and ("host_quiet=false" in obs) and ("1.0486" in obs)
+            if fn is m_r9_release_slo:
+                obs = " ".join(v.observed for v in vs)
+                caught = caught and ("0.9598" in obs) and ("failed SLO budget" in obs)
+            if fn is m_r12_multi:
+                files_caught = {v.file for v in vs}
+                caught = caught and {
+                    "UPGRADE_LOG.md",
+                    "README.md",
+                    "fuzz/README.md",
+                    "scripts/README.md",
+                    "SENTINEL_SPEC.md",
+                }.issubset(files_caught)
             if not caught:
                 all_ok = False
             results.append(
@@ -860,6 +1068,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--json-out", type=Path, default=None, help="Write JSON report to path")
     parser.add_argument(
+        "--jsonl",
+        type=Path,
+        default=None,
+        help="Write fr_testlog_v1 JSONL gate events to path",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run planted-negative self-tests across all rules",
@@ -877,6 +1091,36 @@ def main(argv: Optional[List[str]] = None) -> int:
         "violation_count": len(violations),
         "violations": [asdict(v) for v in violations],
     }
+    if args.jsonl is not None:
+        args.jsonl.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines = []
+        for rid, _ in ALL_CHECKS:
+            rv = [v for v in violations if v.rule_id == rid]
+            lines.append(
+                json.dumps(
+                    {
+                        "schema_version": "fr_testlog_v1",
+                        "timestamp_utc": ts,
+                        "gate": "doc_truth_gate",
+                        "rule_id": rid,
+                        "outcome": "pass" if not rv else "fail",
+                        "violation_count": len(rv),
+                    }
+                )
+            )
+        lines.append(
+            json.dumps(
+                {
+                    "schema_version": "fr_testlog_v1",
+                    "timestamp_utc": ts,
+                    "gate": "doc_truth_gate",
+                    "outcome": "pass" if not violations else "fail",
+                    "violation_count": len(violations),
+                }
+            )
+        )
+        args.jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
     encoded = json.dumps(report, indent=2)
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

@@ -757,7 +757,8 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
         # Stage 3: DLRC fairness + fragmented 256 KiB SET/RESTORE + 10x BGSAVE/BGREWRITEAOF
         # ------------------------------------------------------------------
         def stage3() -> dict[str, Any]:
-            assert primary_proc is not None and replica_proc is not None
+            if primary_proc is None or replica_proc is None:
+                raise RuntimeError("stage3 requires running primary and replica processes")
             flood_err: list[BaseException] = []
             flood_ops = 0
 
@@ -882,7 +883,8 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
         # Stage 4: pcall-wrapped runaway Lua SCRIPT KILL + Lua OOM bomb
         # ------------------------------------------------------------------
         def stage4() -> dict[str, Any]:
-            assert primary_proc is not None
+            if primary_proc is None:
+                raise RuntimeError("stage4 requires running primary process")
             rss_before = proc_status_int(primary_proc.pid, "VmRSS") or 0
             c = RespClient(primary_port, timeout=15.0)
             try:
@@ -958,7 +960,8 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
         # Stage 5: Kill primary -> 3-Sentinel quorum-2 failover + WAIT zero-loss
         # ------------------------------------------------------------------
         def stage5() -> dict[str, Any]:
-            assert primary_proc is not None
+            if primary_proc is None:
+                raise RuntimeError("stage5 requires running primary process")
             c = RespClient(primary_port, timeout=15.0)
             try:
                 c.cmd_ok("AUTH", SECRET_PASS)
@@ -1045,7 +1048,8 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
         # ------------------------------------------------------------------
         def stage6() -> dict[str, Any]:
             nonlocal restarted_proc
-            assert replica_proc is not None
+            if replica_proc is None:
+                raise RuntimeError("stage6 requires running replica process")
             pc = RespClient(replica_port, timeout=15.0)
             try:
                 pc.cmd_ok("AUTH", SECRET_PASS)
@@ -1237,7 +1241,13 @@ def run_qualification(fr_bin: Path, redis_bin: Path, json_out: Path | None) -> d
                 ),
                 (
                     "lua_string_differential_sweep",
-                    [sys.executable, str(ROOT / "scripts/lua_string_differential_sweep.py"), str(fr_bin)],
+                    [
+                        sys.executable,
+                        str(ROOT / "scripts/lua_string_differential_sweep.py"),
+                        str(fr_bin),
+                        "--redis-bin",
+                        str(redis_bin),
+                    ],
                 ),
                 (
                     "aof_propagation_stream_gate",

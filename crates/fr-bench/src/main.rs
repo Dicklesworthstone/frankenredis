@@ -1088,13 +1088,13 @@ fn read_self_cpu_seconds() -> Option<f64> {
 }
 
 fn compute_aa_null_ratio_ci(samples: &[f64]) -> AaNullRatio {
-    if samples.len() < 2 {
+    if samples.len() < 3 {
         return AaNullRatio {
             sample_count: samples.len(),
             ratio_median: 1.0,
             ci95_low: 1.0,
             ci95_high: 1.0,
-            within_2pct_band: true,
+            within_2pct_band: false,
         };
     }
     let mut even = Vec::with_capacity(samples.len().div_ceil(2));
@@ -1151,7 +1151,9 @@ fn compute_aa_null_ratio_ci(samples: &[f64]) -> AaNullRatio {
         ratio_median,
         ci95_low,
         ci95_high,
-        within_2pct_band: (0.98..=1.02).contains(&ratio_median),
+        within_2pct_band: (0.98..=1.02).contains(&ratio_median)
+            && (0.96..=1.04).contains(&ci95_low)
+            && (0.96..=1.04).contains(&ci95_high),
     }
 }
 
@@ -3217,6 +3219,30 @@ mod tests {
         assert!(aa.within_2pct_band);
         assert!((0.98..=1.02).contains(&aa.ratio_median));
         assert!(aa.ci95_low <= aa.ratio_median && aa.ratio_median <= aa.ci95_high);
+
+        // Fewer than 3 samples cannot establish an A/A null control.
+        assert!(!compute_aa_null_ratio_ci(&[]).within_2pct_band);
+        assert!(!compute_aa_null_ratio_ci(&[100_000.0]).within_2pct_band);
+        assert!(!compute_aa_null_ratio_ci(&[100_000.0, 100_000.0]).within_2pct_band);
+
+        // Exact Dec 12 5e99e0e8 noisy sample distribution: median ~0.989 inside [0.98, 1.02],
+        // but 95% CI [0.8819, 1.0306] is 15 percentage points wide -> MUST fail closed.
+        let noisy_dec12 = [
+            81_803.207_9,
+            74_308.980_5,
+            72_100.294_2,
+            72_144.595_9,
+            74_031.142_9,
+        ];
+        let noisy_aa = compute_aa_null_ratio_ci(&noisy_dec12);
+        assert!((0.98..=1.02).contains(&noisy_aa.ratio_median));
+        assert!(noisy_aa.ci95_low < 0.96);
+        assert!(
+            !noisy_aa.within_2pct_band,
+            "wide CI [{}, {}] must not pass within_2pct_band",
+            noisy_aa.ci95_low,
+            noisy_aa.ci95_high
+        );
 
         assert!(regression_pct(1000, 1079) <= SLO_TTL_MAX_REGRESSION_PCT);
         assert!(regression_pct(1000, 1081) > SLO_TTL_MAX_REGRESSION_PCT);

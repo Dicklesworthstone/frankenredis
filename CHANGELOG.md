@@ -1839,9 +1839,9 @@ from the pending-entries list; `XPENDING IDLE` (Redis 6.2+).
 
 | Crate | Role |
 |---|---|
-| `fr-protocol` | RESP2 parser and encoder (RESP3 downconversion via `ParserConfig::allow_resp3`); 2,067 LOC |
-| `fr-command` | Command dispatch (232 distinct command names, zero stubs) + custom Lua 5.1 evaluator; ~85K LOC |
-| `fr-store` | In-memory data engine: strings, hashes, lists, sets, sorted sets, streams, HLL, geo; hash field TTL storage + positional SCAN cursors |
+| `fr-protocol` | RESP2 parser and encoder (RESP3 downconversion via `ParserConfig::allow_resp3`); ~7.9K LOC |
+| `fr-command` | Command dispatch (`231` `CommandId` variants / `245` `COMMAND_TABLE` rows, `150` subcommands) + custom Lua 5.1 evaluator; ~133K LOC |
+| `fr-store` | In-memory data engine: strings, hashes, lists, sets, sorted sets, streams, HLL, geo; hash field TTL storage + reverse-binary `KeyDict::scan` cursors |
 | `fr-expire` | TTL evaluation (lazy + active-expire) |
 | `fr-persist` | AOF record codec + RDB v11 (with LZF compression and upstream compact type tags 11/16/17/18/20/21) + standalone listpack decoder |
 | `fr-repl` | Replication handshake FSM (`Handshake` → `FullSync` → `Online`), `PSYNC`/`SYNC` decisioning, `WAIT`/`WAITAOF` evaluator |

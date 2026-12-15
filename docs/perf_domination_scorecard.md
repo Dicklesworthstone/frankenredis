@@ -1522,14 +1522,14 @@ RCH `fr-conformance` stayed green after the pass.
 
 ## 2026-12-12 RC2 release-perf live-vs-Redis 7.2.4 matrix, memory calibration & Spec §17 SLOs (`j6rnr.3`, `j6rnr.5`, `j6rnr.8`, `g3z6n`)
 
-- **Decision:** **KEEP** (paired live incumbent in the same invocation; host-load caveat stated explicitly below).
+- **Decision:** **INVALID / DIAGNOSTIC ONLY (RETRACTED 2026-12-14 under `frankenredis-rc4-skw3a.11`)** — previously marked `KEEP`, retracted fail-closed under `docs/BENCH_METHODOLOGY.md` §§6 & 8 and `scripts/slo_recompute_audit_gate.py`: `host_quiet=false` (16/16 CPUs >20% busy, `loadavg 8.77–13.74`), **17 of 18** matrix cells out of `[0.98, 1.02]` A/A null band, SLO-4 TTL `+26.92%` FAIL (`> +8%`), SLO-5 AOF `+19.73%` FAIL (`> +12%`), and all 4 P=1 cells `< 1.0x`. Retained below solely as a historical diagnostic snapshot; quiet-host paired re-baseline is required on `frankenredis-rc2-perf-memory-dlrc-epic-j6rnr.5` (blocking `v0.4.0` release `6je5y.3`) and `frankenredis-vibu6`.
 - **ELF SHA-256s:** `frankenredis` `5e99e0e8c125a754088ff8e94795b7551554e7250c3273c8af45730c40116ae8`, `redis-server` (Redis 7.2.4) `e837dbb2556cff6b777245f944c5f5601c144859ad9ea926d89c6596b6e32ec7`, `fr-bench` `3de46bbdcabd7f7c612933b115a093c068d896aee2adaf5a512ed435b5f298c7`.
-- **Host quiescence (honesty note):** Measured on an active 16-CPU host (`loadavg 8.77–13.74`, `max_cpu_busy 42.9%–54.2%`, `host_quiet=false`); NOT claimed as a quiet-host publication baseline (`frankenredis-vibu6` remains open for quiet-host sign-off).
-- **Dual A/A null controls:** SLO-3 P=1 FR A/A null `0.9891` CI `[0.8819, 1.0306]`, Redis `1.0087` CI `[0.9620, 1.0758]`; SLO-3 P=16 FR A/A null `1.0486` CI `[0.9763, 1.0795]`, Redis `0.9598` CI `[0.9309, 1.0306]`; SLO-5 AOF FR A/A null `1.0182` CI `[0.8590, 1.1107]`, Redis `0.9634` CI `[0.8094, 1.1279]`; SLO-6 repl-lag FR A/A null `1.0036` CI `[0.8310, 1.1560]`, Redis `0.9562` CI `[0.7445, 1.2252]`.
+- **Host quiescence (INVALIDATED RUN):** Measured on an active 16-CPU host (`loadavg 8.77–13.74`, `max_cpu_busy 42.9%–54.2%`, `cpus_gt_20_pct=16`, `host_quiet=false`); violates `BENCH_METHODOLOGY.md` §8 and is NOT admissible as a KEEP verdict.
+- **Dual A/A null controls (FAILED — 17/18 matrix cells out of `[0.98, 1.02]`):** SLO-3 P=1 FR A/A null `0.9891` CI `[0.8819, 1.0306]`, Redis `1.0087` CI `[0.9620, 1.0758]`; SLO-3 P=16 FR A/A null `1.0486` CI `[0.9763, 1.0795]`, Redis `0.9598` CI `[0.9309, 1.0306]`; SLO-5 AOF FR A/A null `1.0182` CI `[0.8590, 1.1107]`, Redis `0.9634` CI `[0.8094, 1.1279]`; SLO-6 repl-lag FR A/A null `1.0036` CI `[0.8310, 1.1560]`, Redis `0.9562` CI `[0.7445, 1.2252]`.
 
-### Paired Live 18-Cell Throughput & p99 Matrix (`scripts/rc2_slo_and_rebaseline.py`, `--trials 5 --client-threads 4`)
+### Diagnostic-Only (Rejected) Paired 18-Cell Matrix (`scripts/rc2_slo_and_rebaseline.py`, `--trials 5 --client-threads 4`)
 
-Summary: **14W / 2L / 2N**, **FrankenRedis/Redis geomean `1.3697x`** (14/14 wins across every P=16 cell; lower p99 than Redis 7.2.4 across all 18 cells):
+Summary (INADMISSIBLE — `host_quiet=false`, 17/18 cells out of A/A null band): raw unratified ratios `14W / 2L / 2N`, geomean `1.3697x` (do not quote as ratified performance):
 
 | Workload | FrankenRedis ops/s | Redis 7.2.4 ops/s | FrankenRedis/Redis | FR p99 (us) | Redis p99 (us) |
 |---|---:|---:|---:|---:|---:|

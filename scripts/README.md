@@ -5,7 +5,7 @@ collapsed into one number: bespoke differential fixtures, targeted live-oracle p
 cross-version persistence/replication gates, fuzzers, and Redis's own upstream Tcl tests
 catch different failure classes.
 
-The compatibility target for V1 is Redis 7.2.4. CI builds the official 7.2.4 source at
+The compatibility target for V1 is Redis 7.2.4. Release qualification (`/dsr` and local verification harnesses) builds the official 7.2.4 source at
 commit `d2c8a4b91e8c0e6aefd1f5bc0bf582cddbe046b7` and verifies that exact SHA before using the
 tree as an oracle or upstream-test source.
 
@@ -153,7 +153,7 @@ tests, or the complete upstream Tcl lane.
 
 `crates/fr-conformance/fixtures/live_oracle_matrix.json` is the manifest for the Rust
 live-oracle orchestrator. `baseline` is a small smoke matrix; `parity` is the broader
-Redis-vs-FrankenRedis matrix used by the main CI fidelity workflow.
+Redis-vs-FrankenRedis matrix used by `/dsr` and local parity qualification.
 
 ```sh
 ./scripts/run_live_oracle_diff.sh --host 127.0.0.1 --port 6379 --matrix parity

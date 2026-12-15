@@ -261,8 +261,8 @@ def main():
 
     for label, path in (("fr", args.fr), ("redis", args.redis)):
         if not path.exists():
-            print(f"SKIP: {label} binary not built at {path}")
-            return 0
+            print(f"FAIL: {label} binary not built at {path}", file=sys.stderr)
+            return 2
 
     p = args.base_port
     root = tempfile.mkdtemp(prefix="misconf_repro_")

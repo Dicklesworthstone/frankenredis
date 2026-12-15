@@ -42,78 +42,39 @@ This directory contains fuzz targets for security-critical parser surfaces.
 
 ## Running Fuzz Tests
 
+All cargo / fuzz builds on shared hosts MUST run via fail-closed `rch` (`RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- ...`), never local bare `cargo`:
+
 ```bash
 # Run RESP parser fuzzer (recommended first target)
-cargo +nightly fuzz run fuzz_resp_parser
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo +nightly fuzz run fuzz_resp_parser
 
 # Run with specific corpus
-cargo +nightly fuzz run fuzz_resp_parser fuzz/corpus/fuzz_resp_parser
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo +nightly fuzz run fuzz_resp_parser fuzz/corpus/fuzz_resp_parser
 
-# Run AOF decoder fuzzer
-cargo +nightly fuzz run fuzz_aof_decoder
-
-# Run RDB decoder fuzzer
-cargo +nightly fuzz run fuzz_rdb_decoder
-
-# Run DUMP/RESTORE fuzzer
-cargo +nightly fuzz run fuzz_dump_restore
-
-# Run ACL rule parser fuzzer
-cargo +nightly fuzz run fuzz_acl_rules
-
-# Run raw runtime ingress fuzzer
-cargo +nightly fuzz run fuzz_runtime_execute_bytes
-
-# Run FUNCTION load/restore fuzzer
-cargo +nightly fuzz run fuzz_function_restore
-
-# Run PSYNC reply parser fuzzer
-cargo +nightly fuzz run fuzz_psync_reply
-
-# Run TLS config parser/planner fuzzer
-cargo +nightly fuzz run fuzz_tls_config
-
-# Run Lua parser/evaluator fuzzer
-cargo +nightly fuzz run fuzz_lua_eval
-
-# Run CLIENT TRACKING parser/invariant fuzzer
-cargo +nightly fuzz run fuzz_client_tracking
-
-# Run CLIENT REPLY state-machine fuzzer
-cargo +nightly fuzz run fuzz_client_reply
-
-# Run MIGRATE request parser fuzzer
-cargo +nightly fuzz run fuzz_migrate_request
-
-# Run notify-keyspace-events parser fuzzer
-cargo +nightly fuzz run fuzz_keyspace_events
-
-# Run event-loop validator/state-machine fuzzer
-cargo +nightly fuzz run fuzz_eventloop_validators
-
-# Run Redis config file parser fuzzer
-cargo +nightly fuzz run fuzz_config_file
-
-# Run round-trip invariant checker
-cargo +nightly fuzz run fuzz_resp_roundtrip
+# Other key targets (33 total in fuzz/Cargo.toml):
+# fuzz_aof_decoder, fuzz_rdb_decoder, fuzz_dump_restore, fuzz_acl_rules,
+# fuzz_runtime_execute_bytes, fuzz_function_restore, fuzz_psync_reply,
+# fuzz_tls_config, fuzz_lua_eval, fuzz_client_tracking, fuzz_client_reply,
+# fuzz_migrate_request, fuzz_keyspace_events, fuzz_eventloop_validators,
+# fuzz_config_file, fuzz_resp_roundtrip
 ```
 
 ## Corpus Management
 
 ```bash
 # Minimize corpus (removes redundant inputs)
-cargo +nightly fuzz cmin fuzz_resp_parser
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo +nightly fuzz cmin fuzz_resp_parser
 
 # Minimize a crash input for debugging
-cargo +nightly fuzz tmin fuzz_resp_parser artifacts/fuzz_resp_parser/crash-xxx
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo +nightly fuzz tmin fuzz_resp_parser artifacts/fuzz_resp_parser/crash-xxx
 ```
 
-## CI Integration
+## `/dsr` Regression Replay Integration
 
-The fuzz corpus serves as regression tests. Run the corpus without fuzzing:
+The fuzz corpus and committed `fuzz/artifacts/*` reproducers serve as Gate G4 regression tests. Replay a target's corpus without fuzzing:
 
 ```bash
-cargo +nightly fuzz run fuzz_resp_parser -- -runs=0
+RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo +nightly fuzz run fuzz_resp_parser -- -runs=0
 ```
 
 ## Adding New Targets
@@ -125,7 +86,7 @@ cargo +nightly fuzz run fuzz_resp_parser -- -runs=0
 
 ## Crash Triage
 
-1. Always minimize first: `cargo +nightly fuzz tmin <target> <crash>`
+1. Always minimize first: `RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo +nightly fuzz tmin <target> <crash>`
 2. Reproduce: run minimized input multiple times
 3. Deduplicate: same top-5 stack frames = same bug
 4. Fix and add regression test

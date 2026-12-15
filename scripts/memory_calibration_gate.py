@@ -120,7 +120,8 @@ class RespClient:
                 return None
             payload = self._readexact(n)
             crlf = self._readexact(2)
-            assert crlf == b"\r\n"
+            if crlf != b"\r\n":
+                raise RuntimeError(f"malformed RESP bulk trailer: {crlf!r}")
             return payload
         if prefix == b"*":
             n = int(body)

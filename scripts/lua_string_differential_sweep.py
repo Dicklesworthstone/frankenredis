@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 REDIS_SERVER = "legacy_redis_code/redis/src/redis-server"
@@ -220,14 +222,22 @@ CASES = {
 }
 
 
-def wait_ready(port: int, deadline_s: float = 20.0) -> bool:
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def wait_ready(proc: subprocess.Popen[bytes], port: int, deadline_s: float = 20.0) -> bool:
     end = time.monotonic() + deadline_s
     while time.monotonic() < end:
-        r = subprocess.run([REDIS_CLI, "-p", str(port), "ping"],
+        if proc.poll() is not None:
+            return False
+        r = subprocess.run([REDIS_CLI, "-p", str(port), "INFO", "server"],
                            capture_output=True, text=True, errors="replace")
-        if r.stdout.strip() == "PONG":
+        if f"process_id:{proc.pid}" in r.stdout:
             return True
-        time.sleep(0.3)
+        time.sleep(0.2)
     return False
 
 
@@ -251,10 +261,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("fr_bin", nargs="?")
+    ap.add_argument("--redis-bin", default=REDIS_SERVER, help="redis-server 7.2.4 binary")
     ap.add_argument("--case", default=None, help="one case name; default runs all")
     ap.add_argument("--list", action="store_true")
-    ap.add_argument("--fr-port", type=int, default=7891)
-    ap.add_argument("--redis-port", type=int, default=7892)
+    ap.add_argument("--fr-port", type=int, default=0)
+    ap.add_argument("--redis-port", type=int, default=0)
     args = ap.parse_args()
 
     if args.list:
@@ -264,21 +275,31 @@ def main() -> int:
     if not args.fr_bin:
         print("fr_bin is required (or pass --list)", file=sys.stderr)
         return 2
-    for p in (args.fr_bin, REDIS_SERVER, REDIS_CLI):
+    fr_bin = os.path.abspath(args.fr_bin)
+    redis_bin = os.path.abspath(args.redis_bin)
+    for p in (fr_bin, redis_bin, REDIS_CLI):
         if not os.path.exists(p):
             print(f"missing: {p}", file=sys.stderr)
             return 2
 
+    fr_port = args.fr_port or _free_port()
+    redis_port = args.redis_port or _free_port()
+    while redis_port == fr_port:
+        redis_port = _free_port()
+
     procs = []
     devnull = subprocess.DEVNULL
-    procs.append(subprocess.Popen([args.fr_bin, "--port", str(args.fr_port), "--save", ""],
-                                  stdout=devnull, stderr=devnull))
-    procs.append(subprocess.Popen([REDIS_SERVER, "--port", str(args.redis_port), "--save", ""],
-                                  stdout=devnull, stderr=devnull))
+    workdir_ctx = tempfile.TemporaryDirectory(prefix="fr_lua_sweep_")
+    workdir = workdir_ctx.name
+    fr_proc = subprocess.Popen([fr_bin, "--port", str(fr_port), "--save", ""],
+                               stdout=devnull, stderr=devnull, cwd=workdir)
+    rd_proc = subprocess.Popen([redis_bin, "--port", str(redis_port), "--save", ""],
+                               stdout=devnull, stderr=devnull, cwd=workdir)
+    procs.extend([fr_proc, rd_proc])
     try:
-        for port, name in ((args.fr_port, "fr"), (args.redis_port, "redis")):
-            if not wait_ready(port):
-                print(f"{name} did not become ready on {port}", file=sys.stderr)
+        for proc, port, name in ((fr_proc, fr_port, "fr"), (rd_proc, redis_port, "redis")):
+            if not wait_ready(proc, port):
+                print(f"{name} did not become ready on {port} (pid={proc.pid})", file=sys.stderr)
                 return 1
 
         names = [args.case] if args.case else list(CASES)
@@ -290,8 +311,8 @@ def main() -> int:
             if body is None:
                 print(f"unknown case {name!r}", file=sys.stderr)
                 return 2
-            F = run_case(args.fr_port, body)
-            R = run_case(args.redis_port, body)
+            F = run_case(fr_port, body)
+            R = run_case(redis_port, body)
             common = sorted(set(F) & set(R))
             if not common:
                 print(f"{name}: NO COMPARABLE OUTPUT — both arms returned nothing parseable")
@@ -344,7 +365,7 @@ def main() -> int:
                   file=sys.stderr)
         return 1 if (total_div or stale) else 0
     finally:
-        for port in (args.fr_port, args.redis_port):
+        for port in (fr_port, redis_port):
             subprocess.run([REDIS_CLI, "-p", str(port), "shutdown", "nosave"],
                            capture_output=True, text=True, errors="replace")
         for p in procs:
@@ -352,6 +373,7 @@ def main() -> int:
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 p.kill()
+        workdir_ctx.cleanup()
 
 
 if __name__ == "__main__":

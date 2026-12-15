@@ -126,14 +126,17 @@ def run_self_test(upstream: Path) -> int:
             dst = copy_root / tcl.relative_to(upstream)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(tcl, dst)
-        assert verify_upstream(copy_root) == "content_tree_sha256"
+        mode = verify_upstream(copy_root)
+        if mode != "content_tree_sha256":
+            raise RuntimeError(f"self-test expected content_tree_sha256, got {mode!r}")
         # Planted negative: mutate 1 byte of runtest and confirm fail-closed.
         rt = copy_root / "runtest"
         rt.write_bytes(rt.read_bytes() + b"\n# tamper\n")
         try:
             verify_upstream(copy_root)
         except RuntimeError as exc:
-            assert "content-tree SHA-256" in str(exc), f"unexpected error: {exc}"
+            if "content-tree SHA-256" not in str(exc):
+                raise RuntimeError(f"unexpected error: {exc}") from exc
             print("self-test: planted-negative tamper check rejected as expected")
             return 0
         raise RuntimeError("self-test FAILED: tampered upstream tree was accepted!")

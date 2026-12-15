@@ -286,7 +286,7 @@ def exercise(binary):
         replica_check("primary-recovered", port, admin, "healthy", "master")
 
         sp = reserve_ports(1)[0]
-        conf = Path(tempfile.mkdtemp(prefix="fr-status-")) / "sentinel.conf"
+        conf = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="fr-status-"))) / "sentinel.conf"
         with conf.open("x") as stream:
             stream.write(f"port {sp}\nsentinel monitor {marker} 127.0.0.1 {port} 2\n"
                          f"sentinel down-after-milliseconds {marker} 1300\n")
@@ -426,7 +426,7 @@ def exercise(binary):
     # the event, so neither the observation nor polling for recovery can fix it.
     with ExitStack() as stack:
         _, port, admin = launch(extra=("--mode", "strict"))
-        directory = Path(tempfile.mkdtemp(prefix="private-ledger-"))
+        directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="private-ledger-")))
         path = directory / "events.jsonl"
 
         def ledger_poll():

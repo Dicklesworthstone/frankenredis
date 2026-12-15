@@ -174,33 +174,40 @@ def find_redis():
 # value)") makes redis abort during startup, which this gate reports as "server
 # did not start". Isolation is via cwd rather than --dir because fr rejects --dir
 # as a startup argument (frankenredis-fyi51).
-_WORKDIR = tempfile.mkdtemp(prefix="fr_config_set_valid_")
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
-def launch(cmdline, port):
+def launch(cmdline, port, workdir):
     # The binary path is absolutised against OUR cwd before the child moves to
-    # _WORKDIR, so a relative --redis-bin (what run_parity_differs.sh passes by
+    # workdir, so a relative --redis-bin (what run_parity_differs.sh passes by
     # default) still resolves.
     cmdline = [os.path.abspath(cmdline[0])] + list(cmdline[1:])
     proc = subprocess.Popen(cmdline, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, cwd=_WORKDIR)
+                            stderr=subprocess.DEVNULL, cwd=workdir)
     for _ in range(80):
+        if proc.poll() is not None:
+            raise RuntimeError("server exited early (rc=%s) for port %d" % (proc.returncode, port))
         try:
             c = Conn(port)
-            if c.parse(["PING"]) == "PONG":
+            info = c.parse(["INFO", "server"])
+            if isinstance(info, str) and ("process_id:%d" % proc.pid) in info:
                 return proc, c
+            c.s.close()
         except Exception:
             time.sleep(0.1)
     proc.terminate()
-    raise RuntimeError("server on port %d did not come up" % port)
+    raise RuntimeError("server on port %d did not come up with pid %d" % (port, proc.pid))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=None, help="frankenredis binary")
     ap.add_argument("--redis-bin", default=None, help="redis-server binary")
-    ap.add_argument("--oracle-port", type=int, default=16399)
-    ap.add_argument("--fr-port", type=int, default=16400)
+    ap.add_argument("--oracle-port", type=int, default=0)
+    ap.add_argument("--fr-port", type=int, default=0)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -213,14 +220,21 @@ def main():
         print("FAIL: redis-server not found (pass --redis-bin PATH)", file=sys.stderr)
         sys.exit(2)
 
+    oracle_port = args.oracle_port or _free_port()
+    fr_port = args.fr_port or _free_port()
+    while fr_port == oracle_port:
+        fr_port = _free_port()
+
     oproc = fproc = None
+    workdir_ctx = tempfile.TemporaryDirectory(prefix="fr_config_set_valid_")
+    workdir = workdir_ctx.name
     try:
         oproc, oc = launch(
-            [redispath, "--port", str(args.oracle_port), "--save", "",
-             "--appendonly", "no"], args.oracle_port)
+            [redispath, "--port", str(oracle_port), "--save", "",
+             "--appendonly", "no"], oracle_port, workdir)
         fproc, fc = launch(
-            [binpath, "--port", str(args.fr_port), "--mode", "strict"],
-            args.fr_port)
+            [binpath, "--port", str(fr_port), "--mode", "strict"],
+            fr_port, workdir)
 
         names = oc.parse(["CONFIG", "GET", "*"])
         params = names[0::2]
@@ -289,6 +303,7 @@ def main():
                     proc.wait(timeout=5)
                 except Exception:
                     proc.kill()
+        workdir_ctx.cleanup()
 
 
 if __name__ == "__main__":

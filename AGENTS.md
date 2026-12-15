@@ -558,7 +558,7 @@ Beads provides a lightweight, dependency-aware issue database and CLI (`br` - be
 
 ## bv — Graph-Aware Triage Engine
 
-bv is a graph-aware triage engine for Beads projects (`.beads/beads.jsonl`). It computes PageRank, betweenness, critical path, cycles, HITS, eigenvector, and k-core metrics deterministically.
+bv is a graph-aware triage engine for Beads projects (`.beads/issues.jsonl`). It computes PageRank, betweenness, critical path, cycles, HITS, eigenvector, and k-core metrics deterministically.
 
 **Scope boundary:** bv handles *what to work on* (triage, priority, planning). For agent-to-agent coordination (messaging, work claiming, file reservations), use MCP Agent Mail.
 
@@ -689,7 +689,7 @@ Parse: `file:line:col` -> location | Suggested fix -> how to fix | Exit 0/1 -> p
 
 ## RCH — Remote Compilation Helper
 
-RCH offloads `cargo build`, `cargo test`, `cargo clippy`, and other compilation commands to a fleet of 8 remote Contabo VPS workers instead of building locally. This prevents compilation storms from overwhelming csd when many agents run simultaneously.
+RCH offloads `cargo build`, `cargo test`, `cargo clippy`, and other compilation commands to the remote Contabo VPS worker fleet (12 configured workers) instead of building locally. This prevents compilation storms from overwhelming csd when many agents run simultaneously.
 
 **RCH is installed at `~/.local/bin/rch` and is hooked into Claude Code's PreToolUse automatically.** Most of the time you don't need to do anything if you are Claude Code — builds are intercepted and offloaded transparently.
 
@@ -703,12 +703,12 @@ RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- cargo clippy -j 2 --wor
 Quick commands:
 ```bash
 rch doctor                    # Health check
-rch workers probe --all       # Test connectivity to all 8 workers
+rch workers probe --all       # Test connectivity to all configured workers
 rch status                    # Overview of current state
 rch queue                     # See active/waiting builds
 ```
 
-If rch or its workers are unavailable, it fails open — builds run locally as normal.
+Always run with `RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR` (fail-closed — never fall back to local builds on this host).
 
 ### A working-tree `cargo check` cannot tell you whether `main` compiles
 
@@ -750,7 +750,7 @@ Two traps in that invocation, both of which cost a wasted ten-minute build today
 To check what `main` itself is in, drop the file overlay and widen the scope:
 `--base HEAD --clean-overlay --overlay-path legacy_redis_code/redis/src/commands -- cargo check --workspace --all-targets`.
 
-**Note for Codex/GPT-5.2:** Codex does not have the automatic PreToolUse hook, but you can (and should) still manually offload compute-intensive compilation commands using `rch exec -- <command>`. This avoids local resource contention when multiple agents are building simultaneously.
+**Note for Codex/GPT-5.2:** Codex does not have the automatic PreToolUse hook, so always manually offload compilation commands using fail-closed `RCH_REQUIRE_REMOTE=1 env -u CARGO_TARGET_DIR rch exec -- <command>`. This avoids local resource contention when multiple agents are building simultaneously.
 
 ---
 
