@@ -64,8 +64,24 @@ rss_regression_pct="${FR_BENCH_RSS_REGRESSION_PCT:-10}"
 baseline_rss_kb="${FR_BENCH_BASELINE_RSS_KB:-}"
 build_runner="${FR_BENCH_BUILD_RUNNER:-rch}"
 
+fr_bin="$repo_root/target/release-perf/frankenredis"
+bench_bin="$repo_root/target/release-perf/fr-bench"
+fec_bin="$repo_root/target/release-perf/fr-fec"
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --fr-bin)
+      fr_bin="$2"
+      shift 2
+      ;;
+    --bench-bin)
+      bench_bin="$2"
+      shift 2
+      ;;
+    --fec-bin)
+      fec_bin="$2"
+      shift 2
+      ;;
     --port)
       port="$2"
       shift 2
@@ -136,9 +152,6 @@ manifest_path="$artifact_root/workloads.tsv"
 report_path="$artifact_root/gate_report.json"
 summary_path="$artifact_root/summary.md"
 
-fr_bin="$repo_root/target/release-perf/frankenredis"
-bench_bin="$repo_root/target/release-perf/fr-bench"
-fec_bin="$repo_root/target/release-perf/fr-fec"
 preflight="$repo_root/scripts/_live_pair.py"
 server_pid=""
 server_log=""
@@ -220,11 +233,14 @@ run_workload() {
   local bench_workload="$2"
   local pipeline="$3"
   local read_percent="$4"
+  local require_baseline="${5:-1}"
 
-  local baseline_path
-  baseline_path="$(resolve_baseline_path "$workload_name")"
-  echo "benchmark gate: verifying RaptorQ sidecar for baseline: $baseline_path"
-  "$fec_bin" verify-gate "$baseline_path"
+  local baseline_path=""
+  if [[ "$require_baseline" -eq 1 ]]; then
+    baseline_path="$(resolve_baseline_path "$workload_name")"
+    echo "benchmark gate: verifying RaptorQ sidecar for baseline: $baseline_path"
+    "$fec_bin" verify-gate "$baseline_path"
+  fi
   local raw_path="$raw_dir/${workload_name}.json"
   local candidate_path="$candidate_dir/${workload_name}.json"
   local compare_json_path="$compare_dir/${workload_name}.json"
@@ -246,7 +262,7 @@ run_workload() {
     --json-out "$raw_path"
   )
 
-  echo "benchmark gate: workload=${workload_name} baseline=${baseline_path}"
+  echo "benchmark gate: workload=${workload_name} baseline=${baseline_path:-<record-only>}"
   "${cmd[@]}"
   python3 - "$raw_path" "$candidate_path" "$workload_name" <<'PY'
 from __future__ import annotations
@@ -289,10 +305,15 @@ with open(candidate_path, "w", encoding="utf-8") as handle:
     json.dump(candidate, handle, indent=2, sort_keys=True)
     handle.write("\n")
 PY
-  python3 "$repo_root/scripts/compare_baselines.py" --json "$baseline_path" "$candidate_path" \
-    >"$compare_json_path"
-  python3 "$repo_root/scripts/compare_baselines.py" "$baseline_path" "$candidate_path" \
-    >"$compare_text_path"
+  if [[ -n "$baseline_path" ]]; then
+    python3 "$repo_root/scripts/compare_baselines.py" --json "$baseline_path" "$candidate_path" \
+      >"$compare_json_path"
+    python3 "$repo_root/scripts/compare_baselines.py" "$baseline_path" "$candidate_path" \
+      >"$compare_text_path"
+  else
+    : >"$compare_json_path"
+    : >"$compare_text_path"
+  fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$workload_name" "$baseline_path" "$raw_path" "$candidate_path" "$compare_json_path" "$compare_text_path" \
     >>"$manifest_path"
@@ -300,6 +321,8 @@ PY
 
 write_gate_report() {
   local rss_report="$1"
+  local candidate_sha
+  candidate_sha="$(python3 -B -c 'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())' "$fr_bin")"
   FR_GATE_BIND="$bind_addr" \
     FR_GATE_PORT="$port" \
     FR_GATE_MODE="$server_mode" \
@@ -307,6 +330,7 @@ write_gate_report() {
     FR_GATE_CLIENTS="$clients" \
     FR_GATE_DATASIZE="$datasize" \
     FR_GATE_KEYSPACE="$keyspace" \
+    FR_GATE_CANDIDATE_SHA="$candidate_sha" \
     FR_GATE_RSS_REPORT="$rss_report" \
     FR_GATE_RSS_BASELINE_KB="$baseline_rss_kb" \
     FR_GATE_RSS_REGRESSION_PCT="$rss_regression_pct" \
@@ -366,18 +390,27 @@ for line in manifest_path.read_text(encoding="utf-8").splitlines():
         compare_json_path,
         compare_text_path,
     ) = line.split("\t")
-    comparison = json.loads(Path(compare_json_path).read_text(encoding="utf-8"))
-    ops_delta_pct = float(comparison["metrics"]["ops_sec"]["delta_pct"])
-    p99_delta_pct = float(comparison["metrics"]["p99_us"]["delta_pct"])
+    candidate_obj = json.loads(Path(candidate_path).read_text(encoding="utf-8"))
+    candidate_p99_us = float(candidate_obj["p99_us"])
+    candidate_ops_sec = float(candidate_obj["ops_sec"])
     failures: list[str] = []
-    if ops_delta_pct < (-throughput_drop_pct):
-        failures.append(
-            f"throughput dropped {abs(ops_delta_pct):.2f}% (allowed {throughput_drop_pct:.2f}%)"
-        )
-    if p99_delta_pct > p99_regression_pct:
-        failures.append(
-            f"p99 latency regressed {p99_delta_pct:.2f}% (allowed {p99_regression_pct:.2f}%)"
-        )
+    comparison = None
+    ops_delta_pct = 0.0
+    p99_delta_pct = 0.0
+    if baseline_path:
+        comparison = json.loads(Path(compare_json_path).read_text(encoding="utf-8"))
+        ops_delta_pct = float(comparison["metrics"]["ops_sec"]["delta_pct"])
+        p99_delta_pct = float(comparison["metrics"]["p99_us"]["delta_pct"])
+        if ops_delta_pct < (-throughput_drop_pct):
+            failures.append(
+                f"throughput dropped {abs(ops_delta_pct):.2f}% (allowed {throughput_drop_pct:.2f}%)"
+            )
+        if p99_delta_pct > p99_regression_pct:
+            failures.append(
+                f"p99 latency regressed {p99_delta_pct:.2f}% (allowed {p99_regression_pct:.2f}%)"
+            )
+    elif candidate_p99_us <= 0.0 or candidate_ops_sec <= 0.0:
+        failures.append("missing positive throughput or p99 measurement")
     status = "pass" if not failures else "fail"
     if failures:
         failing_workloads.append(workload_name)
@@ -385,11 +418,13 @@ for line in manifest_path.read_text(encoding="utf-8").splitlines():
         {
             "workload": workload_name,
             "status": status,
-            "baseline_path": baseline_path,
+            "baseline_path": baseline_path or None,
             "raw_report_path": raw_path,
             "candidate_path": candidate_path,
-            "comparison_path": compare_json_path,
-            "comparison_text_path": compare_text_path,
+            "comparison_path": compare_json_path if baseline_path else None,
+            "comparison_text_path": compare_text_path if baseline_path else None,
+            "candidate_ops_sec": candidate_ops_sec,
+            "candidate_p99_us": candidate_p99_us,
             "ops_sec_delta_pct": ops_delta_pct,
             "p99_delta_pct": p99_delta_pct,
             "failures": failures,
@@ -401,7 +436,16 @@ passed = not failing_workloads and not rss_failures
 report = {
     "schema_version": "frankenredis_benchmark_gate/v1",
     "generated_at_ms": int(time.time() * 1000),
+    "status": "pass" if passed else "fail",
     "passed": passed,
+    "candidate_sha256": os.environ["FR_GATE_CANDIDATE_SHA"],
+    "reference_profile": "release-perf",
+    "competitive_claim_status": "not_claimed",
+    "skipped_workloads": [],
+    "server_rss": {
+        "vm_hwm_kb": rss_hwm_kb,
+        "vm_rss_kb": rss_current_kb,
+    },
     "thresholds": {
         "throughput_drop_pct": throughput_drop_pct,
         "p99_regression_pct": p99_regression_pct,
@@ -474,10 +518,13 @@ require_executable "$fec_bin"
 mkdir -p "$raw_dir" "$candidate_dir" "$compare_dir" "$log_dir"
 : >"$manifest_path"
 start_frankenredis
-run_workload "set" "set" 1 0
-run_workload "get" "get" 1 100
-run_workload "mixed" "mixed" 1 50
-run_workload "incr" "incr" 1 0
+run_workload "set" "set" 1 0 1
+run_workload "get" "get" 1 100 1
+run_workload "mixed" "mixed" 1 50 1
+run_workload "incr" "incr" 1 0 1
+run_workload "hset" "hset" 1 0 0
+run_workload "lpush" "lpush" 1 0 0
+run_workload "zadd" "zrange-withscores" 1 0 0
 
 # (frankenredis-rc-spec-slo-budget-enforcement-d3c6y) Spec §17 memory budget:
 # peak server RSS (VmHWM, kernel-accurate high-water mark) captured after all
