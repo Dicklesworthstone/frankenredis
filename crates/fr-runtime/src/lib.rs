@@ -124368,8 +124368,8 @@ sentinel announce-port 26380
             runtime.execute_frame(command(&[b"GET", b"key"]), 10_006),
             RespFrame::BulkString(Some(b"original".to_vec()))
         );
-        let mut replacement = Store::new();
-        preserve_store_load_context(&mut replacement, &runtime.server.store);
+        let mut replacement = fr_store::Store::new();
+        super::preserve_store_load_context(&mut replacement, &runtime.server.store);
         assert_eq!(replacement.cluster_bus.last_minority_time_ms, Some(10_000));
         assert!(replacement.cluster_is_down(), "dataset loading must retain the fence");
 
