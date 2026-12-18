@@ -417,6 +417,7 @@ dependencies = [
  "criterion",
  "fr-protocol",
  "hdrhistogram",
+ "mio",
  "serde",
  "serde_json",
 ]
@@ -456,10 +457,12 @@ dependencies = [
  "fr-protocol",
  "fr-repl",
  "fr-runtime",
+ "fr-sentinel",
  "fr-store",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -474,6 +477,7 @@ version = "0.3.0"
 name = "fr-fec"
 version = "0.3.0"
 dependencies = [
+ "fr-config",
  "hex",
  "raptorq 1.8.1",
  "raptorq 2.0.2",
@@ -551,6 +555,7 @@ dependencies = [
  "fr-uring",
  "mimalloc",
  "mio",
+ "rustix",
  "serde_json",
  "tikv-jemallocator",
 ]

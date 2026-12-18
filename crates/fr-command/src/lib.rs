@@ -30177,11 +30177,11 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         //   ql_uncompressed_size:%zu
         // ql_nodes / ql_uncompressed_size come from the synthesized quicklist
         // node layout (byte-identical to DUMP); ql_avg_node = count / nodes;
-        // ql_listpack_max = the list-max-listpack-size config; ql_compressed is
-        // 0 (fr does not LZF-compress interior nodes, matching the default
-        // list-compress-depth 0). Listpack-encoded (small) lists get no suffix.
+        // ql_listpack_max = the list-max-listpack-size config; ql_compressed
+        // mirrors `ql->compress != 0` from upstream `debug.c:634-635`.
+        // Listpack-encoded (small) lists get no suffix.
         if encoding == "quicklist"
-            && let Some((ql_nodes, count, ql_uncompressed_size)) =
+            && let Some((ql_nodes, count, ql_uncompressed_size, ql_compressed)) =
                 store.list_quicklist_debug_stats(key)
         {
             let ql_avg_node = if ql_nodes > 0 {
@@ -30190,8 +30190,9 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
                 0.0
             };
             let ql_listpack_max = store.list_max_listpack_size;
+            let ql_compressed_flag = usize::from(ql_compressed);
             debug_info.push_str(&format!(
-                " ql_nodes:{ql_nodes} ql_avg_node:{ql_avg_node:.2} ql_listpack_max:{ql_listpack_max} ql_compressed:0 ql_uncompressed_size:{ql_uncompressed_size}"
+                " ql_nodes:{ql_nodes} ql_avg_node:{ql_avg_node:.2} ql_listpack_max:{ql_listpack_max} ql_compressed:{ql_compressed_flag} ql_uncompressed_size:{ql_uncompressed_size}"
             ));
         }
         // (frankenredis-gmqk1) Upstream debug.c::debugCommand uses

@@ -5483,6 +5483,16 @@ pub struct ServerState {
     pub repl_timeout_sec: u64,
     /// Idle client timeout in seconds (CONFIG SET timeout). Default 0 = disabled.
     pub client_timeout_sec: u64,
+    /// TCP keepalive interval in seconds for newly accepted client sockets
+    /// (`CONFIG SET tcp-keepalive`, `config.c:3155`). Default 300; 0 disables SO_KEEPALIVE.
+    pub tcp_keepalive_sec: u32,
+    /// Startup-configured TCP/Unix listen(2) backlog (`tcp-backlog`, `config.c:3169`,
+    /// immutable at runtime). Default 511.
+    pub tcp_backlog: u32,
+    /// Startup-configured I/O thread count (`io-threads`, `config.c:3151`, immutable at
+    /// runtime). FrankenRedis runs single-threaded I/O (`1`) for fork safety and refuses
+    /// values > 1 before reporting success.
+    pub io_threads: u32,
     /// Minimum healthy replicas required before writes are accepted.
     min_replicas_to_write: usize,
     /// Maximum acceptable replica ACK lag, in seconds, for write admission.
@@ -5892,6 +5902,9 @@ impl Default for ServerState {
             repl_backlog_ttl_sec: 3600,
             repl_timeout_sec: 60,
             client_timeout_sec: 0,
+            tcp_keepalive_sec: 300,
+            tcp_backlog: 511,
+            io_threads: 1,
             min_replicas_to_write: 0,
             min_replicas_max_lag: 10,
             stop_writes_on_bgsave_error: true,
@@ -8850,6 +8863,7 @@ fn copy_encoding_thresholds(replacement: &mut Store, original: &Store) {
     replacement.hash_max_listpack_entries = original.hash_max_listpack_entries;
     replacement.hash_max_listpack_value = original.hash_max_listpack_value;
     replacement.list_max_listpack_size = original.list_max_listpack_size;
+    replacement.list_compress_depth = original.list_compress_depth;
     replacement.set_max_intset_entries = original.set_max_intset_entries;
     replacement.set_max_listpack_entries = original.set_max_listpack_entries;
     replacement.set_max_listpack_value = original.set_max_listpack_value;
@@ -59632,6 +59646,10 @@ impl Runtime {
         let mut next_maxmemory_policy: Option<MaxmemoryPolicy> = None;
         let mut next_lfu_decay_time: Option<u64> = None;
         let mut next_lfu_log_factor: Option<u64> = None;
+        let mut next_tcp_keepalive: Option<u32> = None;
+        let mut next_tcp_backlog: Option<u32> = None;
+        let mut next_io_threads: Option<u32> = None;
+        let mut next_list_compress_depth: Option<u32> = None;
         let mut next_slowlog_slower_than: Option<i64> = None;
         let mut next_slowlog_max_len: Option<usize> = None;
         let mut next_latency_monitor_threshold: Option<u64> = None;
@@ -61580,24 +61598,55 @@ impl Runtime {
                         }
                     }
                 }
+                if canonical == "io-threads" {
+                    // Upstream config.c:3151 declares `io-threads` as
+                    // DEBUG_CONFIG | IMMUTABLE_CONFIG with range [1, 128] (default 1).
+                    // Runtime CONFIG SET is already refused as immutable above; during
+                    // startup we validate the exact upstream bounds and refuse > 1
+                    // before reporting success because FrankenRedis runs single-threaded
+                    // I/O for fork-safe BGSAVE/BGREWRITEAOF under mimalloc.
+                    match parse_i64_arg(value_bytes) {
+                        Ok(1) => {
+                            next_io_threads = Some(1);
+                            static_override_updates
+                                .push(("io-threads".to_string(), "1".to_string()));
+                            continue;
+                        }
+                        Ok(v) if (2..=128).contains(&v) => {
+                            return config_set_failed(
+                                canonical,
+                                "multi-threaded io-threads (> 1) is not supported in single-threaded server mode",
+                            );
+                        }
+                        Ok(_) => {
+                            return config_set_failed(
+                                canonical,
+                                "argument must be between 1 and 128 inclusive",
+                            );
+                        }
+                        Err(_) => {
+                            return config_set_failed(
+                                canonical,
+                                "argument couldn't be parsed into an integer",
+                            );
+                        }
+                    }
+                }
                 if matches!(
                     canonical,
-                    "tcp-keepalive"
-                        | "tcp-backlog"
-                        | "io-threads"
-                        | "lfu-log-factor"
-                        | "list-compress-depth"
+                    "tcp-keepalive" | "tcp-backlog" | "lfu-log-factor" | "list-compress-depth"
                 ) {
                     match parse_i64_arg(value_bytes) {
                         Ok(v) if (0..=i64::from(i32::MAX)).contains(&v) => {
-                            // (frankenredis-lfulog) Propagate lfu-log-factor
-                            // to the store so the LFULogIncr probability gate
-                            // actually picks up CONFIG SET changes. Other
-                            // INTEGER_CONFIGs in this group are not yet wired
-                            // through the runtime's pending-update slot.
-                            if canonical == "lfu-log-factor" {
-                                next_lfu_log_factor = Some(v as u64);
+                            match canonical {
+                                "tcp-keepalive" => next_tcp_keepalive = Some(v as u32),
+                                "tcp-backlog" => next_tcp_backlog = Some(v as u32),
+                                "lfu-log-factor" => next_lfu_log_factor = Some(v as u64),
+                                "list-compress-depth" => next_list_compress_depth = Some(v as u32),
+                                _ => {}
                             }
+                            static_override_updates.push((canonical.to_string(), v.to_string()));
+                            continue;
                         }
                         Ok(_) => {
                             return config_set_failed(
@@ -62046,6 +62095,18 @@ impl Runtime {
         }
         if let Some(lfu_log_factor) = next_lfu_log_factor {
             self.server.store.lfu_log_factor = lfu_log_factor;
+        }
+        if let Some(tcp_keepalive_sec) = next_tcp_keepalive {
+            self.server.tcp_keepalive_sec = tcp_keepalive_sec;
+        }
+        if let Some(tcp_backlog) = next_tcp_backlog {
+            self.server.tcp_backlog = tcp_backlog;
+        }
+        if let Some(io_threads) = next_io_threads {
+            self.server.io_threads = io_threads;
+        }
+        if let Some(list_compress_depth) = next_list_compress_depth {
+            self.server.store.list_compress_depth = list_compress_depth;
         }
         if let Some(lfu_decay_time) = next_lfu_decay_time {
             self.server.store.lfu_decay_time = lfu_decay_time;
@@ -69036,7 +69097,12 @@ fn encode_mixed_rdb_snapshot_streaming(
                 enc.write_integer(logical_key, *v, expires_at_ms);
             }
             Value::List(l) => {
-                if let Some(raw_body) = l.retained_rdb_body()
+                if l.has_compressed_quicklist_nodes()
+                    && let Some(raw_body) =
+                        fr_store::encode_quicklist2_rdb_body(l, list_max_listpack_size)
+                {
+                    enc.write_list_quicklist2_retained(logical_key, &raw_body, expires_at_ms);
+                } else if let Some(raw_body) = l.retained_rdb_body()
                     && (rdb_compression || !quicklist2_body_is_lzf_framed(raw_body))
                 {
                     enc.write_list_quicklist2_retained(logical_key, raw_body, expires_at_ms);
@@ -69454,7 +69520,14 @@ fn store_to_rdb_entries_borrowed<'a>(
                 // threshold: `quicklist_packed_node_blobs` answers from the value's own
                 // sticky `forced_quicklist`/`fill` state, which retention preserves
                 // exactly (the derived totals came from the eager builder at load).
-                if let Some(raw) = l.retained_rdb_body()
+                if l.has_compressed_quicklist_nodes()
+                    && let Some(raw) =
+                        fr_store::encode_quicklist2_rdb_body(l, list_max_listpack_size)
+                {
+                    fr_persist::RdbValueRef::ListQuicklist2Retained {
+                        raw: std::borrow::Cow::Owned(raw),
+                    }
+                } else if let Some(raw) = l.retained_rdb_body()
                     && (fr_persist::rdb_compression_enabled()
                         || !quicklist2_body_is_lzf_framed(raw))
                 {
@@ -107019,6 +107092,235 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
                     .to_string()
             )
         );
+    }
+
+    #[test]
+    fn audited_integer_configs_propagate_validate_and_enforce_atomicity() {
+        let mut rt = Runtime::default_strict();
+
+        // Non-canonical integer spellings ("0045", "+25") are rejected identically to Redis 7.2.4 string2ll.
+        assert_eq!(
+            rt.execute_startup_config_directive(b"tcp-keepalive", b"0045", 0),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'tcp-keepalive') - argument couldn't be parsed into an integer"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"lfu-log-factor", b"+25", 0),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'lfu-log-factor') - argument couldn't be parsed into an integer"
+                    .to_string()
+            )
+        );
+
+        // Startup directives propagate to live ServerState and Store fields.
+        assert_eq!(
+            rt.execute_startup_config_directive(b"tcp-keepalive", b"45", 0),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.server.tcp_keepalive_sec, 45);
+        assert_eq!(
+            rt.execute_frame(command(&[b"CONFIG", b"GET", b"tcp-keepalive"]), 0),
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"tcp-keepalive".to_vec())),
+                RespFrame::BulkString(Some(b"45".to_vec())),
+            ]))
+        );
+
+        assert_eq!(
+            rt.execute_startup_config_directive(b"tcp-backlog", b"313", 0),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.server.tcp_backlog, 313);
+
+        assert_eq!(
+            rt.execute_startup_config_directive(b"lfu-log-factor", b"25", 0),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.server.store.lfu_log_factor, 25);
+
+        assert_eq!(
+            rt.execute_startup_config_directive(b"list-compress-depth", b"2", 0),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.server.store.list_compress_depth, 2);
+
+        // io-threads startup: 1 succeeds; 0 / 129 / non-int report Redis 7.2.4 [1, 128] bounds;
+        // 2..=128 is refused honestly before reporting success.
+        assert_eq!(
+            rt.execute_startup_config_directive(b"io-threads", b"1", 0),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.server.io_threads, 1);
+        assert_eq!(
+            rt.execute_startup_config_directive(b"io-threads", b"0", 0),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'io-threads') - argument must be between 1 and 128 inclusive"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"io-threads", b"129", 0),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'io-threads') - argument must be between 1 and 128 inclusive"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            rt.execute_startup_config_directive(b"io-threads", b"abc", 0),
+            RespFrame::Error(
+                "ERR CONFIG SET failed (possibly related to argument 'io-threads') - argument couldn't be parsed into an integer"
+                    .to_string()
+            )
+        );
+        let io_multi = rt.execute_startup_config_directive(b"io-threads", b"4", 0);
+        assert!(
+            matches!(io_multi, RespFrame::Error(ref e) if e.contains("io-threads") && e.contains("not supported")),
+            "expected honest refusal for io-threads 4, got {io_multi:?}"
+        );
+        assert_eq!(rt.server.io_threads, 1);
+
+        // Runtime CONFIG SET refuses immutable tcp-backlog and io-threads even for out-of-range/bad values.
+        for (k, v) in [
+            (b"tcp-backlog".as_slice(), b"-1".as_slice()),
+            (b"tcp-backlog".as_slice(), b"abc".as_slice()),
+            (b"io-threads".as_slice(), b"0".as_slice()),
+            (b"io-threads".as_slice(), b"999".as_slice()),
+        ] {
+            let reply = rt.execute_frame(command(&[b"CONFIG", b"SET", k, v]), 0);
+            assert!(
+                matches!(reply, RespFrame::Error(ref e) if e.contains("can't set immutable config")),
+                "expected immutable refusal for {:?} {:?}, got {reply:?}",
+                String::from_utf8_lossy(k),
+                String::from_utf8_lossy(v),
+            );
+        }
+
+        // Atomic multi-key CONFIG SET: combining valid + invalid/out-of-range/immutable
+        // in EITHER order must reject atomically with zero drift in stored config OR live state.
+        let batches: &[&[&[u8]]] = &[
+            &[
+                b"CONFIG",
+                b"SET",
+                b"tcp-keepalive",
+                b"99",
+                b"lfu-log-factor",
+                b"-1",
+            ],
+            &[
+                b"CONFIG",
+                b"SET",
+                b"lfu-log-factor",
+                b"-1",
+                b"tcp-keepalive",
+                b"99",
+            ],
+            &[
+                b"CONFIG",
+                b"SET",
+                b"tcp-keepalive",
+                b"99",
+                b"list-compress-depth",
+                b"2147483648",
+            ],
+            &[
+                b"CONFIG",
+                b"SET",
+                b"list-compress-depth",
+                b"3",
+                b"lfu-log-factor",
+                b"4294967295",
+            ],
+            &[
+                b"CONFIG",
+                b"SET",
+                b"tcp-keepalive",
+                b"99",
+                b"lfu-log-factor",
+                b"5",
+                b"tcp-backlog",
+                b"1024",
+            ],
+            &[
+                b"CONFIG",
+                b"SET",
+                b"tcp-keepalive",
+                b"99",
+                b"list-compress-depth",
+                b"3",
+                b"io-threads",
+                b"2",
+            ],
+            &[
+                b"CONFIG",
+                b"SET",
+                b"tcp-keepalive",
+                b"99",
+                b"list-compress-depth",
+                b"nope",
+            ],
+        ];
+        for batch in batches {
+            let reply = rt.execute_frame(command(batch), 0);
+            assert!(
+                matches!(reply, RespFrame::Error(_)),
+                "batch {:?} must fail atomically, got {reply:?}",
+                batch
+            );
+            assert_eq!(rt.server.tcp_keepalive_sec, 45);
+            assert_eq!(rt.server.tcp_backlog, 313);
+            assert_eq!(rt.server.io_threads, 1);
+            assert_eq!(rt.server.store.lfu_log_factor, 25);
+            assert_eq!(rt.server.store.list_compress_depth, 2);
+            assert_eq!(
+                rt.execute_frame(command(&[b"CONFIG", b"GET", b"tcp-keepalive"]), 0),
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"tcp-keepalive".to_vec())),
+                    RespFrame::BulkString(Some(b"45".to_vec())),
+                ]))
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"CONFIG", b"GET", b"lfu-log-factor"]), 0),
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"lfu-log-factor".to_vec())),
+                    RespFrame::BulkString(Some(b"25".to_vec())),
+                ]))
+            );
+            assert_eq!(
+                rt.execute_frame(command(&[b"CONFIG", b"GET", b"list-compress-depth"]), 0),
+                RespFrame::Array(Some(vec![
+                    RespFrame::BulkString(Some(b"list-compress-depth".to_vec())),
+                    RespFrame::BulkString(Some(b"2".to_vec())),
+                ]))
+            );
+        }
+
+        // Valid multi-key batch updates all live consumers and readback together, including boundaries.
+        assert_eq!(
+            rt.execute_frame(
+                command(&[
+                    b"CONFIG",
+                    b"SET",
+                    b"tcp-keepalive",
+                    b"0",
+                    b"lfu-log-factor",
+                    b"2147483647",
+                    b"list-compress-depth",
+                    b"2147483647",
+                ]),
+                0
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(rt.server.tcp_keepalive_sec, 0);
+        assert_eq!(rt.server.store.lfu_log_factor, i32::MAX as u64);
+        assert_eq!(rt.server.store.list_compress_depth, i32::MAX as u32);
+
+        // Encoding threshold copy preserves list_compress_depth across RDB/reload store swap.
+        let mut replacement = fr_store::Store::new();
+        crate::copy_encoding_thresholds(&mut replacement, &rt.server.store);
+        assert_eq!(replacement.list_compress_depth, i32::MAX as u32);
     }
 
     /// (frankenredis-maxclientsupper) Upstream config.c declares

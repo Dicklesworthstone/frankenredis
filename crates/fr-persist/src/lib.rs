@@ -7619,8 +7619,9 @@ fn lzf_copy_within_inline(out: &mut [u8], src: usize, dst: usize, len: usize, ba
     }
 }
 
-/// Decode an RDB string. Returns `(bytes, consumed)` or `None`.
-fn lzf_decompress(input: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+/// Decode an LZF-compressed payload into `expected_len` bytes, or return `None`
+/// if malformed or exceeding Redis's 512 MiB string ceiling.
+pub fn lzf_decompress(input: &[u8], expected_len: usize) -> Option<Vec<u8>> {
     // Redis max string size is 512MB (536_870_912 bytes).
     // Reject anything larger to prevent OOM via malicious RDB headers.
     if expected_len > 536_870_912 {

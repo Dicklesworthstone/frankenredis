@@ -3382,7 +3382,7 @@ fn run_shared_nothing_server(
     let socket_addr: SocketAddr = format!("{bind_addr}:{port}")
         .parse()
         .map_err(|err| format!("invalid bind address '{bind_addr}:{port}': {err}"))?;
-    let mut listener = TcpListener::bind(socket_addr)
+    let mut listener = bind_tcp_listener_with_backlog(socket_addr, 511)
         .map_err(|err| format!("failed to bind to {socket_addr}: {err}"))?;
     let mut poll = Poll::new().map_err(|err| format!("failed to create accept poll: {err}"))?;
     poll.registry()
@@ -3454,6 +3454,9 @@ fn accept_shared_nothing_connections(
             Ok((stream, peer_addr)) => {
                 if let Err(err) = stream.set_nodelay(true) {
                     eprintln!("warn: failed to set TCP_NODELAY on accepted connection: {err}");
+                }
+                if let Err(err) = apply_tcp_keepalive(&stream, 300) {
+                    eprintln!("warn: failed to set TCP keepalive on accepted connection: {err}");
                 }
                 let worker = workers.next_worker();
                 if let Err(err) =
@@ -6600,12 +6603,18 @@ fn main() -> ExitCode {
     if sentinel_mode {
         let _ = runtime.execute_startup_config_directive(b"protected-mode", b"no", now_ms());
     }
-    // Validate effective TLS directives after normal file/CLI precedence.
-    // An explicit CLI override (e.g. --tls-port 0, --tls-replication no, or
-    // --tls-cert-file "") can neutralize an imported redis.conf directive,
-    // while any effective active native-TLS directive from EITHER file or CLI
-    // fails closed at startup instead of silently downgrading to plaintext.
-    let is_fail_closed_tls_directive = |name: &str| -> bool {
+    // Validate effective fail-closed startup directives after normal file/CLI
+    // precedence:
+    // - Native TLS directives: CLI override (e.g. --tls-port 0) can neutralize
+    //   an imported redis.conf directive, while any effective active TLS setting
+    //   fails closed instead of serving plaintext.
+    // - Audited integer configs (`io-threads`, `tcp-backlog`, `tcp-keepalive`,
+    //   `lfu-log-factor`, `list-compress-depth`): an effective out-of-range,
+    //   non-integer, or unsupported value (such as `io-threads > 1` in single-
+    //   threaded mode) fails closed from EITHER file or CLI before binding any
+    //   listener, while a valid CLI override (e.g. `--io-threads 1`) can
+    //   override an imported config file line.
+    let is_fail_closed_startup_directive = |name: &str| -> bool {
         name.eq_ignore_ascii_case("tls-port")
             || name.eq_ignore_ascii_case("tls-replication")
             || name.eq_ignore_ascii_case("tls-cluster")
@@ -6616,12 +6625,17 @@ fn main() -> ExitCode {
             || name.eq_ignore_ascii_case("tls-ca-cert-dir")
             || name.eq_ignore_ascii_case("tls-client-cert-file")
             || name.eq_ignore_ascii_case("tls-client-key-file")
+            || name.eq_ignore_ascii_case("io-threads")
+            || name.eq_ignore_ascii_case("tcp-backlog")
+            || name.eq_ignore_ascii_case("tcp-keepalive")
+            || name.eq_ignore_ascii_case("lfu-log-factor")
+            || name.eq_ignore_ascii_case("list-compress-depth")
     };
-    let mut effective_tls_directives: std::collections::HashMap<String, String> =
+    let mut effective_fail_closed_directives: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for (name, value) in file_passthrough.iter().chain(cli_passthrough.iter()) {
-        if is_fail_closed_tls_directive(name) {
-            effective_tls_directives.insert(name.to_ascii_lowercase(), value.clone());
+        if is_fail_closed_startup_directive(name) {
+            effective_fail_closed_directives.insert(name.to_ascii_lowercase(), value.clone());
         }
     }
     for (source, name, value) in effective_persistence
@@ -6639,8 +6653,8 @@ fn main() -> ExitCode {
                 .map(|(n, v)| ("command line", n.as_str(), v.as_str())),
         )
     {
-        if is_fail_closed_tls_directive(name)
-            && effective_tls_directives
+        if is_fail_closed_startup_directive(name)
+            && effective_fail_closed_directives
                 .get(&name.to_ascii_lowercase())
                 .map(String::as_str)
                 != Some(value)
@@ -6657,7 +6671,7 @@ fn main() -> ExitCode {
         let reply =
             runtime.execute_startup_config_directive(name.as_bytes(), value.as_bytes(), now_ms());
         if let RespFrame::Error(err) = reply {
-            if source == "command line" || is_fail_closed_tls_directive(name) {
+            if source == "command line" || is_fail_closed_startup_directive(name) {
                 eprintln!("error: {source}: '{name} {value}': {err}");
                 return ExitCode::from(1);
             }
@@ -7067,10 +7081,12 @@ fn main() -> ExitCode {
     // Keep raw tokens (including optional `-` prefixes) in `cur_binds` so
     // `bind_and_register` and later `CONFIG SET port` rebinds preserve
     // per-address optionality matching upstream `server.c:2454-2486`.
+    let tcp_backlog = runtime.server.tcp_backlog;
+    check_tcp_backlog_settings(tcp_backlog);
     let mut cur_binds: Vec<String> = bind_addr.split_whitespace().map(str::to_string).collect();
     let mut cur_listen_port: u16 = port;
     let mut listeners: Vec<TcpListener> =
-        match bind_and_register(&poll, &cur_binds, cur_listen_port) {
+        match bind_and_register(&poll, &cur_binds, cur_listen_port, tcp_backlog) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -7086,7 +7102,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        match bind_and_register_cluster_bus(&poll, &cur_binds, bus_port) {
+        match bind_and_register_cluster_bus(&poll, &cur_binds, bus_port, tcp_backlog) {
             Ok(bus_listeners) => {
                 eprintln!("info: cluster bus listening on port {bus_port}");
                 ClusterBusIoState::new(bus_listeners)
@@ -7113,7 +7129,7 @@ fn main() -> ExitCode {
     let unix_listener = match unix_socket_path.as_deref() {
         Some(path) => {
             let perm = runtime.server.configured_unix_socket_perm();
-            match bind_and_register_unix(&poll, path, perm) {
+            match bind_and_register_unix(&poll, path, perm, tcp_backlog) {
                 Ok(listener) => listener,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -7964,6 +7980,7 @@ fn main() -> ExitCode {
                 cur_listen_port,
                 &target_binds,
                 target_port,
+                runtime.server.tcp_backlog,
             ) {
                 cur_listen_port = target_port;
                 cur_binds = target_binds;
@@ -8123,6 +8140,121 @@ fn is_skippable_bind_error(err: &io::Error, optional: bool) -> bool {
     false
 }
 
+/// Warn if `/proc/sys/net/core/somaxconn` is lower than the configured
+/// `tcp-backlog`, mirroring Redis `server.c::checkTcpBacklogSettings`.
+fn check_tcp_backlog_settings(tcp_backlog: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(contents) = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            && let Ok(somaxconn) = contents.trim().parse::<u32>()
+            && somaxconn > 0
+            && somaxconn < tcp_backlog
+        {
+            eprintln!(
+                "WARNING: The TCP backlog setting of {tcp_backlog} cannot be enforced because /proc/sys/net/core/somaxconn is set to the lower value of {somaxconn}."
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tcp_backlog;
+    }
+}
+
+/// Create a non-blocking, close-on-exec stream socket across Unix platforms
+/// without `unsafe`. Linux sets both flags atomically in `socket(2)`; macOS/BSD
+/// apply `FD_CLOEXEC` and `FIONBIO` right after creation.
+#[cfg(unix)]
+fn create_nonblocking_cloexec_stream_socket(
+    family: rustix::net::AddressFamily,
+) -> io::Result<std::os::fd::OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::net::{SocketFlags, SocketType, socket_with};
+        socket_with(
+            family,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(io::Error::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use rustix::io::{FdFlags, fcntl_setfd, ioctl_fionbio};
+        use rustix::net::{SocketType, socket};
+        let fd = socket(family, SocketType::STREAM, None).map_err(io::Error::from)?;
+        fcntl_setfd(&fd, FdFlags::CLOEXEC).map_err(io::Error::from)?;
+        ioctl_fionbio(&fd, true).map_err(io::Error::from)?;
+        Ok(fd)
+    }
+}
+
+/// Create, bind, and listen on a non-blocking TCP socket with the exact
+/// configured `listen(2)` backlog, matching Redis `anet.c::_anetTcpServer` /
+/// `anetListen` (including `SO_REUSEADDR` and `IPV6_V6ONLY` for IPv6).
+#[cfg(unix)]
+fn bind_tcp_listener_with_backlog(sa: SocketAddr, backlog: u32) -> io::Result<TcpListener> {
+    use rustix::net::{AddressFamily, bind, listen, sockopt};
+
+    let family = match sa {
+        SocketAddr::V4(_) => AddressFamily::INET,
+        SocketAddr::V6(_) => AddressFamily::INET6,
+    };
+    let fd = create_nonblocking_cloexec_stream_socket(family)?;
+    sockopt::set_socket_reuseaddr(&fd, true).map_err(io::Error::from)?;
+    if matches!(sa, SocketAddr::V6(_)) {
+        // Match upstream `anetV6Only` (`anet.c:438`).
+        sockopt::set_ipv6_v6only(&fd, true).map_err(io::Error::from)?;
+    }
+    bind(&fd, &sa).map_err(io::Error::from)?;
+    let backlog_i32 = i32::try_from(backlog).unwrap_or(i32::MAX);
+    listen(&fd, backlog_i32).map_err(io::Error::from)?;
+    let std_listener = std::net::TcpListener::from(fd);
+    Ok(TcpListener::from_std(std_listener))
+}
+
+#[cfg(not(unix))]
+fn bind_tcp_listener_with_backlog(sa: SocketAddr, _backlog: u32) -> io::Result<TcpListener> {
+    TcpListener::bind(sa)
+}
+
+/// Apply Redis `anetKeepAlive` (`anet.c:140-187`) to a newly accepted TCP client
+/// socket. When `interval_sec == 0`, leaves `SO_KEEPALIVE` disabled (matching
+/// `networking.c:128`: `if (server.tcpkeepalive) connKeepAlive(...)`).
+#[cfg(unix)]
+fn apply_tcp_keepalive(stream: &TcpStream, interval_sec: u32) -> io::Result<()> {
+    use rustix::net::sockopt;
+
+    if interval_sec == 0 {
+        return Ok(());
+    }
+    let fd = stream.as_fd();
+    sockopt::set_socket_keepalive(fd, true).map_err(io::Error::from)?;
+    let interval = std::time::Duration::from_secs(u64::from(interval_sec));
+    #[cfg(target_os = "linux")]
+    {
+        sockopt::set_tcp_keepidle(fd, interval).map_err(io::Error::from)?;
+        let intvl = std::time::Duration::from_secs(u64::from((interval_sec / 3).max(1)));
+        sockopt::set_tcp_keepintvl(fd, intvl).map_err(io::Error::from)?;
+        sockopt::set_tcp_keepcnt(fd, 3).map_err(io::Error::from)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sockopt::set_tcp_keepidle(fd, interval).map_err(io::Error::from)?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = interval;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_tcp_keepalive(_stream: &TcpStream, _interval_sec: u32) -> io::Result<()> {
+    Ok(())
+}
+
 /// Bind and register the configured Unix domain socket, if one is configured.
 ///
 /// (frankenredis-w1djx) Upstream creates the unix listener only when `server.unixsocket` is set
@@ -8137,11 +8269,12 @@ fn bind_and_register_unix(
     poll: &Poll,
     path: &str,
     perm: u32,
+    backlog: u32,
 ) -> Result<Option<mio::net::UnixListener>, String> {
     if path.is_empty() {
         return Ok(None);
     }
-    let mut listener = bind_unix_listener(path, perm)?;
+    let mut listener = bind_unix_listener(path, perm, backlog)?;
     poll.registry()
         .register(
             &mut listener,
@@ -8152,7 +8285,12 @@ fn bind_and_register_unix(
     Ok(Some(listener))
 }
 
-fn bind_and_register(poll: &Poll, addrs: &[String], port: u16) -> Result<Vec<TcpListener>, String> {
+fn bind_and_register(
+    poll: &Poll,
+    addrs: &[String],
+    port: u16,
+    backlog: u32,
+) -> Result<Vec<TcpListener>, String> {
     // Redis treats `port 0` as "do not listen on TCP" (e.g. unix-socket-only),
     // never as an ephemeral OS port allocation.
     if port == 0 {
@@ -8170,7 +8308,7 @@ fn bind_and_register(poll: &Poll, addrs: &[String], port: u16) -> Result<Vec<Tcp
             continue;
         }
         let (sa, optional) = parse_bind_token(raw, port)?;
-        match TcpListener::bind(sa) {
+        match bind_tcp_listener_with_backlog(sa, backlog) {
             Ok(listener) => listeners.push(listener),
             Err(e) if is_skippable_bind_error(&e, optional) => {
                 eprintln!("warning: Could not create server TCP listening socket {sa}: {e}");
@@ -8197,6 +8335,7 @@ fn bind_and_register_cluster_bus(
     poll: &Poll,
     addrs: &[String],
     bus_port: u16,
+    backlog: u32,
 ) -> Result<Vec<TcpListener>, String> {
     let mut listeners: Vec<TcpListener> = Vec::with_capacity(addrs.len());
     for raw in addrs {
@@ -8204,7 +8343,7 @@ fn bind_and_register_cluster_bus(
             continue;
         }
         let (sa, optional) = parse_bind_token(raw, bus_port)?;
-        match TcpListener::bind(sa) {
+        match bind_tcp_listener_with_backlog(sa, backlog) {
             Ok(listener) => listeners.push(listener),
             Err(e) if is_skippable_bind_error(&e, optional) => {
                 eprintln!("warning: Could not create cluster bus listening socket {sa}: {e}");
@@ -8661,12 +8800,13 @@ fn rebind_listeners(
     old_port: u16,
     new_binds: &[String],
     new_port: u16,
+    backlog: u32,
 ) -> bool {
     for old in listeners.iter_mut() {
         let _ = poll.registry().deregister(old);
     }
     listeners.clear(); // drop closes the old sockets, freeing their addresses
-    match bind_and_register(poll, new_binds, new_port) {
+    match bind_and_register(poll, new_binds, new_port, backlog) {
         Ok(new_listeners) => {
             *listeners = new_listeners;
             true
@@ -8675,7 +8815,7 @@ fn rebind_listeners(
             eprintln!(
                 "warn: CONFIG SET port/bind: rebind failed ({e}); restoring previous listeners"
             );
-            match bind_and_register(poll, old_binds, old_port) {
+            match bind_and_register(poll, old_binds, old_port, backlog) {
                 Ok(restored) => *listeners = restored,
                 Err(e2) => eprintln!("error: failed to restore previous listeners: {e2}"),
             }
@@ -8704,42 +8844,51 @@ fn rebind_listeners(
 ///     perm)`), so `unixsocketperm 0` leaves the mode to the umask. Upstream ignores the chmod
 ///     result, so this does too.
 ///
-/// ORDERING DIFFERENCE, recorded because it is observable rather than cosmetic: upstream chmods
-/// BETWEEN `bind` and `listen`, so the socket is never listenable with the wrong mode.
-/// `UnixListener::bind` performs both, so the chmod lands immediately after. The window is one
-/// syscall wide, and a connection arriving inside it is governed by the umask-derived mode instead
-/// of `unixsocketperm`.
+/// Uses explicit `socket` -> `bind` -> optional `chmod` -> `listen(backlog)` via `rustix::net`
+/// so the socket is never listenable with the wrong mode and inherits the configured `tcp-backlog`,
+/// matching upstream `anetUnixServer` / `anetListen` (`anet.c:427-436`).
 ///
 /// NOT YET WIRED TO ACCEPT. `ClientConnection` is concretely typed on `TcpStream`, so accepting a
 /// `UnixStream` needs the connection type to become generic or enum-dispatched over stream kind --
 /// every read, flush, writev and uring site. Landing the listener separately keeps that refactor
 /// honest: this function is inert until something calls it.
 #[cfg(unix)]
-fn bind_unix_listener(path: &str, perm: u32) -> Result<mio::net::UnixListener, String> {
+fn bind_unix_listener(
+    path: &str,
+    perm: u32,
+    backlog: u32,
+) -> Result<mio::net::UnixListener, String> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, bind, listen};
     use std::os::unix::fs::PermissionsExt as _;
 
-    // `sizeof(sa.sun_path)` is 108 on Linux; upstream's guard is `> sizeof(sun_path) - 1`.
-    const SUN_PATH_MAX: usize = 107;
-    if path.len() > SUN_PATH_MAX {
-        return Err(format!(
-            "unix socket path too long ({}), must be under {}",
-            path.len(),
-            SUN_PATH_MAX + 1
-        ));
-    }
+    // `sizeof(sa.sun_path)` is 108 on Linux (104 on macOS); `SocketAddrUnix::new`
+    // enforces the exact platform bound and NUL-byte prohibition.
+    let addr = SocketAddrUnix::new(path).map_err(|e| {
+        format!(
+            "unix socket path invalid or too long ('{path}', len {}): {e}",
+            path.len()
+        )
+    })?;
 
     // Upstream unlinks unconditionally and ignores the result.
     let _ = std::fs::remove_file(path);
 
-    let listener = mio::net::UnixListener::bind(path)
-        .map_err(|e| format!("failed to bind unix socket '{path}': {e}"))?;
+    let fd = create_nonblocking_cloexec_stream_socket(AddressFamily::UNIX)
+        .map_err(|e| format!("failed to create unix socket '{path}': {e}"))?;
+
+    bind(&fd, &addr).map_err(|e| format!("failed to bind unix socket '{path}': {e}"))?;
 
     if perm != 0 {
-        // Upstream ignores chmod's return value here too.
+        // Upstream chmods between bind and listen (`anet.c:427-430`) and ignores errors.
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(perm));
     }
 
-    Ok(listener)
+    let backlog_i32 = i32::try_from(backlog).unwrap_or(i32::MAX);
+    listen(&fd, backlog_i32)
+        .map_err(|e| format!("failed to listen on unix socket '{path}': {e}"))?;
+
+    let std_listener = std::os::unix::net::UnixListener::from(fd);
+    Ok(mio::net::UnixListener::from_std(std_listener))
 }
 
 /// Register a freshly-built connection with the reactor's bookkeeping.
@@ -8959,6 +9108,9 @@ fn accept_connections(
 
                 if let Err(e) = stream.set_nodelay(true) {
                     eprintln!("warn: failed to set TCP_NODELAY: {e}");
+                }
+                if let Err(e) = apply_tcp_keepalive(&stream, runtime.server.tcp_keepalive_sec) {
+                    eprintln!("warn: failed to set TCP keepalive: {e}");
                 }
                 let writer_stream = if writer_handoff_enabled {
                     match clone_writer_stream(&stream) {

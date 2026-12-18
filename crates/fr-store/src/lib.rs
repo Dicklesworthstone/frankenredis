@@ -33,7 +33,8 @@ pub use packed_set::PackedStreamLogBTreeReference;
 pub use packed_set::PackedZSet as BenchPackedZSet;
 use packed_set::{
     GenericSet, HashFieldMap, ListValue, PackedStreamLog, PackedZSet, PackedZSetInsertResult,
-    PackedZSetIter, RestoredListNode, RetainedListpackChunk, packed_node_totals_from_listpack,
+    PackedZSetIter, QuicklistPackedNodePayload, RestoredListNode, RetainedListpackChunk,
+    packed_node_totals_from_listpack,
 };
 
 // The d2string listpack-score decision is shared with fr-persist's RDB-save encoder.
@@ -10005,6 +10006,10 @@ pub struct Store {
     pub hash_max_listpack_entries: usize,
     pub hash_max_listpack_value: usize,
     pub list_max_listpack_size: i64,
+    /// Upstream `list-compress-depth` (`config.c:3176`, default 0). Controls how
+    /// many head/tail quicklist nodes remain uncompressed while interior nodes
+    /// are LZF-compressed when a list becomes (or loads as) a quicklist.
+    pub list_compress_depth: u32,
     pub set_max_intset_entries: usize,
     pub set_max_listpack_entries: usize,
     pub set_max_listpack_value: usize,
@@ -10839,6 +10844,7 @@ impl Default for Store {
             hash_max_listpack_entries: 512,
             hash_max_listpack_value: 64,
             list_max_listpack_size: -2,
+            list_compress_depth: 0,
             set_max_intset_entries: 512,
             set_max_listpack_entries: 128,
             set_max_listpack_value: 64,
@@ -26195,7 +26201,12 @@ impl Store {
                                 l.push_front(bytes.to_vec());
                             }
                         }
-                        l.note_command_grow(lp_pre, raw_add, self.list_max_listpack_size);
+                        l.note_command_grow_with_compress(
+                            lp_pre,
+                            raw_add,
+                            self.list_max_listpack_size,
+                            self.list_compress_depth,
+                        );
                         let len = l.len();
                         Self::mark_digest_stale_fields(
                             &mut self.digest_stale,
@@ -26244,10 +26255,11 @@ impl Store {
                     }
                     (l, raw_add)
                 };
-                l.note_command_grow(
+                l.note_command_grow_with_compress(
                     ListValue::empty_listpack_bytes(),
                     raw_add,
                     self.list_max_listpack_size,
+                    self.list_compress_depth,
                 );
                 let len = l.len();
                 self.internal_entries_insert(key, Entry::new(Value::List(l), now_ms));
@@ -26324,11 +26336,12 @@ impl Store {
                             raw_add += bytes.len() as u64;
                             l.push_back_borrowed(bytes);
                         }
-                        l.note_rpush_command_grow(
+                        l.note_rpush_command_grow_with_compress(
                             lp_pre,
                             raw_add,
                             values.len(),
                             self.list_max_listpack_size,
+                            self.list_compress_depth,
                         );
                         let len = l.len();
                         Self::mark_digest_stale_fields(
@@ -26359,11 +26372,12 @@ impl Store {
                     }
                     (l, raw_add)
                 };
-                l.note_rpush_command_grow(
+                l.note_rpush_command_grow_with_compress(
                     ListValue::empty_listpack_bytes(),
                     raw_add,
                     values.len(),
                     self.list_max_listpack_size,
+                    self.list_compress_depth,
                 );
                 let len = l.len();
                 self.internal_entries_insert(key, Entry::new(Value::List(l), now_ms));
@@ -26431,7 +26445,13 @@ impl Store {
                             raw_add += v.len() as u64;
                             l.push_back(v);
                         }
-                        l.note_rpush_command_grow(lp_pre, raw_add, n, self.list_max_listpack_size);
+                        l.note_rpush_command_grow_with_compress(
+                            lp_pre,
+                            raw_add,
+                            n,
+                            self.list_max_listpack_size,
+                            self.list_compress_depth,
+                        );
                         let len = l.len();
                         Self::mark_digest_stale_fields(
                             &mut self.digest_stale,
@@ -26466,11 +26486,12 @@ impl Store {
                     }
                     (l, raw_add)
                 };
-                l.note_rpush_command_grow(
+                l.note_rpush_command_grow_with_compress(
                     ListValue::empty_listpack_bytes(),
                     raw_add,
                     n,
                     self.list_max_listpack_size,
+                    self.list_compress_depth,
                 );
                 let len = l.len();
                 self.internal_entries_insert(key, Entry::new(Value::List(l), now_ms));
@@ -26534,7 +26555,7 @@ impl Store {
         if self.has_expiry_due(now_ms) {
             self.drop_if_expired(key, now_ms);
         }
-        if self.entries.contains_key(key) {
+        if self.entries.contains_key(key) || self.list_compress_depth != 0 {
             return self.load_rdb_quicklist2_packed_list(key, nodes, now_ms);
         }
         // (BlackThrush 2026-08-27) Build NOTHING. The first cut of this function ran
@@ -26612,7 +26633,11 @@ impl Store {
                 integer_bytes,
             });
         }
-        let list = ListValue::from_restored_quicklist2_nodes(restored);
+        let list = ListValue::from_restored_quicklist2_nodes_with_compress(
+            restored,
+            self.list_max_listpack_size,
+            self.list_compress_depth,
+        );
         if list.is_empty() {
             return Err(StoreError::InvalidDumpPayload);
         }
@@ -27665,7 +27690,11 @@ impl Store {
                         // index range check, so an LSET on a full listpack node
                         // stickily converts even when the index is out of range.
                         // (frankenredis-lsetql)
-                        l.note_lset_grow(value.len() as u64, self.list_max_listpack_size);
+                        l.note_lset_grow_with_compress(
+                            value.len() as u64,
+                            self.list_max_listpack_size,
+                            self.list_compress_depth,
+                        );
                         if index < -len || index >= len {
                             return Err(StoreError::IndexOutOfRange);
                         }
@@ -28167,7 +28196,12 @@ impl Store {
                             let lp_pre = l.listpack_byte_len();
                             let raw_add = value.len() as u64;
                             l.insert_slice(pos, value);
-                            l.note_command_grow(lp_pre, raw_add, self.list_max_listpack_size);
+                            l.note_command_grow_with_compress(
+                                lp_pre,
+                                raw_add,
+                                self.list_max_listpack_size,
+                                self.list_compress_depth,
+                            );
                             let len = l.len();
                             Self::mark_digest_stale_fields(
                                 &mut self.digest_stale,
@@ -28260,7 +28294,12 @@ impl Store {
                             let lp_pre = l.listpack_byte_len();
                             let raw_add = value.len() as u64;
                             l.insert_slice(pos + 1, value);
-                            l.note_command_grow(lp_pre, raw_add, self.list_max_listpack_size);
+                            l.note_command_grow_with_compress(
+                                lp_pre,
+                                raw_add,
+                                self.list_max_listpack_size,
+                                self.list_compress_depth,
+                            );
                             let len = l.len();
                             Self::mark_digest_stale_fields(
                                 &mut self.digest_stale,
@@ -28557,7 +28596,12 @@ impl Store {
                     } else {
                         l.push_front_borrowed(val.as_deref().expect("popped value is present"));
                     }
-                    l.note_command_grow(lp_pre, val_len as u64, self.list_max_listpack_size);
+                    l.note_command_grow_with_compress(
+                        lp_pre,
+                        val_len as u64,
+                        self.list_max_listpack_size,
+                        self.list_compress_depth,
+                    );
                     Self::mark_digest_stale_fields(
                         &mut self.digest_stale,
                         &mut self.digest_mutations,
@@ -28574,10 +28618,11 @@ impl Store {
                 } else {
                     l.push_front_borrowed(val.as_deref().expect("popped value is present"));
                 }
-                l.note_command_grow(
+                l.note_command_grow_with_compress(
                     ListValue::empty_listpack_bytes(),
                     val_len as u64,
                     self.list_max_listpack_size,
+                    self.list_compress_depth,
                 );
                 self.internal_entries_insert_preserving_expiry(
                     destination,
@@ -28788,7 +28833,12 @@ impl Store {
                             raw_add += s.len() as u64;
                             l.push_front_borrowed(s);
                         }
-                        l.note_command_grow(lp_pre, raw_add, self.list_max_listpack_size);
+                        l.note_command_grow_with_compress(
+                            lp_pre,
+                            raw_add,
+                            self.list_max_listpack_size,
+                            self.list_compress_depth,
+                        );
                         let len = l.len();
                         if !values.is_empty() {
                             Self::mark_digest_stale_fields(
@@ -28878,11 +28928,12 @@ impl Store {
                             raw_add += s.len() as u64;
                             l.push_back_borrowed(s);
                         }
-                        l.note_rpush_command_grow(
+                        l.note_rpush_command_grow_with_compress(
                             lp_pre,
                             raw_add,
                             values.len(),
                             self.list_max_listpack_size,
+                            self.list_compress_depth,
                         );
                         let len = l.len();
                         if !values.is_empty() {
@@ -29055,7 +29106,12 @@ impl Store {
                         } else {
                             l.push_back_borrowed(val.as_deref().expect("popped value is present"));
                         }
-                        l.note_command_grow(lp_pre, val_len as u64, self.list_max_listpack_size);
+                        l.note_command_grow_with_compress(
+                            lp_pre,
+                            val_len as u64,
+                            self.list_max_listpack_size,
+                            self.list_compress_depth,
+                        );
                         Self::mark_digest_stale_fields(
                             &mut self.digest_stale,
                             &mut self.digest_mutations,
@@ -29079,10 +29135,11 @@ impl Store {
                 } else {
                     l.push_back_borrowed(val.as_deref().expect("popped value is present"));
                 }
-                l.note_command_grow(
+                l.note_command_grow_with_compress(
                     ListValue::empty_listpack_bytes(),
                     val_len as u64,
                     self.list_max_listpack_size,
+                    self.list_compress_depth,
                 );
                 self.internal_entries_insert_preserving_expiry(
                     destination,
@@ -46865,17 +46922,18 @@ impl Store {
     }
 
     /// (frankenredis DEBUG OBJECT quicklist fields) For a list value, return
-    /// `(ql_nodes, element_count, ql_uncompressed_size)` from the same
-    /// synthesized quicklist node layout DUMP emits. Read-only (no keyspace
-    /// stat bump — DEBUG OBJECT already recorded its lookup). Returns None when
-    /// the key is absent or not a list.
-    pub fn list_quicklist_debug_stats(&self, key: &[u8]) -> Option<(usize, usize, usize)> {
+    /// `(ql_nodes, element_count, ql_uncompressed_size, ql_compressed)` from
+    /// the same synthesized quicklist node layout DUMP emits. Read-only (no
+    /// keyspace stat bump — DEBUG OBJECT already recorded its lookup). Returns
+    /// None when the key is absent or not a list.
+    pub fn list_quicklist_debug_stats(&self, key: &[u8]) -> Option<(usize, usize, usize, bool)> {
         let entry = self.entries.get(key)?;
         let Value::List(list) = &entry.value else {
             return None;
         };
         let (nodes, uncompressed_size) = quicklist_node_stats(list, self.list_max_listpack_size);
-        Some((nodes, list.len(), uncompressed_size))
+        let ql_compressed = list.compress_depth() != 0;
+        Some((nodes, list.len(), uncompressed_size, ql_compressed))
     }
 
     /// Serialize a key's value for DUMP. Returns None if key doesn't exist.
@@ -47794,7 +47852,7 @@ impl Store {
                         _ => return Err(StoreError::InvalidDumpPayload),
                     }
                 }
-                if !has_plain {
+                if !has_plain && self.list_compress_depth == 0 {
                     let body = payload
                         .get(body_start..cursor)
                         .ok_or(StoreError::InvalidDumpPayload)?
@@ -47845,7 +47903,11 @@ impl Store {
                             _ => return Err(StoreError::InvalidDumpPayload),
                         }
                     }
-                    let list = ListValue::from_restored_quicklist2_nodes(restored);
+                    let list = ListValue::from_restored_quicklist2_nodes_with_compress(
+                        restored,
+                        self.list_max_listpack_size,
+                        self.list_compress_depth,
+                    );
                     if list.is_empty() {
                         return Err(StoreError::InvalidDumpPayload);
                     }
@@ -48818,6 +48880,19 @@ fn encode_rdb_string(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
+/// Encode a `Value::List`'s `RDB_TYPE_LIST_QUICKLIST_2` record body, preserving
+/// LZF-compressed interior quicklist nodes (`list-compress-depth > 0`) verbatim
+/// even when `rdbcompression` is disabled, mirroring Redis `rdb.c:834-838`.
+#[must_use]
+pub fn encode_quicklist2_rdb_body(
+    list: &ListValue,
+    list_max_listpack_size: i64,
+) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    encode_dump_quicklist2(&mut buf, list, list_max_listpack_size)?;
+    Some(buf)
+}
+
 fn encode_dump_quicklist2(
     buf: &mut Vec<u8>,
     list: &ListValue,
@@ -48830,7 +48905,23 @@ fn encode_dump_quicklist2(
         encode_length(buf, nodes.len());
         for node in nodes {
             encode_length(buf, 2);
-            encode_rdb_string(buf, node.bytes.as_ref());
+            match node.payload {
+                QuicklistPackedNodePayload::Raw(bytes) => {
+                    encode_rdb_string(buf, bytes.as_ref());
+                }
+                QuicklistPackedNodePayload::Lzf {
+                    compressed,
+                    uncompressed_len,
+                } => {
+                    // Mirror Redis rdb.c:834-838 (rdbSaveLzfBlob): a quicklist node
+                    // already compressed in memory via list-compress-depth is emitted
+                    // as an LZF RDB blob even when rdbcompression is off.
+                    buf.push(0xC3);
+                    encode_length(buf, compressed.len());
+                    encode_length(buf, uncompressed_len);
+                    buf.extend_from_slice(compressed.as_ref());
+                }
+            }
         }
         return Some(());
     }
@@ -49038,7 +49129,7 @@ fn quicklist_node_stats(list: &ListValue, list_max_listpack_size: i64) -> (usize
         return (0, 0);
     }
     if let Some(nodes) = list.quicklist_packed_nodes(list_max_listpack_size) {
-        let total: usize = nodes.iter().map(|node| node.bytes.len()).sum();
+        let total: usize = nodes.iter().map(|node| node.uncompressed_len).sum();
         return (nodes.len(), total);
     }
     if let Some(chunks) = list.retained_listpack_chunks()
@@ -51645,6 +51736,20 @@ fn estimate_hash_memory_usage_bytes(fields: &HashFieldMap) -> usize {
 }
 
 fn estimate_list_memory_usage_bytes(items: &ListValue) -> usize {
+    if let Some(node_sizes) = items.quicklist_node_memory_sizes() {
+        // Mirror Redis object.c:1020-1028 for compressed quicklists: each node
+        // contributes sizeof(quicklistNode) + zmalloc_size(node->entry), where
+        // compressed interior nodes hold `quicklistLZF` (8 + lzf->sz) instead of
+        // the uncompressed listpack.
+        let mut total =
+            REDIS_OBJECT_OVERHEAD_BYTES.saturating_add(REDIS_QUICKLIST_BASE_OVERHEAD_BYTES);
+        for sz in node_sizes {
+            total = total
+                .saturating_add(REDIS_QUICKLIST_NODE_OVERHEAD_BYTES)
+                .saturating_add(redis_allocation_size(sz));
+        }
+        return total;
+    }
     // (frankenredis-listmem-o1) The list already maintains its exact
     // single-listpack `lpBytes` incrementally in O(1) (`ListValue::lp_bytes`,
     // exposed via `listpack_byte_len`), built from the integer-aware
@@ -100486,5 +100591,128 @@ mod tests {
             store.select_eviction_candidate(1_010, 5),
             Some(b"vkey".to_vec())
         );
+    }
+
+    #[test]
+    fn list_compress_depth_compresses_interior_nodes_and_preserves_semantics() {
+        let mut store = Store::new();
+        store.list_max_listpack_size = 4;
+        store.list_compress_depth = 0;
+
+        let items: Vec<Vec<u8>> = (0..20)
+            .map(|i| {
+                let mut v = vec![b'A'; 196];
+                v.extend_from_slice(format!("{i:04}").as_bytes());
+                v
+            })
+            .collect();
+
+        store.rpush_owned(b"l0", items.clone(), 1_000).unwrap();
+        let (nodes0, count0, uncomp0, compressed0) =
+            store.list_quicklist_debug_stats(b"l0").expect("l0 stats");
+        assert_eq!(nodes0, 5);
+        assert_eq!(count0, 20);
+        assert!(!compressed0);
+        let mem0 = store.memory_usage_for_key(b"l0", 1_000).expect("l0 mem");
+        let heap0 = match &store.entries.get(b"l0".as_slice()).unwrap().value {
+            Value::List(l) => {
+                assert!(!l.has_compressed_quicklist_nodes());
+                l.allocated_heap_bytes()
+            }
+            _ => unreachable!(),
+        };
+
+        // Enable list-compress-depth 1: newly created quicklist compresses interior nodes [1, 2, 3].
+        store.list_compress_depth = 1;
+        store.rpush_owned(b"l1", items.clone(), 1_001).unwrap();
+        let (nodes1, count1, uncomp1, compressed1) =
+            store.list_quicklist_debug_stats(b"l1").expect("l1 stats");
+        assert_eq!(nodes1, 5);
+        assert_eq!(count1, 20);
+        assert_eq!(
+            uncomp1, uncomp0,
+            "ql_uncompressed_size must match uncompressed list"
+        );
+        assert!(compressed1, "l1 must report ql_compressed:1");
+        let mem1 = store.memory_usage_for_key(b"l1", 1_001).expect("l1 mem");
+        assert!(
+            mem1 < mem0,
+            "compressed quicklist MEMORY USAGE ({mem1}) must be smaller than uncompressed ({mem0})"
+        );
+        let heap1 = match &store.entries.get(b"l1".as_slice()).unwrap().value {
+            Value::List(l) => {
+                assert!(l.has_compressed_quicklist_nodes());
+                l.allocated_heap_bytes()
+            }
+            _ => unreachable!(),
+        };
+        assert!(
+            heap1 < heap0,
+            "compressed quicklist allocated heap ({heap1}) must drop below uncompressed ({heap0})"
+        );
+
+        // Pre-existing quicklist l0 does NOT retroactively compress on config change or subsequent push.
+        store.rpush(b"l0", &[b"extra".as_slice()], 1_002).unwrap();
+        let (_, _, _, compressed0_after) = store
+            .list_quicklist_debug_stats(b"l0")
+            .expect("l0 stats after push");
+        assert!(!compressed0_after);
+
+        // Reading and mutating compressed interior nodes preserves exact element values.
+        assert_eq!(store.lrange(b"l1", 0, -1, 1_003).unwrap(), items);
+        assert_eq!(
+            store.lindex(b"l1", 10, 1_003).unwrap(),
+            Some(items[10].clone())
+        );
+        let replacement = vec![b'B'; 200];
+        store.lset(b"l1", 10, replacement.clone(), 1_004).unwrap();
+        assert_eq!(
+            store.lindex(b"l1", 10, 1_004).unwrap(),
+            Some(replacement.clone())
+        );
+        // After mutation, interior nodes stay re-compressed.
+        match &store.entries.get(b"l1".as_slice()).unwrap().value {
+            Value::List(l) => assert!(l.has_compressed_quicklist_nodes()),
+            _ => unreachable!(),
+        }
+
+        // DUMP + RESTORE round-trips cleanly and adopts the live list_compress_depth on restore.
+        let dumped = store.dump_key(b"l1", 1_005).expect("dump l1");
+        store
+            .restore_key(b"l1_restored_comp", 0, &dumped, true, 1_006)
+            .unwrap();
+        let (_, _, _, restored_comp) = store
+            .list_quicklist_debug_stats(b"l1_restored_comp")
+            .expect("restored stats");
+        assert!(restored_comp);
+        let mut expected_after_lset = items.clone();
+        expected_after_lset[10] = replacement;
+        assert_eq!(
+            store.lrange(b"l1_restored_comp", 0, -1, 1_006).unwrap(),
+            expected_after_lset
+        );
+
+        store.list_compress_depth = 0;
+        store
+            .restore_key(b"l1_restored_uncomp", 0, &dumped, true, 1_007)
+            .unwrap();
+        let (_, _, _, restored_uncomp) = store
+            .list_quicklist_debug_stats(b"l1_restored_uncomp")
+            .expect("restored uncomp stats");
+        assert!(!restored_uncomp);
+        assert_eq!(
+            store.lrange(b"l1_restored_uncomp", 0, -1, 1_007).unwrap(),
+            expected_after_lset
+        );
+
+        // Popping down below half-fill (<= 2 items at fill=4) reverts to listpack and clears compress_depth.
+        for _ in 0..18 {
+            assert!(store.lpop(b"l1", 1_008).unwrap().is_some());
+        }
+        assert_eq!(store.object_encoding(b"l1", 1_008), Some("listpack"));
+        // Growing back into a quicklist under list_compress_depth = 0 stays uncompressed.
+        store.rpush_owned(b"l1", items, 1_009).unwrap();
+        let (_, _, _, regrown_comp) = store.list_quicklist_debug_stats(b"l1").expect("regrown");
+        assert!(!regrown_comp);
     }
 }

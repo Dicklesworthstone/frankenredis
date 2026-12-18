@@ -6748,6 +6748,35 @@ pub(crate) fn packed_node_totals_from_listpack(
 }
 
 const LIST_CHUNK_TARGET: usize = 128;
+/// Minimum uncompressed listpack size (bytes) before Redis's quicklist attempts
+/// LZF compression (`quicklist.c:82`).
+const QUICKLIST_MIN_COMPRESS_BYTES: usize = 48;
+/// Minimum byte savings required to keep an LZF-compressed quicklist node
+/// (`quicklist.c:87`: compression is discarded when `lzf->sz + 8 >= node->sz`).
+const QUICKLIST_MIN_COMPRESS_IMPROVE: usize = 8;
+
+#[derive(Clone, Debug)]
+struct DecodedListpackChunk {
+    bytes: Vec<u8>,
+    entries: Vec<RetainedListpackValueSpan>,
+    integer_bytes: Vec<u8>,
+}
+
+fn decompress_lzf_listpack_chunk(
+    compressed: &[u8],
+    uncompressed_len: usize,
+) -> DecodedListpackChunk {
+    let bytes = fr_persist::lzf_decompress(compressed, uncompressed_len)
+        .expect("internally LZF-compressed quicklist node must decompress");
+    let spans = decode_retained_listpack_spans(&bytes)
+        .expect("internally LZF-compressed quicklist node must decode as a valid listpack");
+    let (entries, integer_bytes) = spans.into_parts();
+    DecodedListpackChunk {
+        bytes,
+        entries,
+        integer_bytes,
+    }
+}
 
 #[derive(Clone, Debug)]
 enum ListChunk {
@@ -6764,6 +6793,16 @@ enum ListChunk {
         bytes: Arc<Vec<u8>>,
         entries: Arc<Vec<RetainedListpackValueSpan>>,
         integer_bytes: Arc<Vec<u8>>,
+    },
+    /// Interior quicklist node LZF-compressed per `list-compress-depth`
+    /// (mirroring Redis `quicklist.c::__quicklistCompressNode`). The uncompressed
+    /// listpack is dropped from memory; immutable reads lazily decode into
+    /// `decoded`, and any subsequent mutation/recompression drops it again.
+    CompressedLzf {
+        compressed: Arc<Vec<u8>>,
+        uncompressed_len: usize,
+        entry_count: usize,
+        decoded: Arc<std::sync::OnceLock<DecodedListpackChunk>>,
     },
 }
 
@@ -6806,6 +6845,7 @@ impl ListChunk {
         match self {
             Self::Owned { elems, .. } => elems.len(),
             Self::Listpack { entries, .. } => entries.len(),
+            Self::CompressedLzf { entry_count, .. } => *entry_count,
         }
     }
 
@@ -6835,6 +6875,18 @@ impl ListChunk {
             } => entries
                 .get(idx)
                 .map(|entry| entry.as_bytes(bytes, integer_bytes)),
+            Self::CompressedLzf {
+                compressed,
+                uncompressed_len,
+                decoded,
+                ..
+            } => {
+                let d = decoded
+                    .get_or_init(|| decompress_lzf_listpack_chunk(compressed, *uncompressed_len));
+                d.entries
+                    .get(idx)
+                    .map(|entry| entry.as_bytes(&d.bytes, &d.integer_bytes))
+            }
         }
     }
 
@@ -6860,7 +6912,88 @@ impl ListChunk {
     /// not new: `push_front_owned_impl` has always left chunks biased the other way, and in a
     /// queue the head and tail are different chunks once a list spans more than one. The
     /// single-chunk alternating case is measured in this lever's ledger row.
+    fn decompress_in_place(&mut self) {
+        if let Self::CompressedLzf {
+            compressed,
+            uncompressed_len,
+            decoded,
+            ..
+        } = self
+        {
+            let d = decoded
+                .get_or_init(|| decompress_lzf_listpack_chunk(compressed, *uncompressed_len))
+                .clone();
+            *self = Self::from_listpack(d.bytes, d.entries, d.integer_bytes);
+        }
+    }
+
+    fn try_compress_lzf(&mut self) -> bool {
+        match self {
+            Self::CompressedLzf { decoded, .. } => {
+                if decoded.get().is_some() {
+                    *decoded = Arc::new(std::sync::OnceLock::new());
+                }
+                return true;
+            }
+            Self::Owned {
+                elems,
+                front_biased,
+                ..
+            } => {
+                if elems.is_empty() {
+                    return false;
+                }
+                let slices: Vec<&[u8]> = if *front_biased {
+                    elems.iter().rev().map(Vec::as_slice).collect()
+                } else {
+                    elems.iter().map(Vec::as_slice).collect()
+                };
+                if let Some(blob) = fr_persist::encode_listpack_strings_blob(&slices)
+                    && let Ok(spans) = decode_retained_listpack_spans(&blob)
+                {
+                    let (entries, integer_bytes) = spans.into_parts();
+                    *self = Self::from_listpack(blob, entries, integer_bytes);
+                } else {
+                    return false;
+                }
+            }
+            Self::Listpack { .. } => {}
+        }
+        let Self::Listpack { bytes, entries, .. } = self else {
+            return false;
+        };
+        if entries.is_empty() || bytes.len() < QUICKLIST_MIN_COMPRESS_BYTES {
+            return false;
+        }
+        // Mirror quicklist.c:235: discard compression unless
+        // `compressed.len() + MIN_COMPRESS_IMPROVE < node->sz`.
+        let max_compressed = bytes
+            .len()
+            .saturating_sub(QUICKLIST_MIN_COMPRESS_IMPROVE + 1);
+        if max_compressed == 0 {
+            return false;
+        }
+        let Some(compressed) = fr_persist::lzf_compress(bytes, max_compressed) else {
+            return false;
+        };
+        if compressed
+            .len()
+            .saturating_add(QUICKLIST_MIN_COMPRESS_IMPROVE)
+            >= bytes.len()
+        {
+            return false;
+        }
+        *self = Self::CompressedLzf {
+            compressed: Arc::new(compressed),
+            uncompressed_len: bytes.len(),
+            entry_count: entries.len(),
+            decoded: Arc::new(std::sync::OnceLock::new()),
+        };
+        true
+    }
+
     fn pop_front_owned(&mut self) -> Option<Vec<u8>> {
+        self.decompress_in_place();
         if let Self::Listpack {
             bytes,
             entries,
@@ -6898,11 +7031,14 @@ impl ListChunk {
                 }
                 elems.pop()
             }
-            Self::Listpack { .. } => unreachable!("packed listpack node was materialized"),
+            Self::Listpack { .. } | Self::CompressedLzf { .. } => {
+                unreachable!("packed listpack node was materialized")
+            }
         }
     }
 
     fn make_mut(&mut self) -> &mut Vec<Vec<u8>> {
+        self.decompress_in_place();
         if let Self::Listpack {
             bytes,
             entries,
@@ -6929,7 +7065,9 @@ impl ListChunk {
                 }
                 elems
             }
-            Self::Listpack { .. } => unreachable!("packed listpack node was materialized"),
+            Self::Listpack { .. } | Self::CompressedLzf { .. } => {
+                unreachable!("packed listpack node was materialized")
+            }
         }
     }
 
@@ -6989,6 +7127,16 @@ impl ListChunk {
                 elem.len(),
                 fill,
             ),
+            Self::CompressedLzf {
+                uncompressed_len,
+                entry_count,
+                ..
+            } => quicklist_packed_node_accepts_local(
+                *entry_count,
+                *uncompressed_len as u64,
+                elem.len(),
+                fill,
+            ),
         }
     }
 
@@ -7007,6 +7155,7 @@ impl ListChunk {
     }
 
     fn push_back_owned_impl(&mut self, elem: Vec<u8>, added: u64) {
+        self.decompress_in_place();
         if let Self::Listpack {
             bytes,
             entries,
@@ -7055,6 +7204,7 @@ impl ListChunk {
     }
 
     fn push_front_owned_impl(&mut self, elem: Vec<u8>, added: u64) {
+        self.decompress_in_place();
         if let Self::Listpack {
             bytes,
             entries,
@@ -7108,6 +7258,20 @@ impl ListChunk {
                 integer_bytes,
                 entries: entries.iter(),
             },
+            Self::CompressedLzf {
+                compressed,
+                uncompressed_len,
+                decoded,
+                ..
+            } => {
+                let d = decoded
+                    .get_or_init(|| decompress_lzf_listpack_chunk(compressed, *uncompressed_len));
+                ListChunkIter::Listpack {
+                    bytes: &d.bytes,
+                    integer_bytes: &d.integer_bytes,
+                    entries: d.entries.iter(),
+                }
+            }
         }
     }
 
@@ -7137,6 +7301,21 @@ impl ListChunk {
                     entries: entries[start..].iter(),
                 }
             }
+            Self::CompressedLzf {
+                compressed,
+                uncompressed_len,
+                decoded,
+                ..
+            } => {
+                let d = decoded
+                    .get_or_init(|| decompress_lzf_listpack_chunk(compressed, *uncompressed_len));
+                let start = start.min(d.entries.len());
+                ListChunkIter::Listpack {
+                    bytes: &d.bytes,
+                    integer_bytes: &d.integer_bytes,
+                    entries: d.entries[start..].iter(),
+                }
+            }
         }
     }
 
@@ -7162,6 +7341,20 @@ impl ListChunk {
                 integer_bytes,
                 entries: entries.iter().rev(),
             },
+            Self::CompressedLzf {
+                compressed,
+                uncompressed_len,
+                decoded,
+                ..
+            } => {
+                let d = decoded
+                    .get_or_init(|| decompress_lzf_listpack_chunk(compressed, *uncompressed_len));
+                ListChunkRevIter::Listpack {
+                    bytes: &d.bytes,
+                    integer_bytes: &d.integer_bytes,
+                    entries: d.entries.iter().rev(),
+                }
+            }
         }
     }
 }
@@ -7216,8 +7409,17 @@ pub(crate) struct RetainedListpackChunk<'a> {
     pub(crate) integer_bytes: &'a [u8],
 }
 
+pub(crate) enum QuicklistPackedNodePayload<'a> {
+    Raw(Cow<'a, [u8]>),
+    Lzf {
+        compressed: Cow<'a, [u8]>,
+        uncompressed_len: usize,
+    },
+}
+
 pub(crate) struct QuicklistPackedNode<'a> {
-    pub(crate) bytes: Cow<'a, [u8]>,
+    pub(crate) payload: QuicklistPackedNodePayload<'a>,
+    pub(crate) uncompressed_len: usize,
 }
 
 impl ChunkedList {
@@ -8154,6 +8356,10 @@ struct ListValueFull {
     /// under -2 cannot pollute a non-default report); the next mutation under
     /// the current config re-evaluates it. (frankenredis-lsetql)
     fill: i64,
+    /// Quicklist `list-compress-depth` latched when this list converted from
+    /// listpack to quicklist (or was restored/loaded from RDB), clamped to
+    /// `u16::MAX` (`COMPRESS_MAX = (1 << 16) - 1`, matching `quicklist.c:141`).
+    compress_depth: u16,
     /// True once a grow-WRITE (`note_command_grow` / `note_lset_grow`) has
     /// evaluated `forced_quicklist` under a real `list-max-listpack-size`.
     decided_by_write: bool,
@@ -8166,6 +8372,7 @@ impl Default for ListValueFull {
             lp_bytes: LIST_LP_OVERHEAD,
             forced_quicklist: false,
             fill: -2,
+            compress_depth: 0,
             decided_by_write: false,
         }
     }
@@ -8228,6 +8435,27 @@ impl ListValueFull {
                                 ))
                                 .saturating_add(mimalloc_size_class(integer_bytes.capacity()));
                         }
+                        ListChunk::CompressedLzf {
+                            compressed,
+                            decoded,
+                            ..
+                        } => {
+                            total =
+                                total.saturating_add(mimalloc_size_class(compressed.capacity()));
+                            if let Some(d) = decoded.get() {
+                                total = total
+                                    .saturating_add(mimalloc_size_class(d.bytes.capacity()))
+                                    .saturating_add(mimalloc_size_class(
+                                        d.entries.capacity().saturating_mul(std::mem::size_of::<
+                                            RetainedListpackValueSpan,
+                                        >(
+                                        )),
+                                    ))
+                                    .saturating_add(mimalloc_size_class(
+                                        d.integer_bytes.capacity(),
+                                    ));
+                            }
+                        }
                     }
                 }
                 total
@@ -8249,6 +8477,7 @@ impl ListValueFull {
             lp_bytes: u64::from(header.aux),
             forced_quicklist: false,
             fill: -2,
+            compress_depth: 0,
             decided_by_write: (header.arg1 & 1) != 0,
         }
     }
@@ -8379,6 +8608,7 @@ impl ListValueFull {
             lp_bytes: LIST_LP_OVERHEAD + enc_total,
             forced_quicklist: multi_node || LIST_LP_OVERHEAD + raw_total > LIST_DEFAULT_BUDGET,
             fill: -2,
+            compress_depth: 0,
             decided_by_write: multi_node,
         })
     }
@@ -8424,7 +8654,145 @@ impl ListValueFull {
         self.fill = fill;
     }
 
+    #[must_use]
+    pub fn compress_depth(&self) -> u16 {
+        self.compress_depth
+    }
+
+    fn latch_compress_depth(&mut self, depth: u32) {
+        self.compress_depth = depth.min(u32::from(u16::MAX)) as u16;
+    }
+
+    fn decompress_all_chunks(&mut self) {
+        if let ListRepr::Deque(list) = self.repr_mut() {
+            let list = Arc::make_mut(list);
+            for chunk in &mut list.chunks {
+                chunk.decompress_in_place();
+            }
+        }
+    }
+
+    /// Enforce Redis `quicklist.c::__quicklistCompress` invariants for this list's
+    /// latched `compress_depth`:
+    /// - Head `depth` and tail `depth` chunks stay uncompressed (`Listpack`/`Owned`).
+    /// - Interior chunks (`depth <= idx < n - depth`) are sealed and LZF-compressed
+    ///   when at least 48 bytes and LZF saves at least 8 bytes (`quicklist.c:227-238`).
+    /// - No-op when `compress_depth == 0`.
+    pub fn enforce_compression(&mut self) {
+        if self.compress_depth == 0 {
+            return;
+        }
+        if !self.forced_quicklist {
+            self.compress_depth = 0;
+            self.decompress_all_chunks();
+            return;
+        }
+        let fill = self.fill;
+        let needs_rechunk = match self.repr() {
+            ListRepr::Packed(_) => true,
+            ListRepr::Deque(d) => {
+                d.rpush_conversion_prefix_len > 0
+                    || d.chunks.iter().any(|chunk| match chunk {
+                        ListChunk::Owned {
+                            elems, lp_bytes, ..
+                        } => {
+                            let bytes = if *lp_bytes == 0 {
+                                owned_listpack_bytes(elems)
+                            } else {
+                                *lp_bytes
+                            };
+                            list_node_exceeds_limit(fill, bytes, elems.len() as u64)
+                        }
+                        ListChunk::Listpack { bytes, entries, .. } => {
+                            list_node_exceeds_limit(fill, bytes.len() as u64, entries.len() as u64)
+                        }
+                        ListChunk::CompressedLzf {
+                            uncompressed_len,
+                            entry_count,
+                            ..
+                        } => list_node_exceeds_limit(
+                            fill,
+                            *uncompressed_len as u64,
+                            *entry_count as u64,
+                        ),
+                    })
+            }
+        };
+        if needs_rechunk {
+            let prefix_len = match self.repr() {
+                ListRepr::Deque(d) => d.rpush_conversion_prefix_len.min(self.len()),
+                ListRepr::Packed(_) => 0,
+            };
+            let elems: Vec<Vec<u8>> = self.iter().map(<[u8]>::to_vec).collect();
+            let mut chunked = ChunkedList::default();
+            if prefix_len > 0 {
+                let mut cur_elems: Vec<Vec<u8>> = Vec::new();
+                let mut cur_bytes = LIST_LP_OVERHEAD;
+                for (idx, elem) in elems.into_iter().enumerate() {
+                    let added = list_lp_entry_bytes(&elem);
+                    if idx >= prefix_len
+                        && !cur_elems.is_empty()
+                        && !quicklist_packed_node_accepts_local(
+                            cur_elems.len(),
+                            cur_bytes,
+                            elem.len(),
+                            fill,
+                        )
+                    {
+                        chunked.len += cur_elems.len();
+                        chunked.chunks.push_back(ListChunk::Owned {
+                            elems: Arc::new(std::mem::take(&mut cur_elems)),
+                            lp_bytes: cur_bytes,
+                            front_biased: false,
+                        });
+                        cur_bytes = LIST_LP_OVERHEAD;
+                    }
+                    cur_bytes += added;
+                    cur_elems.push(elem);
+                }
+                if !cur_elems.is_empty() {
+                    chunked.len += cur_elems.len();
+                    chunked.chunks.push_back(ListChunk::Owned {
+                        elems: Arc::new(cur_elems),
+                        lp_bytes: cur_bytes,
+                        front_biased: false,
+                    });
+                }
+            } else {
+                for elem in elems {
+                    let added = EntryBytes::of(&elem);
+                    chunked.push_back_with_fill_sized(elem, fill, added);
+                }
+            }
+            self.set_repr(ListRepr::Deque(Arc::new(chunked)));
+        }
+        let depth = usize::from(self.compress_depth);
+        if let ListRepr::Deque(list) = self.repr_mut() {
+            let list = Arc::make_mut(list);
+            let n = list.chunks.len();
+            for (idx, chunk) in list.chunks.iter_mut().enumerate() {
+                let is_interior = n > depth.saturating_mul(2) && idx >= depth && idx < n - depth;
+                if is_interior {
+                    chunk.try_compress_lzf();
+                } else {
+                    chunk.decompress_in_place();
+                }
+            }
+        }
+    }
+
     pub fn note_command_grow(&mut self, lp_before_command: u64, raw_add: u64, fill: i64) {
+        self.note_command_grow_with_compress(lp_before_command, raw_add, fill, 0);
+    }
+
+    pub fn note_command_grow_with_compress(
+        &mut self,
+        lp_before_command: u64,
+        raw_add: u64,
+        fill: i64,
+        compress_depth: u32,
+    ) {
+        let was_forced = self.forced_quicklist;
         self.fill = fill;
         self.decided_by_write = true;
         // After an ADD command the post-mutation length equals redis's
@@ -8434,6 +8802,12 @@ impl ListValueFull {
             && list_node_exceeds_limit(fill, lp_before_command + raw_add, self.len() as u64)
         {
             self.forced_quicklist = true;
+        }
+        if !was_forced && self.forced_quicklist {
+            self.latch_compress_depth(compress_depth);
+        }
+        if self.compress_depth != 0 {
+            self.enforce_compression();
         }
     }
 
@@ -8451,8 +8825,31 @@ impl ListValueFull {
         added_count: usize,
         fill: i64,
     ) {
+        self.note_rpush_command_grow_with_compress(
+            lp_before_command,
+            raw_add,
+            added_count,
+            fill,
+            0,
+        );
+    }
+
+    pub fn note_rpush_command_grow_with_compress(
+        &mut self,
+        lp_before_command: u64,
+        raw_add: u64,
+        added_count: usize,
+        fill: i64,
+        compress_depth: u32,
+    ) {
         let was_forced = self.forced_quicklist;
-        self.note_command_grow(lp_before_command, raw_add, fill);
+        self.fill = fill;
+        self.decided_by_write = true;
+        if !self.forced_quicklist
+            && list_node_exceeds_limit(fill, lp_before_command + raw_add, self.len() as u64)
+        {
+            self.forced_quicklist = true;
+        }
         if !was_forced && self.forced_quicklist {
             let prefix_len = self.len().saturating_sub(added_count);
             if prefix_len != 0
@@ -8460,7 +8857,14 @@ impl ListValueFull {
             {
                 Arc::make_mut(list).rpush_conversion_prefix_len = prefix_len;
             }
+            self.latch_compress_depth(compress_depth);
+            if self.compress_depth != 0 {
+                self.enforce_compression();
+            }
             return;
+        }
+        if self.compress_depth != 0 {
+            self.enforce_compression();
         }
 
         // (frankenredis-qj6jn) THE OTHER HALF OF THE SAME RULE, and the one fr was missing.
@@ -8491,12 +8895,28 @@ impl ListValueFull {
     /// out-of-range LSET can stickily convert a full listpack to quicklist.
     /// (frankenredis-lsetql)
     pub fn note_lset_grow(&mut self, value_raw_len: u64, fill: i64) {
+        self.note_lset_grow_with_compress(value_raw_len, fill, 0);
+    }
+
+    pub fn note_lset_grow_with_compress(
+        &mut self,
+        value_raw_len: u64,
+        fill: i64,
+        compress_depth: u32,
+    ) {
+        let was_forced = self.forced_quicklist;
         self.fill = fill;
         self.decided_by_write = true;
         if !self.forced_quicklist
             && list_node_exceeds_limit(fill, self.lp_bytes + value_raw_len, self.len() as u64 + 1)
         {
             self.forced_quicklist = true;
+        }
+        if !was_forced && self.forced_quicklist {
+            self.latch_compress_depth(compress_depth);
+        }
+        if self.compress_depth != 0 {
+            self.enforce_compression();
         }
     }
 
@@ -8538,6 +8958,9 @@ impl ListValueFull {
         let fill = self.fill;
         let count = self.len() as u64;
         if list_node_exceeds_limit(fill, self.lp_bytes, count) {
+            if self.compress_depth != 0 {
+                self.enforce_compression();
+            }
             return;
         }
         let below_half = if fill < 0 {
@@ -8547,9 +8970,13 @@ impl ListValueFull {
         };
         if below_half {
             self.forced_quicklist = false;
+            self.compress_depth = 0;
+            self.decompress_all_chunks();
             if let ListRepr::Deque(list) = self.repr_mut() {
                 Arc::make_mut(list).rpush_conversion_prefix_len = 0;
             }
+        } else if self.compress_depth != 0 {
+            self.enforce_compression();
         }
     }
 
@@ -9150,10 +9577,14 @@ impl ListValueFull {
         };
         let base = self.lp_bytes - old_entry_bytes;
         self.lp_bytes = base + list_lp_entry_bytes(&elem);
-        match self.repr_mut() {
+        let updated = match self.repr_mut() {
             ListRepr::Packed(p) => p.set(idx, &elem),
             ListRepr::Deque(d) => Arc::make_mut(d).set(idx, elem),
+        };
+        if updated && self.compress_depth != 0 {
+            self.enforce_compression();
         }
+        updated
     }
 
     pub fn set_slice(&mut self, idx: usize, elem: &[u8]) -> bool {
@@ -9163,10 +9594,14 @@ impl ListValueFull {
         };
         let base = self.lp_bytes - old_entry_bytes;
         self.lp_bytes = base + list_lp_entry_bytes(elem);
-        match self.repr_mut() {
+        let updated = match self.repr_mut() {
             ListRepr::Packed(p) => p.set(idx, elem),
             ListRepr::Deque(d) => Arc::make_mut(d).set(idx, elem.to_vec()),
+        };
+        if updated && self.compress_depth != 0 {
+            self.enforce_compression();
         }
+        updated
     }
 
     /// Insert before index `idx` (`idx >= len` appends), matching `VecDeque::insert`.
@@ -9178,6 +9613,9 @@ impl ListValueFull {
             ListRepr::Packed(p) => p.insert(idx, &elem),
             ListRepr::Deque(d) => Arc::make_mut(d).insert(idx, elem),
         }
+        if self.compress_depth != 0 {
+            self.enforce_compression();
+        }
     }
 
     pub fn insert_slice(&mut self, idx: usize, elem: &[u8]) {
@@ -9186,6 +9624,9 @@ impl ListValueFull {
         match self.repr_mut() {
             ListRepr::Packed(p) => p.insert(idx, elem),
             ListRepr::Deque(d) => Arc::make_mut(d).insert(idx, elem.to_vec()),
+        }
+        if self.compress_depth != 0 {
+            self.enforce_compression();
         }
     }
 
@@ -9216,6 +9657,14 @@ impl ListValueFull {
     }
 
     pub(crate) fn from_restored_quicklist2_nodes(nodes: Vec<RestoredListNode>) -> Self {
+        Self::from_restored_quicklist2_nodes_with_compress(nodes, -2, 0)
+    }
+
+    pub(crate) fn from_restored_quicklist2_nodes_with_compress(
+        nodes: Vec<RestoredListNode>,
+        fill: i64,
+        compress_depth: u32,
+    ) -> Self {
         // (frankenredis-10ovx) A multi-node QUICKLIST_2 payload WAS a quicklist:
         // redis only emits >1 node once a list crossed list-max-listpack-size, and
         // RESTORE/RDB-load/replica-sync preserve that encoding (they build what the
@@ -9232,16 +9681,36 @@ impl ListValueFull {
         // full walk over every restored element. The assignments below are exactly
         // what that fold would have written. (frankenredis-c92f6)
         let (chunks, raw_total, enc_total) = ChunkedList::from_restored_nodes(nodes);
+        let exceeds_fill = if fill == -2 {
+            LIST_LP_OVERHEAD + raw_total > LIST_DEFAULT_BUDGET
+        } else {
+            list_node_exceeds_limit(fill, LIST_LP_OVERHEAD + enc_total, chunks.len() as u64)
+        };
         let mut list = ListValueFull {
             repr_state: ListReprState::Ready(ListRepr::Deque(Arc::new(chunks))),
             lp_bytes: LIST_LP_OVERHEAD + enc_total,
-            forced_quicklist: LIST_LP_OVERHEAD + raw_total > LIST_DEFAULT_BUDGET,
-            fill: -2,
-            decided_by_write: false,
+            forced_quicklist: multi_node || exceeds_fill,
+            fill,
+            compress_depth: 0,
+            decided_by_write: multi_node,
         };
-        if multi_node {
-            list.forced_quicklist = true;
-            list.decided_by_write = true;
+        if list.forced_quicklist && compress_depth != 0 {
+            // Mirror Redis rdb.c:2166-2167: loaded quicklists adopt server.list_compress_depth.
+            list.latch_compress_depth(compress_depth);
+            let depth = usize::from(list.compress_depth);
+            if let ListRepr::Deque(d) = list.repr_mut() {
+                let d = Arc::make_mut(d);
+                let n = d.chunks.len();
+                for (idx, chunk) in d.chunks.iter_mut().enumerate() {
+                    let is_interior =
+                        n > depth.saturating_mul(2) && idx >= depth && idx < n - depth;
+                    if is_interior {
+                        chunk.try_compress_lzf();
+                    } else {
+                        chunk.decompress_in_place();
+                    }
+                }
+            }
         }
         list
     }
@@ -9292,6 +9761,19 @@ impl ListValueFull {
                         } => {
                             for span in entries.iter() {
                                 f(span.as_bytes(bytes, integer_bytes));
+                            }
+                        }
+                        ListChunk::CompressedLzf {
+                            compressed,
+                            uncompressed_len,
+                            decoded,
+                            ..
+                        } => {
+                            let d = decoded.get_or_init(|| {
+                                decompress_lzf_listpack_chunk(compressed, *uncompressed_len)
+                            });
+                            for span in &d.entries {
+                                f(span.as_bytes(&d.bytes, &d.integer_bytes));
                             }
                         }
                     }
@@ -9386,8 +9868,10 @@ impl ListValueFull {
                         )
                     {
                         let blob = Self::encode_node_blob(&entries, node_bytes)?;
+                        let uncompressed_len = blob.len();
                         nodes.push(QuicklistPackedNode {
-                            bytes: Cow::Owned(blob),
+                            payload: QuicklistPackedNodePayload::Raw(Cow::Owned(blob)),
+                            uncompressed_len,
                         });
                         entries.clear();
                         node_bytes = LIST_LP_OVERHEAD;
@@ -9397,8 +9881,10 @@ impl ListValueFull {
                 }
                 if !entries.is_empty() {
                     let blob = Self::encode_node_blob(&entries, node_bytes)?;
+                    let uncompressed_len = blob.len();
                     nodes.push(QuicklistPackedNode {
-                        bytes: Cow::Owned(blob),
+                        payload: QuicklistPackedNodePayload::Raw(Cow::Owned(blob)),
+                        uncompressed_len,
                     });
                 }
                 return (!nodes.is_empty()).then_some(nodes);
@@ -9408,13 +9894,45 @@ impl ListValueFull {
         let ListRepr::Deque(list) = self.repr() else {
             return None;
         };
+        let preserve_compressed_layout = self.compress_depth != 0;
         let mut nodes = Vec::with_capacity(list.chunks.len());
         for chunk in &list.chunks {
             // (frankenredis-qj6jn) `first_len` used to feed the maximal-packing refusal removed
             // below; nothing reads it now, so it is no longer computed.
-            let (bytes, entries_len) = match chunk {
+            match chunk {
+                ListChunk::CompressedLzf {
+                    compressed,
+                    uncompressed_len,
+                    entry_count,
+                    ..
+                } if *entry_count > 0 => {
+                    if !preserve_compressed_layout
+                        && list_node_exceeds_limit(
+                            fill,
+                            *uncompressed_len as u64,
+                            *entry_count as u64,
+                        )
+                    {
+                        return None;
+                    }
+                    nodes.push(QuicklistPackedNode {
+                        payload: QuicklistPackedNodePayload::Lzf {
+                            compressed: Cow::Borrowed(compressed.as_slice()),
+                            uncompressed_len: *uncompressed_len,
+                        },
+                        uncompressed_len: *uncompressed_len,
+                    });
+                }
                 ListChunk::Listpack { bytes, entries, .. } if !entries.is_empty() => {
-                    (Cow::Borrowed(bytes.as_slice()), entries.len())
+                    if !preserve_compressed_layout
+                        && list_node_exceeds_limit(fill, bytes.len() as u64, entries.len() as u64)
+                    {
+                        return None;
+                    }
+                    nodes.push(QuicklistPackedNode {
+                        payload: QuicklistPackedNodePayload::Raw(Cow::Borrowed(bytes.as_slice())),
+                        uncompressed_len: bytes.len(),
+                    });
                 }
                 ListChunk::Owned {
                     elems,
@@ -9449,7 +9967,9 @@ impl ListValueFull {
                     } else {
                         *lp_bytes
                     };
-                    if list_node_exceeds_limit(fill, lp_bytes, elems.len() as u64) {
+                    if !preserve_compressed_layout
+                        && list_node_exceeds_limit(fill, lp_bytes, elems.len() as u64)
+                    {
                         return None;
                     }
                     let slices: Vec<&[u8]> = if *front_biased {
@@ -9463,32 +9983,68 @@ impl ListValueFull {
                         lp_bytes,
                         "lp_bytes must be the EXACT blob length; the early reject above relies on it"
                     );
-                    (Cow::Owned(blob), elems.len())
+                    let uncompressed_len = blob.len();
+                    nodes.push(QuicklistPackedNode {
+                        payload: QuicklistPackedNodePayload::Raw(Cow::Owned(blob)),
+                        uncompressed_len,
+                    });
                 }
                 _ => return None,
-            };
-
-            let bytes_len = bytes.len() as u64;
-            if list_node_exceeds_limit(fill, bytes_len, entries_len as u64) {
-                return None;
             }
-            // (frankenredis-qj6jn) The maximal-packing refusal that `52a34c73a` removed from the
-            // RETAINED path lived here too, on fr's OWN chunks: "if the previous node could still
-            // accept this node's first element, give up and re-derive". A head-grown list has its
-            // PARTIAL chunk FIRST, so it fired on every LPUSH-built list and sent it to the
-            // forward accumulator, which emits the boundaries REVERSED.
-            //
-            // Upstream requires no such packing. Its own DUMP of a head-grown list is
-            // [17 27 27] at fill 4 and [535 775 775 775 675] at fill 128 — partial node first,
-            // adjacent to a full one. Removing the refusal took the workload sweep from 23 of 42
-            // diverging to 8, closing LPUSH one-at-a-time, stack and alternating outright.
-            //
-            // The per-node budget check above (`list_node_exceeds_limit`) still rejects a chunk
-            // that is too BIG for the current fill, which is the check that actually protects the
-            // payload; only the "could have been packed tighter" opinion is gone.
-            nodes.push(QuicklistPackedNode { bytes });
         }
         (!nodes.is_empty()).then_some(nodes)
+    }
+
+    #[must_use]
+    pub fn has_compressed_quicklist_nodes(&self) -> bool {
+        if self.compress_depth == 0 {
+            return false;
+        }
+        let ListRepr::Deque(list) = self.repr() else {
+            return false;
+        };
+        list.chunks
+            .iter()
+            .any(|chunk| matches!(chunk, ListChunk::CompressedLzf { .. }))
+    }
+
+    /// Per-chunk payload byte sizes for `MEMORY USAGE` on quicklists with
+    /// `list-compress-depth > 0`, mirroring Redis `object.c:1020-1028`.
+    /// Each compressed chunk contributes `8 (sizeof(quicklistLZF)) + compressed.len()`,
+    /// matching `zmalloc_size(node->entry)`.
+    #[must_use]
+    pub(crate) fn quicklist_node_memory_sizes(&self) -> Option<Vec<usize>> {
+        if self.compress_depth == 0 {
+            return None;
+        }
+        let ListRepr::Deque(list) = self.repr() else {
+            return None;
+        };
+        if list.chunks.is_empty() {
+            return None;
+        }
+        const REDIS_QUICKLIST_LZF_HEADER_BYTES: usize = 8;
+        let mut sizes = Vec::with_capacity(list.chunks.len());
+        for chunk in &list.chunks {
+            let sz = match chunk {
+                ListChunk::CompressedLzf { compressed, .. } => {
+                    REDIS_QUICKLIST_LZF_HEADER_BYTES.saturating_add(compressed.len())
+                }
+                ListChunk::Listpack { bytes, .. } => bytes.len(),
+                ListChunk::Owned {
+                    elems, lp_bytes, ..
+                } => {
+                    let b = if *lp_bytes == 0 {
+                        owned_listpack_bytes(elems)
+                    } else {
+                        *lp_bytes
+                    };
+                    b as usize
+                }
+            };
+            sizes.push(sz);
+        }
+        Some(sizes)
     }
 
     #[must_use]
@@ -9496,15 +10052,35 @@ impl ListValueFull {
         self.quicklist_packed_nodes(fill).map(|nodes| {
             nodes
                 .into_iter()
-                .map(|node| node.bytes.into_owned())
+                .map(|node| match node.payload {
+                    QuicklistPackedNodePayload::Raw(bytes) => bytes.into_owned(),
+                    QuicklistPackedNodePayload::Lzf {
+                        compressed,
+                        uncompressed_len,
+                    } => fr_persist::lzf_decompress(&compressed, uncompressed_len)
+                        .expect("internally LZF-compressed quicklist node must decompress"),
+                })
                 .collect()
         })
     }
 
     #[must_use]
     pub fn quicklist_packed_node_cows(&self, fill: i64) -> Option<Vec<Cow<'_, [u8]>>> {
-        self.quicklist_packed_nodes(fill)
-            .map(|nodes| nodes.into_iter().map(|node| node.bytes).collect())
+        self.quicklist_packed_nodes(fill).map(|nodes| {
+            nodes
+                .into_iter()
+                .map(|node| match node.payload {
+                    QuicklistPackedNodePayload::Raw(bytes) => bytes,
+                    QuicklistPackedNodePayload::Lzf {
+                        compressed,
+                        uncompressed_len,
+                    } => Cow::Owned(
+                        fr_persist::lzf_decompress(&compressed, uncompressed_len)
+                            .expect("internally LZF-compressed quicklist node must decompress"),
+                    ),
+                })
+                .collect()
+        })
     }
 
     #[must_use]
@@ -10009,6 +10585,16 @@ impl ListValue {
     }
 
     pub fn note_command_grow(&mut self, lp_before_command: u64, raw_add: u64, fill: i64) {
+        self.note_command_grow_with_compress(lp_before_command, raw_add, fill, 0);
+    }
+
+    pub fn note_command_grow_with_compress(
+        &mut self,
+        lp_before_command: u64,
+        raw_add: u64,
+        fill: i64,
+        compress_depth: u32,
+    ) {
         if fill == -2 {
             let count = self.len() as u64;
             if !list_node_exceeds_limit(-2, lp_before_command + raw_add, count) {
@@ -10019,19 +10605,32 @@ impl ListValue {
                     }
                     ListViewMut::Empty => {
                         // Preserve decided_by_write on non-empty or materialize only if needed.
-                        self.materialize_full()
-                            .note_command_grow(lp_before_command, raw_add, fill);
+                        self.materialize_full().note_command_grow_with_compress(
+                            lp_before_command,
+                            raw_add,
+                            fill,
+                            compress_depth,
+                        );
                         return;
                     }
                     ListViewMut::Full(f) => {
-                        f.note_command_grow(lp_before_command, raw_add, fill);
+                        f.note_command_grow_with_compress(
+                            lp_before_command,
+                            raw_add,
+                            fill,
+                            compress_depth,
+                        );
                         return;
                     }
                 }
             }
         }
-        self.materialize_full()
-            .note_command_grow(lp_before_command, raw_add, fill);
+        self.materialize_full().note_command_grow_with_compress(
+            lp_before_command,
+            raw_add,
+            fill,
+            compress_depth,
+        );
     }
 
     pub fn note_rpush_command_grow(
@@ -10040,6 +10639,23 @@ impl ListValue {
         raw_add: u64,
         added_count: usize,
         fill: i64,
+    ) {
+        self.note_rpush_command_grow_with_compress(
+            lp_before_command,
+            raw_add,
+            added_count,
+            fill,
+            0,
+        );
+    }
+
+    pub fn note_rpush_command_grow_with_compress(
+        &mut self,
+        lp_before_command: u64,
+        raw_add: u64,
+        added_count: usize,
+        fill: i64,
+        compress_depth: u32,
     ) {
         if fill == -2 {
             let count = self.len() as u64;
@@ -10050,15 +10666,26 @@ impl ListValue {
                 return;
             }
         }
-        self.materialize_full().note_rpush_command_grow(
-            lp_before_command,
-            raw_add,
-            added_count,
-            fill,
-        );
+        self.materialize_full()
+            .note_rpush_command_grow_with_compress(
+                lp_before_command,
+                raw_add,
+                added_count,
+                fill,
+                compress_depth,
+            );
     }
 
     pub fn note_lset_grow(&mut self, value_raw_len: u64, fill: i64) {
+        self.note_lset_grow_with_compress(value_raw_len, fill, 0);
+    }
+
+    pub fn note_lset_grow_with_compress(
+        &mut self,
+        value_raw_len: u64,
+        fill: i64,
+        compress_depth: u32,
+    ) {
         if fill == -2 {
             let lp_now = self.listpack_byte_len();
             let count = self.len() as u64 + 1;
@@ -10069,7 +10696,32 @@ impl ListValue {
                 return;
             }
         }
-        self.materialize_full().note_lset_grow(value_raw_len, fill);
+        self.materialize_full()
+            .note_lset_grow_with_compress(value_raw_len, fill, compress_depth);
+    }
+
+    #[must_use]
+    pub fn compress_depth(&self) -> u16 {
+        match self.0.view() {
+            ListView::Empty | ListView::Packed { .. } => 0,
+            ListView::Full(f) => f.compress_depth(),
+        }
+    }
+
+    #[must_use]
+    pub fn has_compressed_quicklist_nodes(&self) -> bool {
+        match self.0.view() {
+            ListView::Empty | ListView::Packed { .. } => false,
+            ListView::Full(f) => f.has_compressed_quicklist_nodes(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn quicklist_node_memory_sizes(&self) -> Option<Vec<usize>> {
+        match self.0.view() {
+            ListView::Empty | ListView::Packed { .. } => None,
+            ListView::Full(f) => f.quicklist_node_memory_sizes(),
+        }
     }
 
     pub fn note_lset_shrink(&mut self) {
@@ -10660,10 +11312,25 @@ impl ListValue {
         self.0 = Box::new(EmptySlab);
     }
 
+    #[cfg(test)]
     pub(crate) fn from_restored_quicklist2_nodes(nodes: Vec<RestoredListNode>) -> Self {
         Self(Box::new(ListValueFull::from_restored_quicklist2_nodes(
             nodes,
         )))
+    }
+
+    pub(crate) fn from_restored_quicklist2_nodes_with_compress(
+        nodes: Vec<RestoredListNode>,
+        fill: i64,
+        compress_depth: u32,
+    ) -> Self {
+        Self(Box::new(
+            ListValueFull::from_restored_quicklist2_nodes_with_compress(
+                nodes,
+                fill,
+                compress_depth,
+            ),
+        ))
     }
 
     pub(crate) fn for_each_borrowed<'a>(&'a self, mut f: impl FnMut(&'a [u8])) {
@@ -10773,6 +11440,7 @@ impl From<VecDeque<Vec<u8>>> for ListValue {
             lp_bytes: LIST_LP_OVERHEAD,
             forced_quicklist: false,
             fill: -2,
+            compress_depth: 0,
             decided_by_write: false,
         };
         list.rebuild_growth_state();
