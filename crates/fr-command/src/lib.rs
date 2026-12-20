@@ -19492,7 +19492,7 @@ fn info(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFrame, C
         info.push_str("io_threads_active:0\r\n");
         let _ = write!(
             info,
-            "listener0:name=tcp,bind=*,bind=-::*,port={}\r\n",
+            "listener0:name=tcp,bind=*,bind=-::*,port={},transport=plaintext,tls=external-proxy\r\n",
             store.server_port
         );
         info.push_str("\r\n");

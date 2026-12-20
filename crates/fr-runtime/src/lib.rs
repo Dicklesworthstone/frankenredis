@@ -2043,6 +2043,19 @@ fn append_config_rewrite_lines(lines: &mut Vec<String>, key: &str, val_bytes: &[
         return;
     }
 
+    // Omit upstream Redis's default TLS policy/session values when untouched:
+    // native wire TLS is delegated to external proxies, so CONFIG REWRITE must
+    // neither emit misleading active TLS lines (e.g. `tls-auth-clients yes`)
+    // into a plaintext server's config nor break restart under fail-closed
+    // startup validation.
+    if (key == "tls-auth-clients" && val_bytes.eq_ignore_ascii_case(b"yes"))
+        || (key == "tls-session-caching" && val_bytes.eq_ignore_ascii_case(b"yes"))
+        || (key == "tls-session-cache-size" && val_bytes == b"20480")
+        || (key == "tls-session-cache-timeout" && val_bytes == b"300")
+    {
+        return;
+    }
+
     // Omit unset optional directives (Redis `EMPTY_STRING_IS_NULL` / non-replica)
     // instead of writing broken zero-argument lines like `requirepass ` or `replicaof `.
     // Keep Redis `ALLOW_EMPTY_STRING` options explicitly quoted as `""`.
@@ -14324,16 +14337,25 @@ impl Runtime {
                 candidate.tls_port = Some(6380);
                 candidate.cert_file = Some(format!("<{canonical}>"));
             }
-            "tls-key-file" | "tls-client-key-file" => {
+            "tls-key-file"
+            | "tls-client-key-file"
+            | "tls-key-file-pass"
+            | "tls-client-key-file-pass" => {
                 candidate.tls_port = Some(6380);
                 candidate.key_file = Some(format!("<{canonical}>"));
             }
-            "tls-ca-cert-file" | "tls-ca-cert-dir" => {
+            "tls-ca-cert-file" | "tls-ca-cert-dir" | "tls-dh-params-file" => {
                 candidate.tls_port = Some(6380);
                 candidate.ca_file = Some(format!("<{canonical}>"));
             }
+            "tls-ciphers" | "tls-ciphersuites" => {
+                candidate.tls_port = Some(6380);
+                candidate.ciphers = Some(format!("<{canonical}>"));
+            }
             _ => {
-                // tls-replication / tls-cluster enabled without native TLS transport.
+                // tls-replication / tls-cluster / tls-auth-clients / tls-protocols /
+                // tls-prefer-server-ciphers / tls-session-caching* enabled without
+                // native TLS transport.
                 candidate.tls_port = Some(6380);
             }
         }
@@ -61559,8 +61581,13 @@ impl Runtime {
                                 next_rdb_compression = Some(s.eq_ignore_ascii_case("yes"));
                             } else if canonical == "rdbchecksum" {
                                 next_rdb_checksum = Some(s.eq_ignore_ascii_case("yes"));
-                            } else if matches!(canonical, "tls-replication" | "tls-cluster")
-                                && s.eq_ignore_ascii_case("yes")
+                            } else if matches!(
+                                canonical,
+                                "tls-replication"
+                                    | "tls-cluster"
+                                    | "tls-prefer-server-ciphers"
+                                    | "tls-session-caching"
+                            ) && s.eq_ignore_ascii_case("yes")
                             {
                                 let detail = format!(
                                     "wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
@@ -61716,7 +61743,21 @@ impl Runtime {
                         | "tls-session-cache-timeout"
                 ) {
                     match parse_i64_arg(value_bytes) {
-                        Ok(v) if (0..=i64::from(i32::MAX)).contains(&v) => {}
+                        Ok(v) if (0..=i64::from(i32::MAX)).contains(&v) => {
+                            if matches!(
+                                canonical,
+                                "tls-session-cache-size" | "tls-session-cache-timeout"
+                            ) && v != 0
+                            {
+                                let detail = format!(
+                                    "wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
+                                     {canonical} must be 0"
+                                );
+                                return self.reject_unsupported_native_tls_directive(
+                                    canonical, None, &detail, now_ms,
+                                );
+                            }
+                        }
                         Ok(_) => {
                             return config_set_failed(
                                 canonical,
@@ -61788,15 +61829,30 @@ impl Runtime {
                             ),
                         );
                     }
+                    if canonical == "tls-auth-clients" && !value_str.eq_ignore_ascii_case("no") {
+                        return self.reject_unsupported_native_tls_directive(
+                            canonical,
+                            None,
+                            "wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
+                             tls-auth-clients must be no",
+                            now_ms,
+                        );
+                    }
                 }
                 if matches!(
                     canonical,
                     "tls-cert-file"
                         | "tls-key-file"
+                        | "tls-key-file-pass"
                         | "tls-ca-cert-file"
                         | "tls-ca-cert-dir"
                         | "tls-client-cert-file"
                         | "tls-client-key-file"
+                        | "tls-client-key-file-pass"
+                        | "tls-dh-params-file"
+                        | "tls-protocols"
+                        | "tls-ciphers"
+                        | "tls-ciphersuites"
                 ) && !value_bytes.is_empty()
                 {
                     let detail = format!(
@@ -65716,7 +65772,59 @@ impl Runtime {
         };
 
         if want("server") {
+            let server_start = info.len();
             dispatch_command_section(self, "server", &mut info)?;
+            // Replace the generic fallback listener0 line with the server's
+            // effective listener security disclosure (actual bind/port/unix
+            // transport mode and explicit external-proxy TLS boundary).
+            let effective_listeners = {
+                let port = self.server.store.server_port;
+                let has_unix = self.server.configured_unix_socket().is_some();
+                let mut lines = String::new();
+                if port > 0 {
+                    let binds: Vec<String> = self
+                        .server
+                        .bind_addrs
+                        .iter()
+                        .filter(|raw| !raw.is_empty() && raw.as_str() != "-")
+                        .map(|addr| format!("bind={addr}"))
+                        .collect();
+                    let bind_spec = if binds.is_empty() {
+                        "bind=*,bind=-::*".to_string()
+                    } else {
+                        binds.join(",")
+                    };
+                    lines.push_str(&format!(
+                        "listener0:name=tcp,{bind_spec},port={port},transport=plaintext,tls=external-proxy\r\n"
+                    ));
+                    if has_unix {
+                        lines.push_str(
+                            "listener1:name=unix,transport=plaintext,tls=external-proxy\r\n",
+                        );
+                    }
+                } else if has_unix {
+                    lines.push_str(
+                        "listener0:name=unix,transport=plaintext,tls=external-proxy\r\n",
+                    );
+                } else {
+                    lines.push_str(
+                        "listener0:name=disabled,port=0,transport=none,tls=external-proxy\r\n",
+                    );
+                }
+                lines
+            };
+            let listener_prefix = b"listener0:";
+            if let Some(rel_pos) = info[server_start..]
+                .windows(listener_prefix.len())
+                .rposition(|window| window == listener_prefix)
+            {
+                let start = server_start + rel_pos;
+                let end = info[start..]
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .map_or(info.len(), |offset| start + offset + 2);
+                info.splice(start..end, effective_listeners.into_bytes());
+            }
             if let Some(deadline_ms) = self.server.shutdown_deadline_ms {
                 let remaining_ms = deadline_ms.saturating_sub(now_ms);
                 let line = format!("shutdown_in_milliseconds:{remaining_ms}\r\n");
@@ -128143,15 +128251,29 @@ mod rdb_key_integrity_tests {
     #[test]
     fn rc4_4_tls_directives_fail_closed_and_emit_tlscfg_ledger_events() {
         let mut rt = Runtime::default_hardened();
-        // Inert defaults remain accepted.
+        // Inert defaults/disablers remain accepted.
         for (k, v) in [
             ("tls-port", "0"),
             ("tls-replication", "no"),
             ("tls-cluster", "no"),
+            ("tls-prefer-server-ciphers", "no"),
+            ("tls-session-caching", "no"),
+            ("tls-auth-clients", "no"),
+            ("tls-session-cache-size", "0"),
+            ("tls-session-cache-timeout", "0"),
             ("cluster-announce-tls-port", "0"),
             ("tls-cert-file", ""),
             ("tls-key-file", ""),
+            ("tls-key-file-pass", ""),
             ("tls-ca-cert-file", ""),
+            ("tls-ca-cert-dir", ""),
+            ("tls-client-cert-file", ""),
+            ("tls-client-key-file", ""),
+            ("tls-client-key-file-pass", ""),
+            ("tls-dh-params-file", ""),
+            ("tls-protocols", ""),
+            ("tls-ciphers", ""),
+            ("tls-ciphersuites", ""),
         ] {
             assert_eq!(
                 rt.execute_frame(command(&[b"CONFIG", b"SET", k.as_bytes(), v.as_bytes()]), 100),
@@ -128159,18 +128281,30 @@ mod rdb_key_integrity_tests {
                 "inert default {k}={v} must stay accepted"
             );
         }
-        // Active TLS-enabling directives fail closed and record tlscfg.* events without path leaks.
+        // Active TLS-enabling directives fail closed and record tlscfg.* events without path/secret leaks.
         for (idx, (k, v)) in [
             ("tls-port", "6380"),
             ("tls-replication", "yes"),
             ("tls-cluster", "yes"),
+            ("tls-prefer-server-ciphers", "yes"),
+            ("tls-session-caching", "yes"),
+            ("tls-auth-clients", "yes"),
+            ("tls-auth-clients", "optional"),
+            ("tls-session-cache-size", "20480"),
+            ("tls-session-cache-timeout", "300"),
             ("cluster-announce-tls-port", "7443"),
             ("tls-cert-file", "/secret/private/server.crt"),
             ("tls-key-file", "/secret/private/server.key"),
+            ("tls-key-file-pass", "/secret/private/passphrase"),
             ("tls-ca-cert-file", "/secret/private/ca.crt"),
             ("tls-ca-cert-dir", "/secret/private/certs"),
             ("tls-client-cert-file", "/secret/private/client.crt"),
             ("tls-client-key-file", "/secret/private/client.key"),
+            ("tls-client-key-file-pass", "/secret/private/client-pass"),
+            ("tls-dh-params-file", "/secret/private/dh.pem"),
+            ("tls-protocols", "TLSv1.2 TLSv1.3"),
+            ("tls-ciphers", "HIGH:!aNULL"),
+            ("tls-ciphersuites", "TLS_AES_256_GCM_SHA384"),
         ]
         .into_iter()
         .enumerate()

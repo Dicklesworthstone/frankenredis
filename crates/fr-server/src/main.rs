@@ -3392,9 +3392,12 @@ fn run_shared_nothing_server(
         .map_err(|err| format!("failed to start shared-nothing workers: {err}"))?;
 
     eprintln!(
-        "FrankenRedis v{} ready (mode=strict, port={port}, command_execution_threads={worker_count}, keyspace_partitions={}, topology=per-core-reactor-partitioned-keyspace)",
+        "FrankenRedis v{} ready (mode=strict, port={port}, command_execution_threads={worker_count}, keyspace_partitions={}, topology=per-core-reactor-partitioned-keyspace, transport=plaintext, tls=external-proxy)",
         env!("CARGO_PKG_VERSION"),
         workers.partition_count()
+    );
+    eprintln!(
+        "info: listener security: effective_transport=tcp-plaintext (native wire TLS disabled; terminate TLS in stunnel, spiped, or a TLS reverse proxy and isolate this backend to loopback or a firewalled private network)"
     );
     if io_uring_output {
         eprintln!("io_uring multishot input and batched output enabled per shared-nothing worker");
@@ -6618,18 +6621,42 @@ fn main() -> ExitCode {
         name.eq_ignore_ascii_case("tls-port")
             || name.eq_ignore_ascii_case("tls-replication")
             || name.eq_ignore_ascii_case("tls-cluster")
+            || name.eq_ignore_ascii_case("tls-prefer-server-ciphers")
+            || name.eq_ignore_ascii_case("tls-session-caching")
+            || name.eq_ignore_ascii_case("tls-auth-clients")
+            || name.eq_ignore_ascii_case("tls-session-cache-size")
+            || name.eq_ignore_ascii_case("tls-session-cache-timeout")
             || name.eq_ignore_ascii_case("cluster-announce-tls-port")
             || name.eq_ignore_ascii_case("tls-cert-file")
             || name.eq_ignore_ascii_case("tls-key-file")
+            || name.eq_ignore_ascii_case("tls-key-file-pass")
             || name.eq_ignore_ascii_case("tls-ca-cert-file")
             || name.eq_ignore_ascii_case("tls-ca-cert-dir")
             || name.eq_ignore_ascii_case("tls-client-cert-file")
             || name.eq_ignore_ascii_case("tls-client-key-file")
+            || name.eq_ignore_ascii_case("tls-client-key-file-pass")
+            || name.eq_ignore_ascii_case("tls-dh-params-file")
+            || name.eq_ignore_ascii_case("tls-protocols")
+            || name.eq_ignore_ascii_case("tls-ciphers")
+            || name.eq_ignore_ascii_case("tls-ciphersuites")
             || name.eq_ignore_ascii_case("io-threads")
             || name.eq_ignore_ascii_case("tcp-backlog")
             || name.eq_ignore_ascii_case("tcp-keepalive")
             || name.eq_ignore_ascii_case("lfu-log-factor")
             || name.eq_ignore_ascii_case("list-compress-depth")
+    };
+    let is_sensitive_startup_directive = |name: &str| -> bool {
+        name.eq_ignore_ascii_case("tls-cert-file")
+            || name.eq_ignore_ascii_case("tls-key-file")
+            || name.eq_ignore_ascii_case("tls-key-file-pass")
+            || name.eq_ignore_ascii_case("tls-ca-cert-file")
+            || name.eq_ignore_ascii_case("tls-ca-cert-dir")
+            || name.eq_ignore_ascii_case("tls-client-cert-file")
+            || name.eq_ignore_ascii_case("tls-client-key-file")
+            || name.eq_ignore_ascii_case("tls-client-key-file-pass")
+            || name.eq_ignore_ascii_case("tls-dh-params-file")
+            || name.eq_ignore_ascii_case("requirepass")
+            || name.eq_ignore_ascii_case("masterauth")
     };
     let mut effective_fail_closed_directives: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
@@ -6671,11 +6698,16 @@ fn main() -> ExitCode {
         let reply =
             runtime.execute_startup_config_directive(name.as_bytes(), value.as_bytes(), now_ms());
         if let RespFrame::Error(err) = reply {
+            let display_value = if is_sensitive_startup_directive(name) && !value.is_empty() {
+                "<redacted>"
+            } else {
+                value
+            };
             if source == "command line" || is_fail_closed_startup_directive(name) {
-                eprintln!("error: {source}: '{name} {value}': {err}");
+                eprintln!("error: {source}: '{name} {display_value}': {err}");
                 return ExitCode::from(1);
             }
-            eprintln!("warning: {source}: '{name} {value}' not applied: {err}");
+            eprintln!("warning: {source}: '{name} {display_value}' not applied: {err}");
         }
     }
 
@@ -7148,12 +7180,21 @@ fn main() -> ExitCode {
     fr_store::register_busy_script_hook(serve_clients_during_busy_script);
     fr_runtime::install_shutdown_signal_handlers();
 
+    let effective_listener_security = match (port > 0, unix_socket_path.is_some()) {
+        (true, true) => "tcp+unix-plaintext",
+        (true, false) => "tcp-plaintext",
+        (false, true) => "unix-plaintext",
+        (false, false) => "disabled",
+    };
     eprintln!(
-        "FrankenRedis v{} ready (mode={mode_str}, port={port}, command_execution_threads={})",
+        "FrankenRedis v{} ready (mode={mode_str}, port={port}, command_execution_threads={}, transport={effective_listener_security}, tls=external-proxy)",
         env!("CARGO_PKG_VERSION"),
         sharded_set_get_pool
             .as_ref()
             .map_or(1, ShardedSetGetPool::worker_count),
+    );
+    eprintln!(
+        "info: listener security: effective_transport={effective_listener_security} (native wire TLS disabled; terminate TLS in stunnel, spiped, or a TLS reverse proxy and isolate this plaintext backend to loopback, a private Unix socket, or a firewalled private network)"
     );
 
     let mut events = Events::with_capacity(1024);
