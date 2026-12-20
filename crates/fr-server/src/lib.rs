@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod driver;
+
 use std::io;
 
 use fr_protocol::{ParserConfig, RespFrame, RespParseError};

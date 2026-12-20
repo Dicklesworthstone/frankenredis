@@ -27,12 +27,13 @@ use fr_config::{
 };
 use fr_eventloop::{
     AcceptPathError, ActiveExpireCycleBudget, ActiveExpireCycleKind, ActiveExpireCyclePlan,
-    BarrierOrderError, BootstrapError, CallbackDispatchOrder, EventLoopMode, EventLoopPhase,
-    FdRegistrationError, LoopBootstrap, PendingWriteError, PhaseReplayError, ReadPathError,
-    TickBudget, TickPlan, apply_tls_accept_rate_limit, plan_active_expire_cycle,
-    plan_fd_setsize_growth, plan_readiness_callback_order, plan_tick, replay_phase_trace,
-    validate_accept_path, validate_ae_barrier_order, validate_bootstrap,
-    validate_fd_registration_bounds, validate_pending_write_delivery, validate_read_path,
+    BarrierOrderError, BootstrapError, CallbackDispatchOrder, CancellationToken, EventLoopMode,
+    EventLoopPhase, FdRegistrationError, LoopBootstrap, OperationContext, OperationStopReason,
+    PendingWriteError, PhaseReplayError, ReadPathError, TickBudget, TickPlan,
+    apply_tls_accept_rate_limit, plan_active_expire_cycle, plan_fd_setsize_growth,
+    plan_readiness_callback_order, plan_tick, replay_phase_trace, validate_accept_path,
+    validate_ae_barrier_order, validate_bootstrap, validate_fd_registration_bounds,
+    validate_pending_write_delivery, validate_read_path,
 };
 use fr_persist::{
     AofRecord, PersistError, RdbEntry, RdbStringEntryRef, RdbValue, decode_aof_stream,
@@ -7715,6 +7716,14 @@ pub struct ClientSession {
     dispatch_peer_addr_cache_source: Option<std::net::SocketAddr>,
     /// (frankenredis-w1djx) Second memo key for unix domain socket clients.
     dispatch_peer_addr_cache_unix: Option<std::sync::Arc<str>>,
+    /// Explicit hosted operation owner ID (defaults to `client_id` unless bound).
+    operation_owner_id: u64,
+    /// Explicit hosted operation label (distinct from Redis `CLIENT SETNAME`).
+    operation_label: Option<String>,
+    /// Optional absolute hosted operation deadline in milliseconds.
+    operation_deadline_ms: Option<u64>,
+    /// Optional cooperative cancellation token for hosted driver execution.
+    cancel_token: Option<CancellationToken>,
 }
 
 impl Clone for ClientSession {
@@ -7751,6 +7760,10 @@ impl Clone for ClientSession {
             dispatch_peer_addr_cache: self.dispatch_peer_addr_cache.clone(),
             dispatch_peer_addr_cache_source: self.dispatch_peer_addr_cache_source,
             dispatch_peer_addr_cache_unix: self.dispatch_peer_addr_cache_unix.clone(),
+            operation_owner_id: self.operation_owner_id,
+            operation_label: self.operation_label.clone(),
+            operation_deadline_ms: self.operation_deadline_ms,
+            cancel_token: self.cancel_token.clone(),
         }
     }
 
@@ -7859,6 +7872,10 @@ impl ClientSession {
         self.dispatch_peer_addr_cache_source = source.dispatch_peer_addr_cache_source;
         self.dispatch_peer_addr_cache_unix
             .clone_from(&source.dispatch_peer_addr_cache_unix);
+        self.operation_owner_id = source.operation_owner_id;
+        self.operation_label.clone_from(&source.operation_label);
+        self.operation_deadline_ms = source.operation_deadline_ms;
+        self.cancel_token.clone_from(&source.cancel_token);
     }
 
     fn clone_volatile_metadata_from(&mut self, source: &Self) {
@@ -8083,6 +8100,10 @@ impl Default for ClientSession {
             dispatch_peer_addr_cache: "127.0.0.1:0".to_string(),
             dispatch_peer_addr_cache_source: None,
             dispatch_peer_addr_cache_unix: None,
+            operation_owner_id: 0,
+            operation_label: None,
+            operation_deadline_ms: None,
+            cancel_token: None,
         }
     }
 }
@@ -8106,8 +8127,71 @@ pub enum BusyScriptTransactionOp {
 impl ClientSession {
     pub fn new_for_server(server: &ServerState) -> Self {
         let mut session = Self::default();
+        session.operation_owner_id = session.client_id;
         session.refresh_authentication_for_server(&server.auth_state, false);
         session
+    }
+
+    /// Bind an explicit hosted operation owner, label, deadline, and cancellation token.
+    pub fn set_operation_context(&mut self, ctx: &OperationContext) {
+        self.operation_owner_id = ctx.owner_id;
+        self.operation_label = Some(ctx.label.clone());
+        self.operation_deadline_ms = ctx.deadline_ms;
+        self.cancel_token = Some(ctx.cancel.clone());
+    }
+
+    /// Clear any explicitly bound hosted operation context, restoring the default client owner.
+    pub fn clear_operation_context(&mut self) {
+        self.operation_owner_id = self.client_id;
+        self.operation_label = None;
+        self.operation_deadline_ms = None;
+        self.cancel_token = None;
+    }
+
+    #[must_use]
+    pub fn operation_owner_id(&self) -> u64 {
+        if self.operation_owner_id != 0 {
+            self.operation_owner_id
+        } else {
+            self.client_id
+        }
+    }
+
+    #[must_use]
+    pub fn operation_label(&self) -> Option<&str> {
+        self.operation_label.as_deref()
+    }
+
+    #[must_use]
+    pub fn operation_deadline_ms(&self) -> Option<u64> {
+        self.operation_deadline_ms
+    }
+
+    #[must_use]
+    pub fn operation_stop_reason(&self, now_ms: u64) -> Option<OperationStopReason> {
+        if self
+            .cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Some(OperationStopReason::Cancelled);
+        }
+        if self
+            .operation_deadline_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+        {
+            return Some(OperationStopReason::DeadlineExceeded);
+        }
+        None
+    }
+
+    /// Active `(watched_keys, queued_multi_commands)` reservations held by this session.
+    #[must_use]
+    pub fn active_transaction_reservations(&self) -> (usize, usize) {
+        (
+            self.transaction_state.watched_keys.len(),
+            self.transaction_state.command_queue.len(),
+        )
     }
 
     /// Can the server's busy-script hook answer this client while a script runs? The hook
@@ -15194,6 +15278,54 @@ impl Runtime {
         unix_time_us: u64,
     ) -> RespFrame {
         self.execute_dispatch(None, Ok(argv), now_ms, Some(unix_time_us))
+    }
+
+    /// Execute one command under an explicit hosted [`OperationContext`].
+    ///
+    /// Cancellation and deadlines are checked *before* dispatch so a cancelled or
+    /// expired `EXEC` produces zero keyspace mutations and never falsely claims
+    /// transactional rollback; once a non-cancelled `EXEC` begins, Redis atomic
+    /// execution-without-rollback semantics are preserved intact.
+    pub fn execute_argv_with_context(
+        &mut self,
+        argv: &[Vec<u8>],
+        ctx: &OperationContext,
+        now_ms: u64,
+    ) -> Result<RespFrame, OperationStopReason> {
+        if let Some(reason) = ctx.stop_reason(now_ms) {
+            return Err(reason);
+        }
+        let prev_owner = self.session.operation_owner_id;
+        let prev_label = self.session.operation_label.take();
+        let prev_deadline = self.session.operation_deadline_ms;
+        let prev_cancel = self.session.cancel_token.take();
+        self.session.set_operation_context(ctx);
+        let reply = self.execute_argv_with_unix_time_us(argv, now_ms, now_ms.saturating_mul(1_000));
+        self.session.operation_owner_id = prev_owner;
+        self.session.operation_label = prev_label;
+        self.session.operation_deadline_ms = prev_deadline;
+        self.session.cancel_token = prev_cancel;
+        Ok(reply)
+    }
+
+    #[must_use]
+    pub fn blocked_client_ids_count(&self) -> usize {
+        self.server.blocked_client_ids.len()
+    }
+
+    #[must_use]
+    pub fn pending_client_unblocks_len(&self) -> usize {
+        self.server.pending_client_unblocks.len()
+    }
+
+    #[must_use]
+    pub fn is_client_tracked_blocked(&self, client_id: u64) -> bool {
+        self.server.blocked_client_ids.contains(&client_id)
+    }
+
+    #[must_use]
+    pub fn current_transaction_reservations(&self) -> (usize, usize) {
+        self.session.active_transaction_reservations()
     }
 
     /// Reprocess a ready-key invocation through ordinary admission checks.
@@ -128334,6 +128466,103 @@ mod rdb_key_integrity_tests {
         assert_eq!(
             rt.execute_frame(command(&[b"CONFIG", b"SET", b"tls-replication", b"maybe"]), 300),
             super::config_set_failed("tls-replication", "argument must be 'yes' or 'no'")
+        );
+    }
+
+    #[test]
+    fn hosted_operation_context_checks_cancellation_deadline_and_transaction_semantics() {
+        let mut rt = Runtime::default_strict();
+        let cancel = fr_eventloop::CancellationToken::new();
+        let ctx = fr_eventloop::OperationContext::new(77, "host:zone-a/op-1")
+            .with_deadline(5_000)
+            .with_cancel_token(cancel.clone());
+
+        assert_eq!(
+            rt.execute_argv_with_context(
+                &[b"SET".to_vec(), b"k".to_vec(), b"v1".to_vec()],
+                &ctx,
+                1_000,
+            ),
+            Ok(RespFrame::SimpleString("OK".to_string()))
+        );
+
+        // Queue a MULTI transaction with a WATCH key, then cancel BEFORE EXEC.
+        assert_eq!(
+            rt.execute_argv_with_context(&[b"WATCH".to_vec(), b"k".to_vec()], &ctx, 1_001),
+            Ok(RespFrame::SimpleString("OK".to_string()))
+        );
+        assert_eq!(
+            rt.execute_argv_with_context(&[b"MULTI".to_vec()], &ctx, 1_002),
+            Ok(RespFrame::SimpleString("OK".to_string()))
+        );
+        assert_eq!(
+            rt.execute_argv_with_context(
+                &[b"SET".to_vec(), b"k".to_vec(), b"v2".to_vec()],
+                &ctx,
+                1_003
+            ),
+            Ok(RespFrame::SimpleString("QUEUED".to_string()))
+        );
+        assert_eq!(rt.current_transaction_reservations(), (1, 1));
+
+        // Deadline exceeded stops EXEC before execution with zero mutation.
+        assert_eq!(
+            rt.execute_argv_with_context(&[b"EXEC".to_vec()], &ctx, 5_000),
+            Err(fr_eventloop::OperationStopReason::DeadlineExceeded)
+        );
+        // Cancellation stops EXEC before execution with zero mutation.
+        cancel.cancel();
+        assert_eq!(
+            rt.execute_argv_with_context(&[b"EXEC".to_vec()], &ctx, 1_004),
+            Err(fr_eventloop::OperationStopReason::Cancelled)
+        );
+
+        // DISCARD under a fresh active context releases both WATCH and queued commands,
+        // and key `k` still holds `v1`.
+        let fresh = fr_eventloop::OperationContext::new(77, "host:zone-a/cleanup");
+        assert_eq!(
+            rt.execute_argv_with_context(&[b"DISCARD".to_vec()], &fresh, 1_005),
+            Ok(RespFrame::SimpleString("OK".to_string()))
+        );
+        assert_eq!(rt.current_transaction_reservations(), (0, 0));
+        assert_eq!(
+            rt.execute_argv_with_context(&[b"GET".to_vec(), b"k".to_vec()], &fresh, 1_006),
+            Ok(RespFrame::BulkString(Some(b"v1".to_vec())))
+        );
+
+        // Non-cancelled EXEC preserves Redis no-rollback semantics: valid writes commit
+        // even when another command inside the same EXEC fails at runtime.
+        assert_eq!(
+            rt.execute_argv_with_context(&[b"MULTI".to_vec()], &fresh, 1_010),
+            Ok(RespFrame::SimpleString("OK".to_string()))
+        );
+        assert_eq!(
+            rt.execute_argv_with_context(
+                &[b"SET".to_vec(), b"committed".to_vec(), b"yes".to_vec()],
+                &fresh,
+                1_011
+            ),
+            Ok(RespFrame::SimpleString("QUEUED".to_string()))
+        );
+        assert_eq!(
+            rt.execute_argv_with_context(&[b"INCR".to_vec(), b"k".to_vec()], &fresh, 1_012),
+            Ok(RespFrame::SimpleString("QUEUED".to_string()))
+        );
+        let exec_reply = rt
+            .execute_argv_with_context(&[b"EXEC".to_vec()], &fresh, 1_013)
+            .expect("non-cancelled EXEC must run");
+        match exec_reply {
+            RespFrame::Array(Some(items)) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0], RespFrame::SimpleString("OK".to_string()));
+                assert!(matches!(items[1], RespFrame::Error(_)));
+            }
+            other => panic!("expected EXEC array reply, got {other:?}"),
+        }
+        assert_eq!(rt.current_transaction_reservations(), (0, 0));
+        assert_eq!(
+            rt.execute_argv_with_context(&[b"GET".to_vec(), b"committed".to_vec()], &fresh, 1_014),
+            Ok(RespFrame::BulkString(Some(b"yes".to_vec())))
         );
     }
 
