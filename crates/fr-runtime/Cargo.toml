@@ -9,6 +9,8 @@ default = ["host-fork"]
 # Disable (`--no-default-features`) for portable builds that rely solely on the
 # fork-free bounded snapshot view.
 host-fork = []
+# Confined read-only legacy `raptorq-1.8.1` sidecar compatibility & migration.
+legacy-raptorq-v1 = ["fr-persist/legacy-raptorq-v1"]
 bench-reference = []
 perf-ab-xtrim-minid-noop = [
     "fr-command/perf-ab-xtrim-minid-noop",

@@ -28,16 +28,22 @@ pub const ENVELOPE_SCHEMA_VERSION: &str = "frankenredis_fec_envelope/v1";
 pub const CHUNKED_ENVELOPE_SCHEMA_VERSION: &str = "frankenredis_fec_envelope/v2";
 pub const GENERATION_SCHEMA_VERSION: &str = "frankenredis_fec_generation/v1";
 pub const IN_PLACE_RECOVERY_SCHEMA_VERSION: &str = "frankenredis_fec_in_place_recovery/v2";
+pub const MIGRATION_JOURNAL_SCHEMA_VERSION: &str = "frankenredis_fec_migration_journal/v1";
 pub const CODEC_ID_RAPTORQ_1_8_1: &str = "raptorq-1.8.1";
 pub const CODEC_ID_RAPTORQ_2_RFC6330: &str = "raptorq-2.x-rfc6330";
 pub const DEFAULT_CODEC_ID: &str = CODEC_ID_RAPTORQ_2_RFC6330;
+pub const PRODUCTION_ENCODER_CRATE: &str = "raptorq 2.0.2 (RFC 6330)";
+pub const LEGACY_RAPTORQ_V1_COMPILED: bool = cfg!(feature = "legacy-raptorq-v1");
 
 /// Supported RaptorQ FEC wire codecs discriminated by `FecEnvelope::codec_id`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FecCodec {
-    /// Legacy `raptorq 1.8.1` (pre-2.0 `PayloadId` assignment; read-compatible).
+    /// Legacy `raptorq 1.8.1` (pre-2.0 `PayloadId` assignment; confined to the
+    /// opt-in `legacy-raptorq-v1` read-only compatibility & migration path).
+    #[serde(rename = "raptorq-1.8.1")]
     RaptorQ1_8_1,
-    /// RFC 6330-compliant `raptorq 2.x` (default encoder for all newly written sidecars).
+    /// RFC 6330-compliant `raptorq 2.x` (canonical encoder for all newly written sidecars).
+    #[serde(rename = "raptorq-2.x-rfc6330")]
     RaptorQ2Rfc6330,
 }
 
@@ -50,6 +56,43 @@ impl FecCodec {
         }
     }
 
+    #[must_use]
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Self::RaptorQ1_8_1)
+    }
+
+    #[must_use]
+    pub const fn decode_supported_in_build(self) -> bool {
+        match self {
+            Self::RaptorQ2Rfc6330 => true,
+            Self::RaptorQ1_8_1 => LEGACY_RAPTORQ_V1_COMPILED,
+        }
+    }
+
+    pub fn ensure_decode_supported(self) -> Result<(), String> {
+        if self.decode_supported_in_build() {
+            Ok(())
+        } else {
+            Err(format!(
+                "legacy FEC codec '{CODEC_ID_RAPTORQ_1_8_1}' is disabled in this production build \
+                 (compiled with {PRODUCTION_ENCODER_CRATE} only); rebuild with \
+                 `--features legacy-raptorq-v1` to read or migrate legacy sidecars \
+                 (see docs/RAPTORQ_2X_MIGRATION.md)"
+            ))
+        }
+    }
+
+    pub fn ensure_encode_supported(self) -> Result<(), String> {
+        match self {
+            Self::RaptorQ2Rfc6330 => Ok(()),
+            Self::RaptorQ1_8_1 => Err(format!(
+                "refusing to write new sidecars with legacy codec '{CODEC_ID_RAPTORQ_1_8_1}'; \
+                 all production writes are converged onto '{CODEC_ID_RAPTORQ_2_RFC6330}' \
+                 ({PRODUCTION_ENCODER_CRATE})"
+            )),
+        }
+    }
+
     pub fn from_envelope_id(codec_id: Option<&str>) -> Result<Self, String> {
         match codec_id {
             None | Some(CODEC_ID_RAPTORQ_1_8_1) => Ok(Self::RaptorQ1_8_1),
@@ -59,6 +102,151 @@ impl FecCodec {
             )),
         }
     }
+}
+
+/// Binary container framing of the `.symbols` sidecar file.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarContainerFormat {
+    /// Single-object v1 `.symbols` stream: `[u32 LE packet_count]` followed by
+    /// `[u32 LE packet_len][4-byte RFC 6330 PayloadId][T-byte symbol]` records.
+    SingleObjectV1,
+    /// Streaming chunked v2 `.symbols` file: 8-byte `"FRFQ2\0\0\0"` magic header
+    /// followed by per-chunk v1 symbol streams indexed by `ChunkedLayout`.
+    ChunkedV2,
+}
+
+/// Parsed 12-byte RFC 6330 Object Transmission Information (OTI) header:
+/// - bytes `0..5`: 40-bit big-endian `transfer_length` (`F`, padded bytes)
+/// - byte `5`: reserved (`0x00`)
+/// - bytes `6..8`: 16-bit big-endian `symbol_size` (`T`)
+/// - byte `8`: 8-bit `source_blocks` (`Z`)
+/// - bytes `9..11`: 16-bit big-endian `sub_blocks` (`N`)
+/// - byte `11`: 8-bit `symbol_alignment` (`Al`)
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtiParameters {
+    pub transfer_length: u64,
+    pub symbol_size: u16,
+    pub source_blocks: u8,
+    pub sub_blocks: u16,
+    pub symbol_alignment: u8,
+}
+
+impl OtiParameters {
+    pub fn from_bytes(oti_bytes: &[u8; 12]) -> Result<Self, String> {
+        if oti_bytes[5] != 0 {
+            return Err(format!(
+                "invalid OTI: reserved byte 5 must be 0x00, got 0x{:02x}",
+                oti_bytes[5]
+            ));
+        }
+        let oti = ObjectTransmissionInformation::deserialize(oti_bytes);
+        let transfer_length = oti.transfer_length();
+        let symbol_size = oti.symbol_size();
+        let source_blocks = oti.source_blocks();
+        let sub_blocks = oti.sub_blocks();
+        let symbol_alignment = oti.symbol_alignment();
+        if symbol_size == 0 || source_blocks == 0 || transfer_length == 0 {
+            return Err(
+                "invalid OTI: zero transfer length, symbol size, or source blocks".to_string(),
+            );
+        }
+        let alignment = u16::from(symbol_alignment);
+        if alignment == 0
+            || !symbol_size.is_multiple_of(alignment)
+            || sub_blocks == 0
+            || sub_blocks > symbol_size / alignment
+        {
+            return Err(
+                "invalid OTI: inconsistent symbol alignment or sub-block count".to_string(),
+            );
+        }
+        let source_symbols = transfer_length.div_ceil(u64::from(symbol_size));
+        let source_blocks_u64 = u64::from(source_blocks);
+        if source_symbols < source_blocks_u64
+            || source_symbols.div_ceil(source_blocks_u64) > u64::from(MAX_SOURCE_SYMBOLS_PER_BLOCK)
+        {
+            return Err("invalid OTI: unsupported source block layout".to_string());
+        }
+        Ok(Self {
+            transfer_length,
+            symbol_size,
+            source_blocks,
+            sub_blocks,
+            symbol_alignment,
+        })
+    }
+
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; 12] {
+        ObjectTransmissionInformation::new(
+            self.transfer_length,
+            self.symbol_size,
+            self.source_blocks,
+            self.sub_blocks,
+            self.symbol_alignment,
+        )
+        .serialize()
+    }
+}
+
+/// Complete wire-dialect and parameter-encoding summary for an `FecEnvelope`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FecWireDialect {
+    pub schema_version: String,
+    pub container_format: SidecarContainerFormat,
+    pub codec: FecCodec,
+    pub codec_id_explicit: bool,
+    pub generation_bound: bool,
+    pub primary_oti: OtiParameters,
+    pub chunk_count: Option<usize>,
+    pub legacy_decoder_required: bool,
+    pub supported_by_this_build: bool,
+    pub production_encoder: String,
+}
+
+/// Inspect and validate the wire dialect and RFC 6330 OTI parameters of an
+/// `FecEnvelope`, failing closed on unknown schemas, unknown `codec_id`s,
+/// mismatched chunk metadata, or malformed OTI fields.
+pub fn describe_envelope_dialect(envelope: &FecEnvelope) -> Result<FecWireDialect, String> {
+    let codec = FecCodec::from_envelope_id(envelope.codec_id.as_deref())?;
+    let (container_format, chunk_count) = match envelope.schema_version.as_str() {
+        ENVELOPE_SCHEMA_VERSION => {
+            if envelope.chunked.is_some() {
+                return Err(format!(
+                    "invalid FEC envelope: v1 schema '{}' must not contain chunked layout metadata",
+                    envelope.schema_version
+                ));
+            }
+            (SidecarContainerFormat::SingleObjectV1, None)
+        }
+        CHUNKED_ENVELOPE_SCHEMA_VERSION => {
+            let layout = envelope
+                .chunked
+                .as_ref()
+                .ok_or_else(|| "chunked v2 envelope missing chunked layout metadata".to_string())?;
+            if layout.chunk_size == 0 || layout.chunks.is_empty() {
+                return Err("chunked v2 envelope has empty or zero-sized chunk layout".to_string());
+            }
+            (SidecarContainerFormat::ChunkedV2, Some(layout.chunks.len()))
+        }
+        other => {
+            return Err(format!("unsupported FEC envelope schema '{other}'"));
+        }
+    };
+    let primary_oti = OtiParameters::from_bytes(&envelope.oti)?;
+    Ok(FecWireDialect {
+        schema_version: envelope.schema_version.clone(),
+        container_format,
+        codec,
+        codec_id_explicit: envelope.codec_id.is_some(),
+        generation_bound: envelope.generation.is_some(),
+        primary_oti,
+        chunk_count,
+        legacy_decoder_required: codec.is_legacy(),
+        supported_by_this_build: codec.decode_supported_in_build(),
+        production_encoder: PRODUCTION_ENCODER_CRATE.to_string(),
+    })
 }
 
 /// RFC 6330 §5.3 systematic inactivation-decoding recovery-failure probability
@@ -185,6 +373,15 @@ pub struct GenerationRecord {
 pub struct ArtifactGenerationGuard {
     artifact_path: std::path::PathBuf,
     _lock: std::fs::File,
+}
+
+impl Drop for ArtifactGenerationGuard {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing the fd so
+        // a concurrently forked child process that has not yet reached execve()
+        // cannot hold the flock past this guard's lifetime.
+        let _ = self._lock.unlock();
+    }
 }
 
 impl ArtifactGenerationGuard {
@@ -505,8 +702,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn validate_codec_id(codec_id: Option<&str>) -> Result<(), String> {
-    FecCodec::from_envelope_id(codec_id).map(|_| ())
+fn validate_codec_id(codec_id: Option<&str>) -> Result<FecCodec, String> {
+    let codec = FecCodec::from_envelope_id(codec_id)?;
+    codec.ensure_decode_supported()?;
+    Ok(codec)
 }
 
 fn effective_codec_id(codec_id: Option<&str>) -> &str {
@@ -657,8 +856,11 @@ pub fn encode_artifact(
     )
 }
 
-/// Like [`encode_artifact`], selecting the explicit RaptorQ codec generation
-/// (`RaptorQ2Rfc6330` default or legacy `RaptorQ1_8_1` for cross-version fixtures).
+/// Like [`encode_artifact`], selecting the explicit RaptorQ codec generation.
+///
+/// All production writes are strictly converged onto [`FecCodec::RaptorQ2Rfc6330`];
+/// passing [`FecCodec::RaptorQ1_8_1`] fails closed so legacy 1.8.1 sidecars can
+/// never be emitted by production writers.
 pub fn encode_artifact_with_codec(
     artifact_id: &str,
     artifact_type: &str,
@@ -668,6 +870,7 @@ pub fn encode_artifact_with_codec(
     now_unix_ms: u64,
     codec: FecCodec,
 ) -> Result<EncodedArtifact, String> {
+    codec.ensure_encode_supported()?;
     let parameters = encoding_parameters(data.len(), repair_symbols, symbol_size)?;
     let mut padded = Vec::new();
     padded
@@ -676,22 +879,28 @@ pub fn encode_artifact_with_codec(
     padded.extend_from_slice(data);
     padded.resize(parameters.padded_len, 0);
 
-    let packets: Vec<EncodingPacket> = match codec {
-        FecCodec::RaptorQ2Rfc6330 => {
-            let encoder = Encoder::new(&padded, parameters.oti);
-            encoder.get_encoded_packets(parameters.repairs_per_block)
-        }
-        FecCodec::RaptorQ1_8_1 => {
-            let oti_v1 =
-                raptorq_v1::ObjectTransmissionInformation::deserialize(&parameters.oti.serialize());
-            let encoder = raptorq_v1::Encoder::new(&padded, oti_v1);
-            encoder
-                .get_encoded_packets(parameters.repairs_per_block)
-                .into_iter()
-                .map(|pkt| EncodingPacket::deserialize(&pkt.serialize()))
-                .collect()
-        }
-    };
+    let encoder = Encoder::new(&padded, parameters.oti);
+    let packets = encoder.get_encoded_packets(parameters.repairs_per_block);
+    build_encoded_artifact(
+        artifact_id,
+        artifact_type,
+        data,
+        &parameters,
+        packets,
+        Some(codec.as_str().to_string()),
+        now_unix_ms,
+    )
+}
+
+fn build_encoded_artifact(
+    artifact_id: &str,
+    artifact_type: &str,
+    data: &[u8],
+    parameters: &EncodingParameters,
+    packets: Vec<EncodingPacket>,
+    codec_id: Option<String>,
+    now_unix_ms: u64,
+) -> Result<EncodedArtifact, String> {
     let expected_packets =
         u64::from(parameters.source_symbols) + u64::from(parameters.total_repair_symbols);
     if u64::try_from(packets.len()).ok() != Some(expected_packets) {
@@ -709,7 +918,7 @@ pub fn encode_artifact_with_codec(
             artifact_id: artifact_id.to_string(),
             artifact_type: artifact_type.to_string(),
             source_hash: sha256_hex(data),
-            codec_id: Some(codec.as_str().to_string()),
+            codec_id,
             generation: None,
             chunked: None,
             padding: parameters.padding,
@@ -730,6 +939,175 @@ pub fn encode_artifact_with_codec(
         },
         symbols: packets,
     })
+}
+
+/// Test/migration fixture helper that synthesizes a legacy `raptorq 1.8.1`
+/// encoded artifact.
+///
+/// Strictly gated behind `feature = "legacy-raptorq-v1-fixtures"` so
+/// `raptorq_v1::Encoder` is never compiled into production binaries.
+#[cfg(feature = "legacy-raptorq-v1-fixtures")]
+pub fn encode_legacy_v1_fixture(
+    artifact_id: &str,
+    artifact_type: &str,
+    data: &[u8],
+    repair_symbols: usize,
+    symbol_size: u16,
+    now_unix_ms: u64,
+) -> Result<EncodedArtifact, String> {
+    let parameters = encoding_parameters(data.len(), repair_symbols, symbol_size)?;
+    let mut padded = Vec::new();
+    padded
+        .try_reserve_exact(parameters.padded_len)
+        .map_err(|err| format!("allocate padded artifact: {err}"))?;
+    padded.extend_from_slice(data);
+    padded.resize(parameters.padded_len, 0);
+
+    let oti_v1 =
+        raptorq_v1::ObjectTransmissionInformation::deserialize(&parameters.oti.serialize());
+    let encoder = raptorq_v1::Encoder::new(&padded, oti_v1);
+    let packets: Vec<EncodingPacket> = encoder
+        .get_encoded_packets(parameters.repairs_per_block)
+        .into_iter()
+        .map(|pkt| EncodingPacket::deserialize(&pkt.serialize()))
+        .collect();
+    build_encoded_artifact(
+        artifact_id,
+        artifact_type,
+        data,
+        &parameters,
+        packets,
+        Some(CODEC_ID_RAPTORQ_1_8_1.to_string()),
+        now_unix_ms,
+    )
+}
+
+/// Write an unversioned legacy `raptorq 1.8.1` sidecar pair for cross-version
+/// compatibility and migration drills. When `omit_codec_id` is `true`, the
+/// envelope omits `"codec_id"` to reproduce historical pre-`codec_id` v1 sidecars.
+#[cfg(feature = "legacy-raptorq-v1-fixtures")]
+pub fn write_legacy_v1_sidecar_fixture(
+    artifact_path: impl AsRef<std::path::Path>,
+    artifact_type: &str,
+    repair_symbols: usize,
+    symbol_size: u16,
+    omit_codec_id: bool,
+    now_unix_ms: u64,
+) -> Result<(FecEnvelope, std::path::PathBuf, std::path::PathBuf), String> {
+    let path = artifact_path.as_ref();
+    let _guard = ArtifactGenerationGuard::acquire(path)?;
+    let (envelope_path, symbols_path) = sidecar_paths(path);
+    let data = std::fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    let mut encoded = encode_legacy_v1_fixture(
+        path.to_str().unwrap_or("artifact"),
+        artifact_type,
+        &data,
+        repair_symbols,
+        symbol_size,
+        now_unix_ms,
+    )?;
+    if omit_codec_id {
+        encoded.envelope.codec_id = None;
+    }
+    if let Some(parent) = envelope_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let envelope_json = envelope_to_json(&encoded.envelope);
+    let symbols_bytes = serialize_symbol_stream(&encoded.symbols);
+    write_sidecar_file_atomically(&symbols_path, &symbols_bytes)?;
+    write_sidecar_file_atomically(&envelope_path, envelope_json.as_bytes())?;
+    Ok((encoded.envelope, envelope_path, symbols_path))
+}
+
+/// Write an HMAC-authenticated generation-bound legacy `raptorq 1.8.1` sidecar
+/// fixture for recovery and migration drills.
+#[cfg(feature = "legacy-raptorq-v1-fixtures")]
+pub fn write_legacy_v1_generation_bound_sidecar_fixture(
+    artifact_path: impl AsRef<std::path::Path>,
+    artifact_type: &str,
+    repair_symbols: usize,
+    symbol_size: u16,
+    omit_codec_id: bool,
+    auth_key: &[u8],
+    now_unix_ms: u64,
+) -> Result<
+    (
+        GenerationRecord,
+        FecEnvelope,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ),
+    String,
+> {
+    if auth_key.len() < 32 {
+        return Err("generation auth key must be at least 32 bytes".to_string());
+    }
+    let path = artifact_path.as_ref();
+    authenticated_artifact_basename(path)?;
+    let guard = ArtifactGenerationGuard::acquire(path)?;
+    let data = std::fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    let primary_len = data.len() as u64;
+    let primary_sha256 = sha256_hex(&data);
+    let mut record = guard.commit_primary_generation(
+        &primary_sha256,
+        primary_len,
+        true,
+        auth_key,
+        now_unix_ms,
+    )?;
+    let mut encoded = encode_legacy_v1_fixture(
+        path.to_str().unwrap_or("artifact"),
+        artifact_type,
+        &data,
+        repair_symbols,
+        symbol_size,
+        now_unix_ms,
+    )?;
+    if omit_codec_id {
+        encoded.envelope.codec_id = None;
+    }
+    let mut binding = SidecarGenerationBinding {
+        generation_id: record.generation_id.clone(),
+        generation_seq: record.generation_seq,
+        primary_len,
+        auth_scheme: GENERATION_AUTH_SCHEME_HMAC_SHA256.to_string(),
+        auth_mac: String::new(),
+    };
+    binding.auth_mac = compute_envelope_generation_mac(&encoded.envelope, &binding, auth_key);
+    encoded.envelope.generation = Some(binding);
+
+    let (envelope_path, symbols_path) = sidecar_paths(path);
+    if let Some(parent) = envelope_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let envelope_json = envelope_to_json(&encoded.envelope);
+    let symbols_bytes = serialize_symbol_stream(&encoded.symbols);
+    let envelope_sha256 = envelope_immutable_sha256(&encoded.envelope);
+    let symbols_sha256 = sha256_hex(&symbols_bytes);
+    write_sidecar_file_atomically(&symbols_path, &symbols_bytes)?;
+    write_sidecar_file_atomically(&envelope_path, envelope_json.as_bytes())?;
+
+    record.sidecar_generation_id = Some(record.generation_id.clone());
+    record.sidecar_envelope_sha256 = Some(envelope_sha256);
+    record.sidecar_symbols_sha256 = Some(symbols_sha256);
+    record.codec_id = if omit_codec_id {
+        None
+    } else {
+        Some(CODEC_ID_RAPTORQ_1_8_1.to_string())
+    };
+    record.auth_mac = compute_generation_record_mac(&record, auth_key);
+    let gen_path = generation_path(path);
+    let record_bytes = serde_json::to_vec_pretty(&record)
+        .map_err(|err| format!("serialize generation record: {err}"))?;
+    write_sidecar_file_atomically(&gen_path, &record_bytes)?;
+    Ok((
+        record,
+        encoded.envelope,
+        gen_path,
+        envelope_path,
+        symbols_path,
+    ))
 }
 
 /// SCRUB (§9 output 2): every retained symbol is hash-checked against the
@@ -765,33 +1143,24 @@ fn decode_verified_symbols(
             envelope.schema_version
         ));
     }
-    let codec = FecCodec::from_envelope_id(envelope.codec_id.as_deref())?;
+    if envelope.chunked.is_some() {
+        return Err(format!(
+            "invalid FEC envelope: v1 schema '{}' must not contain chunked layout metadata",
+            envelope.schema_version
+        ));
+    }
+    let codec = validate_codec_id(envelope.codec_id.as_deref())?;
+    let parsed_oti = OtiParameters::from_bytes(&envelope.oti)?;
     let oti = ObjectTransmissionInformation::deserialize(&envelope.oti);
-    let symbol_size = usize::from(oti.symbol_size());
-    let source_blocks = u64::from(oti.source_blocks());
-    if symbol_size == 0 || source_blocks == 0 || oti.transfer_length() == 0 {
-        return Err("invalid OTI: zero transfer length, symbol size, or source blocks".to_string());
-    }
-    let alignment = u16::from(oti.symbol_alignment());
-    if alignment == 0
-        || !oti.symbol_size().is_multiple_of(alignment)
-        || oti.sub_blocks() == 0
-        || oti.sub_blocks() > oti.symbol_size() / alignment
-    {
-        return Err("invalid OTI: inconsistent symbol alignment or sub-block count".to_string());
-    }
-    let source_symbols = oti.transfer_length().div_ceil(symbol_size as u64);
-    if source_symbols < source_blocks
-        || source_symbols.div_ceil(source_blocks) > u64::from(MAX_SOURCE_SYMBOLS_PER_BLOCK)
-    {
-        return Err("invalid OTI: unsupported source block layout".to_string());
-    }
+    let symbol_size = usize::from(parsed_oti.symbol_size);
+    let source_blocks = u64::from(parsed_oti.source_blocks);
+    let source_symbols = parsed_oti.transfer_length.div_ceil(symbol_size as u64);
     if source_symbols * symbol_size as u64 > isize::MAX as u64 {
         return Err("decoded artifact exceeds the platform allocation limit".to_string());
     }
-    let transfer_length = usize::try_from(oti.transfer_length())
+    let transfer_length = usize::try_from(parsed_oti.transfer_length)
         .map_err(|_| "decoded artifact length exceeds this platform".to_string())?;
-    if u64::from(envelope.padding) > oti.transfer_length() {
+    if u64::from(envelope.padding) > parsed_oti.transfer_length {
         return Err("invalid envelope padding: exceeds the transfer length".to_string());
     }
     let padding = usize::try_from(envelope.padding)
@@ -848,14 +1217,23 @@ fn decode_verified_symbols(
             }
         }
         FecCodec::RaptorQ1_8_1 => {
-            let oti_v1 = raptorq_v1::ObjectTransmissionInformation::deserialize(&envelope.oti);
-            let mut decoder = raptorq_v1::Decoder::new(oti_v1);
-            for packet in intact {
-                let pkt_v1 = raptorq_v1::EncodingPacket::deserialize(&packet.serialize());
-                if let Some(source) = decoder.decode(pkt_v1) {
-                    reconstructed = Some(source);
-                    break;
+            #[cfg(feature = "legacy-raptorq-v1")]
+            {
+                let oti_v1 = raptorq_v1::ObjectTransmissionInformation::deserialize(&envelope.oti);
+                let mut decoder = raptorq_v1::Decoder::new(oti_v1);
+                for packet in intact {
+                    let pkt_v1 = raptorq_v1::EncodingPacket::deserialize(&packet.serialize());
+                    if let Some(source) = decoder.decode(pkt_v1) {
+                        reconstructed = Some(source);
+                        break;
+                    }
                 }
+            }
+            #[cfg(not(feature = "legacy-raptorq-v1"))]
+            {
+                return Err(FecCodec::RaptorQ1_8_1
+                    .ensure_decode_supported()
+                    .expect_err("legacy-raptorq-v1 is disabled"));
             }
         }
     }
@@ -1517,22 +1895,20 @@ pub fn write_sidecar_chunked(
     .map(|(env, env_path, sym_path, _, _)| (env, env_path, sym_path))
 }
 
-fn write_sidecar_chunked_inner(
+struct StagedChunkedSidecar {
+    envelope: FecEnvelope,
+    symbols_staging_path: std::path::PathBuf,
+    envelope_sha256: String,
+    symbols_sha256: String,
+}
+
+fn stage_chunked_sidecar_symbols_and_envelope(
     path: &std::path::Path,
     artifact_type: &str,
     options: ChunkedEncodeOptions,
     generation_ctx: Option<(&GenerationRecord, &[u8])>,
     now_unix_ms: u64,
-) -> Result<
-    (
-        FecEnvelope,
-        std::path::PathBuf,
-        std::path::PathBuf,
-        String,
-        String,
-    ),
-    String,
-> {
+) -> Result<StagedChunkedSidecar, String> {
     use std::io::{BufWriter, Read, Write};
 
     validate_chunked_options(options)?;
@@ -1734,24 +2110,56 @@ fn write_sidecar_chunked_inner(
         envelope.generation = Some(binding);
     }
 
-    let envelope_json = envelope_to_json(&envelope);
     let envelope_sha256 = envelope_immutable_sha256(&envelope);
-    std::fs::rename(&sym_staging_path, &symbols_path).map_err(|err| {
+    Ok(StagedChunkedSidecar {
+        envelope,
+        symbols_staging_path: sym_staging_path,
+        envelope_sha256,
+        symbols_sha256,
+    })
+}
+
+fn write_sidecar_chunked_inner(
+    path: &std::path::Path,
+    artifact_type: &str,
+    options: ChunkedEncodeOptions,
+    generation_ctx: Option<(&GenerationRecord, &[u8])>,
+    now_unix_ms: u64,
+) -> Result<
+    (
+        FecEnvelope,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+        String,
+    ),
+    String,
+> {
+    let (envelope_path, symbols_path) = sidecar_paths(path);
+    let staged = stage_chunked_sidecar_symbols_and_envelope(
+        path,
+        artifact_type,
+        options,
+        generation_ctx,
+        now_unix_ms,
+    )?;
+    let envelope_json = envelope_to_json(&staged.envelope);
+    std::fs::rename(&staged.symbols_staging_path, &symbols_path).map_err(|err| {
         format!(
             "publish chunked symbols {}: {err}; staging file retained at {}",
             symbols_path.display(),
-            sym_staging_path.display()
+            staged.symbols_staging_path.display()
         )
     })?;
     #[cfg(unix)]
     sync_recovery_directory(artifact_parent_dir(&symbols_path))?;
     write_sidecar_file_atomically(&envelope_path, envelope_json.as_bytes())?;
     Ok((
-        envelope,
+        staged.envelope,
         envelope_path,
         symbols_path,
-        envelope_sha256,
-        symbols_sha256,
+        staged.envelope_sha256,
+        staged.symbols_sha256,
     ))
 }
 
@@ -1912,6 +2320,7 @@ pub fn verify_generation_binding(
     auth_key: &[u8],
 ) -> Result<VerifiedGenerationBinding, String> {
     let path = artifact_path.as_ref();
+    check_active_migration_journal_for_read(path)?;
     let record = read_authenticated_generation_record(path, auth_key)?;
     if !record.fec_enabled {
         return Err(format!(
@@ -1950,6 +2359,8 @@ pub fn verify_generation_binding(
     let env_str = std::str::from_utf8(&env_raw)
         .map_err(|err| format!("envelope {} is not UTF-8: {err}", envelope_path.display()))?;
     let envelope = envelope_from_json(env_str)?;
+    let dialect = describe_envelope_dialect(&envelope)?;
+    dialect.codec.ensure_decode_supported()?;
     let actual_env_sha = envelope_immutable_sha256(&envelope);
     if !constant_time_eq(actual_env_sha.as_bytes(), expected_env_sha.as_bytes()) {
         return Err(format!(
@@ -2396,28 +2807,48 @@ fn decode_chunked_sidecar_to_writer(
     })
 }
 
+fn decode_sidecar_paths_to_writer(
+    envelope: &FecEnvelope,
+    symbols_path: &std::path::Path,
+    mut writer: impl std::io::Write,
+) -> Result<StreamingDecodeStats, String> {
+    match envelope.schema_version.as_str() {
+        CHUNKED_ENVELOPE_SCHEMA_VERSION => {
+            decode_chunked_sidecar_to_writer(envelope, symbols_path, writer)
+        }
+        ENVELOPE_SCHEMA_VERSION => {
+            if envelope.chunked.is_some() {
+                return Err(format!(
+                    "invalid FEC envelope: v1 schema '{}' must not contain chunked layout metadata",
+                    envelope.schema_version
+                ));
+            }
+            validate_codec_id(envelope.codec_id.as_deref())?;
+            let symbols_bytes = std::fs::read(symbols_path)
+                .map_err(|err| format!("read symbols {}: {err}", symbols_path.display()))?;
+            let symbols = deserialize_symbol_stream(&symbols_bytes)?;
+            let decoded = decode_verified_symbols(envelope, &symbols)?;
+            writer
+                .write_all(&decoded.source)
+                .map_err(|err| format!("write decoded artifact: {err}"))?;
+            Ok(StreamingDecodeStats {
+                total_bytes: decoded.source.len() as u64,
+                source_hash: decoded.source_hash,
+                missing: decoded.missing,
+                damaged: decoded.damaged,
+            })
+        }
+        other => Err(format!("unsupported FEC envelope schema '{other}'")),
+    }
+}
+
 fn decode_sidecar_file_to_writer(
     artifact_path: &std::path::Path,
     envelope: &FecEnvelope,
-    mut writer: impl std::io::Write,
+    writer: impl std::io::Write,
 ) -> Result<StreamingDecodeStats, String> {
     let (_, symbols_path) = sidecar_paths(artifact_path);
-    if envelope.schema_version == CHUNKED_ENVELOPE_SCHEMA_VERSION {
-        return decode_chunked_sidecar_to_writer(envelope, &symbols_path, writer);
-    }
-    let symbols_bytes = std::fs::read(&symbols_path)
-        .map_err(|err| format!("read symbols {}: {err}", symbols_path.display()))?;
-    let symbols = deserialize_symbol_stream(&symbols_bytes)?;
-    let decoded = decode_verified_symbols(envelope, &symbols)?;
-    writer
-        .write_all(&decoded.source)
-        .map_err(|err| format!("write decoded artifact: {err}"))?;
-    Ok(StreamingDecodeStats {
-        total_bytes: decoded.source.len() as u64,
-        source_hash: decoded.source_hash,
-        missing: decoded.missing,
-        damaged: decoded.damaged,
-    })
+    decode_sidecar_paths_to_writer(envelope, &symbols_path, writer)
 }
 
 fn read_envelope_only(artifact_path: &std::path::Path) -> Result<FecEnvelope, String> {
@@ -2442,6 +2873,7 @@ pub fn recover_sidecar_to_directory(
     use std::io::BufWriter;
 
     let path = artifact_path.as_ref();
+    check_active_migration_journal_for_read(path)?;
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(format!(
@@ -3140,6 +3572,7 @@ pub fn scrub_sidecar(
 ) -> Result<ScrubOutcome, String> {
     let path = artifact_path.as_ref();
     let _guard = ArtifactGenerationGuard::acquire(path)?;
+    check_active_migration_journal_for_read(path)?;
     let mut envelope = read_envelope_only(path)?;
     if envelope.schema_version == CHUNKED_ENVELOPE_SCHEMA_VERSION {
         let mut comparer = PrimaryStreamComparer::new(path)?;
@@ -3237,6 +3670,7 @@ pub fn verify_sidecar_gate(
     _now_unix_ms: u64,
 ) -> Result<(), String> {
     let path = artifact_path.as_ref();
+    check_active_migration_journal_for_read(path)?;
     let envelope = read_envelope_only(path)?;
     verify_primary_against_envelope(path, &envelope).map(|_| ())
 }
@@ -3282,6 +3716,1090 @@ pub fn verify_generation_bound_sidecar_gate(
         return Err("decoded sidecar does not match authenticated primary generation".to_string());
     }
     Ok(binding)
+}
+
+/// Path of the sidecar migration journal (`<artifact>.migration-journal.json`).
+pub fn migration_journal_path(artifact_path: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+    append_path_suffix(artifact_path.as_ref(), ".migration-journal.json")
+}
+
+/// Lifecycle state of an atomic legacy-to-2.x sidecar migration journal.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationJournalState {
+    /// Cutover is in progress; active files may be partially switched until
+    /// resolved via [`migrate_sidecar_to_current_codec`] (resume) or
+    /// [`rollback_interrupted_migration`] (restore preserved legacy sidecars).
+    InProgress,
+    /// Cutover completed and the canonical `raptorq-2.x-rfc6330` sidecar is current.
+    Committed,
+    /// An interrupted pre-commit cutover was rolled back to the preserved legacy sidecars.
+    RolledBack,
+}
+
+/// Durable journal written atomically immediately before mutating any active
+/// sidecar file during a legacy-to-2.x migration.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SidecarMigrationJournal {
+    pub schema_version: String,
+    pub artifact_id: String,
+    pub state: MigrationJournalState,
+    pub generation_bound: bool,
+    pub source_codec_id: String,
+    pub target_codec_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_generation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_generation_id: Option<String>,
+    pub primary_sha256: String,
+    pub primary_len: u64,
+    pub source_envelope_sha256: String,
+    pub source_symbols_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_generation_sha256: Option<String>,
+    pub target_envelope_sha256: String,
+    pub target_symbols_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_generation_sha256: Option<String>,
+    pub backup_envelope_path: String,
+    pub backup_symbols_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_generation_path: Option<String>,
+    pub staged_envelope_path: String,
+    pub staged_symbols_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_generation_path: Option<String>,
+    pub updated_unix_ms: u64,
+}
+
+/// Options controlling target `raptorq-2.x-rfc6330` encoding during sidecar migration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MigrationOptions {
+    pub chunk_size_override: Option<u64>,
+    pub repair_symbols_override: Option<usize>,
+    pub symbol_size_override: Option<u16>,
+}
+
+/// Result status returned by [`migrate_sidecar_to_current_codec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationStatus {
+    /// Sidecar was already encoded with `raptorq-2.x-rfc6330` and verified clean.
+    AlreadyCurrent,
+    /// Legacy sidecar was freshly staged, self-verified, backed up, and migrated to `2.x`.
+    Migrated,
+    /// A previously interrupted `InProgress` migration journal was resumed and committed.
+    ResumedAndCommitted,
+}
+
+/// Receipt returned by [`migrate_sidecar_to_current_codec`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationOutcome {
+    pub status: MigrationStatus,
+    pub source_codec: FecCodec,
+    pub target_codec: FecCodec,
+    pub generation_bound: bool,
+    pub previous_generation_id: Option<String>,
+    pub current_generation_id: Option<String>,
+    pub journal_path: Option<std::path::PathBuf>,
+    pub backup_envelope_path: Option<std::path::PathBuf>,
+    pub backup_symbols_path: Option<std::path::PathBuf>,
+    pub backup_generation_path: Option<std::path::PathBuf>,
+}
+
+/// Receipt returned by [`rollback_interrupted_migration`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationRollbackOutcome {
+    pub restored_codec: FecCodec,
+    pub generation_bound: bool,
+    pub restored_generation_id: Option<String>,
+    pub journal_path: std::path::PathBuf,
+}
+
+/// Injectable transition steps for deterministic interrupted-migration testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationTransitionStep {
+    StageSymbols,
+    StageEnvelope,
+    VerifyStaged,
+    StageGeneration,
+    BackupLegacySidecars,
+    WriteJournal,
+    PublishSymbols,
+    PublishEnvelope,
+    PublishGeneration,
+    CommitJournal,
+}
+
+/// Read `<artifact>.migration-journal.json` if present.
+pub fn read_migration_journal(
+    artifact_path: impl AsRef<std::path::Path>,
+) -> Result<Option<SidecarMigrationJournal>, String> {
+    let jpath = migration_journal_path(artifact_path.as_ref());
+    let meta = match std::fs::symlink_metadata(&jpath) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "inspect migration journal {}: {err}",
+                jpath.display()
+            ));
+        }
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(format!(
+            "migration journal {} is not a regular file",
+            jpath.display()
+        ));
+    }
+    let raw = std::fs::read_to_string(&jpath)
+        .map_err(|err| format!("read migration journal {}: {err}", jpath.display()))?;
+    let journal: SidecarMigrationJournal = serde_json::from_str(&raw)
+        .map_err(|err| format!("parse migration journal {}: {err}", jpath.display()))?;
+    if journal.schema_version != MIGRATION_JOURNAL_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported migration journal schema '{}' in {}",
+            journal.schema_version,
+            jpath.display()
+        ));
+    }
+    Ok(Some(journal))
+}
+
+fn file_sha256(path: &std::path::Path) -> Result<String, String> {
+    let file =
+        std::fs::File::open(path).map_err(|err| format!("open {}: {err}", path.display()))?;
+    let (_, hash) = sha256_reader(file).map_err(|err| format!("hash {}: {err}", path.display()))?;
+    Ok(hash)
+}
+
+fn envelope_file_immutable_sha256(path: &std::path::Path) -> Result<(FecEnvelope, String), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("read envelope {}: {err}", path.display()))?;
+    let env = envelope_from_json(&raw)?;
+    let sha = envelope_immutable_sha256(&env);
+    Ok((env, sha))
+}
+
+fn check_active_migration_journal_for_read(artifact_path: &std::path::Path) -> Result<(), String> {
+    let Some(journal) = read_migration_journal(artifact_path)? else {
+        return Ok(());
+    };
+    if journal.state != MigrationJournalState::InProgress {
+        return Ok(());
+    }
+    let (env_path, sym_path) = sidecar_paths(artifact_path);
+    let active_env_sha = envelope_file_immutable_sha256(&env_path)
+        .map(|(_, sha)| sha)
+        .ok();
+    let active_sym_sha = file_sha256(&sym_path).ok();
+    let active_gen_sha = if journal.generation_bound {
+        file_sha256(&generation_path(artifact_path)).ok()
+    } else {
+        None
+    };
+
+    let matches_source =
+        active_env_sha.as_deref().is_some_and(|s| {
+            constant_time_eq(s.as_bytes(), journal.source_envelope_sha256.as_bytes())
+        }) && active_sym_sha.as_deref().is_some_and(|s| {
+            constant_time_eq(s.as_bytes(), journal.source_symbols_sha256.as_bytes())
+        }) && match (&journal.source_generation_sha256, &active_gen_sha) {
+            (None, None) => !journal.generation_bound,
+            (Some(expected), Some(actual)) => {
+                constant_time_eq(actual.as_bytes(), expected.as_bytes())
+            }
+            _ => false,
+        };
+    let matches_target =
+        active_env_sha.as_deref().is_some_and(|s| {
+            constant_time_eq(s.as_bytes(), journal.target_envelope_sha256.as_bytes())
+        }) && active_sym_sha.as_deref().is_some_and(|s| {
+            constant_time_eq(s.as_bytes(), journal.target_symbols_sha256.as_bytes())
+        }) && match (&journal.target_generation_sha256, &active_gen_sha) {
+            (None, None) => !journal.generation_bound,
+            (Some(expected), Some(actual)) => {
+                constant_time_eq(actual.as_bytes(), expected.as_bytes())
+            }
+            _ => false,
+        };
+
+    if matches_source || matches_target {
+        Ok(())
+    } else {
+        Err(format!(
+            "interrupted sidecar migration journal {} detected mixed cutover state for {}; \
+             run rollback_interrupted_migration to reopen the preserved legacy store or \
+             migrate_sidecar_to_current_codec to finish cutover",
+            migration_journal_path(artifact_path).display(),
+            artifact_path.display()
+        ))
+    }
+}
+
+fn allocate_legacy_backup_path(
+    artifact_path: &std::path::Path,
+    now_unix_ms: u64,
+    suffix: &str,
+) -> Result<std::path::PathBuf, String> {
+    for seq in 0..1024_u32 {
+        let candidate = append_path_suffix(
+            artifact_path,
+            &format!(".legacy-v1-backup.{now_unix_ms}.{seq}.{suffix}"),
+        );
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => {
+                return Err(format!(
+                    "inspect legacy backup candidate {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "could not allocate collision-free legacy backup path for {}",
+        artifact_path.display()
+    ))
+}
+
+fn copy_file_synced(src: &std::path::Path, dst: &std::path::Path) -> Result<String, String> {
+    use std::io::{Read, Write};
+
+    let mut input = std::fs::File::open(src)
+        .map_err(|err| format!("open {} for backup copy: {err}", src.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options
+        .open(dst)
+        .map_err(|err| format!("create backup file {}: {err}", dst.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(format!("read {} during backup copy: {err}", src.display()));
+            }
+        };
+        output
+            .write_all(&buf[..n])
+            .map_err(|err| format!("write backup file {}: {err}", dst.display()))?;
+        hasher.update(&buf[..n]);
+    }
+    output
+        .sync_all()
+        .map_err(|err| format!("sync backup file {}: {err}", dst.display()))?;
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+fn write_staged_bytes(
+    target_path: &std::path::Path,
+    bytes: &[u8],
+    counter: &std::sync::atomic::AtomicU64,
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+
+    let (staging_path, mut file) = create_sidecar_staging_file(target_path, counter)?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| {
+            format!(
+                "write and sync staged file for {}: {err}; staging file retained at {}",
+                target_path.display(),
+                staging_path.display()
+            )
+        })?;
+    Ok(staging_path)
+}
+
+fn install_file_atomically_from_copy(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    let mut input = std::fs::File::open(src)
+        .map_err(|err| format!("open backup {} for restore: {err}", src.display()))?;
+    write_sidecar_file_atomically_with(dst, |output| {
+        let mut buf = [0_u8; 64 * 1024];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => output.write_all(&buf[..n])?,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        output.sync_all()
+    })
+}
+
+fn verify_staged_sidecar_decodes_primary(
+    primary_path: &std::path::Path,
+    staged_envelope_path: &std::path::Path,
+    staged_symbols_path: &std::path::Path,
+    expected_primary_len: u64,
+    expected_primary_sha256: &str,
+) -> Result<(), String> {
+    let (staged_env, _) = envelope_file_immutable_sha256(staged_envelope_path)?;
+    let dialect = describe_envelope_dialect(&staged_env)?;
+    if dialect.codec != FecCodec::RaptorQ2Rfc6330 {
+        return Err(format!(
+            "staged migration envelope has codec '{}', expected '{CODEC_ID_RAPTORQ_2_RFC6330}'",
+            dialect.codec.as_str()
+        ));
+    }
+    let mut comparer = PrimaryStreamComparer::new(primary_path)?;
+    let stats = decode_sidecar_paths_to_writer(&staged_env, staged_symbols_path, &mut comparer)?;
+    if !comparer.finish()? {
+        return Err(format!(
+            "staged 2.x sidecar decoded bytes do not match primary {}",
+            primary_path.display()
+        ));
+    }
+    if stats.total_bytes != expected_primary_len
+        || stats.source_hash != expected_primary_sha256
+        || stats.missing != 0
+        || stats.damaged != 0
+    {
+        return Err(format!(
+            "staged 2.x sidecar self-verification failed for {} (len={}, expected={}, missing={}, damaged={})",
+            primary_path.display(),
+            stats.total_bytes,
+            expected_primary_len,
+            stats.missing,
+            stats.damaged
+        ));
+    }
+    Ok(())
+}
+
+/// Crash-safe migration of a legacy `raptorq-1.8.1` (or pre-`codec_id`) sidecar
+/// to canonical `raptorq-2.x-rfc6330`.
+///
+/// Guarantees:
+/// 1. All new sidecar bytes are encoded exclusively with `raptorq 2.0.2`,
+///    fsynced to private staging files, and self-verified by decoding against
+///    the primary BEFORE any active sidecar file is touched.
+/// 2. Preserved copies of the old legacy sidecars (and `.generation.json` when
+///    generation-bound) are fsynced to collision-free backup paths and recorded
+///    in `<artifact>.migration-journal.json` before cutover begins.
+/// 3. Interruptions before cutover leave the old legacy store 100% untouched.
+/// 4. Interruptions mid-cutover fail closed for ordinary readers (preventing
+///    mixed-generation reads) and can be either rolled back via
+///    [`rollback_interrupted_migration`] (reopening the old legacy side) or
+///    resumed cleanly by calling this function again (reopening the new 2.x side).
+pub fn migrate_sidecar_to_current_codec(
+    artifact_path: impl AsRef<std::path::Path>,
+    auth_key_override: Option<&[u8]>,
+    options: MigrationOptions,
+    now_unix_ms: u64,
+) -> Result<MigrationOutcome, String> {
+    migrate_sidecar_to_current_codec_with_hook(
+        artifact_path,
+        auth_key_override,
+        options,
+        now_unix_ms,
+        |_| Ok(()),
+    )
+}
+
+/// Like [`migrate_sidecar_to_current_codec`], with an injectable transition hook
+/// for deterministic crash/interruption testing across every migration phase.
+pub fn migrate_sidecar_to_current_codec_with_hook(
+    artifact_path: impl AsRef<std::path::Path>,
+    auth_key_override: Option<&[u8]>,
+    options: MigrationOptions,
+    now_unix_ms: u64,
+    mut before_step: impl FnMut(MigrationTransitionStep) -> std::io::Result<()>,
+) -> Result<MigrationOutcome, String> {
+    static NEXT_MIGRATE_STAGE_ID: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    let path = artifact_path.as_ref();
+    let guard = ArtifactGenerationGuard::acquire(path)?;
+    let primary_meta = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("stat primary artifact {}: {err}", path.display()))?;
+    if !primary_meta.is_file() || primary_meta.file_type().is_symlink() {
+        return Err(format!(
+            "primary artifact {} is not a regular non-symlink file; refusing migration",
+            path.display()
+        ));
+    }
+    let primary_file = std::fs::File::open(path)
+        .map_err(|err| format!("open primary artifact {}: {err}", path.display()))?;
+    let (primary_len, primary_sha256) = sha256_reader(primary_file)
+        .map_err(|err| format!("hash primary artifact {}: {err}", path.display()))?;
+
+    let (envelope_path, symbols_path) = sidecar_paths(path);
+    let gen_path = generation_path(path);
+    let jpath = migration_journal_path(path);
+
+    // Resume path if a prior cutover was interrupted while `InProgress`.
+    if let Some(mut journal) = read_migration_journal(path)?
+        && journal.state == MigrationJournalState::InProgress
+    {
+        if journal.primary_len != primary_len || journal.primary_sha256 != primary_sha256 {
+            return Err(format!(
+                "primary artifact {} changed since interrupted migration began; refusing resume",
+                path.display()
+            ));
+        }
+        let owned_key;
+        let auth_key: Option<&[u8]> = if journal.generation_bound {
+            let key = match auth_key_override {
+                Some(key) => key,
+                None => {
+                    owned_key = load_existing_generation_auth_key(artifact_parent_dir(path))?;
+                    &owned_key
+                }
+            };
+            if key.len() < 32 {
+                return Err("generation auth key must be at least 32 bytes".to_string());
+            }
+            Some(key)
+        } else {
+            None
+        };
+
+        let staged_sym = std::path::PathBuf::from(&journal.staged_symbols_path);
+        let staged_env = std::path::PathBuf::from(&journal.staged_envelope_path);
+        let staged_gen = journal
+            .staged_generation_path
+            .as_deref()
+            .map(std::path::PathBuf::from);
+
+        let sym_already_published = file_sha256(&symbols_path).ok().is_some_and(|s| {
+            constant_time_eq(s.as_bytes(), journal.target_symbols_sha256.as_bytes())
+        });
+        if !sym_already_published {
+            let staged_sha = file_sha256(&staged_sym)?;
+            if !constant_time_eq(
+                staged_sha.as_bytes(),
+                journal.target_symbols_sha256.as_bytes(),
+            ) {
+                return Err(format!(
+                    "staged migration symbols {} digest mismatch during resume",
+                    staged_sym.display()
+                ));
+            }
+            before_step(MigrationTransitionStep::PublishSymbols)
+                .map_err(|err| format!("resume publish symbols failed: {err}"))?;
+            std::fs::rename(&staged_sym, &symbols_path).map_err(|err| {
+                format!(
+                    "resume rename symbols {} -> {}: {err}",
+                    staged_sym.display(),
+                    symbols_path.display()
+                )
+            })?;
+            #[cfg(unix)]
+            sync_recovery_directory(artifact_parent_dir(&symbols_path))?;
+        }
+
+        let env_already_published = envelope_file_immutable_sha256(&envelope_path)
+            .ok()
+            .is_some_and(|(_, s)| {
+                constant_time_eq(s.as_bytes(), journal.target_envelope_sha256.as_bytes())
+            });
+        if !env_already_published {
+            let (_, staged_sha) = envelope_file_immutable_sha256(&staged_env)?;
+            if !constant_time_eq(
+                staged_sha.as_bytes(),
+                journal.target_envelope_sha256.as_bytes(),
+            ) {
+                return Err(format!(
+                    "staged migration envelope {} digest mismatch during resume",
+                    staged_env.display()
+                ));
+            }
+            before_step(MigrationTransitionStep::PublishEnvelope)
+                .map_err(|err| format!("resume publish envelope failed: {err}"))?;
+            std::fs::rename(&staged_env, &envelope_path).map_err(|err| {
+                format!(
+                    "resume rename envelope {} -> {}: {err}",
+                    staged_env.display(),
+                    envelope_path.display()
+                )
+            })?;
+            #[cfg(unix)]
+            sync_recovery_directory(artifact_parent_dir(&envelope_path))?;
+        }
+
+        if journal.generation_bound {
+            let key = auth_key.expect("generation_bound requires auth_key");
+            let expected_gen_sha =
+                journal.target_generation_sha256.as_deref().ok_or_else(|| {
+                    "generation-bound migration journal missing target_generation_sha256"
+                        .to_string()
+                })?;
+            let gen_already_published = file_sha256(&gen_path)
+                .ok()
+                .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_gen_sha.as_bytes()));
+            if !gen_already_published {
+                let staged_gen_path = staged_gen.as_deref().ok_or_else(|| {
+                    "generation-bound migration journal missing staged_generation_path".to_string()
+                })?;
+                let staged_sha = file_sha256(staged_gen_path)?;
+                if !constant_time_eq(staged_sha.as_bytes(), expected_gen_sha.as_bytes()) {
+                    return Err(format!(
+                        "staged migration generation {} digest mismatch during resume",
+                        staged_gen_path.display()
+                    ));
+                }
+                let raw_gen = std::fs::read_to_string(staged_gen_path).map_err(|err| {
+                    format!(
+                        "read staged generation {}: {err}",
+                        staged_gen_path.display()
+                    )
+                })?;
+                let parsed_gen: GenerationRecord =
+                    serde_json::from_str(&raw_gen).map_err(|err| {
+                        format!(
+                            "parse staged generation {}: {err}",
+                            staged_gen_path.display()
+                        )
+                    })?;
+                verify_generation_record_mac(&parsed_gen, key)?;
+                verify_generation_target(path, &parsed_gen)?;
+                before_step(MigrationTransitionStep::PublishGeneration)
+                    .map_err(|err| format!("resume publish generation failed: {err}"))?;
+                std::fs::rename(staged_gen_path, &gen_path).map_err(|err| {
+                    format!(
+                        "resume rename generation {} -> {}: {err}",
+                        staged_gen_path.display(),
+                        gen_path.display()
+                    )
+                })?;
+                #[cfg(unix)]
+                sync_recovery_directory(artifact_parent_dir(&gen_path))?;
+            }
+        }
+
+        before_step(MigrationTransitionStep::CommitJournal)
+            .map_err(|err| format!("resume commit migration journal failed: {err}"))?;
+        journal.state = MigrationJournalState::Committed;
+        journal.updated_unix_ms = now_unix_ms;
+        let journal_bytes = serde_json::to_vec_pretty(&journal)
+            .map_err(|err| format!("serialize committed migration journal: {err}"))?;
+        write_sidecar_file_atomically(&jpath, &journal_bytes)?;
+
+        return Ok(MigrationOutcome {
+            status: MigrationStatus::ResumedAndCommitted,
+            source_codec: FecCodec::from_envelope_id(Some(&journal.source_codec_id))?,
+            target_codec: FecCodec::RaptorQ2Rfc6330,
+            generation_bound: journal.generation_bound,
+            previous_generation_id: journal.source_generation_id,
+            current_generation_id: journal.target_generation_id,
+            journal_path: Some(jpath),
+            backup_envelope_path: Some(std::path::PathBuf::from(journal.backup_envelope_path)),
+            backup_symbols_path: Some(std::path::PathBuf::from(journal.backup_symbols_path)),
+            backup_generation_path: journal.backup_generation_path.map(std::path::PathBuf::from),
+        });
+    }
+
+    // Fresh migration path.
+    let generation_bound = match std::fs::symlink_metadata(&gen_path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(format!(
+                    "generation record {} is not a regular file",
+                    gen_path.display()
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "inspect generation record {}: {err}",
+                gen_path.display()
+            ));
+        }
+    };
+
+    let owned_key;
+    let (auth_key, old_record, old_envelope): (
+        Option<&[u8]>,
+        Option<GenerationRecord>,
+        FecEnvelope,
+    ) = if generation_bound {
+        authenticated_artifact_basename(path)?;
+        let key = match auth_key_override {
+            Some(key) => key,
+            None => {
+                owned_key = load_existing_generation_auth_key(artifact_parent_dir(path))?;
+                &owned_key
+            }
+        };
+        if key.len() < 32 {
+            return Err("generation auth key must be at least 32 bytes".to_string());
+        }
+        let verified = verify_generation_binding(path, key)?;
+        if verified.record.primary_len != primary_len
+            || verified.record.primary_sha256 != primary_sha256
+        {
+            return Err(format!(
+                "primary artifact {} does not match committed generation {}; run in-place recovery before migrating sidecars",
+                path.display(),
+                verified.record.generation_id
+            ));
+        }
+        (Some(key), Some(verified.record), verified.envelope)
+    } else {
+        let env = read_envelope_only(path)?;
+        (None, None, env)
+    };
+
+    let dialect = describe_envelope_dialect(&old_envelope)?;
+    dialect.codec.ensure_decode_supported()?;
+    // Verify the existing sidecar decodes cleanly and equals the committed primary
+    // (this also handles controlled symbol loss in legacy 1.8.1 sidecars).
+    let existing_stats = verify_primary_against_envelope(path, &old_envelope)?;
+    if existing_stats.total_bytes != primary_len || existing_stats.source_hash != primary_sha256 {
+        return Err(format!(
+            "existing sidecar for {} does not match primary digest",
+            path.display()
+        ));
+    }
+
+    if dialect.codec == FecCodec::RaptorQ2Rfc6330
+        && old_record
+            .as_ref()
+            .is_none_or(|r| r.codec_id.as_deref() == Some(CODEC_ID_RAPTORQ_2_RFC6330))
+    {
+        return Ok(MigrationOutcome {
+            status: MigrationStatus::AlreadyCurrent,
+            source_codec: FecCodec::RaptorQ2Rfc6330,
+            target_codec: FecCodec::RaptorQ2Rfc6330,
+            generation_bound,
+            previous_generation_id: old_record.as_ref().map(|r| r.generation_id.clone()),
+            current_generation_id: old_record.map(|r| r.generation_id),
+            journal_path: None,
+            backup_envelope_path: None,
+            backup_symbols_path: None,
+            backup_generation_path: None,
+        });
+    }
+
+    let target_symbol_size = options
+        .symbol_size_override
+        .unwrap_or_else(|| dialect.primary_oti.symbol_size.max(1));
+    let source_blocks = u32::from(dialect.primary_oti.source_blocks).max(1);
+    let base_repairs = old_envelope
+        .chunked
+        .as_ref()
+        .and_then(|layout| layout.chunks.first())
+        .map_or(old_envelope.raptorq.repair_symbols, |c| c.repair_symbols);
+    let default_repairs_per_block =
+        usize::try_from((base_repairs / source_blocks).max(1)).unwrap_or(8);
+    let target_repair_symbols = options
+        .repair_symbols_override
+        .unwrap_or(default_repairs_per_block);
+    let target_chunk_size = options
+        .chunk_size_override
+        .or_else(|| old_envelope.chunked.as_ref().map(|c| c.chunk_size))
+        .or_else(|| default_chunk_size(primary_len, target_symbol_size));
+
+    let mut new_record = if let Some(ref old_rec) = old_record {
+        let next_seq = old_rec
+            .generation_seq
+            .checked_add(1)
+            .ok_or_else(|| "generation sequence overflow during migration".to_string())?;
+        let artifact_id = path.to_string_lossy().into_owned();
+        let generation_id = make_generation_id(next_seq, now_unix_ms, &artifact_id);
+        Some(GenerationRecord {
+            schema_version: GENERATION_SCHEMA_VERSION.to_string(),
+            artifact_id,
+            generation_id,
+            generation_seq: next_seq,
+            primary_sha256: primary_sha256.clone(),
+            primary_len,
+            fec_enabled: true,
+            sidecar_generation_id: None,
+            sidecar_envelope_sha256: None,
+            sidecar_symbols_sha256: None,
+            codec_id: Some(DEFAULT_CODEC_ID.to_string()),
+            updated_unix_ms: now_unix_ms,
+            auth_scheme: GENERATION_AUTH_SCHEME_HMAC_SHA256.to_string(),
+            auth_mac: String::new(),
+        })
+    } else {
+        None
+    };
+
+    // Step 1: Stage canonical `raptorq-2.x-rfc6330` symbols without touching active files.
+    before_step(MigrationTransitionStep::StageSymbols)
+        .map_err(|err| format!("migration stage symbols failed: {err}"))?;
+    let (mut new_envelope, staged_symbols_path, target_symbols_sha256) = if let Some(chunk_size) =
+        target_chunk_size
+    {
+        let gen_ctx = new_record.as_ref().zip(auth_key);
+        let staged = stage_chunked_sidecar_symbols_and_envelope(
+            path,
+            &old_envelope.artifact_type,
+            ChunkedEncodeOptions {
+                chunk_size,
+                repair_symbols: target_repair_symbols,
+                symbol_size: target_symbol_size,
+            },
+            gen_ctx,
+            now_unix_ms,
+        )?;
+        (
+            staged.envelope,
+            staged.symbols_staging_path,
+            staged.symbols_sha256,
+        )
+    } else {
+        let data = std::fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        if data.len() as u64 != primary_len || sha256_hex(&data) != primary_sha256 {
+            return Err(format!(
+                "primary artifact {} changed during migration staging",
+                path.display()
+            ));
+        }
+        let encoded = encode_artifact(
+            path.to_str().unwrap_or("artifact"),
+            &old_envelope.artifact_type,
+            &data,
+            target_repair_symbols,
+            target_symbol_size,
+            now_unix_ms,
+        )?;
+        let sym_bytes = serialize_symbol_stream(&encoded.symbols);
+        let sym_sha = sha256_hex(&sym_bytes);
+        let staged_sym = write_staged_bytes(&symbols_path, &sym_bytes, &NEXT_MIGRATE_STAGE_ID)?;
+        (encoded.envelope, staged_sym, sym_sha)
+    };
+
+    // Attach generation HMAC binding if generation-bound and not already attached (v1 path).
+    if let (Some(rec), Some(key)) = (&new_record, auth_key)
+        && new_envelope.generation.is_none()
+    {
+        let mut binding = SidecarGenerationBinding {
+            generation_id: rec.generation_id.clone(),
+            generation_seq: rec.generation_seq,
+            primary_len,
+            auth_scheme: GENERATION_AUTH_SCHEME_HMAC_SHA256.to_string(),
+            auth_mac: String::new(),
+        };
+        binding.auth_mac = compute_envelope_generation_mac(&new_envelope, &binding, key);
+        new_envelope.generation = Some(binding);
+    }
+
+    // Step 2: Stage canonical `raptorq-2.x-rfc6330` envelope.
+    before_step(MigrationTransitionStep::StageEnvelope)
+        .map_err(|err| format!("migration stage envelope failed: {err}"))?;
+    let target_envelope_sha256 = envelope_immutable_sha256(&new_envelope);
+    let new_envelope_json = envelope_to_json(&new_envelope);
+    let staged_envelope_path = write_staged_bytes(
+        &envelope_path,
+        new_envelope_json.as_bytes(),
+        &NEXT_MIGRATE_STAGE_ID,
+    )?;
+
+    // Step 3: Self-verify the staged 2.x sidecar decodes cleanly to the exact primary bytes.
+    before_step(MigrationTransitionStep::VerifyStaged)
+        .map_err(|err| format!("migration verify staged failed: {err}"))?;
+    verify_staged_sidecar_decodes_primary(
+        path,
+        &staged_envelope_path,
+        &staged_symbols_path,
+        primary_len,
+        &primary_sha256,
+    )?;
+
+    // Step 4: Stage new generation record (when generation-bound).
+    let (staged_generation_path, target_generation_sha256) =
+        if let (Some(rec), Some(key)) = (&mut new_record, auth_key) {
+            rec.sidecar_generation_id = Some(rec.generation_id.clone());
+            rec.sidecar_envelope_sha256 = Some(target_envelope_sha256.clone());
+            rec.sidecar_symbols_sha256 = Some(target_symbols_sha256.clone());
+            rec.codec_id = Some(DEFAULT_CODEC_ID.to_string());
+            rec.auth_mac = compute_generation_record_mac(rec, key);
+            let rec_bytes = serde_json::to_vec_pretty(rec)
+                .map_err(|err| format!("serialize staged migration generation record: {err}"))?;
+            let rec_sha = sha256_hex(&rec_bytes);
+            before_step(MigrationTransitionStep::StageGeneration)
+                .map_err(|err| format!("migration stage generation failed: {err}"))?;
+            let staged_gen = write_staged_bytes(&gen_path, &rec_bytes, &NEXT_MIGRATE_STAGE_ID)?;
+            (Some(staged_gen), Some(rec_sha))
+        } else {
+            (None, None)
+        };
+
+    // Re-verify primary and old generation remain current immediately prior to backup/cutover.
+    verify_primary_unchanged(path, &primary_meta, primary_len, &primary_sha256)?;
+    if let (Some(old_rec), Some(key)) = (&old_record, auth_key) {
+        guard.ensure_generation_current(old_rec, key)?;
+    }
+
+    // Step 5: Preserve synced backups of the legacy 1.8.1 sidecars before touching active files.
+    before_step(MigrationTransitionStep::BackupLegacySidecars)
+        .map_err(|err| format!("migration backup legacy sidecars failed: {err}"))?;
+    let source_envelope_sha256 = envelope_immutable_sha256(&old_envelope);
+    let backup_envelope_path = allocate_legacy_backup_path(path, now_unix_ms, "envelope.json")?;
+    copy_file_synced(&envelope_path, &backup_envelope_path)?;
+    let backup_symbols_path = allocate_legacy_backup_path(path, now_unix_ms, "symbols")?;
+    let source_symbols_sha256 = copy_file_synced(&symbols_path, &backup_symbols_path)?;
+    let (backup_generation_path, source_generation_sha256) = if generation_bound {
+        let bgen = allocate_legacy_backup_path(path, now_unix_ms, "generation.json")?;
+        let gen_sha = copy_file_synced(&gen_path, &bgen)?;
+        (Some(bgen), Some(gen_sha))
+    } else {
+        (None, None)
+    };
+    #[cfg(unix)]
+    sync_recovery_directory(artifact_parent_dir(path))?;
+
+    // Step 6: Atomically publish the `InProgress` migration journal before mutating active files.
+    let mut journal = SidecarMigrationJournal {
+        schema_version: MIGRATION_JOURNAL_SCHEMA_VERSION.to_string(),
+        artifact_id: path.to_string_lossy().into_owned(),
+        state: MigrationJournalState::InProgress,
+        generation_bound,
+        source_codec_id: dialect.codec.as_str().to_string(),
+        target_codec_id: CODEC_ID_RAPTORQ_2_RFC6330.to_string(),
+        source_generation_id: old_record.as_ref().map(|r| r.generation_id.clone()),
+        target_generation_id: new_record.as_ref().map(|r| r.generation_id.clone()),
+        primary_sha256: primary_sha256.clone(),
+        primary_len,
+        source_envelope_sha256,
+        source_symbols_sha256,
+        source_generation_sha256,
+        target_envelope_sha256,
+        target_symbols_sha256,
+        target_generation_sha256,
+        backup_envelope_path: backup_envelope_path.to_string_lossy().into_owned(),
+        backup_symbols_path: backup_symbols_path.to_string_lossy().into_owned(),
+        backup_generation_path: backup_generation_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        staged_envelope_path: staged_envelope_path.to_string_lossy().into_owned(),
+        staged_symbols_path: staged_symbols_path.to_string_lossy().into_owned(),
+        staged_generation_path: staged_generation_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        updated_unix_ms: now_unix_ms,
+    };
+    let journal_bytes = serde_json::to_vec_pretty(&journal)
+        .map_err(|err| format!("serialize migration journal: {err}"))?;
+    before_step(MigrationTransitionStep::WriteJournal)
+        .map_err(|err| format!("migration write journal failed: {err}"))?;
+    write_sidecar_file_atomically(&jpath, &journal_bytes)?;
+
+    // Step 7: Atomic cutover of symbols -> envelope -> generation record -> journal commit.
+    before_step(MigrationTransitionStep::PublishSymbols)
+        .map_err(|err| format!("migration publish symbols failed: {err}"))?;
+    std::fs::rename(&staged_symbols_path, &symbols_path).map_err(|err| {
+        format!(
+            "publish migrated symbols {} -> {}: {err}",
+            staged_symbols_path.display(),
+            symbols_path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    sync_recovery_directory(artifact_parent_dir(&symbols_path))?;
+
+    before_step(MigrationTransitionStep::PublishEnvelope)
+        .map_err(|err| format!("migration publish envelope failed: {err}"))?;
+    std::fs::rename(&staged_envelope_path, &envelope_path).map_err(|err| {
+        format!(
+            "publish migrated envelope {} -> {}: {err}",
+            staged_envelope_path.display(),
+            envelope_path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    sync_recovery_directory(artifact_parent_dir(&envelope_path))?;
+
+    if let Some(staged_gen_path) = &staged_generation_path {
+        before_step(MigrationTransitionStep::PublishGeneration)
+            .map_err(|err| format!("migration publish generation failed: {err}"))?;
+        std::fs::rename(staged_gen_path, &gen_path).map_err(|err| {
+            format!(
+                "publish migrated generation {} -> {}: {err}",
+                staged_gen_path.display(),
+                gen_path.display()
+            )
+        })?;
+        #[cfg(unix)]
+        sync_recovery_directory(artifact_parent_dir(&gen_path))?;
+    }
+
+    before_step(MigrationTransitionStep::CommitJournal)
+        .map_err(|err| format!("migration commit journal failed: {err}"))?;
+    journal.state = MigrationJournalState::Committed;
+    journal.updated_unix_ms = now_unix_ms;
+    let committed_bytes = serde_json::to_vec_pretty(&journal)
+        .map_err(|err| format!("serialize committed migration journal: {err}"))?;
+    write_sidecar_file_atomically(&jpath, &committed_bytes)?;
+
+    Ok(MigrationOutcome {
+        status: MigrationStatus::Migrated,
+        source_codec: dialect.codec,
+        target_codec: FecCodec::RaptorQ2Rfc6330,
+        generation_bound,
+        previous_generation_id: old_record.map(|r| r.generation_id),
+        current_generation_id: new_record.map(|r| r.generation_id),
+        journal_path: Some(jpath),
+        backup_envelope_path: Some(backup_envelope_path),
+        backup_symbols_path: Some(backup_symbols_path),
+        backup_generation_path,
+    })
+}
+
+/// Roll back an interrupted pre-commit sidecar migration using the durable
+/// legacy backups recorded in `<artifact>.migration-journal.json`, restoring
+/// full readability and recoverability on the pre-transition (legacy) side.
+///
+/// Refuses to roll back a migration that has already committed the new
+/// generation (for generation-bound artifacts) or completed cutover (for
+/// unversioned artifacts).
+pub fn rollback_interrupted_migration(
+    artifact_path: impl AsRef<std::path::Path>,
+    auth_key_override: Option<&[u8]>,
+    now_unix_ms: u64,
+) -> Result<MigrationRollbackOutcome, String> {
+    let path = artifact_path.as_ref();
+    let _guard = ArtifactGenerationGuard::acquire(path)?;
+    let jpath = migration_journal_path(path);
+    let mut journal = read_migration_journal(path)?.ok_or_else(|| {
+        format!(
+            "no migration journal found at {} for rollback",
+            jpath.display()
+        )
+    })?;
+    if journal.state != MigrationJournalState::InProgress {
+        return Err(format!(
+            "migration journal {} is in state {:?}, not in_progress; refusing rollback",
+            jpath.display(),
+            journal.state
+        ));
+    }
+
+    let (envelope_path, symbols_path) = sidecar_paths(path);
+    let gen_path = generation_path(path);
+
+    // Refuse rollback if cutover has already committed the target state.
+    if journal.generation_bound {
+        if let Some(target_gen_sha) = journal.target_generation_sha256.as_deref()
+            && file_sha256(&gen_path)
+                .ok()
+                .is_some_and(|s| constant_time_eq(s.as_bytes(), target_gen_sha.as_bytes()))
+        {
+            return Err(format!(
+                "migration for {} already committed generation {:?}; refusing to roll back committed generation",
+                path.display(),
+                journal.target_generation_id
+            ));
+        }
+    } else if envelope_file_immutable_sha256(&envelope_path)
+        .ok()
+        .is_some_and(|(_, s)| {
+            constant_time_eq(s.as_bytes(), journal.target_envelope_sha256.as_bytes())
+        })
+        && file_sha256(&symbols_path).ok().is_some_and(|s| {
+            constant_time_eq(s.as_bytes(), journal.target_symbols_sha256.as_bytes())
+        })
+    {
+        return Err(format!(
+            "unversioned migration for {} already completed cutover; refusing rollback",
+            path.display()
+        ));
+    }
+
+    // Authenticate and digest-verify every legacy backup before installing.
+    let backup_sym = std::path::PathBuf::from(&journal.backup_symbols_path);
+    let backup_env = std::path::PathBuf::from(&journal.backup_envelope_path);
+    let backup_sym_sha = file_sha256(&backup_sym)?;
+    if !constant_time_eq(
+        backup_sym_sha.as_bytes(),
+        journal.source_symbols_sha256.as_bytes(),
+    ) {
+        return Err(format!(
+            "legacy backup symbols {} digest mismatch; refusing rollback",
+            backup_sym.display()
+        ));
+    }
+    let (_, backup_env_sha) = envelope_file_immutable_sha256(&backup_env)?;
+    if !constant_time_eq(
+        backup_env_sha.as_bytes(),
+        journal.source_envelope_sha256.as_bytes(),
+    ) {
+        return Err(format!(
+            "legacy backup envelope {} digest mismatch; refusing rollback",
+            backup_env.display()
+        ));
+    }
+
+    let backup_gen = if journal.generation_bound {
+        let owned_key;
+        let auth_key = match auth_key_override {
+            Some(key) => key,
+            None => {
+                owned_key = load_existing_generation_auth_key(artifact_parent_dir(path))?;
+                &owned_key
+            }
+        };
+        if auth_key.len() < 32 {
+            return Err("generation auth key must be at least 32 bytes".to_string());
+        }
+        let bgen_path = journal
+            .backup_generation_path
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| {
+                "generation-bound migration journal missing backup_generation_path".to_string()
+            })?;
+        let expected_src_gen_sha =
+            journal.source_generation_sha256.as_deref().ok_or_else(|| {
+                "generation-bound migration journal missing source_generation_sha256".to_string()
+            })?;
+        let actual_bgen_sha = file_sha256(&bgen_path)?;
+        if !constant_time_eq(actual_bgen_sha.as_bytes(), expected_src_gen_sha.as_bytes()) {
+            return Err(format!(
+                "legacy backup generation {} digest mismatch; refusing rollback",
+                bgen_path.display()
+            ));
+        }
+        let raw_bgen = std::fs::read_to_string(&bgen_path)
+            .map_err(|err| format!("read backup generation {}: {err}", bgen_path.display()))?;
+        let parsed_bgen: GenerationRecord = serde_json::from_str(&raw_bgen)
+            .map_err(|err| format!("parse backup generation {}: {err}", bgen_path.display()))?;
+        verify_generation_record_mac(&parsed_bgen, auth_key)?;
+        verify_generation_target(path, &parsed_bgen)?;
+        Some(bgen_path)
+    } else {
+        None
+    };
+
+    install_file_atomically_from_copy(&backup_sym, &symbols_path)?;
+    install_file_atomically_from_copy(&backup_env, &envelope_path)?;
+    if let Some(bgen_path) = &backup_gen {
+        install_file_atomically_from_copy(bgen_path, &gen_path)?;
+    }
+
+    journal.state = MigrationJournalState::RolledBack;
+    journal.updated_unix_ms = now_unix_ms;
+    let rolled_back_bytes = serde_json::to_vec_pretty(&journal)
+        .map_err(|err| format!("serialize rolled-back migration journal: {err}"))?;
+    write_sidecar_file_atomically(&jpath, &rolled_back_bytes)?;
+
+    Ok(MigrationRollbackOutcome {
+        restored_codec: FecCodec::from_envelope_id(Some(&journal.source_codec_id))?,
+        generation_bound: journal.generation_bound,
+        restored_generation_id: journal.source_generation_id,
+        journal_path: jpath,
+    })
 }
 
 #[cfg(test)]

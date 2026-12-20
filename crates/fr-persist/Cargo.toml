@@ -5,6 +5,10 @@ edition = "2024"
 
 [features]
 default = ["upstream-stream-rdb"]
+# Confined read-only legacy `raptorq-1.8.1` sidecar compatibility & migration.
+legacy-raptorq-v1 = ["fr-fec/legacy-raptorq-v1"]
+# Opt-in legacy `raptorq-1.8.1` fixture synthesis for cross-version migration tests.
+legacy-raptorq-v1-fixtures = ["legacy-raptorq-v1", "fr-fec/legacy-raptorq-v1-fixtures"]
 bench-reference = []
 # (frankenredis-aqkvk) Same-source A/B: decode a listpack-encoded hash into owned
 # entries the pre-lever way, so the allocation census can measure both arms from
@@ -20,7 +24,7 @@ perf-ab-quicklist-node-capacity = []
 
 [dependencies]
 fr-config = { version = "0.3.0", path = "../fr-config" }
-fr-fec = { version = "0.3.0", path = "../fr-fec" }
+fr-fec = { version = "0.3.0", path = "../fr-fec", default-features = false }
 fr-protocol = { version = "0.3.0", path = "../fr-protocol" }
 fr-simd = { version = "0.3.0", path = "../fr-simd" }
 

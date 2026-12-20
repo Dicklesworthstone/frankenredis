@@ -158,12 +158,30 @@ fn verify_tracked_artifact_sidecar_clean(path: &std::path::Path, rel: &str) {
     assert!(path.exists(), "artifact missing: {}", path.display());
     let (envelope, symbols) =
         read_sidecar(path).unwrap_or_else(|err| panic!("read sidecar {}: {err}", path.display()));
+    let dialect = fr_fec::describe_envelope_dialect(&envelope)
+        .unwrap_or_else(|err| panic!("inspect dialect {}: {err}", path.display()));
     let outcome = fr_fec::scrub(&envelope, &symbols, NOW);
-    assert!(
-        matches!(outcome, ScrubOutcome::Clean),
-        "expected Clean scrub for {}, got {outcome:?}",
-        path.display()
-    );
+    if dialect.supported_by_this_build {
+        assert!(
+            matches!(outcome, ScrubOutcome::Clean),
+            "expected Clean scrub for {}, got {outcome:?}",
+            path.display()
+        );
+    } else {
+        match outcome {
+            ScrubOutcome::Failed { reason } => {
+                assert!(
+                    reason.contains("legacy-raptorq-v1"),
+                    "legacy sidecar {} must fail closed naming legacy-raptorq-v1, got: {reason}",
+                    path.display()
+                );
+            }
+            other => panic!(
+                "expected fail-closed ScrubOutcome::Failed for legacy sidecar {} without legacy-raptorq-v1, got {other:?}",
+                path.display()
+            ),
+        }
+    }
     let disk_bytes = fs::read(path).expect("read primary artifact");
     assert_eq!(
         fr_fec::sha256_hex(&disk_bytes),
@@ -1217,9 +1235,9 @@ fn dual_codec_raptorq_1_8_1_and_2x_interop_and_mismatch_fail_closed() {
         .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
         .collect();
 
-    // 1. Legacy 1.8.1 encoded artifact decodes and repairs cleanly under dual-codec build.
-    let enc_v1 = fr_fec::encode_artifact_with_codec(
-        "legacy-v1-fixture",
+    // 0. Production encoder MUST refuse to emit legacy raptorq-1.8.1 sidecars.
+    let refuse_legacy_write = fr_fec::encode_artifact_with_codec(
+        "legacy-v1-refused",
         "state",
         &payload,
         6,
@@ -1227,21 +1245,44 @@ fn dual_codec_raptorq_1_8_1_and_2x_interop_and_mismatch_fail_closed() {
         NOW,
         fr_fec::FecCodec::RaptorQ1_8_1,
     )
-    .expect("encode v1");
-    assert_eq!(
-        enc_v1.envelope.codec_id.as_deref(),
-        Some(fr_fec::CODEC_ID_RAPTORQ_1_8_1)
+    .expect_err("production writer must refuse legacy 1.8.1 encoding");
+    assert!(
+        refuse_legacy_write.contains("raptorq-1.8.1")
+            && refuse_legacy_write.contains("raptorq-2.x-rfc6330"),
+        "unexpected refusal message: {refuse_legacy_write}"
     );
-    // Drop 3 source symbols so repair symbols MUST be used by the 1.8.1 decoder!
-    let mut damaged_v1 = enc_v1.symbols.clone();
-    damaged_v1.remove(0);
-    damaged_v1.remove(2);
-    damaged_v1.remove(4);
-    let (rec_v1, proof_v1) =
-        fr_fec::decode_artifact(&enc_v1.envelope, &damaged_v1, "v1 repair drill", NOW + 1)
-            .expect("v1 repair must succeed");
-    assert_eq!(rec_v1, payload);
-    assert_eq!(proof_v1.proof_hash, fr_fec::sha256_hex(&payload));
+
+    // 1. Legacy 1.8.1 fixture repair & cross-codec spoofing (when fixture feature is enabled).
+    #[cfg(feature = "legacy-raptorq-v1-fixtures")]
+    {
+        let enc_v1 =
+            fr_fec::encode_legacy_v1_fixture("legacy-v1-fixture", "state", &payload, 6, 128, NOW)
+                .expect("encode v1 fixture");
+        assert_eq!(
+            enc_v1.envelope.codec_id.as_deref(),
+            Some(fr_fec::CODEC_ID_RAPTORQ_1_8_1)
+        );
+        // Drop 3 source symbols so repair symbols MUST be used by the 1.8.1 decoder!
+        let mut damaged_v1 = enc_v1.symbols.clone();
+        damaged_v1.remove(0);
+        damaged_v1.remove(2);
+        damaged_v1.remove(4);
+        let (rec_v1, proof_v1) =
+            fr_fec::decode_artifact(&enc_v1.envelope, &damaged_v1, "v1 repair drill", NOW + 1)
+                .expect("v1 repair must succeed");
+        assert_eq!(rec_v1, payload);
+        assert_eq!(proof_v1.proof_hash, fr_fec::sha256_hex(&payload));
+
+        // Adversarial cross-codec mismatch: pairing 1.8.1 repair symbols with a 2.x codec_id
+        // MUST fail closed — NEVER silently returning corrupt bytes!
+        let mut spoofed_as_v2 = enc_v1.envelope.clone();
+        spoofed_as_v2.codec_id = Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330.to_string());
+        assert!(
+            fr_fec::decode_artifact(&spoofed_as_v2, &damaged_v1, "spoofed v1->v2", NOW + 4)
+                .is_err(),
+            "1.8.1 repair symbols must fail closed under 2.x decoder"
+        );
+    }
 
     // 2. Default 2.x RFC 6330 encoded artifact stamps CODEC_ID_RAPTORQ_2_RFC6330 and repairs cleanly.
     let enc_v2 = fr_fec::encode_artifact("v2-default", "state", &payload, 6, 128, NOW + 2)
@@ -1260,20 +1301,20 @@ fn dual_codec_raptorq_1_8_1_and_2x_interop_and_mismatch_fail_closed() {
     assert_eq!(rec_v2, payload);
     assert_eq!(proof_v2.proof_hash, fr_fec::sha256_hex(&payload));
 
-    // 3. Adversarial cross-codec mismatch: pairing 1.8.1 repair symbols with a 2.x codec_id
-    //    (and vice versa) MUST fail closed — NEVER silently returning corrupt bytes!
-    let mut spoofed_as_v2 = enc_v1.envelope.clone();
-    spoofed_as_v2.codec_id = Some(fr_fec::CODEC_ID_RAPTORQ_2_RFC6330.to_string());
-    assert!(
-        fr_fec::decode_artifact(&spoofed_as_v2, &damaged_v1, "spoofed v1->v2", NOW + 4).is_err(),
-        "1.8.1 repair symbols must fail closed under 2.x decoder"
-    );
-
+    // 3. Adversarial cross-codec mismatch: pairing 2.x repair symbols with 1.8.1 or unknown
+    //    codec_id MUST fail closed — regardless of whether legacy-raptorq-v1 is compiled!
     let mut spoofed_as_v1 = enc_v2.envelope.clone();
     spoofed_as_v1.codec_id = Some(fr_fec::CODEC_ID_RAPTORQ_1_8_1.to_string());
     assert!(
         fr_fec::decode_artifact(&spoofed_as_v1, &damaged_v2, "spoofed v2->v1", NOW + 5).is_err(),
-        "2.x repair symbols must fail closed under 1.8.1 decoder"
+        "2.x repair symbols must fail closed under 1.8.1 codec_id"
+    );
+
+    let mut unknown_codec = enc_v2.envelope.clone();
+    unknown_codec.codec_id = Some("raptorq-99.0-unknown".to_string());
+    assert!(
+        fr_fec::decode_artifact(&unknown_codec, &damaged_v2, "unknown codec", NOW + 5).is_err(),
+        "unknown codec_id must fail closed"
     );
 
     // 4. Generation-bound codec_id rollover & tamper rejection.
@@ -1858,4 +1899,154 @@ fn rfc6330_recovery_failure_bounds_and_configurable_overhead_ratio() {
     assert_eq!(fs::read(&primary).expect("repaired primary"), original);
     assert!(std::path::Path::new(&proof.preserved_corrupt_primary_path).is_file());
     assert!(std::path::Path::new(&proof.proof_path).is_file());
+}
+
+#[test]
+fn cli_inspect_and_migrate_end_to_end() {
+    let dir = unique_gen_dir("cli-inspect-migrate");
+    let primary = dir.join("snapshot.rdb");
+    let payload: Vec<u8> = (0..4096_u32)
+        .map(|i| ((i.wrapping_mul(41) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+    fs::write(&primary, &payload).expect("write primary");
+
+    // 1. Create a 2.x generation-bound sidecar via CLI and inspect its dialect JSON.
+    let sidecar_out = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+        .args([
+            "sidecar",
+            "--type",
+            "state",
+            "--repair-symbols",
+            "6",
+            "--symbol-size",
+            "128",
+            "--generation-bound",
+        ])
+        .arg(&primary)
+        .output()
+        .expect("run fr-fec sidecar");
+    assert!(
+        sidecar_out.status.success(),
+        "fr-fec sidecar failed: {}",
+        String::from_utf8_lossy(&sidecar_out.stderr)
+    );
+
+    let inspect_out = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+        .arg("inspect")
+        .arg(&primary)
+        .output()
+        .expect("run fr-fec inspect");
+    assert!(
+        inspect_out.status.success(),
+        "fr-fec inspect failed: {}",
+        String::from_utf8_lossy(&inspect_out.stderr)
+    );
+    let dialect: fr_fec::FecWireDialect =
+        serde_json::from_slice(&inspect_out.stdout).expect("parse inspect JSON");
+    assert_eq!(dialect.codec, fr_fec::FecCodec::RaptorQ2Rfc6330);
+    assert!(dialect.generation_bound);
+    assert!(!dialect.legacy_decoder_required);
+    assert!(dialect.supported_by_this_build);
+
+    // 2. Migrating an already-current 2.x sidecar via CLI is an idempotent no-op.
+    let noop_out = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+        .arg("migrate")
+        .arg(&primary)
+        .output()
+        .expect("run fr-fec migrate noop");
+    assert!(
+        noop_out.status.success(),
+        "fr-fec migrate noop failed: {}",
+        String::from_utf8_lossy(&noop_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&noop_out.stdout).contains("AlreadyCurrent"),
+        "expected AlreadyCurrent, got: {}",
+        String::from_utf8_lossy(&noop_out.stdout)
+    );
+
+    // 3. Under legacy-raptorq-v1-fixtures, verify CLI migrates a legacy 1.8.1 sidecar cleanly
+    //    and handles `--rollback` after an interrupted cutover!
+    #[cfg(feature = "legacy-raptorq-v1-fixtures")]
+    {
+        let legacy_dir = unique_gen_dir("cli-legacy-migrate");
+        let legacy_primary = legacy_dir.join("legacy.rdb");
+        fs::write(&legacy_primary, &payload).expect("write legacy primary");
+        let key = fr_fec::load_or_create_generation_auth_key(&legacy_dir).expect("key");
+        fr_fec::write_legacy_v1_generation_bound_sidecar_fixture(
+            &legacy_primary,
+            "state",
+            6,
+            128,
+            true,
+            &key,
+            NOW,
+        )
+        .expect("write legacy 1.8.1 fixture");
+
+        let insp = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+            .arg("inspect")
+            .arg(&legacy_primary)
+            .output()
+            .expect("inspect legacy");
+        assert!(insp.status.success());
+        let leg_dialect: fr_fec::FecWireDialect =
+            serde_json::from_slice(&insp.stdout).expect("parse legacy dialect");
+        assert_eq!(leg_dialect.codec, fr_fec::FecCodec::RaptorQ1_8_1);
+        assert!(leg_dialect.legacy_decoder_required);
+
+        // Interrupt mid-cutover, then use CLI `migrate --rollback` to reopen old legacy side!
+        let _ = fr_fec::migrate_sidecar_to_current_codec_with_hook(
+            &legacy_primary,
+            Some(&key),
+            fr_fec::MigrationOptions::default(),
+            NOW + 1,
+            |step| {
+                if step == fr_fec::MigrationTransitionStep::PublishEnvelope {
+                    Err(std::io::Error::other("cli crash test"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("interrupted cutover");
+
+        let rb_out = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+            .args(["migrate", "--rollback"])
+            .arg(&legacy_primary)
+            .output()
+            .expect("run fr-fec migrate --rollback");
+        assert!(
+            rb_out.status.success(),
+            "fr-fec migrate --rollback failed: {}",
+            String::from_utf8_lossy(&rb_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&rb_out.stdout).contains("ROLLBACK OK"));
+
+        // Now complete full CLI migration to 2.x and verify-gate!
+        let mig_out = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+            .arg("migrate")
+            .arg(&legacy_primary)
+            .output()
+            .expect("run fr-fec migrate");
+        assert!(
+            mig_out.status.success(),
+            "fr-fec migrate failed: {}",
+            String::from_utf8_lossy(&mig_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&mig_out.stdout).contains("target_codec=raptorq-2.x-rfc6330")
+        );
+
+        let gate_out = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+            .args(["verify-gate", "--generation-bound"])
+            .arg(&legacy_primary)
+            .output()
+            .expect("run verify-gate after migrate");
+        assert!(
+            gate_out.status.success(),
+            "verify-gate after migrate failed: {}",
+            String::from_utf8_lossy(&gate_out.stderr)
+        );
+    }
 }

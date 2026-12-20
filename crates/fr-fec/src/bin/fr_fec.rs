@@ -6,14 +6,18 @@
 //! - `fr-fec verify-gate [--generation-bound] <paths...>`
 //! - `fr-fec recover --output <new-directory> <artifact>`
 //! - `fr-fec recover --in-place <artifact>`
+//! - `fr-fec inspect <paths...>`
+//! - `fr-fec migrate [--chunk-size <bytes>] [--rollback] <paths...>`
 //! - `fr-fec retire-superseded <paths...>`
 #![forbid(unsafe_code)]
 
 use fr_fec::{
-    ChunkedEncodeOptions, ScrubOutcome, load_existing_generation_auth_key,
-    load_or_create_generation_auth_key, recover_sidecar_in_place, recover_sidecar_to_directory,
-    retire_superseded_sidecar, scrub_sidecar, verify_generation_bound_sidecar_gate,
-    verify_sidecar_gate, write_generation_bound_sidecar, write_sidecar, write_sidecar_chunked,
+    ChunkedEncodeOptions, MigrationOptions, ScrubOutcome, describe_envelope_dialect,
+    envelope_from_json, load_existing_generation_auth_key, load_or_create_generation_auth_key,
+    migrate_sidecar_to_current_codec, recover_sidecar_in_place, recover_sidecar_to_directory,
+    retire_superseded_sidecar, rollback_interrupted_migration, scrub_sidecar, sidecar_paths,
+    verify_generation_bound_sidecar_gate, verify_sidecar_gate, write_generation_bound_sidecar,
+    write_sidecar, write_sidecar_chunked,
 };
 use std::path::Path;
 use std::time::SystemTime;
@@ -30,6 +34,8 @@ fn is_sidecar_file(path: &Path) -> bool {
     s.ends_with(".envelope.json")
         || s.ends_with(".symbols")
         || s.ends_with(".generation.json")
+        || s.ends_with(".migration-journal.json")
+        || s.contains(".legacy-v1-backup.")
         || s.contains(".recovery-proof.")
 }
 
@@ -39,6 +45,8 @@ fn print_usage() {
   fr-fec sidecar [--type <benchmark|conformance|manifest|ledger|state>] [--repair-symbols <N>] [--symbol-size <S>] [--chunk-size <bytes>] [--generation-bound] <paths...>
   fr-fec scrub <paths...>
   fr-fec verify-gate [--generation-bound] <paths...>
+  fr-fec inspect <paths...>
+  fr-fec migrate [--chunk-size <bytes>] [--rollback] <paths...>
   fr-fec recover --output <new-directory> <artifact>
   fr-fec recover --in-place <artifact>
   fr-fec retire-superseded <paths...>
@@ -309,6 +317,119 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         },
+        "inspect" => {
+            if args.len() < 2 {
+                eprintln!("error: no paths specified for inspect");
+                std::process::exit(1);
+            }
+            let mut any_failed = false;
+            for p in &args[1..] {
+                let path = Path::new(p);
+                if is_sidecar_file(path) {
+                    continue;
+                }
+                let (env_path, _) = sidecar_paths(path);
+                let result = std::fs::read_to_string(&env_path)
+                    .map_err(|err| format!("read envelope {}: {err}", env_path.display()))
+                    .and_then(|raw| envelope_from_json(&raw))
+                    .and_then(|env| describe_envelope_dialect(&env));
+                match result {
+                    Ok(dialect) => {
+                        let rendered = serde_json::to_string_pretty(&dialect)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        println!("{rendered}");
+                    }
+                    Err(err) => {
+                        eprintln!("inspect FAILED for {}: {err}", path.display());
+                        any_failed = true;
+                    }
+                }
+            }
+            if any_failed {
+                std::process::exit(1);
+            }
+        }
+        "migrate" => {
+            let mut chunk_size: Option<u64> = None;
+            let mut rollback = false;
+            let mut paths = Vec::new();
+            let mut idx = 1;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--chunk-size" => {
+                        idx += 1;
+                        if idx >= args.len() {
+                            eprintln!("error: --chunk-size requires a value");
+                            std::process::exit(1);
+                        }
+                        chunk_size =
+                            Some(args[idx].parse().map_err(|_| {
+                                format!("invalid --chunk-size value '{}'", args[idx])
+                            })?);
+                    }
+                    "--rollback" => {
+                        rollback = true;
+                    }
+                    path => paths.push(path.to_string()),
+                }
+                idx += 1;
+            }
+            if paths.is_empty() {
+                eprintln!("error: no paths specified for migrate");
+                std::process::exit(1);
+            }
+            let mut any_failed = false;
+            for p in &paths {
+                let path = Path::new(p);
+                if is_sidecar_file(path) {
+                    continue;
+                }
+                if rollback {
+                    match rollback_interrupted_migration(path, None, now) {
+                        Ok(outcome) => {
+                            println!(
+                                "migrate ROLLBACK OK: {} (restored_codec={}, generation_bound={}, restored_generation_id={:?}, journal={})",
+                                path.display(),
+                                outcome.restored_codec.as_str(),
+                                outcome.generation_bound,
+                                outcome.restored_generation_id,
+                                outcome.journal_path.display(),
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("migrate ROLLBACK FAILED for {}: {err}", path.display());
+                            any_failed = true;
+                        }
+                    }
+                } else {
+                    let options = MigrationOptions {
+                        chunk_size_override: chunk_size,
+                        ..MigrationOptions::default()
+                    };
+                    match migrate_sidecar_to_current_codec(path, None, options, now) {
+                        Ok(outcome) => {
+                            println!(
+                                "migrate OK: {} (status={:?}, source_codec={}, target_codec={}, generation_bound={}, prev_gen={:?}, curr_gen={:?})",
+                                path.display(),
+                                outcome.status,
+                                outcome.source_codec.as_str(),
+                                outcome.target_codec.as_str(),
+                                outcome.generation_bound,
+                                outcome.previous_generation_id,
+                                outcome.current_generation_id,
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("migrate FAILED for {}: {err}", path.display());
+                            any_failed = true;
+                        }
+                    }
+                }
+            }
+            if any_failed {
+                std::process::exit(1);
+            }
+        }
         "retire-superseded" => {
             if args.len() < 2 {
                 eprintln!("error: no paths specified for retire-superseded");

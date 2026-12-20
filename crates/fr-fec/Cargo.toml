@@ -4,10 +4,22 @@ version = "0.3.0"
 edition = "2024"
 description = "RaptorQ-Everywhere durability sidecar: systematic FEC encode/scrub/decode for FrankenRedis evidence artifacts (spec §9/§19)."
 
+[features]
+# Default is a pure single-codec production build containing ONLY `raptorq 2.0.2`
+# (RFC 6330). Enable `legacy-raptorq-v1` explicitly for read-only legacy
+# `raptorq-1.8.1` (and pre-`codec_id`) compatibility and sidecar migration.
+default = []
+# Confined read-only decoder & migration path for legacy `raptorq-1.8.1` sidecars.
+# Production writers NEVER emit `raptorq-1.8.1` even when this feature is enabled.
+legacy-raptorq-v1 = ["dep:raptorq_v1"]
+# Opt-in test/drill fixture synthesizer for generating legacy `raptorq-1.8.1`
+# sidecars in cross-version interop and migration tests. Never enabled in production.
+legacy-raptorq-v1-fixtures = ["legacy-raptorq-v1"]
+
 [dependencies]
 fr-config = { path = "../fr-config" }
 raptorq.workspace = true
-raptorq_v1.workspace = true
+raptorq_v1 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true

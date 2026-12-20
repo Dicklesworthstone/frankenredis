@@ -212,6 +212,25 @@ fn golden_manifests_raptorq_sidecars_scrub_clean() {
     let golden_dir = manifest_dir.join("tests/golden");
     let fuzz_manifest_dir = manifest_dir.join("../../fuzz/corpus/fuzz_aof_manifest_parser");
 
+    let assert_sidecar_gate = |path: &std::path::Path| {
+        let gate_res = fr_fec::verify_sidecar_gate(path, 1_788_700_000_000);
+        if fr_fec::LEGACY_RAPTORQ_V1_COMPILED {
+            assert!(
+                gate_res.is_ok(),
+                "gate check for {} failed: {:?}",
+                path.display(),
+                gate_res
+            );
+        } else {
+            let err = gate_res.expect_err("legacy 1.8.1 golden must fail closed without compat");
+            assert!(
+                err.contains("legacy-raptorq-v1"),
+                "legacy golden {} error must name legacy-raptorq-v1, got: {err}",
+                path.display()
+            );
+        }
+    };
+
     let mut checked = 0;
     for entry in fs::read_dir(&golden_dir).expect("read golden dir") {
         let entry = entry.expect("golden entry");
@@ -219,8 +238,7 @@ fn golden_manifests_raptorq_sidecars_scrub_clean() {
         if path.is_file() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with("manifest_") && name.ends_with(".golden") {
-                let gate_res = fr_fec::verify_sidecar_gate(&path, 1_788_700_000_000);
-                assert!(gate_res.is_ok(), "gate check for {}", path.display());
+                assert_sidecar_gate(&path);
                 checked += 1;
             }
         }
@@ -234,8 +252,7 @@ fn golden_manifests_raptorq_sidecars_scrub_clean() {
         if path.is_file() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.ends_with(".manifest") {
-                let gate_res = fr_fec::verify_sidecar_gate(&path, 1_788_700_000_000);
-                assert!(gate_res.is_ok(), "gate check for {}", path.display());
+                assert_sidecar_gate(&path);
                 fuzz_checked += 1;
             }
         }

@@ -19,7 +19,7 @@ fr-store = { path = "../fr-store" }
 fr-config = { path = "../fr-config" }
 fr-protocol = { path = "../fr-protocol" }
 fr-repl = { path = "../fr-repl" }
-fr-persist = { path = "../fr-persist" }
+fr-persist = { path = "../fr-persist", default-features = false, features = ["upstream-stream-rdb"] }
 fr-command = { path = "../fr-command" }
 fr-eventloop = { path = "../fr-eventloop" }
 fr-uring = { path = "../fr-uring", optional = true }
@@ -31,10 +31,14 @@ tikv-jemallocator = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 
 [features]
-# mimalloc + host-fork by default; disable with `--no-default-features` for the
+# mimalloc + host-fork by default (single production RaptorQ 2.0.2 codec, zero
+# `raptorq 1.8.1` dependency); disable with `--no-default-features` for the
 # portable route (Rust std system allocator + fork-free bounded snapshot view).
+# Opt in to `--features legacy-raptorq-v1` only when in-process decoding of
+# historical `raptorq-1.8.1` sidecars is needed prior to offline migration.
 default = ["mimalloc", "host-fork"]
 host-fork = ["fr-runtime/host-fork"]
+legacy-raptorq-v1 = ["fr-persist/legacy-raptorq-v1", "fr-runtime/legacy-raptorq-v1"]
 # io_uring multishot receive and batched write submission. Default OFF.
 #
 # A 2026-07-25 `perf trace -s` census at `-P1 -c50` found one `sendto` per
