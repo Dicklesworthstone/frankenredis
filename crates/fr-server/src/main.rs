@@ -23,6 +23,13 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(feature = "mimalloc")]
+const ACTIVE_ALLOCATOR_NAME: &str = "mimalloc";
+#[cfg(feature = "jemalloc")]
+const ACTIVE_ALLOCATOR_NAME: &str = "jemalloc";
+#[cfg(not(any(feature = "mimalloc", feature = "jemalloc")))]
+const ACTIVE_ALLOCATOR_NAME: &str = "std-system";
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
@@ -5506,6 +5513,11 @@ OPTIONS:\n\
   --user <USERNAME> [RULE ...]  Declare an ACL user at startup (repeat per user)\n\
   --aof <PATH>               AOF persistence file path (enables persistence)\n\
   --rdb <PATH>               RDB snapshot file path (enables SAVE/BGSAVE snapshots)\n\
+  --snapshot-strategy <MODE> Snapshot strategy: host-fork | bounded-view (default: build capability)\n\
+  --snapshot-memory-budget <BYTES>  Max live temp memory for bounded-view snapshots\n\
+  --snapshot-io-budget <BYTES>      Max encoded bytes per step for bounded-view snapshots\n\
+  --snapshot-io-chunk <BYTES>       Max staging chunk bytes before flush for bounded-view snapshots\n\
+  --snapshot-max-entries-per-step <N>  Max entries per step for bounded-view snapshots\n\
   --replicaof <HOST> <PORT>  Configure this server as a replica of the given primary\n\
   --masteruser <USERNAME>    Authenticate to the configured primary as this ACL user\n\
   --masterauth <PASSWORD>    Authenticate to the configured primary with this password\n\
@@ -6139,6 +6151,11 @@ fn main() -> ExitCode {
     let mut cli_masterauth = false;
     let mut cli_aof = false;
     let mut cli_rdb = false;
+    let mut cli_snapshot_strategy: Option<fr_runtime::SnapshotStrategy> = None;
+    let mut cli_snapshot_memory_budget: Option<usize> = None;
+    let mut cli_snapshot_io_budget: Option<usize> = None;
+    let mut cli_snapshot_io_chunk: Option<usize> = None;
+    let mut cli_snapshot_max_entries_per_step: Option<usize> = None;
     let mut cli_enable_debug_command: Option<String> = None;
     let mut cli_enable_hash_field_ttl: Option<String> = None;
     let mut cli_acl_users = Vec::new();
@@ -6223,6 +6240,91 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
                 rdb_path = Some(args[i].clone());
+            }
+            "--snapshot-strategy" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!(
+                        "error: --snapshot-strategy requires a value (host-fork or bounded-view)"
+                    );
+                    return ExitCode::from(1);
+                }
+                let Some(strategy) = fr_runtime::SnapshotStrategy::parse(&args[i]) else {
+                    eprintln!(
+                        "error: invalid --snapshot-strategy '{}' (expected: host-fork or bounded-view)",
+                        args[i]
+                    );
+                    return ExitCode::from(1);
+                };
+                cli_snapshot_strategy = Some(strategy);
+            }
+            "--snapshot-memory-budget" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --snapshot-memory-budget requires a positive byte count");
+                    return ExitCode::from(1);
+                }
+                match args[i].parse::<usize>() {
+                    Ok(v) if v > 0 => cli_snapshot_memory_budget = Some(v),
+                    _ => {
+                        eprintln!(
+                            "error: --snapshot-memory-budget must be a positive integer, got '{}'",
+                            args[i]
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "--snapshot-io-budget" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --snapshot-io-budget requires a positive byte count");
+                    return ExitCode::from(1);
+                }
+                match args[i].parse::<usize>() {
+                    Ok(v) if v > 0 => cli_snapshot_io_budget = Some(v),
+                    _ => {
+                        eprintln!(
+                            "error: --snapshot-io-budget must be a positive integer, got '{}'",
+                            args[i]
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "--snapshot-io-chunk" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --snapshot-io-chunk requires a positive byte count");
+                    return ExitCode::from(1);
+                }
+                match args[i].parse::<usize>() {
+                    Ok(v) if v > 0 => cli_snapshot_io_chunk = Some(v),
+                    _ => {
+                        eprintln!(
+                            "error: --snapshot-io-chunk must be a positive integer, got '{}'",
+                            args[i]
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            "--snapshot-max-entries-per-step" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --snapshot-max-entries-per-step requires a positive integer");
+                    return ExitCode::from(1);
+                }
+                match args[i].parse::<usize>() {
+                    Ok(v) if v > 0 => cli_snapshot_max_entries_per_step = Some(v),
+                    _ => {
+                        eprintln!(
+                            "error: --snapshot-max-entries-per-step must be a positive integer, got '{}'",
+                            args[i]
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
             }
             "--config" => {
                 i += 1;
@@ -6822,6 +6924,32 @@ fn main() -> ExitCode {
         }
     }
     runtime.set_require_single_threaded_fork(true);
+    if let Some(strategy) = cli_snapshot_strategy
+        && let Err(err) = runtime.set_snapshot_strategy(strategy)
+    {
+        eprintln!("error: --snapshot-strategy {}: {err}", strategy.as_str());
+        return ExitCode::from(1);
+    }
+    if cli_snapshot_memory_budget.is_some()
+        || cli_snapshot_io_budget.is_some()
+        || cli_snapshot_io_chunk.is_some()
+        || cli_snapshot_max_entries_per_step.is_some()
+    {
+        let mut budget = runtime.snapshot_budget();
+        if let Some(v) = cli_snapshot_memory_budget {
+            budget.memory_budget_bytes = v;
+        }
+        if let Some(v) = cli_snapshot_io_budget {
+            budget.io_budget_bytes_per_step = v;
+        }
+        if let Some(v) = cli_snapshot_io_chunk {
+            budget.io_chunk_bytes = v;
+        }
+        if let Some(v) = cli_snapshot_max_entries_per_step {
+            budget.max_entries_per_step = v;
+        }
+        runtime.set_snapshot_budget(budget);
+    }
     runtime.set_cluster_enabled(config_cluster_enabled);
     let cluster_dir = cli_passthrough
         .iter()
@@ -7220,6 +7348,16 @@ fn main() -> ExitCode {
     eprintln!(
         "info: listener security: effective_transport={effective_listener_security} (native wire TLS disabled; terminate TLS in stunnel, spiped, or a TLS reverse proxy and isolate this plaintext backend to loopback, a private Unix socket, or a firewalled private network)"
     );
+    let active_snap_budget = runtime.snapshot_budget();
+    eprintln!(
+        "info: persistence runtime: snapshot_strategy={}, host_fork_compiled={}, allocator={ACTIVE_ALLOCATOR_NAME}, memory_budget_bytes={}, io_budget_bytes_per_step={}, io_chunk_bytes={}, max_entries_per_step={}",
+        runtime.snapshot_strategy().as_str(),
+        fr_runtime::HOST_FORK_COMPILED,
+        active_snap_budget.memory_budget_bytes,
+        active_snap_budget.io_budget_bytes_per_step,
+        active_snap_budget.io_chunk_bytes,
+        active_snap_budget.max_entries_per_step,
+    );
 
     let mut events = Events::with_capacity(1024);
     let mut clients: ClientMap = ClientMap::default();
@@ -7410,12 +7548,14 @@ fn main() -> ExitCode {
             eprintln!("info: Received {label} scheduling shutdown...");
             runtime.request_signal_shutdown(sig, now_ms());
         }
-        let poll_timeout =
-            if runtime.server.shutdown_requested && runtime.server.shutdown_deadline_ms.is_none() {
-                Some(std::time::Duration::from_millis(0))
-            } else {
-                poll_timeout
-            };
+        let poll_timeout = if (runtime.server.shutdown_requested
+            && runtime.server.shutdown_deadline_ms.is_none())
+            || runtime.has_active_bounded_snapshot()
+        {
+            Some(std::time::Duration::from_millis(0))
+        } else {
+            poll_timeout
+        };
 
         if let Err(e) = poll.poll(&mut events, poll_timeout) {
             if e.kind() == ErrorKind::Interrupted {

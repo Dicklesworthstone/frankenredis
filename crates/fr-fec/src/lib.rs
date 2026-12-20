@@ -437,6 +437,33 @@ pub fn sha256_hex(data: &[u8]) -> String {
     format!("sha256:{}", hex::encode(digest))
 }
 
+/// Incremental SHA-256 accumulator formatted identically to [`sha256_hex`].
+///
+/// Lets streaming snapshot writers compute the primary digest chunk-by-chunk
+/// without holding the full serialized artifact in RAM or re-reading it from disk.
+#[derive(Clone, Debug, Default)]
+pub struct StreamingSha256 {
+    inner: Sha256,
+}
+
+impl StreamingSha256 {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Sha256::new(),
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    #[must_use]
+    pub fn finalize_hex(self) -> String {
+        format!("sha256:{}", hex::encode(self.inner.finalize()))
+    }
+}
+
 /// Pure-Rust RFC 2104 HMAC-SHA256 formatted as `"hmac-sha256:<hex>"`.
 #[must_use]
 pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
@@ -3860,5 +3887,18 @@ mod encoding_tests {
         let (source, _) =
             decode_artifact(&encoded.envelope, &encoded.symbols, "aligned", NOW).expect("decode");
         assert_eq!(source, data);
+    }
+
+    #[test]
+    fn streaming_sha256_matches_one_shot_across_chunk_splits() {
+        let payload: Vec<u8> = (0..4096_u32).map(|i| i.wrapping_mul(31) as u8).collect();
+        let expected = sha256_hex(&payload);
+        for chunk_size in [1usize, 7, 63, 64, 65, 513] {
+            let mut hasher = StreamingSha256::new();
+            for chunk in payload.chunks(chunk_size) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finalize_hex(), expected);
+        }
     }
 }

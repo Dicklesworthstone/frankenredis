@@ -788,6 +788,7 @@ impl<T: TransportEndpoint> HostedServerDriver<T> {
             || !self.runtime.server.ready_keys.is_empty()
             || self.runtime.pending_client_unblocks_len() > 0
             || !self.runtime.server.pending_client_kills.is_empty()
+            || self.runtime.has_active_bounded_snapshot()
             || self
                 .connections
                 .values()
@@ -998,7 +999,7 @@ impl<T: TransportEndpoint> HostedServerDriver<T> {
         self.apply_pending_unblocks(now_ms, &mut report);
         self.apply_pending_kills();
 
-        // 6. Active key expiration on deterministic clock cadence.
+        // 6. Active key expiration and bounded persistence progress on deterministic clock cadence.
         let cron_interval_ms = (1000u64 / self.runtime.server_hz().max(1)).max(1);
         if now_ms.saturating_sub(self.last_expire_ms) >= cron_interval_ms {
             let _ = self
@@ -1006,6 +1007,8 @@ impl<T: TransportEndpoint> HostedServerDriver<T> {
                 .run_active_expire_cycle(now_ms, ActiveExpireCycleKind::Slow);
             self.last_expire_ms = now_ms;
         }
+        self.runtime.check_child_processes(now_ms);
+        self.runtime.flush_aof_to_disk(now_ms);
 
         // 7. Reap fully drained or aborted connections and sync INFO counters.
         self.reap_closed_connections(&mut report);

@@ -303,13 +303,13 @@ fn aof_record(parts: &[&[u8]]) -> AofRecord {
 
 fn settle_aof_rewrite_at(runtime: &mut Runtime, now_ms: u64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while runtime.server.aof_rewrite_pid.is_some() || runtime.server.aof_rewrite_scheduled {
+    while runtime.has_active_aof_rewrite() || runtime.server.aof_rewrite_scheduled {
         runtime.check_child_processes(now_ms);
         assert!(
             std::time::Instant::now() < deadline,
             "AOF rewrite did not finish"
         );
-        if runtime.server.aof_rewrite_pid.is_some() || runtime.server.aof_rewrite_scheduled {
+        if runtime.has_active_aof_rewrite() || runtime.server.aof_rewrite_scheduled {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -555,7 +555,7 @@ fn background_aof_rewrite_preserves_live_writes_before_and_after_publication() {
             rt.execute_frame(command(&[b"BGREWRITEAOF"]), 1000),
             RespFrame::SimpleString("Background append only file rewriting started".to_string())
         );
-        assert!(rt.server.aof_rewrite_pid.is_some());
+        assert!(rt.has_active_aof_rewrite());
         let RespFrame::BulkString(Some(info)) =
             rt.execute_frame(command(&[b"INFO", b"persistence"]), 1000)
         else {
@@ -669,7 +669,7 @@ fn debug_loadaof_during_rewrite_keeps_the_new_incremental_database_context() {
         rt.execute_frame(command(&[b"BGREWRITEAOF"]), 1000),
         RespFrame::SimpleString("Background append only file rewriting started".to_string())
     );
-    assert!(rt.server.aof_rewrite_pid.is_some());
+    assert!(rt.has_active_aof_rewrite());
     assert_eq!(
         rt.execute_frame(command(&[b"DEBUG", b"LOADAOF"]), 1100),
         RespFrame::SimpleString("OK".to_string())
@@ -767,12 +767,12 @@ fn debug_reload_during_rewrite_rebases_aof_on_the_restored_snapshot() {
         rt.execute_frame(command(&[b"BGREWRITEAOF"]), 1000),
         RespFrame::SimpleString("Background append only file rewriting started".to_string())
     );
-    assert!(rt.server.aof_rewrite_pid.is_some());
+    assert!(rt.has_active_aof_rewrite());
     assert_eq!(
         rt.execute_frame(command(&[b"DEBUG", b"RELOAD", b"NOSAVE"]), 1100),
         RespFrame::SimpleString("OK".to_string())
     );
-    assert!(rt.server.aof_rewrite_pid.is_none());
+    assert!(!rt.has_active_aof_rewrite());
     assert_eq!(
         rt.execute_frame(command(&[b"GET", b"snapshot"]), 1100),
         RespFrame::BulkString(Some(b"old".to_vec()))
@@ -816,7 +816,7 @@ fn enabling_aof_during_an_offline_rewrite_includes_later_writes() {
         rt.execute_frame(command(&[b"BGREWRITEAOF"]), 1000),
         RespFrame::SimpleString("Background append only file rewriting started".to_string())
     );
-    assert!(rt.server.aof_rewrite_pid.is_some());
+    assert!(rt.has_active_aof_rewrite());
     assert_eq!(
         rt.execute_frame(command(&[b"INCR", b"counter"]), 1100),
         RespFrame::Integer(42)

@@ -692,6 +692,17 @@ impl AofRewriteGeneration {
             .join(format!("{}.{}.base.{suffix}", self.basename, self.sequence))
     }
 
+    /// Reserved base path for this AOF rewrite generation.
+    #[must_use]
+    pub fn target_base_path(&self, rdb_preamble: bool) -> PathBuf {
+        self.base_path(rdb_preamble)
+    }
+
+    /// Verify that the live manifest still matches this rewrite's bridge lease.
+    pub fn check_manifest_lease(&self) -> Result<(), PersistError> {
+        self.validate_manifest_lease()
+    }
+
     fn validate_manifest_lease(&self) -> Result<(), PersistError> {
         let manifest_path = self.directory.join(format!("{}.manifest", self.basename));
         if read_aof_manifest_file(&manifest_path)? != self.bridge_manifest {
@@ -1572,6 +1583,14 @@ impl AofRecord {
             }
         }
         Ok(Self { argv })
+    }
+}
+
+/// Encode a single command argv slice as a RESP multibulk record directly into `out`.
+pub fn encode_aof_argv_into(out: &mut Vec<u8>, argv: &[Vec<u8>]) {
+    fr_protocol::encode_aggregate_header(argv.len(), false, out);
+    for arg in argv {
+        fr_protocol::encode_bulk_string_slice(Some(arg), false, out);
     }
 }
 
@@ -3222,17 +3241,19 @@ pub fn crc64_redis(data: &[u8]) -> u64 {
     crc64_redis_slice_table(data)
 }
 
-/// Slice-by-16 table CRC-64/Jones — the `< threshold` / no-`pclmulqdq` arm of [`crc64_redis`], and
-/// the ORIG reference for the pclmul-vs-table threshold A/B in `benches/crc64_threshold.rs`.
-/// Byte-identical to [`crc64_redis`] (and to `fr_simd::crc64`) for every input.
-#[doc(hidden)]
+/// Incremental Redis CRC-64/Jones update over `data`, continuing from `initial_crc`.
+///
+/// Byte-for-byte identical to [`crc64_redis`] across arbitrary chunk boundaries.
 #[must_use]
-pub fn crc64_redis_slice_table(data: &[u8]) -> u64 {
-    let mut crc = 0_u64;
+pub fn crc64_redis_update(mut crc: u64, data: &[u8]) -> u64 {
     let (chunks, remainder) = data.as_chunks::<16>();
     for chunk in chunks {
-        let one = u64::from_le_bytes(chunk[0..8].try_into().unwrap()) ^ crc;
-        let two = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let one = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) ^ crc;
+        let two = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
         crc = CRC64_REDIS_SLICE[15][(one & 0xff) as usize]
             ^ CRC64_REDIS_SLICE[14][((one >> 8) & 0xff) as usize]
             ^ CRC64_REDIS_SLICE[13][((one >> 16) & 0xff) as usize]
@@ -3254,6 +3275,37 @@ pub fn crc64_redis_slice_table(data: &[u8]) -> u64 {
         crc = (crc >> 8) ^ CRC64_REDIS_SLICE[0][((crc as u8) ^ byte) as usize];
     }
     crc
+}
+
+/// Streaming Redis CRC-64/Jones accumulator for bounded chunk-by-chunk RDB writers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Crc64Hasher {
+    crc: u64,
+}
+
+impl Crc64Hasher {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { crc: 0 }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.crc = crc64_redis_update(self.crc, data);
+    }
+
+    #[must_use]
+    pub const fn finalize(self) -> u64 {
+        self.crc
+    }
+}
+
+/// Slice-by-16 table CRC-64/Jones — the `< threshold` / no-`pclmulqdq` arm of [`crc64_redis`], and
+/// the ORIG reference for the pclmul-vs-table threshold A/B in `benches/crc64_threshold.rs`.
+/// Byte-identical to [`crc64_redis`] (and to `fr_simd::crc64`) for every input.
+#[doc(hidden)]
+#[must_use]
+pub fn crc64_redis_slice_table(data: &[u8]) -> u64 {
+    crc64_redis_update(0, data)
 }
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
@@ -3788,6 +3840,103 @@ impl RdbStreamEncoder {
 
     pub fn write_entry_ref(&mut self, entry: &RdbEntryRef<'_>) {
         encode_rdb_entry_borrowed(&mut self.buf, entry, &self.options, self.compress);
+    }
+
+    /// Construct a bounded streaming encoder sized for `chunk_cap` rather than
+    /// pre-allocating a buffer for the entire keyspace.
+    #[must_use]
+    pub fn new_streaming(
+        chunk_cap: usize,
+        aux: &[(&str, &str)],
+        functions: &[&[u8]],
+        thresholds: CompactRdbThresholds,
+        compress: bool,
+    ) -> Self {
+        let initial_cap = chunk_cap.clamp(128, 1024 * 1024);
+        let mut buf = Vec::with_capacity(initial_cap);
+        buf.extend_from_slice(&RDB_MAGIC_HEADER);
+
+        for (key, value) in aux {
+            encode_rdb_aux_field(&mut buf, key, value, compress);
+        }
+        for code in functions {
+            buf.push(RDB_OPCODE_FUNCTION2);
+            rdb_encode_string_with(&mut buf, code, compress);
+        }
+
+        Self {
+            buf,
+            lp_scratch: Vec::with_capacity(256),
+            score_scratch: Vec::with_capacity(32),
+            options: RdbEncodeOptions {
+                compact: Some(thresholds),
+            },
+            compress,
+        }
+    }
+
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[must_use]
+    pub fn buffer_memory_bytes(&self) -> usize {
+        self.buf
+            .capacity()
+            .saturating_add(self.lp_scratch.capacity())
+            .saturating_add(self.score_scratch.capacity())
+    }
+
+    /// Flush currently buffered RDB bytes to `sink`, clearing `buf` and capping
+    /// retained scratch capacity to `max_retain_cap` (floored at 4 KiB).
+    pub fn flush_buffer_into<E>(
+        &mut self,
+        max_retain_cap: usize,
+        mut sink: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        if self.buf.is_empty() {
+            return Ok(0);
+        }
+        let written = self.buf.len();
+        sink(&self.buf)?;
+        self.buf.clear();
+        let retain = max_retain_cap.max(4096);
+        if self.buf.capacity() > retain {
+            self.buf.shrink_to(retain);
+        }
+        if self.lp_scratch.capacity() > retain {
+            self.lp_scratch.clear();
+            self.lp_scratch.shrink_to(retain);
+        }
+        Ok(written)
+    }
+
+    /// Release all internal encoder buffers so live temporary memory drops to zero.
+    pub fn release_buffers(&mut self) {
+        self.buf = Vec::new();
+        self.lp_scratch = Vec::new();
+        self.score_scratch = Vec::new();
+    }
+
+    /// Build the final 9-byte RDB EOF + little-endian CRC-64 trailer given the
+    /// running CRC-64 over all bytes written prior to EOF.
+    #[must_use]
+    pub fn rdb_eof_trailer(checksum_enabled: bool, running_crc: u64) -> [u8; 9] {
+        let crc_with_eof = crc64_redis_update(running_crc, &[RDB_OPCODE_EOF]);
+        let final_crc = if checksum_enabled { crc_with_eof } else { 0 };
+        let le = final_crc.to_le_bytes();
+        [
+            RDB_OPCODE_EOF,
+            le[0],
+            le[1],
+            le[2],
+            le[3],
+            le[4],
+            le[5],
+            le[6],
+            le[7],
+        ]
     }
 
     #[must_use]
@@ -9408,6 +9557,407 @@ fn create_atomic_write_temp(
         std::io::ErrorKind::AlreadyExists,
         "could not create an unused persistence staging file",
     )))
+}
+
+/// Explicit memory and I/O budgets governing the fork-free bounded snapshot path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotBudget {
+    /// Maximum live temporary memory (immutable cut + streaming staging buffers) in bytes.
+    pub memory_budget_bytes: usize,
+    /// Maximum streaming staging-buffer size before flushing to the temp file.
+    pub io_chunk_bytes: usize,
+    /// Maximum encoded bytes emitted per cooperative event-loop step.
+    pub io_budget_bytes_per_step: usize,
+    /// Maximum keyspace entries processed per cooperative event-loop step.
+    pub max_entries_per_step: usize,
+}
+
+impl Default for SnapshotBudget {
+    fn default() -> Self {
+        Self {
+            memory_budget_bytes: 64 * 1024 * 1024,
+            io_chunk_bytes: 64 * 1024,
+            io_budget_bytes_per_step: 256 * 1024,
+            max_entries_per_step: 256,
+        }
+    }
+}
+
+impl SnapshotBudget {
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        let memory_budget_bytes = self.memory_budget_bytes.max(1);
+        let io_chunk_bytes = self.io_chunk_bytes.max(1).min(memory_budget_bytes);
+        Self {
+            memory_budget_bytes,
+            io_chunk_bytes,
+            io_budget_bytes_per_step: self.io_budget_bytes_per_step.max(1),
+            max_entries_per_step: self.max_entries_per_step.max(1),
+        }
+    }
+}
+
+/// Deterministic fault-injection hooks for verifying bounded snapshot failure paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SnapshotFault {
+    #[default]
+    None,
+    /// Fail with [`SnapshotError::MemoryBudgetExceeded`] once temporary usage reaches this threshold.
+    FailMemoryBudgetAfterBytes(usize),
+    /// Fail during temp-file chunk write once total bytes written would exceed this threshold.
+    FailWriteAfterBytes(u64),
+    /// Simulate an interrupted `sync_all()` on the staged snapshot before publication.
+    FailSync,
+    /// Simulate an atomic `rename`/parent-dir sync publication failure.
+    FailPublish,
+}
+
+/// Explicit failure modes of the bounded fork-free snapshot path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotError {
+    MemoryBudgetExceeded {
+        requested_bytes: usize,
+        live_bytes: usize,
+        budget_bytes: usize,
+    },
+    Cancelled,
+    DeadlineExceeded,
+    SyncFailed(String),
+    PublishFailed(String),
+    Io(String),
+    UnsupportedStrategy(String),
+}
+
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MemoryBudgetExceeded {
+                requested_bytes,
+                live_bytes,
+                budget_bytes,
+            } => write!(
+                f,
+                "snapshot memory budget exceeded (requested={requested_bytes}, live={live_bytes}, budget={budget_bytes})"
+            ),
+            Self::Cancelled => write!(f, "snapshot cancelled"),
+            Self::DeadlineExceeded => write!(f, "snapshot deadline exceeded"),
+            Self::SyncFailed(msg) => write!(f, "snapshot sync failed: {msg}"),
+            Self::PublishFailed(msg) => write!(f, "snapshot publish failed: {msg}"),
+            Self::Io(msg) => write!(f, "snapshot I/O error: {msg}"),
+            Self::UnsupportedStrategy(msg) => write!(f, "unsupported snapshot strategy: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+/// Live and cumulative resource accounting for a bounded fork-free snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotResourceAccounting {
+    pub cut_entries_total: usize,
+    pub cut_entries_encoded: usize,
+    pub cut_bytes_initial: usize,
+    pub live_cut_bytes: usize,
+    pub live_buffer_bytes: usize,
+    pub peak_memory_bytes: usize,
+    pub bytes_written: u64,
+    pub io_flushes: u64,
+    pub steps_executed: u64,
+    pub temp_files_created: u64,
+    pub temp_files_published: u64,
+    pub temp_files_cleaned: u64,
+    pub live_temp_files: u64,
+    pub sync_completed: bool,
+    pub published: bool,
+}
+
+impl SnapshotResourceAccounting {
+    #[must_use]
+    pub const fn total_live_bytes(&self) -> usize {
+        self.live_cut_bytes.saturating_add(self.live_buffer_bytes)
+    }
+
+    pub fn update_peak(&mut self) {
+        let live = self.total_live_bytes();
+        if live > self.peak_memory_bytes {
+            self.peak_memory_bytes = live;
+        }
+    }
+}
+
+/// Streaming atomic staging file for the bounded snapshot path.
+///
+/// Writes chunks incrementally with running CRC-64 and SHA-256 digests, never
+/// truncating the live target file. On cancellation, I/O error, sync failure,
+/// publish failure, or drop before publication, the staging file is unlinked
+/// so zero temporary files leak and the last good snapshot remains untouched.
+pub struct BoundedStagedFile {
+    tmp_path: PathBuf,
+    file: Option<std::fs::File>,
+    crc: Crc64Hasher,
+    sha256: fr_fec::StreamingSha256,
+    bytes_written: u64,
+    io_flushes: u64,
+    fault: SnapshotFault,
+    sync_completed: bool,
+    published: bool,
+    cleaned_up: bool,
+}
+
+impl std::fmt::Debug for BoundedStagedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedStagedFile")
+            .field("tmp_path", &self.tmp_path)
+            .field("bytes_written", &self.bytes_written)
+            .field("io_flushes", &self.io_flushes)
+            .field("sync_completed", &self.sync_completed)
+            .field("published", &self.published)
+            .field("cleaned_up", &self.cleaned_up)
+            .finish()
+    }
+}
+
+impl BoundedStagedFile {
+    pub fn create(target_path: &Path, fault: SnapshotFault) -> Result<Self, SnapshotError> {
+        static NEXT_SNAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let parent = target_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|err| SnapshotError::Io(err.to_string()))?;
+
+        for _ in 0..128 {
+            let id = NEXT_SNAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_path = parent.join(format!(
+                ".frankenredis-snap-{}-{id}.tmp",
+                std::process::id()
+            ));
+            if tmp_path.file_name() == target_path.file_name() {
+                continue;
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        tmp_path,
+                        file: Some(file),
+                        crc: Crc64Hasher::new(),
+                        sha256: fr_fec::StreamingSha256::new(),
+                        bytes_written: 0,
+                        io_flushes: 0,
+                        fault,
+                        sync_completed: false,
+                        published: false,
+                        cleaned_up: false,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(SnapshotError::Io(err.to_string())),
+            }
+        }
+        Err(SnapshotError::Io(
+            "could not create an unused bounded snapshot staging file".to_string(),
+        ))
+    }
+
+    #[must_use]
+    pub fn tmp_path(&self) -> &Path {
+        &self.tmp_path
+    }
+
+    #[must_use]
+    pub const fn current_crc(&self) -> u64 {
+        self.crc.finalize()
+    }
+
+    #[must_use]
+    pub const fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    #[must_use]
+    pub const fn io_flushes(&self) -> u64 {
+        self.io_flushes
+    }
+
+    #[must_use]
+    pub const fn sync_completed(&self) -> bool {
+        self.sync_completed
+    }
+
+    #[must_use]
+    pub const fn published(&self) -> bool {
+        self.published
+    }
+
+    pub fn write_chunk(&mut self, data: &[u8]) -> Result<(), SnapshotError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let next_total = self.bytes_written.saturating_add(data.len() as u64);
+        if let SnapshotFault::FailWriteAfterBytes(limit) = self.fault
+            && next_total > limit
+        {
+            self.abort_cleanup();
+            return Err(SnapshotError::Io(format!(
+                "injected write failure after {limit} bytes"
+            )));
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Err(SnapshotError::Io(
+                "bounded staging file is already closed".to_string(),
+            ));
+        };
+        if let Err(err) = file.write_all(data) {
+            self.abort_cleanup();
+            return Err(SnapshotError::Io(err.to_string()));
+        }
+        self.crc.update(data);
+        self.sha256.update(data);
+        self.bytes_written = next_total;
+        self.io_flushes = self.io_flushes.saturating_add(1);
+        Ok(())
+    }
+
+    /// Sync the staged file, revoke any prior generation guard using the
+    /// streaming SHA-256 digest, atomically rename into `target_path`, and
+    /// fsync the parent directory. Any failure cleans up the staging file and
+    /// preserves the previous `target_path` untouched.
+    pub fn finalize_and_publish(
+        &mut self,
+        target_path: &Path,
+        with_sidecar: bool,
+        now_unix_ms: u64,
+        mut before_publish_check: impl FnMut() -> Result<(), SnapshotError>,
+    ) -> Result<(), SnapshotError> {
+        if let Err(err) = before_publish_check() {
+            self.abort_cleanup();
+            return Err(err);
+        }
+        if matches!(self.fault, SnapshotFault::FailSync) {
+            self.abort_cleanup();
+            return Err(SnapshotError::SyncFailed(
+                "injected interrupted sync".to_string(),
+            ));
+        }
+        let Some(file) = self.file.take() else {
+            self.abort_cleanup();
+            return Err(SnapshotError::Io(
+                "bounded staging file is already closed".to_string(),
+            ));
+        };
+        if let Err(err) = file.sync_all() {
+            drop(file);
+            self.abort_cleanup();
+            return Err(SnapshotError::SyncFailed(err.to_string()));
+        }
+        Persistence.inspect(&file);
+        drop(file);
+        self.sync_completed = true;
+
+        if let Err(err) = before_publish_check() {
+            self.abort_cleanup();
+            return Err(err);
+        }
+
+        let sha256_hex = self.sha256.clone().finalize_hex();
+        let bytes_written = self.bytes_written;
+        let generation_guard = match fr_fec::ArtifactGenerationGuard::acquire(target_path) {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.abort_cleanup();
+                return Err(SnapshotError::PublishFailed(err));
+            }
+        };
+        if let Err(err) =
+            invalidate_recovery_generation_before_mutation(target_path, &generation_guard, || {
+                Ok((bytes_written, sha256_hex))
+            })
+        {
+            self.abort_cleanup();
+            return Err(SnapshotError::PublishFailed(format!("{err:?}")));
+        }
+
+        if matches!(self.fault, SnapshotFault::FailPublish) {
+            self.abort_cleanup();
+            return Err(SnapshotError::PublishFailed(
+                "injected publication failure".to_string(),
+            ));
+        }
+        if let Err(err) = std::fs::rename(&self.tmp_path, target_path) {
+            self.abort_cleanup();
+            return Err(SnapshotError::PublishFailed(err.to_string()));
+        }
+        if let Err(err) = sync_parent_dir(target_path) {
+            // The rename already moved `tmp_path` to `target_path`, so do not
+            // unlink `tmp_path`, but still report the durability failure.
+            self.cleaned_up = true;
+            return Err(SnapshotError::PublishFailed(err.to_string()));
+        }
+        self.published = true;
+        drop(generation_guard);
+
+        if with_sidecar && let Ok(len) = usize::try_from(bytes_written) {
+            write_sidecar_for_len_best_effort(
+                target_path,
+                len,
+                fr_fec::DEFAULT_REPAIR_OVERHEAD_RATIO,
+                now_unix_ms,
+            );
+        }
+        Ok(())
+    }
+
+    /// Close and unlink the unpublished staging file. Idempotent; returns
+    /// `true` if this call performed cleanup of a live staging file.
+    pub fn abort_cleanup(&mut self) -> bool {
+        self.file = None;
+        if self.published || self.cleaned_up {
+            return false;
+        }
+        self.cleaned_up = true;
+        let _ = std::fs::remove_file(&self.tmp_path);
+        true
+    }
+}
+
+impl Drop for BoundedStagedFile {
+    fn drop(&mut self) {
+        let _ = self.abort_cleanup();
+    }
+}
+
+fn write_sidecar_for_len_best_effort(
+    path: &Path,
+    len: usize,
+    overhead_ratio: f64,
+    now_unix_ms: u64,
+) {
+    if len == 0 {
+        return;
+    }
+    let symbol_size = 512_u16;
+    let k = len.div_ceil(symbol_size as usize);
+    let repair_symbols = fr_fec::repair_symbol_count_for_overhead(k, overhead_ratio, 8, 128);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(auth_key) = fr_fec::load_or_create_generation_auth_key(parent) {
+        let _ = fr_fec::write_generation_bound_sidecar(
+            path,
+            "state",
+            repair_symbols,
+            symbol_size,
+            None,
+            &auth_key,
+            now_unix_ms,
+        );
+    }
 }
 
 /// Durably write RDB bytes to `path` via a temp file + rename + parent fsync.
@@ -19750,6 +20300,126 @@ mod tests {
             .expect("parse base env");
             assert_eq!(b_env.scrub.status, "ok");
             assert!(b_env.decode_proofs.is_empty());
+        }
+
+        #[test]
+        fn crc64_hasher_matches_one_shot_across_arbitrary_chunks() {
+            let payload: Vec<u8> = (0..8192_u32)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8)
+                .collect();
+            let expected = crate::crc64_redis(&payload);
+            for chunk_size in [1usize, 3, 7, 15, 16, 17, 63, 257, 1024] {
+                let mut hasher = crate::Crc64Hasher::new();
+                for chunk in payload.chunks(chunk_size) {
+                    hasher.update(chunk);
+                }
+                assert_eq!(hasher.finalize(), expected, "chunk_size={chunk_size}");
+            }
+        }
+
+        #[test]
+        fn bounded_staged_file_faults_preserve_last_good_and_clean_temp_files() {
+            let dir = std::env::temp_dir().join(format!(
+                "fr_persist_bounded_staged_faults_{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let target = dir.join("dump.rdb");
+            let baseline = b"REDIS0011baseline-good-snapshot".to_vec();
+            std::fs::write(&target, &baseline).expect("write baseline");
+
+            let count_snap_temps = || -> usize {
+                std::fs::read_dir(&dir)
+                    .expect("read dir")
+                    .filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with(".frankenredis-snap-"))
+                    })
+                    .count()
+            };
+
+            // 1. Write fault mid-stream
+            {
+                let mut staged = crate::BoundedStagedFile::create(
+                    &target,
+                    crate::SnapshotFault::FailWriteAfterBytes(8),
+                )
+                .expect("create staged");
+                assert!(staged.write_chunk(b"12345678").is_ok());
+                assert!(matches!(
+                    staged.write_chunk(b"9"),
+                    Err(crate::SnapshotError::Io(_))
+                ));
+            }
+            assert_eq!(std::fs::read(&target).expect("read target"), baseline);
+            assert_eq!(count_snap_temps(), 0);
+
+            // 2. Sync fault
+            {
+                let mut staged =
+                    crate::BoundedStagedFile::create(&target, crate::SnapshotFault::FailSync)
+                        .expect("create staged");
+                staged.write_chunk(b"new-unsynced").expect("write chunk");
+                let err = staged
+                    .finalize_and_publish(&target, false, 100, || Ok(()))
+                    .expect_err("sync fault must fail");
+                assert!(matches!(err, crate::SnapshotError::SyncFailed(_)));
+                assert!(!staged.sync_completed());
+                assert!(!staged.published());
+            }
+            assert_eq!(std::fs::read(&target).expect("read target"), baseline);
+            assert_eq!(count_snap_temps(), 0);
+
+            // 3. Publish fault
+            {
+                let mut staged =
+                    crate::BoundedStagedFile::create(&target, crate::SnapshotFault::FailPublish)
+                        .expect("create staged");
+                staged.write_chunk(b"new-unpublished").expect("write chunk");
+                let err = staged
+                    .finalize_and_publish(&target, false, 100, || Ok(()))
+                    .expect_err("publish fault must fail");
+                assert!(matches!(err, crate::SnapshotError::PublishFailed(_)));
+                assert!(staged.sync_completed());
+                assert!(!staged.published());
+            }
+            assert_eq!(std::fs::read(&target).expect("read target"), baseline);
+            assert_eq!(count_snap_temps(), 0);
+
+            // 4. Cancellation right before publish
+            {
+                let mut staged =
+                    crate::BoundedStagedFile::create(&target, crate::SnapshotFault::None)
+                        .expect("create staged");
+                staged
+                    .write_chunk(b"cancelled-payload")
+                    .expect("write chunk");
+                let err = staged
+                    .finalize_and_publish(&target, false, 100, || {
+                        Err(crate::SnapshotError::Cancelled)
+                    })
+                    .expect_err("cancel must abort publish");
+                assert_eq!(err, crate::SnapshotError::Cancelled);
+            }
+            assert_eq!(std::fs::read(&target).expect("read target"), baseline);
+            assert_eq!(count_snap_temps(), 0);
+
+            // 5. Healthy publication succeeds cleanly and replaces target
+            {
+                let mut staged =
+                    crate::BoundedStagedFile::create(&target, crate::SnapshotFault::None)
+                        .expect("create staged");
+                staged.write_chunk(b"healthy-v2").expect("write chunk");
+                staged
+                    .finalize_and_publish(&target, false, 200, || Ok(()))
+                    .expect("healthy publish");
+                assert!(staged.sync_completed());
+                assert!(staged.published());
+            }
+            assert_eq!(std::fs::read(&target).expect("read target"), b"healthy-v2");
+            assert_eq!(count_snap_temps(), 0);
         }
     }
 }

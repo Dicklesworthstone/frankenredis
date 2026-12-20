@@ -14,7 +14,7 @@ name = "frankenredis"
 path = "src/main.rs"
 
 [dependencies]
-fr-runtime = { path = "../fr-runtime" }
+fr-runtime = { path = "../fr-runtime", default-features = false }
 fr-store = { path = "../fr-store" }
 fr-config = { path = "../fr-config" }
 fr-protocol = { path = "../fr-protocol" }
@@ -31,8 +31,10 @@ tikv-jemallocator = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 
 [features]
-# mimalloc by default: 63.6% vs 36.5% geomean parity, 70x better p99 tails
-default = ["mimalloc"]
+# mimalloc + host-fork by default; disable with `--no-default-features` for the
+# portable route (Rust std system allocator + fork-free bounded snapshot view).
+default = ["mimalloc", "host-fork"]
+host-fork = ["fr-runtime/host-fork"]
 # io_uring multishot receive and batched write submission. Default OFF.
 #
 # A 2026-07-25 `perf trace -s` census at `-P1 -c50` found one `sendto` per

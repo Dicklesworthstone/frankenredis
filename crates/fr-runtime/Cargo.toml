@@ -4,6 +4,11 @@ version = "0.3.0"
 edition = "2024"
 
 [features]
+default = ["host-fork"]
+# Unix copy-on-write child process persistence (`libc::fork()` / `waitpid()`).
+# Disable (`--no-default-features`) for portable builds that rely solely on the
+# fork-free bounded snapshot view.
+host-fork = []
 bench-reference = []
 perf-ab-xtrim-minid-noop = [
     "fr-command/perf-ab-xtrim-minid-noop",

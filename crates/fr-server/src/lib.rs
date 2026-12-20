@@ -2,6 +2,17 @@
 
 pub mod driver;
 
+/// Name of the global allocator compiled into `fr-server`.
+#[cfg(feature = "mimalloc")]
+pub const ACTIVE_ALLOCATOR_NAME: &str = "mimalloc";
+#[cfg(feature = "jemalloc")]
+pub const ACTIVE_ALLOCATOR_NAME: &str = "jemalloc";
+#[cfg(not(any(feature = "mimalloc", feature = "jemalloc")))]
+pub const ACTIVE_ALLOCATOR_NAME: &str = "std-system";
+
+/// Whether the Unix `libc::fork()` snapshot route is compiled into `fr-server`.
+pub const HOST_FORK_COMPILED: bool = fr_runtime::HOST_FORK_COMPILED;
+
 use std::io;
 
 use fr_protocol::{ParserConfig, RespFrame, RespParseError};

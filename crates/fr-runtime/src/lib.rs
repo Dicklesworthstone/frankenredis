@@ -1,6 +1,10 @@
 #![deny(unsafe_code)]
 
+mod bounded_snapshot;
 mod cluster_config;
+
+pub use bounded_snapshot::{HOST_FORK_COMPILED, SnapshotStrategy};
+pub use fr_persist::{SnapshotBudget, SnapshotError, SnapshotFault, SnapshotResourceAccounting};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -317,7 +321,7 @@ pub fn verify_single_threaded_for_fork() -> Result<(), usize> {
 /// Restore default `SIGTERM`/`SIGINT` handlers inside a freshly forked RDB/AOF
 /// child so terminating the child kills it cleanly instead of setting the
 /// parent's shutdown flag (`bio`/child parity with upstream `server.c`).
-#[cfg(unix)]
+#[cfg(all(unix, feature = "host-fork"))]
 #[allow(unsafe_code)]
 fn reset_child_signal_handlers() {
     unsafe {
@@ -334,7 +338,7 @@ fn reset_child_signal_handlers() {
 /// may only inherit a process with one live thread. A library embedding, DNS
 /// resolver, or future worker must not turn an allocator lock into a deadlock.
 /// Callers use synchronous persistence when this proof is unavailable.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "host-fork"))]
 fn verify_single_threaded_for_fork_checked() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -349,7 +353,7 @@ fn verify_single_threaded_for_fork_checked() -> std::io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "host-fork"))]
 fn verify_single_threaded_status(status: &str) -> std::io::Result<()> {
     let count = parse_proc_status_threads(status).ok_or_else(|| {
         std::io::Error::new(
@@ -5375,11 +5379,11 @@ impl PropagationTargets {
 /// The child owns only the new base. The parent owns the live manifest and
 /// incremental writer throughout the rewrite, including its completion.
 #[derive(Debug)]
-struct BackgroundAofRewrite {
-    generation: fr_persist::AofRewriteGeneration,
-    rdb_preamble: bool,
-    with_sidecar: bool,
-    target: std::path::PathBuf,
+pub(crate) struct BackgroundAofRewrite {
+    pub(crate) generation: fr_persist::AofRewriteGeneration,
+    pub(crate) rdb_preamble: bool,
+    pub(crate) with_sidecar: bool,
+    pub(crate) target: std::path::PathBuf,
 }
 
 type TrackingBcastPending = BTreeMap<(u64, u64, bool), BTreeMap<Vec<u8>, Vec<Vec<u8>>>>;
@@ -5668,6 +5672,18 @@ pub struct ServerState {
     aof_always_write_error: Option<String>,
     /// Child PID for BGSAVE
     pub rdb_bgsave_pid: Option<i32>,
+    /// Selectable persistence snapshot strategy (`HostFork` vs portable `BoundedView`).
+    snapshot_strategy: SnapshotStrategy,
+    /// Explicit memory and I/O budgets governing `SnapshotStrategy::BoundedView`.
+    snapshot_budget: SnapshotBudget,
+    /// One-shot fault-injection knob for testing `SnapshotStrategy::BoundedView`.
+    snapshot_fault: SnapshotFault,
+    /// Active in-process bounded fork-free snapshot job (RDB or AOF base).
+    active_bounded_snapshot: Option<bounded_snapshot::BoundedSnapshotJob>,
+    /// Final resource accounting recorded by the most recent bounded snapshot attempt.
+    last_snapshot_accounting: Option<SnapshotResourceAccounting>,
+    /// Error recorded by the most recent failed bounded snapshot attempt.
+    last_snapshot_error: Option<SnapshotError>,
     /// Persistence attempts run synchronously because the process could
     /// not prove that a fork would inherit exactly one live thread.
     pub fork_guard_fallbacks: u64,
@@ -5967,6 +5983,12 @@ impl Default for ServerState {
             appendfsync_mode: AppendFsyncMode::Everysec,
             aof_always_write_error: None,
             rdb_bgsave_pid: None,
+            snapshot_strategy: SnapshotStrategy::platform_default(),
+            snapshot_budget: SnapshotBudget::default(),
+            snapshot_fault: SnapshotFault::None,
+            active_bounded_snapshot: None,
+            last_snapshot_accounting: None,
+            last_snapshot_error: None,
             fork_guard_fallbacks: 0,
             rdb_bgsave_start_time_sec: None,
             rdb_last_bgsave_try_sec: None,
@@ -6021,6 +6043,29 @@ impl Default for ServerState {
 }
 
 impl ServerState {
+    #[must_use]
+    pub fn has_active_rdb_bgsave(&self) -> bool {
+        self.rdb_bgsave_pid.is_some()
+            || matches!(
+                self.active_bounded_snapshot.as_ref().map(|job| job.kind),
+                Some(bounded_snapshot::BoundedSnapshotKind::Rdb)
+            )
+    }
+
+    #[must_use]
+    pub fn has_active_aof_rewrite(&self) -> bool {
+        self.aof_rewrite_pid.is_some()
+            || matches!(
+                self.active_bounded_snapshot.as_ref().map(|job| job.kind),
+                Some(bounded_snapshot::BoundedSnapshotKind::Aof)
+            )
+    }
+
+    #[must_use]
+    pub fn has_active_background_persistence(&self) -> bool {
+        self.has_active_rdb_bgsave() || self.has_active_aof_rewrite()
+    }
+
     /// Queue a BCAST invalidation of `key` for `(owner_id, target_id, using_redirection)` under
     /// each of the owner's `prefixes` it matches, or under the empty prefix when the owner tracks
     /// every key.
@@ -8985,7 +9030,7 @@ fn copy_encoding_thresholds(replacement: &mut Store, original: &Store) {
 /// under a raised live limit of 512 would be saved as the plain RDB_TYPE_SET and
 /// reload as `hashtable`, diverging from redis and breaking DUMP byte-stability
 /// across DEBUG RELOAD.
-fn live_compact_thresholds(store: &Store) -> fr_persist::CompactRdbThresholds {
+pub(crate) fn live_compact_thresholds(store: &Store) -> fr_persist::CompactRdbThresholds {
     fr_persist::CompactRdbThresholds {
         hash_max_listpack_entries: store.hash_max_listpack_entries,
         hash_max_listpack_value: store.hash_max_listpack_value,
@@ -14125,9 +14170,9 @@ impl Runtime {
     /// (lazy, INFO-only) — see (frankenredis-infolazy).
     fn refresh_store_runtime_info_context(&mut self) {
         self.server.store.maxmemory_bytes_live = self.server.maxmemory_bytes;
-        self.server.store.rdb_bgsave_in_progress = self.server.rdb_bgsave_pid.is_some();
+        self.server.store.rdb_bgsave_in_progress = self.server.has_active_rdb_bgsave();
         self.server.store.rdb_bgsave_start_time_sec = self.server.rdb_bgsave_start_time_sec;
-        self.server.store.aof_rewrite_in_progress = self.server.aof_rewrite_pid.is_some();
+        self.server.store.aof_rewrite_in_progress = self.server.has_active_aof_rewrite();
         self.server.store.aof_rewrite_start_time_sec = self.server.aof_rewrite_start_time_sec;
         self.server.store.aof_rewrite_scheduled = self.server.aof_rewrite_scheduled;
     }
@@ -14507,12 +14552,12 @@ impl Runtime {
         Ok(())
     }
 
-    /// Check and reap any completed background child processes.
+    /// Check and reap any completed background child processes and advance any
+    /// active bounded fork-free snapshot by one bounded I/O step.
     #[allow(unsafe_code)]
     pub fn check_child_processes(&mut self, now_ms: u64) {
-        let had_active_child =
-            self.server.rdb_bgsave_pid.is_some() || self.server.aof_rewrite_pid.is_some();
-        #[cfg(unix)]
+        let had_active_child = self.server.has_active_background_persistence();
+        #[cfg(all(unix, feature = "host-fork"))]
         unsafe {
             if let Some(pid) = self.server.rdb_bgsave_pid {
                 let mut status = 0;
@@ -14546,6 +14591,7 @@ impl Runtime {
                 }
             }
         }
+        let _ = self.step_bounded_snapshot(now_ms);
         self.maybe_run_scheduled_aof_rewrite(now_ms);
         // Redis's cron only considers automatic persistence on an iteration
         // that did not already have a child. Reaping must not immediately
@@ -14557,6 +14603,7 @@ impl Runtime {
         self.maybe_run_scheduled_bgsave(now_ms);
     }
 
+    #[cfg(all(unix, feature = "host-fork"))]
     fn finish_rdb_bgsave(&mut self, success: bool, now_ms: u64) {
         self.server.rdb_bgsave_pid = None;
         let started_sec = self.server.rdb_bgsave_start_time_sec.take();
@@ -14588,6 +14635,7 @@ impl Runtime {
 
     /// Only the parent can publish a rewritten base: its incremental writer
     /// contains every mutation accepted after the child's snapshot boundary.
+    #[cfg(all(unix, feature = "host-fork"))]
     fn finish_aof_rewrite(&mut self, child_success: bool, now_ms: u64) {
         self.server.aof_rewrite_pid = None;
         let was_initial_rewrite = self.server.aof_initial_rewrite_in_progress;
@@ -14665,8 +14713,7 @@ impl Runtime {
         if self.server.rdb_path.is_none()
             || self.server.store.sentinel_mode
             || self.server.shutdown_requested
-            || self.server.rdb_bgsave_pid.is_some()
-            || self.server.aof_rewrite_pid.is_some()
+            || self.server.has_active_background_persistence()
             || self.session.transaction_state.executing_exec
             || !self.rdb_bgsave_retry_ready(now_ms)
         {
@@ -14695,8 +14742,7 @@ impl Runtime {
             || self.server.aof_always_write_error.is_some()
             || self.server.store.sentinel_mode
             || self.server.shutdown_requested
-            || self.server.rdb_bgsave_pid.is_some()
-            || self.server.aof_rewrite_pid.is_some()
+            || self.server.has_active_background_persistence()
             || self.session.transaction_state.executing_exec
             || self.server.aof_rewrite_percentage == 0
             || self.server.aof_current_size <= self.server.aof_rewrite_min_size
@@ -14769,7 +14815,42 @@ impl Runtime {
         // terminate obsolete RDB/AOF children on shutdown and reap them without
         // falsely marking `rdb_last_bgsave_status` / `aof_last_bgrewrite_status`
         // as failed if shutdown is later aborted.
-        #[cfg(unix)]
+        if let Some(job) = self.server.active_bounded_snapshot.take() {
+            let outcome = job.abort(SnapshotError::Cancelled);
+            if let bounded_snapshot::BoundedStepOutcome::Failed {
+                kind,
+                target,
+                error,
+                accounting,
+                ..
+            } = outcome
+            {
+                self.server.last_snapshot_accounting = Some(accounting);
+                self.server.last_snapshot_error = Some(error);
+                match kind {
+                    bounded_snapshot::BoundedSnapshotKind::Rdb => {
+                        self.server.rdb_bgsave_start_time_sec = None;
+                        self.server.rdb_bgsave_dirty_at_start = None;
+                    }
+                    bounded_snapshot::BoundedSnapshotKind::Aof => {
+                        self.server.aof_rewrite_start_time_sec = None;
+                        self.server.aof_rewrite_generation = None;
+                        if matches!(
+                            target,
+                            bounded_snapshot::BoundedSnapshotTarget::Aof {
+                                was_initial_rewrite: true,
+                                ..
+                            }
+                        ) || self.server.aof_initial_rewrite_in_progress
+                        {
+                            self.server.aof_initial_rewrite_in_progress = false;
+                            self.server.aof_base_pending = true;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(all(unix, feature = "host-fork"))]
         {
             let reap_killed = |pid: i32| -> std::io::Result<()> {
                 // SAFETY: pid was spawned by this process via fork().
@@ -14841,7 +14922,7 @@ impl Runtime {
         &mut self,
         now_ms: impl Fn() -> u64,
     ) -> std::io::Result<()> {
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "host-fork"))]
         self.wait_for_child_processes_with(&now_ms, |pid| {
             let mut status = 0;
             // SAFETY: waitpid observes only the recorded child PID and writes
@@ -14854,12 +14935,13 @@ impl Runtime {
                 Ok((result, status))
             }
         })?;
-        #[cfg(not(unix))]
-        let _ = now_ms;
+        while self.server.active_bounded_snapshot.is_some() {
+            let _ = self.step_bounded_snapshot(now_ms());
+        }
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "host-fork"))]
     fn wait_for_child_processes_with(
         &mut self,
         now_ms: impl Fn() -> u64,
@@ -14907,8 +14989,7 @@ impl Runtime {
     fn maybe_run_scheduled_bgsave(&mut self, now_ms: u64) {
         if !self.server.rdb_bgsave_scheduled
             || self.server.shutdown_requested
-            || self.server.rdb_bgsave_pid.is_some()
-            || self.server.aof_rewrite_pid.is_some()
+            || self.server.has_active_background_persistence()
             || self.session.transaction_state.executing_exec
             || !self.rdb_bgsave_retry_ready(now_ms)
         {
@@ -14923,8 +15004,7 @@ impl Runtime {
         if !self.server.aof_rewrite_scheduled
             || self.server.shutdown_requested
             || self.server.aof_always_write_error.is_some()
-            || self.server.rdb_bgsave_pid.is_some()
-            || self.server.aof_rewrite_pid.is_some()
+            || self.server.has_active_background_persistence()
             || self.session.transaction_state.executing_exec
             || !self.aof_rewrite_retry_ready(now_ms)
         {
@@ -15928,7 +16008,7 @@ impl Runtime {
             || self.server.aof_current_seq == 0
             || self.server.aof_base_pending
             || self.server.aof_selected_db != 0
-            || self.server.aof_rewrite_pid.is_some()
+            || self.server.has_active_aof_rewrite()
             || self.server.aof_always_write_error.is_some()
             || self.server.aof_timestamp_enabled()
             || self.server.aof_disk_flushed_records != self.server.aof_records.len()
@@ -62482,8 +62562,7 @@ impl Runtime {
                 }
                 self.server.aof_config_path = Some(configured_path.clone());
                 self.server.aof_path = Some(configured_path);
-                self.server.aof_rewrite_scheduled =
-                    self.server.rdb_bgsave_pid.is_some() || self.server.aof_rewrite_pid.is_some();
+                self.server.aof_rewrite_scheduled = self.server.has_active_background_persistence();
             } else {
                 self.server.aof_path = None;
                 self.server.aof_rewrite_scheduled = false;
@@ -63690,11 +63769,11 @@ impl Runtime {
             return CommandError::WrongArity("SAVE").to_resp();
         }
         // An older child must not rename its snapshot over a newer SAVE.
-        if self.server.rdb_bgsave_pid.is_some() {
+        if self.server.has_active_rdb_bgsave() {
             return RespFrame::Error("ERR Background save already in progress".to_string());
         }
         // Never overwrite an active BGREWRITEAOF child's AOF sequence from SAVE.
-        let write_aof = self.server.aof_rewrite_pid.is_none();
+        let write_aof = !self.server.has_active_aof_rewrite();
         if let Err(reply) = self.persist_snapshot_to_disk(now_ms, true, write_aof) {
             return reply;
         }
@@ -63718,21 +63797,11 @@ impl Runtime {
                 return CommandError::SyntaxError.to_resp();
             }
         }
-        // (frankenredis-eh2ct) Upstream's THREE-WAY admission (rdb.c:3656-3667), where fr had one
-        // branch covering two different situations:
-        //
-        //     if (server.child_type == CHILD_TYPE_RDB)     -> "Background save already in progress"
-        //     else if (hasActiveChildProcess() || in_exec) -> schedule, else the AOF-child error
-        //     else                                         -> fork
-        //
-        // fr answered "Background save already in progress" for an AOF REWRITE child too. That is
-        // a different situation with a different remedy, which is why upstream words it
-        // differently and names the remedy in the message.
         let schedule = argv.len() == 2; // validated to be SCHEDULE above
-        if self.server.rdb_bgsave_pid.is_some() {
+        if self.server.has_active_rdb_bgsave() {
             return RespFrame::Error("ERR Background save already in progress".to_string());
         }
-        if self.server.aof_rewrite_pid.is_some() || self.session.transaction_state.executing_exec {
+        if self.server.has_active_aof_rewrite() || self.session.transaction_state.executing_exec {
             if schedule || self.session.transaction_state.executing_exec {
                 self.server.rdb_bgsave_scheduled = true;
                 return RespFrame::SimpleString("Background saving scheduled".to_string());
@@ -63746,6 +63815,396 @@ impl Runtime {
         // An EXEC schedules even without SCHEDULE: the snapshot must include the
         // entire transaction, including commands queued after BGSAVE.
         self.spawn_rdb_bgsave(now_ms)
+    }
+
+    /// Return the currently active persistence snapshot strategy.
+    #[must_use]
+    pub fn snapshot_strategy(&self) -> SnapshotStrategy {
+        self.server.snapshot_strategy
+    }
+
+    /// Select the persistence snapshot strategy (`HostFork` vs portable `BoundedView`).
+    /// Fails closed if `HostFork` is requested without the `host-fork` feature on Unix.
+    pub fn set_snapshot_strategy(
+        &mut self,
+        strategy: SnapshotStrategy,
+    ) -> Result<(), SnapshotError> {
+        if !strategy.is_supported() {
+            return Err(SnapshotError::UnsupportedStrategy(format!(
+                "strategy '{}' is unavailable in this build (host_fork_compiled={})",
+                strategy.as_str(),
+                HOST_FORK_COMPILED
+            )));
+        }
+        self.server.snapshot_strategy = strategy;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn snapshot_budget(&self) -> SnapshotBudget {
+        self.server.snapshot_budget
+    }
+
+    pub fn set_snapshot_budget(&mut self, budget: SnapshotBudget) {
+        self.server.snapshot_budget = budget.normalized();
+    }
+
+    /// Arm a one-shot fault-injection mode for the next bounded snapshot attempt.
+    pub fn set_snapshot_fault_injection(&mut self, fault: SnapshotFault) {
+        self.server.snapshot_fault = fault;
+    }
+
+    #[must_use]
+    pub fn has_active_rdb_bgsave(&self) -> bool {
+        self.server.has_active_rdb_bgsave()
+    }
+
+    #[must_use]
+    pub fn has_active_aof_rewrite(&self) -> bool {
+        self.server.has_active_aof_rewrite()
+    }
+
+    #[must_use]
+    pub fn has_active_bounded_snapshot(&self) -> bool {
+        self.server.active_bounded_snapshot.is_some()
+    }
+
+    #[must_use]
+    pub fn active_snapshot_accounting(&self) -> Option<SnapshotResourceAccounting> {
+        self.server
+            .active_bounded_snapshot
+            .as_ref()
+            .map(bounded_snapshot::BoundedSnapshotJob::accounting)
+    }
+
+    #[must_use]
+    pub fn last_snapshot_accounting(&self) -> Option<SnapshotResourceAccounting> {
+        self.server.last_snapshot_accounting
+    }
+
+    #[must_use]
+    pub fn last_snapshot_error(&self) -> Option<SnapshotError> {
+        self.server.last_snapshot_error.clone()
+    }
+
+    /// Cooperatively cancel any active bounded fork-free snapshot job.
+    /// Returns `true` if a bounded snapshot was active.
+    pub fn cancel_active_snapshot(&mut self) -> bool {
+        if let Some(job) = self.server.active_bounded_snapshot.as_ref() {
+            job.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Start a fork-free bounded RDB snapshot with an explicit cancellation token
+    /// and optional deadline. Subsequent ticks advance it via [`Self::step_bounded_snapshot`]
+    /// or [`Self::check_child_processes`].
+    pub fn start_bounded_rdb_snapshot(
+        &mut self,
+        now_ms: u64,
+        cancel: CancellationToken,
+        deadline_ms: Option<u64>,
+    ) -> Result<(), SnapshotError> {
+        if self.server.has_active_background_persistence() {
+            return Err(SnapshotError::Io(
+                "another background persistence operation is already active".to_string(),
+            ));
+        }
+        self.server.rdb_last_bgsave_try_sec = Some(now_ms / 1000);
+        self.server.store.stat_rdb_saves = self.server.store.stat_rdb_saves.saturating_add(1);
+        let snapshot_dirty = self.server.store.dirty;
+        self.start_bounded_rdb_snapshot_internal(now_ms, snapshot_dirty, cancel, deadline_ms)
+    }
+
+    fn start_bounded_rdb_snapshot_internal(
+        &mut self,
+        now_ms: u64,
+        snapshot_dirty: u64,
+        cancel: CancellationToken,
+        deadline_ms: Option<u64>,
+    ) -> Result<(), SnapshotError> {
+        let fault = std::mem::take(&mut self.server.snapshot_fault);
+        let Some(path) = self.server.rdb_path.clone() else {
+            // No RDB file configured: match existing no-op success behavior.
+            self.server.store.mark_saved_at(now_ms);
+            self.server.store.dirty_at_last_save = snapshot_dirty;
+            self.server.store.record_bgsave_status(true);
+            self.server.store.stat_rdb_last_bgsave_time_sec = Some(0);
+            self.server.last_save_time_sec = self.server.store.last_save_time_sec;
+            self.server.last_snapshot_accounting = Some(SnapshotResourceAccounting::default());
+            self.server.last_snapshot_error = None;
+            return Ok(());
+        };
+        self.server.store.expire_snapshot_volatile_keys(now_ms);
+        self.propagate_snapshot_expiry_deletions(now_ms);
+        let aux = [
+            ("redis-ver", fr_store::REDIS_COMPAT_VERSION),
+            ("frankenredis", "true"),
+        ];
+        match bounded_snapshot::start_bounded_rdb_job(
+            &self.server.store,
+            path,
+            self.server.rdb_fec_enabled,
+            snapshot_dirty,
+            &aux,
+            now_ms,
+            self.server.snapshot_budget,
+            fault,
+            cancel,
+            deadline_ms,
+        ) {
+            Ok(job) => {
+                self.server.rdb_bgsave_start_time_sec = Some(now_ms / 1000);
+                self.server.rdb_bgsave_dirty_at_start = Some(snapshot_dirty);
+                self.server.active_bounded_snapshot = Some(job);
+                self.server.last_snapshot_error = None;
+                Ok(())
+            }
+            Err(boxed) => {
+                let (err, accounting) = *boxed;
+                self.server.last_snapshot_accounting = Some(accounting);
+                self.server.last_snapshot_error = Some(err.clone());
+                self.server.store.record_bgsave_status(false);
+                Err(err)
+            }
+        }
+    }
+
+    /// Start a fork-free bounded AOF rewrite (preserving Redis 7 multipart AOF
+    /// incremental rotation and atomic manifest publication) with an explicit
+    /// cancellation token and optional deadline.
+    pub fn start_bounded_aof_rewrite(
+        &mut self,
+        now_ms: u64,
+        cancel: CancellationToken,
+        deadline_ms: Option<u64>,
+    ) -> Result<(), SnapshotError> {
+        if self.server.has_active_background_persistence() {
+            return Err(SnapshotError::Io(
+                "another background persistence operation is already active".to_string(),
+            ));
+        }
+        self.start_bounded_aof_rewrite_internal(now_ms, cancel, deadline_ms)
+    }
+
+    fn start_bounded_aof_rewrite_internal(
+        &mut self,
+        now_ms: u64,
+        cancel: CancellationToken,
+        deadline_ms: Option<u64>,
+    ) -> Result<(), SnapshotError> {
+        let fault = std::mem::take(&mut self.server.snapshot_fault);
+        self.flush_aof_for_stop(now_ms)
+            .map_err(|err| SnapshotError::Io(format!("{err:?}")))?;
+        let target = self
+            .server
+            .aof_path
+            .clone()
+            .or_else(|| self.server.aof_config_path.clone())
+            .unwrap_or_else(|| self.server.default_aof_config_path());
+        let (dir, basename) = aof_manifest_target(&target);
+        let minimum_sequence = self
+            .server
+            .aof_current_seq
+            .checked_add(1)
+            .ok_or_else(|| SnapshotError::Io("AOF rewrite sequence exhausted".to_string()))?;
+        let generation = match fr_persist::rotate_aof_incremental_with_sidecar(
+            &dir,
+            &basename,
+            minimum_sequence,
+            self.server.rdb_fec_enabled,
+            now_ms,
+        ) {
+            Ok(generation) => generation,
+            Err(error) => {
+                self.server.aof_base_pending = true;
+                self.server.aof_fsync_pending = true;
+                self.server.replication_ack_state.local_fsync_offset = ReplOffset(0);
+                self.server.aof_incr_file = None;
+                return Err(SnapshotError::Io(format!("{error:?}")));
+            }
+        };
+        let was_initial_aof_rewrite = self.server.aof_base_pending;
+        self.server.aof_current_seq = generation.sequence;
+        self.server.aof_last_incr_size = 0;
+        self.server.aof_incr_file = None;
+        self.server.aof_fast_buf.clear();
+        self.server.aof_selected_db = usize::MAX;
+        self.server.aof_cur_timestamp_sec = 0;
+        self.server.aof_base_pending = false;
+        let rewrite = BackgroundAofRewrite {
+            generation,
+            rdb_preamble: self.server.aof_use_rdb_preamble(),
+            with_sidecar: self.server.rdb_fec_enabled,
+            target,
+        };
+
+        self.server.store.expire_snapshot_volatile_keys(now_ms);
+        self.propagate_snapshot_expiry_deletions(now_ms);
+
+        let mut ctime_buf = [0u8; 20];
+        let ctime_pos = fr_protocol::write_u64_digits(&mut ctime_buf, 20, now_ms / 1000);
+        let ctime_str = std::str::from_utf8(&ctime_buf[ctime_pos..]).unwrap_or("0");
+        let mut mem_buf = [0u8; 20];
+        let mem_pos =
+            fr_protocol::write_u64_digits(&mut mem_buf, 20, self.partition_used_memory() as u64);
+        let mem_str = std::str::from_utf8(&mem_buf[mem_pos..]).unwrap_or("0");
+        let aux = [
+            ("redis-ver", fr_store::REDIS_COMPAT_VERSION),
+            ("redis-bits", "64"),
+            ("ctime", ctime_str),
+            ("used-mem", mem_str),
+            ("aof-base", "1"),
+        ];
+
+        match bounded_snapshot::start_bounded_aof_job(
+            &self.server.store,
+            rewrite,
+            was_initial_aof_rewrite,
+            &aux,
+            self.server.aof_timestamp_enabled(),
+            now_ms,
+            self.server.snapshot_budget,
+            fault,
+            cancel,
+            deadline_ms,
+        ) {
+            Ok(job) => {
+                self.server.aof_initial_rewrite_in_progress = was_initial_aof_rewrite;
+                self.server.aof_rewrite_start_time_sec = Some(now_ms / 1000);
+                self.server.store.stat_aof_rewrites =
+                    self.server.store.stat_aof_rewrites.saturating_add(1);
+                self.server.active_bounded_snapshot = Some(job);
+                self.server.last_snapshot_error = None;
+                Ok(())
+            }
+            Err(boxed) => {
+                let (err, accounting) = *boxed;
+                if was_initial_aof_rewrite {
+                    self.server.aof_base_pending = true;
+                }
+                self.server.last_snapshot_accounting = Some(accounting);
+                self.server.last_snapshot_error = Some(err.clone());
+                self.server.record_aof_rewrite_result(false);
+                Err(err)
+            }
+        }
+    }
+
+    /// Advance any active fork-free bounded snapshot by one bounded I/O and
+    /// encoding slice. Returns `None` if no job is active or more slices remain,
+    /// `Some(Ok(accounting))` on durable publication, or `Some(Err(err))` on
+    /// cancellation/memory-budget/sync/publish failure.
+    pub fn step_bounded_snapshot(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<Result<SnapshotResourceAccounting, SnapshotError>> {
+        let mut job = self.server.active_bounded_snapshot.take()?;
+        let outcome = match job.step_once(now_ms) {
+            Ok(false) => {
+                self.server.active_bounded_snapshot = Some(job);
+                return None;
+            }
+            Ok(true) => job.into_completed(),
+            Err(err) => job.abort(err),
+        };
+        match outcome {
+            bounded_snapshot::BoundedStepOutcome::Completed {
+                kind,
+                target,
+                started_sec,
+                accounting,
+            } => match (kind, target) {
+                (
+                    bounded_snapshot::BoundedSnapshotKind::Rdb,
+                    bounded_snapshot::BoundedSnapshotTarget::Rdb { snapshot_dirty, .. },
+                ) => {
+                    self.server.rdb_bgsave_start_time_sec = None;
+                    self.server.rdb_bgsave_dirty_at_start = None;
+                    self.server.store.dirty_at_last_save = snapshot_dirty;
+                    self.server.store.mark_saved_at(now_ms);
+                    self.server.last_save_time_sec = self.server.store.last_save_time_sec;
+                    self.server.store.stat_rdb_last_bgsave_time_sec =
+                        Some((now_ms / 1000).saturating_sub(started_sec));
+                    self.server.store.record_bgsave_status(true);
+                    self.server.last_snapshot_accounting = Some(accounting);
+                    self.server.last_snapshot_error = None;
+                    Some(Ok(accounting))
+                }
+                (
+                    bounded_snapshot::BoundedSnapshotKind::Aof,
+                    bounded_snapshot::BoundedSnapshotTarget::Aof {
+                        rewrite,
+                        was_initial_rewrite,
+                    },
+                ) => {
+                    self.server.aof_initial_rewrite_in_progress = false;
+                    self.server.aof_rewrite_start_time_sec = None;
+                    self.server.aof_rewrite_generation = None;
+                    self.server.store.stat_aof_last_rewrite_time_sec =
+                        Some((now_ms / 1000).saturating_sub(started_sec));
+                    match self.complete_aof_rewrite(&rewrite, now_ms) {
+                        Ok(()) => {
+                            self.server.record_aof_rewrite_result(true);
+                            self.server.last_snapshot_accounting = Some(accounting);
+                            self.server.last_snapshot_error = None;
+                            Some(Ok(accounting))
+                        }
+                        Err(error) => {
+                            eprintln!("warn: could not publish bounded AOF rewrite: {error:?}");
+                            if was_initial_rewrite {
+                                self.server.aof_base_pending = true;
+                            }
+                            let snap_err = SnapshotError::PublishFailed(format!("{error:?}"));
+                            self.server.record_aof_rewrite_result(false);
+                            self.server.last_snapshot_accounting = Some(accounting);
+                            self.server.last_snapshot_error = Some(snap_err.clone());
+                            Some(Err(snap_err))
+                        }
+                    }
+                }
+                _ => None,
+            },
+            bounded_snapshot::BoundedStepOutcome::Failed {
+                kind,
+                target,
+                started_sec,
+                error,
+                accounting,
+            } => {
+                self.server.last_snapshot_accounting = Some(accounting);
+                self.server.last_snapshot_error = Some(error.clone());
+                match kind {
+                    bounded_snapshot::BoundedSnapshotKind::Rdb => {
+                        self.server.rdb_bgsave_start_time_sec = None;
+                        self.server.rdb_bgsave_dirty_at_start = None;
+                        self.server.store.stat_rdb_last_bgsave_time_sec =
+                            Some((now_ms / 1000).saturating_sub(started_sec));
+                        self.server.store.record_bgsave_status(false);
+                    }
+                    bounded_snapshot::BoundedSnapshotKind::Aof => {
+                        self.server.aof_initial_rewrite_in_progress = false;
+                        self.server.aof_rewrite_start_time_sec = None;
+                        self.server.aof_rewrite_generation = None;
+                        if matches!(
+                            target,
+                            bounded_snapshot::BoundedSnapshotTarget::Aof {
+                                was_initial_rewrite: true,
+                                ..
+                            }
+                        ) {
+                            self.server.aof_base_pending = true;
+                        }
+                        self.server.store.stat_aof_last_rewrite_time_sec =
+                            Some((now_ms / 1000).saturating_sub(started_sec));
+                        self.server.record_aof_rewrite_result(false);
+                    }
+                }
+                Some(Err(error))
+            }
+        }
     }
 
     /// Compatibility setter: persistence always requires a verified single-threaded
@@ -63850,7 +64309,7 @@ impl Runtime {
         RespFrame::Verbatim(bucket_info)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "host-fork"))]
     fn prepare_single_threaded_for_fork(&mut self) -> std::io::Result<()> {
         let retired = self.server.store.retire_idle_lazyfree_worker();
         if retired {
@@ -63874,56 +64333,76 @@ impl Runtime {
         self.server.rdb_last_bgsave_try_sec = Some(now_ms / 1000);
         self.server.store.stat_rdb_saves = self.server.store.stat_rdb_saves.saturating_add(1);
         let snapshot_dirty = self.server.store.dirty;
-        #[cfg(not(unix))]
+        if self.server.snapshot_strategy == SnapshotStrategy::BoundedView {
+            return match self.start_bounded_rdb_snapshot_internal(
+                now_ms,
+                snapshot_dirty,
+                CancellationToken::new(),
+                None,
+            ) {
+                Ok(()) => RespFrame::SimpleString("Background saving started".to_string()),
+                Err(err) => RespFrame::Error(format!("ERR Can't bgsave: {err}")),
+            };
+        }
+        #[cfg(not(all(unix, feature = "host-fork")))]
         {
             let _ = self.server.store.retire_idle_lazyfree_worker();
+            match self.start_bounded_rdb_snapshot_internal(
+                now_ms,
+                snapshot_dirty,
+                CancellationToken::new(),
+                None,
+            ) {
+                Ok(()) => RespFrame::SimpleString("Background saving started".to_string()),
+                Err(err) => RespFrame::Error(format!("ERR Can't bgsave: {err}")),
+            }
         }
-        #[cfg(unix)]
-        if let Err(error) = self.prepare_single_threaded_for_fork() {
-            self.server.fork_guard_fallbacks = self.server.fork_guard_fallbacks.saturating_add(1);
-            eprintln!("warn: background RDB save is synchronous: {error}");
-            return self.save_rdb_without_fork(now_ms, snapshot_dirty);
-        }
-        // SAFETY: the process has exactly one live thread, and this path does
-        // not start any threads between the check and fork. No other thread can
-        // leave allocator or runtime locks held in the child's address space.
-        #[cfg(unix)]
-        unsafe {
-            match libc::fork() {
-                -1 => {
-                    self.server.store.record_bgsave_status(false);
-                    RespFrame::Error("ERR Can't bgsave: fork error".to_string())
-                }
-                0 => {
-                    reset_child_signal_handlers();
-                    // Guard against unexpected panic unwinding across parent stack
-                    // frames and drop guards in the forked child.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.persist_snapshot_to_disk(now_ms, true, false)
-                    }));
-                    let exit_code = match outcome {
-                        Ok(Ok(())) => 0,
-                        Ok(Err(_)) | Err(_) => 1,
-                    };
-                    // Exit via _exit, NOT std::process::exit: the child must not
-                    // run the parent's atexit handlers or flush the inherited
-                    // Rust/C stdio buffers. Mirrors upstream server.c::exitFromChild.
-                    libc::_exit(exit_code);
-                }
-                pid => {
-                    self.server.rdb_bgsave_pid = Some(pid);
-                    self.server.rdb_bgsave_start_time_sec = Some(now_ms / 1000);
-                    self.server.rdb_bgsave_dirty_at_start = Some(snapshot_dirty);
-                    RespFrame::SimpleString("Background saving started".to_string())
+        #[cfg(all(unix, feature = "host-fork"))]
+        {
+            if let Err(error) = self.prepare_single_threaded_for_fork() {
+                self.server.fork_guard_fallbacks =
+                    self.server.fork_guard_fallbacks.saturating_add(1);
+                eprintln!("warn: background RDB save is synchronous: {error}");
+                return self.save_rdb_without_fork(now_ms, snapshot_dirty);
+            }
+            // SAFETY: the process has exactly one live thread, and this path does
+            // not start any threads between the check and fork. No other thread can
+            // leave allocator or runtime locks held in the child's address space.
+            unsafe {
+                match libc::fork() {
+                    -1 => {
+                        self.server.store.record_bgsave_status(false);
+                        RespFrame::Error("ERR Can't bgsave: fork error".to_string())
+                    }
+                    0 => {
+                        reset_child_signal_handlers();
+                        // Guard against unexpected panic unwinding across parent stack
+                        // frames and drop guards in the forked child.
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                self.persist_snapshot_to_disk(now_ms, true, false)
+                            }));
+                        let exit_code = match outcome {
+                            Ok(Ok(())) => 0,
+                            Ok(Err(_)) | Err(_) => 1,
+                        };
+                        // Exit via _exit, NOT std::process::exit: the child must not
+                        // run the parent's atexit handlers or flush the inherited
+                        // Rust/C stdio buffers. Mirrors upstream server.c::exitFromChild.
+                        libc::_exit(exit_code);
+                    }
+                    pid => {
+                        self.server.rdb_bgsave_pid = Some(pid);
+                        self.server.rdb_bgsave_start_time_sec = Some(now_ms / 1000);
+                        self.server.rdb_bgsave_dirty_at_start = Some(snapshot_dirty);
+                        RespFrame::SimpleString("Background saving started".to_string())
+                    }
                 }
             }
         }
-        #[cfg(not(unix))]
-        {
-            self.save_rdb_without_fork(now_ms, snapshot_dirty)
-        }
     }
 
+    #[cfg(all(unix, feature = "host-fork"))]
     fn save_rdb_without_fork(&mut self, now_ms: u64, snapshot_dirty: u64) -> RespFrame {
         self.server.store.stat_rdb_last_bgsave_time_sec = Some(0);
         if let Err(reply) = self.persist_snapshot_to_disk(now_ms, true, false) {
@@ -64070,7 +64549,7 @@ impl Runtime {
         // base+incr pair onto disk for the life of the appendonlydir.
         // A synchronous enable/recovery can supersede a running rewrite.
         // Retain its reserved files until the child has actually terminated.
-        if self.server.aof_auto_gc_enabled() && self.server.aof_rewrite_pid.is_none() {
+        if self.server.aof_auto_gc_enabled() && !self.server.has_active_aof_rewrite() {
             gc_aof_history_files(&dir, &basename, seq);
         }
         Ok(seq)
@@ -64210,24 +64689,76 @@ impl Runtime {
                 ("redis-ver", fr_store::REDIS_COMPAT_VERSION),
                 ("frankenredis", "true"),
             ];
-            // (frankenredis-rdbsave) Prefer the borrowed string-only fast path —
-            // it references each key/value straight out of the store instead of
-            // cloning the whole keyspace into an owned RdbEntry list, which the
-            // profiler showed dominated SAVE at scale. Byte-identical to the
-            // owned encoder for an all-string keyspace; any non-string value
-            // falls back to the full encoder. Mirrors the AOF-base + in-memory
-            // snapshot sites that already use this path.
-            let encoded = render_rdb_snapshot_bytes(&mut self.server.store, now_ms, &aux);
-            self.propagate_snapshot_expiry_deletions(now_ms);
-            let write_res = if self.server.rdb_fec_enabled {
-                fr_persist::write_rdb_bytes_with_sidecar(&path, &encoded, now_ms)
+            if self.server.snapshot_strategy == SnapshotStrategy::BoundedView {
+                self.server.store.expire_snapshot_volatile_keys(now_ms);
+                self.propagate_snapshot_expiry_deletions(now_ms);
+                let fault = std::mem::take(&mut self.server.snapshot_fault);
+                let snapshot_dirty = self.server.store.dirty;
+                let mut job = match bounded_snapshot::start_bounded_rdb_job(
+                    &self.server.store,
+                    path,
+                    self.server.rdb_fec_enabled,
+                    snapshot_dirty,
+                    &aux,
+                    now_ms,
+                    self.server.snapshot_budget,
+                    fault,
+                    CancellationToken::new(),
+                    None,
+                ) {
+                    Ok(job) => job,
+                    Err(boxed) => {
+                        let (err, accounting) = *boxed;
+                        self.server.last_snapshot_accounting = Some(accounting);
+                        self.server.last_snapshot_error = Some(err);
+                        return Err(RespFrame::Error(
+                            "ERR error saving RDB snapshot to disk".to_string(),
+                        ));
+                    }
+                };
+                loop {
+                    match job.step_once(now_ms) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            if let bounded_snapshot::BoundedStepOutcome::Completed {
+                                accounting,
+                                ..
+                            } = job.into_completed()
+                            {
+                                self.server.last_snapshot_accounting = Some(accounting);
+                                self.server.last_snapshot_error = None;
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            if let bounded_snapshot::BoundedStepOutcome::Failed {
+                                accounting,
+                                error,
+                                ..
+                            } = job.abort(err)
+                            {
+                                self.server.last_snapshot_accounting = Some(accounting);
+                                self.server.last_snapshot_error = Some(error);
+                            }
+                            return Err(RespFrame::Error(
+                                "ERR error saving RDB snapshot to disk".to_string(),
+                            ));
+                        }
+                    }
+                }
             } else {
-                fr_persist::write_rdb_bytes(&path, &encoded)
-            };
-            if write_res.is_err() {
-                return Err(RespFrame::Error(
-                    "ERR error saving RDB snapshot to disk".to_string(),
-                ));
+                let encoded = render_rdb_snapshot_bytes(&mut self.server.store, now_ms, &aux);
+                self.propagate_snapshot_expiry_deletions(now_ms);
+                let write_res = if self.server.rdb_fec_enabled {
+                    fr_persist::write_rdb_bytes_with_sidecar(&path, &encoded, now_ms)
+                } else {
+                    fr_persist::write_rdb_bytes(&path, &encoded)
+                };
+                if write_res.is_err() {
+                    return Err(RespFrame::Error(
+                        "ERR error saving RDB snapshot to disk".to_string(),
+                    ));
+                }
             }
         }
 
@@ -64463,7 +64994,7 @@ impl Runtime {
         // Leaving `aof_fsync_pending` true keeps WAITAOF's `local_fsync_offset`
         // honest until the deferred fsync completes.
         let suppress_fsync_for_rewrite = self.server.no_appendfsync_on_rewrite_enabled()
-            && (self.server.rdb_bgsave_pid.is_some() || self.server.aof_rewrite_pid.is_some());
+            && self.server.has_active_background_persistence();
         let has_pending_aof = has_fast_buf
             || self.server.aof_record_targets[flushed..]
                 .iter()
@@ -64583,7 +65114,7 @@ impl Runtime {
             && self.server.aof_fec_segment_bytes > 0
             && self.server.aof_last_incr_size >= self.server.aof_fec_segment_bytes
             && !self.server.aof_base_pending
-            && self.server.aof_rewrite_pid.is_none()
+            && !self.server.has_active_aof_rewrite()
             && !suppress_fsync_for_rewrite;
         if want_fsync || should_rotate_fec_segment {
             sync(file.file())?;
@@ -64663,12 +65194,12 @@ impl Runtime {
         //
         // Placed on the COMMAND rather than in `handle_bgrewriteaof_requested`, because the
         // scheduler calls that one and must not re-run an admission it has already satisfied.
-        if self.server.aof_rewrite_pid.is_some() {
+        if self.server.has_active_aof_rewrite() {
             return RespFrame::Error(
                 "ERR Background append only file rewriting already in progress".to_string(),
             );
         }
-        if self.server.rdb_bgsave_pid.is_some() || self.session.transaction_state.executing_exec {
+        if self.server.has_active_rdb_bgsave() || self.session.transaction_state.executing_exec {
             self.server.aof_rewrite_scheduled = true;
             // An explicit request queued behind another operation must not
             // inherit the automatic retry delay (aof.c::bgrewriteaofCommand).
@@ -64684,13 +65215,32 @@ impl Runtime {
 
     fn handle_bgrewriteaof_requested(&mut self, now_ms: u64) -> RespFrame {
         self.server.aof_rewrite_scheduled = false;
-        #[cfg(unix)]
+        if self.server.snapshot_strategy == SnapshotStrategy::BoundedView {
+            return match self.start_bounded_aof_rewrite_internal(
+                now_ms,
+                CancellationToken::new(),
+                None,
+            ) {
+                Ok(()) => RespFrame::SimpleString(
+                    "Background append only file rewriting started".to_string(),
+                ),
+                Err(error) => {
+                    eprintln!("warn: could not start bounded AOF rewrite: {error}");
+                    self.server.aof_rewrite_scheduled = false;
+                    RespFrame::Error(
+                        "ERR Can't execute an AOF background rewriting. Please check the server \
+                         logs for more information."
+                            .to_string(),
+                    )
+                }
+            };
+        }
+        #[cfg(all(unix, feature = "host-fork"))]
         let result = self.spawn_aof_rewrite(now_ms);
-        #[cfg(not(unix))]
-        let result = self.rewrite_aof_manifest(now_ms).map(|_| {
-            self.server.store.record_aof_rewrite(0);
-            self.server.record_aof_rewrite_result(true);
-        });
+        #[cfg(not(all(unix, feature = "host-fork")))]
+        let result: Result<(), PersistError> = self
+            .start_bounded_aof_rewrite_internal(now_ms, CancellationToken::new(), None)
+            .map_err(|err| std::io::Error::other(err.to_string()).into());
         if let Err(error) = result {
             eprintln!("warn: could not start background AOF rewrite: {error:?}");
             self.server.aof_rewrite_scheduled = false;
@@ -64708,7 +65258,7 @@ impl Runtime {
     /// AOF does. A crash can replay the old base plus every incremental until
     /// the parent commits the child's new base. No dataset encoding happens in
     /// the parent unless AOF first needs an initial/repaired durable baseline.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "host-fork"))]
     #[allow(unsafe_code)]
     fn spawn_aof_rewrite(&mut self, now_ms: u64) -> Result<(), PersistError> {
         self.flush_aof_for_stop(now_ms)?;
@@ -64811,7 +65361,7 @@ impl Runtime {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "host-fork"))]
     fn write_background_aof_base(
         &mut self,
         rewrite: &BackgroundAofRewrite,
@@ -64933,7 +65483,7 @@ impl Runtime {
 
         // Upstream server.c:4373-4382: refuse to exit while writing the initial
         // AOF base (`AOF_WAIT_REWRITE`) unless SHUTDOWN FORCE was requested.
-        if self.server.aof_rewrite_pid.is_some()
+        if self.server.has_active_aof_rewrite()
             && self.server.aof_initial_rewrite_in_progress
             && !self.server.shutdown_force
         {
@@ -64949,7 +65499,7 @@ impl Runtime {
         self.server.rdb_bgsave_scheduled = false;
         self.server.aof_rewrite_scheduled = false;
         let wait_result = wait_for_children(self).and_then(|()| {
-            if self.server.rdb_bgsave_pid.is_some() || self.server.aof_rewrite_pid.is_some() {
+            if self.server.has_active_background_persistence() {
                 Err(std::io::Error::other(
                     "a background persistence child is still active",
                 ))
@@ -66208,8 +66758,19 @@ fr_ledger_dropped_unwritten:{}\r\n\r\n",
         info.push_str("current_cow_size:0\r\n");
         info.push_str("current_cow_size_age:0\r\n");
         info.push_str("current_fork_perc:0.00\r\n");
-        info.push_str("current_save_keys_processed:0\r\n");
-        info.push_str("current_save_keys_total:0\r\n");
+        let (save_keys_processed, save_keys_total) = self
+            .server
+            .active_bounded_snapshot
+            .as_ref()
+            .map_or((0, 0), |job| {
+                let acct = job.accounting();
+                (acct.cut_entries_encoded, acct.cut_entries_total)
+            });
+        let _ = write!(
+            info,
+            "current_save_keys_processed:{save_keys_processed}\r\n"
+        );
+        let _ = write!(info, "current_save_keys_total:{save_keys_total}\r\n");
         let _ = write!(
             info,
             "rdb_changes_since_last_save:{}\r\n",
@@ -66221,7 +66782,7 @@ fr_ledger_dropped_unwritten:{}\r\n\r\n",
         let _ = write!(
             info,
             "rdb_bgsave_in_progress:{}\r\n",
-            usize::from(self.server.rdb_bgsave_pid.is_some())
+            usize::from(self.server.has_active_rdb_bgsave())
         );
         let _ = write!(
             info,
@@ -66269,7 +66830,7 @@ fr_ledger_dropped_unwritten:{}\r\n\r\n",
         let _ = write!(
             info,
             "aof_rewrite_in_progress:{}\r\n",
-            usize::from(self.server.aof_rewrite_pid.is_some())
+            usize::from(self.server.has_active_aof_rewrite())
         );
         let _ = write!(
             info,
@@ -69686,7 +70247,7 @@ fn encode_mixed_rdb_snapshot_streaming(
 /// turned OFF must emit the raw form, which `rdb_encode_string` would do and a splice
 /// would not. A list body holds N node strings rather than one, so every node is
 /// checked; the walk is over node headers only, never their payloads.
-fn quicklist2_body_is_lzf_framed(raw: &[u8]) -> bool {
+pub(crate) fn quicklist2_body_is_lzf_framed(raw: &[u8]) -> bool {
     let Some(nodes) = fr_persist::quicklist2_body_node_string_offsets(raw) else {
         // Unparseable here means the splice cannot be justified either; decline it and
         // let the ordinary re-encode path run.
@@ -99245,7 +99806,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn replication_fullresync_reaps_bgsave_without_starting_scheduled_jobs() {
-        let can_fork = persistence_can_fork();
+        let is_async_bgsave = persistence_is_async_background();
         let dir = unique_temp_path("fr_runtime_fullresync_child_barrier", "dir");
         std::fs::create_dir_all(&dir).expect("create retained child barrier directory");
         let path = dir.join("dump.rdb");
@@ -99256,8 +99817,8 @@ mod tests {
             replica.execute_frame(command(&[b"BGSAVE"]), 1_000),
             RespFrame::SimpleString("Background saving started".to_string())
         );
-        assert_eq!(replica.server.rdb_bgsave_pid.is_some(), can_fork);
-        if !can_fork {
+        assert_eq!(replica.has_active_rdb_bgsave(), is_async_bgsave);
+        if !is_async_bgsave {
             let (entries, _) = fr_persist::read_rdb_file(&path).expect("synchronous snapshot");
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].key, b"old-only");
@@ -99276,8 +99837,8 @@ mod tests {
                 2_000,
             )
             .expect("settle the old child before publishing the received snapshot");
-        assert!(replica.server.rdb_bgsave_pid.is_none());
-        assert!(replica.server.aof_rewrite_pid.is_none());
+        assert!(!replica.has_active_rdb_bgsave());
+        assert!(!replica.has_active_aof_rewrite());
         assert!(replica.server.rdb_bgsave_scheduled);
         assert!(replica.server.aof_rewrite_scheduled);
         assert_eq!(std::fs::read(&path).expect("final snapshot"), snapshot);
@@ -109313,7 +109874,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "host-fork"))]
     #[test]
     fn fork_guard_refuses_multithreaded_fork_and_falls_back_synchronously() {
         use std::sync::{Arc, Barrier};
@@ -109387,7 +109948,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "host-fork"))]
     #[test]
     fn persistence_fork_gate_requires_one_verified_thread() {
         assert!(super::verify_single_threaded_status("Name:\tfrankenredis\nThreads:\t1\n").is_ok());
@@ -110289,18 +110850,29 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     fn persistence_can_fork() -> bool {
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "host-fork"))]
         {
             super::verify_single_threaded_for_fork().is_ok()
         }
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, feature = "host-fork")))]
         {
             false
         }
     }
 
+    fn persistence_is_async_background() -> bool {
+        if crate::HOST_FORK_COMPILED {
+            persistence_can_fork()
+        } else {
+            // Portable bounded-view builds run incremental asynchronous
+            // snapshots without host fork.
+            true
+        }
+    }
+
     fn assert_rdb_failure_reply(reply: RespFrame, can_fork: bool) {
-        let expected = if can_fork {
+        let is_async = can_fork || !crate::HOST_FORK_COMPILED;
+        let expected = if is_async {
             RespFrame::SimpleString("Background saving started".to_string())
         } else {
             RespFrame::Error("ERR error saving RDB snapshot to disk".to_string())
@@ -110324,13 +110896,13 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
 
     fn settle_aof_rewrite_at(rt: &mut Runtime, now_ms: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while rt.server.aof_rewrite_pid.is_some() {
+        while rt.has_active_aof_rewrite() {
             rt.check_child_processes(now_ms);
             assert!(
                 std::time::Instant::now() < deadline,
                 "AOF child did not finish"
             );
-            if rt.server.aof_rewrite_pid.is_some() {
+            if rt.has_active_aof_rewrite() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
@@ -110339,13 +110911,13 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     #[cfg(unix)]
     fn reap_rdb_at(rt: &mut Runtime, now_ms: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while rt.server.rdb_bgsave_pid.is_some() {
+        while rt.has_active_rdb_bgsave() {
             rt.check_child_processes(now_ms);
             assert!(
                 std::time::Instant::now() < deadline,
                 "RDB child did not finish"
             );
-            if rt.server.rdb_bgsave_pid.is_some() {
+            if rt.has_active_rdb_bgsave() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
@@ -111911,7 +112483,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "host-fork"))]
     fn persistence_child_wait_retries_interruption_until_each_child_finishes() {
         let mut rt = Runtime::default_strict();
         rt.server.rdb_bgsave_pid = Some(101);
@@ -111949,7 +112521,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "host-fork"))]
     fn persistence_child_wait_does_not_report_missing_children_as_successful() {
         let mut rt = Runtime::default_strict();
         rt.server.rdb_bgsave_pid = Some(101);
@@ -111970,7 +112542,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "host-fork"))]
     fn persistence_child_wait_retains_pid_without_confirmed_termination() {
         for wait_result in [
             Ok((0, 0)),
@@ -111996,7 +112568,7 @@ redis.register_function{function_name='allowstalefn', callback=function(keys, ar
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "host-fork"))]
     fn shutdown_retains_unreaped_child_and_snapshot_after_wait_error_even_with_force() {
         for is_rdb_child in [false, true] {
             for force in [false, true] {
@@ -128650,5 +129222,226 @@ mod rdb_key_integrity_tests {
             "peer #4097 must hit degraded overflow throttle instead of unlimited guesses"
         );
         assert_eq!(full.len(), AUTH_BACKOFF_MAX_PEERS);
+    }
+
+    #[test]
+    fn bounded_view_snapshot_preserves_exact_cut_under_mutations_and_handles_faults() {
+        let dir = std::env::temp_dir().join(format!(
+            "fr_runtime_bounded_snapshot_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create bounded snapshot dir");
+        let rdb_path = dir.join("dump.rdb");
+
+        let mut rt = Runtime::default_strict();
+        rt.set_rdb_path(rdb_path.clone());
+        rt.set_snapshot_strategy(crate::SnapshotStrategy::BoundedView)
+            .expect("bounded-view must always be supported");
+        rt.set_snapshot_budget(crate::SnapshotBudget {
+            memory_budget_bytes: 8 * 1024 * 1024,
+            io_chunk_bytes: 512,
+            io_budget_bytes_per_step: 512,
+            max_entries_per_step: 4,
+        });
+
+        for i in 0..20 {
+            assert_eq!(
+                rt.execute_frame(
+                    command(&[b"SET", format!("k:{i:02}").as_bytes(), b"cut-value"]),
+                    100
+                ),
+                RespFrame::SimpleString("OK".to_string())
+            );
+        }
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"SET", b"exp:before", b"gone", b"PX", b"50"]),
+                100
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(
+                command(&[b"SET", b"exp:after", b"kept", b"PX", b"5000"]),
+                100
+            ),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SELECT", b"1"]), 100),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"db1:k", b"db1-cut"]), 100),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SELECT", b"0"]), 100),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        // Start bounded BGSAVE at t=200 (exp:before expired at 150, exp:after survives).
+        assert_eq!(
+            rt.execute_frame(command(&[b"BGSAVE"]), 200),
+            RespFrame::SimpleString("Background saving started".to_string())
+        );
+        assert!(rt.has_active_rdb_bgsave());
+        assert!(rt.server.rdb_bgsave_pid.is_none());
+
+        // Step once, then mutate heavily: overwrite DB 0, SWAPDB 0 1, FLUSHDB.
+        assert!(rt.step_bounded_snapshot(205).is_none());
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"k:00", b"mutated-after-cut"]), 210),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SET", b"post:new", b"should-not-appear"]), 210),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"SWAPDB", b"0", b"1"]), 215),
+            RespFrame::SimpleString("OK".to_string())
+        );
+        assert_eq!(
+            rt.execute_frame(command(&[b"FLUSHDB"]), 220),
+            RespFrame::SimpleString("OK".to_string())
+        );
+
+        let mut final_acct = None;
+        for step_idx in 0..32 {
+            if let Some(res) = rt.step_bounded_snapshot(225 + step_idx) {
+                final_acct = Some(res.expect("bounded snapshot must publish cleanly"));
+                break;
+            }
+        }
+        let acct = final_acct.expect("bounded snapshot finished");
+        assert!(acct.steps_executed >= 2);
+        assert_eq!(acct.total_live_bytes(), 0);
+        assert_eq!(acct.live_temp_files, 0);
+        assert!(acct.published);
+        assert!(acct.sync_completed);
+        assert!(!rt.has_active_rdb_bgsave());
+
+        let baseline_bytes = std::fs::read(&rdb_path).expect("read baseline RDB");
+        let (entries, _) = fr_persist::read_rdb_file(&rdb_path).expect("decode baseline RDB");
+        assert_eq!(entries.len(), 22); // 20 keys + exp:after + db1:k
+        assert!(entries.iter().any(|e| e.db == 0
+            && e.key == b"k:00"
+            && e.value == RdbValue::String(b"cut-value".to_vec())));
+        assert!(entries.iter().any(|e| e.db == 0 && e.key == b"exp:after"));
+        assert!(!entries.iter().any(|e| e.key == b"exp:before"));
+        assert!(!entries.iter().any(|e| e.key == b"post:new"));
+        assert!(entries.iter().any(|e| e.db == 1 && e.key == b"db1:k"));
+
+        // Inject insufficient memory, cancellation, sync failure, and publish failure.
+        rt.execute_frame(command(&[b"SET", b"after_good", b"v2"]), 300);
+
+        // 1. Insufficient memory budget
+        rt.set_snapshot_budget(crate::SnapshotBudget {
+            memory_budget_bytes: 32,
+            io_chunk_bytes: 32,
+            io_budget_bytes_per_step: 512,
+            max_entries_per_step: 4,
+        });
+        let err = rt
+            .start_bounded_rdb_snapshot(310, fr_eventloop::CancellationToken::new(), None)
+            .expect_err("tiny memory budget must fail closed");
+        assert!(matches!(
+            err,
+            crate::SnapshotError::MemoryBudgetExceeded { .. }
+        ));
+        let acct_oom = rt.last_snapshot_accounting().expect("oom accounting");
+        assert_eq!(acct_oom.total_live_bytes(), 0);
+        assert_eq!(acct_oom.live_temp_files, 0);
+        assert_eq!(
+            std::fs::read(&rdb_path).expect("read after oom"),
+            baseline_bytes
+        );
+
+        // Restore working budget for remaining fault injections.
+        rt.set_snapshot_budget(crate::SnapshotBudget {
+            memory_budget_bytes: 8 * 1024 * 1024,
+            io_chunk_bytes: 512,
+            io_budget_bytes_per_step: 512,
+            max_entries_per_step: 2,
+        });
+
+        // 2. Cooperative cancellation mid-stream
+        let cancel = fr_eventloop::CancellationToken::new();
+        rt.start_bounded_rdb_snapshot(320, cancel.clone(), None)
+            .expect("start cancellable snapshot");
+        cancel.cancel();
+        let cancel_res = rt
+            .step_bounded_snapshot(321)
+            .expect("cancelled snapshot finishes immediately");
+        assert_eq!(cancel_res, Err(crate::SnapshotError::Cancelled));
+        let acct_cancel = rt.last_snapshot_accounting().expect("cancel accounting");
+        assert_eq!(acct_cancel.total_live_bytes(), 0);
+        assert_eq!(acct_cancel.live_temp_files, 0);
+        assert_eq!(
+            std::fs::read(&rdb_path).expect("read after cancel"),
+            baseline_bytes
+        );
+
+        // 3. Interrupted sync
+        rt.set_snapshot_fault_injection(crate::SnapshotFault::FailSync);
+        rt.start_bounded_rdb_snapshot(330, fr_eventloop::CancellationToken::new(), None)
+            .expect("start sync-fault snapshot");
+        let mut sync_err = None;
+        for step_idx in 0..32 {
+            if let Some(res) = rt.step_bounded_snapshot(331 + step_idx) {
+                sync_err = Some(res.expect_err("sync fault must fail"));
+                break;
+            }
+        }
+        assert!(matches!(
+            sync_err,
+            Some(crate::SnapshotError::SyncFailed(_))
+        ));
+        let acct_sync = rt.last_snapshot_accounting().expect("sync accounting");
+        assert_eq!(acct_sync.total_live_bytes(), 0);
+        assert_eq!(acct_sync.live_temp_files, 0);
+        assert_eq!(
+            std::fs::read(&rdb_path).expect("read after sync fault"),
+            baseline_bytes
+        );
+
+        // 4. Publication failure
+        rt.set_snapshot_fault_injection(crate::SnapshotFault::FailPublish);
+        rt.start_bounded_rdb_snapshot(340, fr_eventloop::CancellationToken::new(), None)
+            .expect("start publish-fault snapshot");
+        let mut pub_err = None;
+        for step_idx in 0..32 {
+            if let Some(res) = rt.step_bounded_snapshot(341 + step_idx) {
+                pub_err = Some(res.expect_err("publish fault must fail"));
+                break;
+            }
+        }
+        assert!(matches!(
+            pub_err,
+            Some(crate::SnapshotError::PublishFailed(_))
+        ));
+        let acct_pub = rt.last_snapshot_accounting().expect("publish accounting");
+        assert_eq!(acct_pub.total_live_bytes(), 0);
+        assert_eq!(acct_pub.live_temp_files, 0);
+        assert_eq!(
+            std::fs::read(&rdb_path).expect("read after publish fault"),
+            baseline_bytes
+        );
+
+        // Zero stray temp files left in directory.
+        let temp_count = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".frankenredis-snap-"))
+            })
+            .count();
+        assert_eq!(temp_count, 0);
     }
 }
