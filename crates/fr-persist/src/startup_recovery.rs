@@ -734,15 +734,36 @@ mod tests {
 
     #[test]
     fn startup_repeated_manifest_references_do_not_repeat_repair() {
-        let directory = directory("repeated");
+        // Duplicate active replay entries are rejected by manifest parsing before
+        // any member repair runs, preventing double replay of non-idempotent AOFs.
+        let duplicate_dir = directory("repeated-active");
+        let duplicate_manifest = duplicate_dir.join("appendonly.aof.manifest");
+        let duplicate_tail = duplicate_dir.join("tail.payload");
+        let original = aof(b"10");
+        let damaged = aof(b"90");
+        protect(&duplicate_tail, &original);
+        fs::write(&duplicate_tail, &damaged).unwrap();
+        fs::write(
+            &duplicate_manifest,
+            b"file tail.payload seq 1 type i\nfile tail.payload seq 2 type i\n",
+        )
+        .unwrap();
+        let err = recover_aof_manifest_for_startup(&duplicate_manifest, 2)
+            .expect_err("duplicate active replay filenames must fail closed");
+        assert!(err.contains("duplicate replay file"), "{err}");
+        assert_eq!(fs::read(&duplicate_tail).unwrap(), damaged);
+        assert_eq!(receipt_count(&duplicate_dir), 0);
+
+        // Superseded history referencing the same filename is ignored while the
+        // active entry is repaired exactly once.
+        let directory = directory("repeated-history-and-active");
         let manifest = directory.join("appendonly.aof.manifest");
         let tail = directory.join("tail.payload");
-        let original = aof(b"10");
         protect(&tail, &original);
-        fs::write(&tail, aof(b"90")).unwrap();
+        fs::write(&tail, &damaged).unwrap();
         fs::write(
             &manifest,
-            b"file tail.payload seq 1 type i\nfile tail.payload seq 2 type i\n",
+            b"file tail.payload seq 1 type h\nfile tail.payload seq 2 type i\n",
         )
         .unwrap();
         let proofs = recover_aof_manifest_for_startup(&manifest, 2).unwrap();

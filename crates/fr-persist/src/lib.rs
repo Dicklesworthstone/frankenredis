@@ -12272,7 +12272,7 @@ mod tests {
     fn aof_manifest_long_quoted_filename_decodes_sparse_escape() {
         let mut encoded_name = String::from("append only.");
         encoded_name.push_str(&"a".repeat(768));
-        encoded_name.push_str("\\t");
+        encoded_name.push_str("\\\"");
         encoded_name.push_str(&"b".repeat(128));
         encoded_name.push_str(".aof");
         let input = format!("file \"{encoded_name}\" seq 42 type i\n");
@@ -12283,10 +12283,18 @@ mod tests {
             .first()
             .expect("incremental entry should be present");
 
-        let expected_name = encoded_name.replacen("\\t", "\t", 1);
+        let expected_name = encoded_name.replacen("\\\"", "\"", 1);
         assert_eq!(entry.file_name, expected_name);
         assert_eq!(entry.file_seq, 42);
         assert_eq!(entry.file_type, AofManifestFileType::Incremental);
+
+        // Control-character escapes (like \t) remain rejected by basename validation.
+        let control_name = encoded_name.replacen("\\\"", "\\t", 1);
+        let control_input = format!("file \"{control_name}\" seq 42 type i\n");
+        assert!(matches!(
+            parse_aof_manifest(&control_input),
+            Err(PersistError::ManifestPathViolation { line: 1, .. })
+        ));
     }
 
     #[test]

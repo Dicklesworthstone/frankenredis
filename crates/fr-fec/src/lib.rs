@@ -2119,12 +2119,46 @@ fn stage_chunked_sidecar_symbols_and_envelope(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidecarPairCommitStep {
+    AfterPhase1Commit,
+    AfterSymbolsPublish,
+    AfterEnvelopePublish,
+}
+
 fn write_sidecar_chunked_inner(
     path: &std::path::Path,
     artifact_type: &str,
     options: ChunkedEncodeOptions,
     generation_ctx: Option<(&GenerationRecord, &[u8])>,
     now_unix_ms: u64,
+) -> Result<
+    (
+        FecEnvelope,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+        String,
+    ),
+    String,
+> {
+    write_sidecar_chunked_inner_with_hook(
+        path,
+        artifact_type,
+        options,
+        generation_ctx,
+        now_unix_ms,
+        |_| Ok(()),
+    )
+}
+
+fn write_sidecar_chunked_inner_with_hook(
+    path: &std::path::Path,
+    artifact_type: &str,
+    options: ChunkedEncodeOptions,
+    generation_ctx: Option<(&GenerationRecord, &[u8])>,
+    now_unix_ms: u64,
+    mut on_step: impl FnMut(SidecarPairCommitStep) -> Result<(), String>,
 ) -> Result<
     (
         FecEnvelope,
@@ -2153,7 +2187,9 @@ fn write_sidecar_chunked_inner(
     })?;
     #[cfg(unix)]
     sync_recovery_directory(artifact_parent_dir(&symbols_path))?;
+    on_step(SidecarPairCommitStep::AfterSymbolsPublish)?;
     write_sidecar_file_atomically(&envelope_path, envelope_json.as_bytes())?;
+    on_step(SidecarPairCommitStep::AfterEnvelopePublish)?;
     Ok((
         staged.envelope,
         envelope_path,
@@ -2191,10 +2227,41 @@ pub fn write_generation_bound_sidecar(
     ),
     String,
 > {
+    write_generation_bound_sidecar_with_hook(
+        artifact_path.as_ref(),
+        artifact_type,
+        repair_symbols,
+        symbol_size,
+        chunk_size_override,
+        auth_key,
+        now_unix_ms,
+        |_| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_generation_bound_sidecar_with_hook(
+    path: &std::path::Path,
+    artifact_type: &str,
+    repair_symbols: usize,
+    symbol_size: u16,
+    chunk_size_override: Option<u64>,
+    auth_key: &[u8],
+    now_unix_ms: u64,
+    mut on_step: impl FnMut(SidecarPairCommitStep) -> Result<(), String>,
+) -> Result<
+    (
+        GenerationRecord,
+        FecEnvelope,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ),
+    String,
+> {
     if auth_key.len() < 32 {
         return Err("generation auth key must be at least 32 bytes".to_string());
     }
-    let path = artifact_path.as_ref();
     authenticated_artifact_basename(path)?;
     let guard = ArtifactGenerationGuard::acquire(path)?;
     let metadata = std::fs::symlink_metadata(path)
@@ -2236,9 +2303,10 @@ pub fn write_generation_bound_sidecar(
         auth_key,
         now_unix_ms,
     )?;
+    on_step(SidecarPairCommitStep::AfterPhase1Commit)?;
 
     let published = if let Some(chunk_size) = chunk_size {
-        write_sidecar_chunked_inner(
+        write_sidecar_chunked_inner_with_hook(
             path,
             artifact_type,
             ChunkedEncodeOptions {
@@ -2248,6 +2316,7 @@ pub fn write_generation_bound_sidecar(
             },
             Some((&record, auth_key)),
             now_unix_ms,
+            &mut on_step,
         )?
     } else {
         let (envelope_path, symbols_path) = sidecar_paths(path);
@@ -2285,7 +2354,9 @@ pub fn write_generation_bound_sidecar(
         let envelope_sha256 = envelope_immutable_sha256(&encoded.envelope);
         let symbols_sha256 = sha256_hex(&symbols_bytes);
         write_sidecar_file_atomically(&symbols_path, &symbols_bytes)?;
+        on_step(SidecarPairCommitStep::AfterSymbolsPublish)?;
         write_sidecar_file_atomically(&envelope_path, envelope_json.as_bytes())?;
+        on_step(SidecarPairCommitStep::AfterEnvelopePublish)?;
         (
             encoded.envelope,
             envelope_path,
@@ -3559,13 +3630,48 @@ impl std::io::Write for PrimaryStreamComparer {
     }
 }
 
+/// When either `<artifact>.generation.json` exists or the envelope carries
+/// generation-binding metadata, authenticate the generation record strictly so
+/// disabled-FEC transitions, interrupted publications, tampered HMACs, or
+/// cross-artifact records can never pass `verify_sidecar_gate` or `scrub_sidecar`.
+fn verify_optional_generation_authority(
+    path: &std::path::Path,
+    envelope: &FecEnvelope,
+) -> Result<Option<VerifiedGenerationBinding>, String> {
+    let gen_path = generation_path(path);
+    let generation_exists = match std::fs::symlink_metadata(&gen_path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(format!(
+                    "generation record {} is not a regular file",
+                    gen_path.display()
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "inspect generation record {}: {err}",
+                gen_path.display()
+            ));
+        }
+    };
+    if !generation_exists && envelope.generation.is_none() {
+        return Ok(None);
+    }
+    let auth_key = load_existing_generation_auth_key(artifact_parent_dir(path))?;
+    verify_generation_binding(path, &auth_key).map(Some)
+}
+
 /// Scrub a sidecar and record verified symbol recovery without replacing the primary.
 ///
 /// Supports both `v1` single-object and `v2` chunked streaming sidecars.
-/// The readable primary must equal the decoded source, including for legacy
-/// envelopes without a whole-source hash. A mismatch may mean that the sidecar
-/// belongs to an older committed generation, so it is never authority to repair
-/// the primary. Missing and unreadable primaries fail without changing any file.
+/// When generation authority is present (`<artifact>.generation.json` or an
+/// envelope generation binding), it must authenticate cleanly before scrubbing
+/// or updating scrub telemetry. The readable primary must equal the decoded
+/// source, including for legacy envelopes without a whole-source hash. Missing
+/// and unreadable primaries fail without changing any file.
 pub fn scrub_sidecar(
     artifact_path: impl AsRef<std::path::Path>,
     now_unix_ms: u64,
@@ -3574,6 +3680,10 @@ pub fn scrub_sidecar(
     let _guard = ArtifactGenerationGuard::acquire(path)?;
     check_active_migration_journal_for_read(path)?;
     let mut envelope = read_envelope_only(path)?;
+    let verified_gen = match verify_optional_generation_authority(path, &envelope) {
+        Ok(binding) => binding,
+        Err(reason) => return Ok(ScrubOutcome::Failed { reason }),
+    };
     if envelope.schema_version == CHUNKED_ENVELOPE_SCHEMA_VERSION {
         let mut comparer = PrimaryStreamComparer::new(path)?;
         let stats = match decode_sidecar_file_to_writer(path, &envelope, &mut comparer) {
@@ -3587,6 +3697,15 @@ pub fn scrub_sidecar(
                      refusing to replace it from an unversioned sidecar",
                     path.display()
                 ),
+            });
+        }
+        if let Some(binding) = &verified_gen
+            && (stats.total_bytes != binding.record.primary_len
+                || stats.source_hash != binding.record.primary_sha256)
+        {
+            return Ok(ScrubOutcome::Failed {
+                reason: "decoded sidecar does not match authenticated primary generation"
+                    .to_string(),
             });
         }
         if stats.damaged == 0 && stats.missing == 0 {
@@ -3637,6 +3756,14 @@ pub fn scrub_sidecar(
             ),
         });
     }
+    if let Some(binding) = &verified_gen
+        && (decoded.source.len() as u64 != binding.record.primary_len
+            || sha256_hex(&decoded.source) != binding.record.primary_sha256)
+    {
+        return Ok(ScrubOutcome::Failed {
+            reason: "decoded sidecar does not match authenticated primary generation".to_string(),
+        });
+    }
     let outcome = scrub_decoded(&envelope, decoded, now_unix_ms);
     match &outcome {
         ScrubOutcome::Clean => {
@@ -3664,6 +3791,10 @@ pub fn scrub_sidecar(
 /// Verify that a readable primary matches the source reconstructed from its sidecar.
 ///
 /// Supports both `v1` single-object and `v2` chunked streaming sidecars.
+/// When generation authority is present (`<artifact>.generation.json` or an
+/// envelope generation binding), authenticated generation binding is also
+/// enforced so disabled, interrupted, tampered, or cross-artifact records fail
+/// closed even if primary bytes happen to match a stale sidecar.
 /// This gate is read-only: it never repairs the primary or updates sidecar metadata.
 pub fn verify_sidecar_gate(
     artifact_path: impl AsRef<std::path::Path>,
@@ -3672,7 +3803,15 @@ pub fn verify_sidecar_gate(
     let path = artifact_path.as_ref();
     check_active_migration_journal_for_read(path)?;
     let envelope = read_envelope_only(path)?;
-    verify_primary_against_envelope(path, &envelope).map(|_| ())
+    let verified_gen = verify_optional_generation_authority(path, &envelope)?;
+    let stats = verify_primary_against_envelope(path, &envelope)?;
+    if let Some(binding) = verified_gen
+        && (stats.total_bytes != binding.record.primary_len
+            || stats.source_hash != binding.record.primary_sha256)
+    {
+        return Err("decoded sidecar does not match authenticated primary generation".to_string());
+    }
+    Ok(())
 }
 
 fn verify_primary_against_envelope(
@@ -4820,6 +4959,132 @@ mod sidecar_publication_tests {
         let codec_limit = u64::from(u8::MAX) * u64::from(MAX_SOURCE_SYMBOLS_PER_BLOCK);
         assert_eq!(default_chunk_size(codec_limit, 1), None);
         assert_eq!(default_chunk_size(codec_limit + 1, 1), Some(codec_limit));
+    }
+
+    #[test]
+    fn generation_bound_sidecar_interrupted_pair_commit_fails_closed_at_every_step() {
+        let crash_steps = [
+            SidecarPairCommitStep::AfterPhase1Commit,
+            SidecarPairCommitStep::AfterSymbolsPublish,
+            SidecarPairCommitStep::AfterEnvelopePublish,
+        ];
+        for chunk_size in [None, Some(256_u64)] {
+            for crash_at in crash_steps {
+                let dir = directory("interrupted-pair-commit");
+                let primary = dir.join("dump.rdb");
+                let gen1_bytes: Vec<u8> = (0..700_usize)
+                    .map(|i| ((i * 19 + 3) & 0xff) as u8)
+                    .collect();
+                let gen2_bytes: Vec<u8> = (0..820_usize)
+                    .map(|i| ((i * 29 + 11) & 0xff) as u8)
+                    .collect();
+                std::fs::write(&primary, &gen1_bytes).expect("write gen1 primary");
+                let key = load_or_create_generation_auth_key(&dir).expect("provision key");
+                let (gen1_rec, ..) =
+                    write_generation_bound_sidecar(&primary, "state", 4, 64, chunk_size, &key, NOW)
+                        .expect("commit gen1 sidecar");
+                assert_eq!(gen1_rec.generation_seq, 1);
+
+                // Advance primary to gen2 and inject a crash mid-pair-commit.
+                std::fs::write(&primary, &gen2_bytes).expect("write gen2 primary");
+                let err = write_generation_bound_sidecar_with_hook(
+                    &primary,
+                    "state",
+                    4,
+                    64,
+                    chunk_size,
+                    &key,
+                    NOW + 10,
+                    |step| {
+                        if step == crash_at {
+                            Err(format!("injected crash at {step:?}"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .expect_err("injected crash must abort pair commit");
+                assert!(err.contains("injected crash"), "{err}");
+
+                // Primary remains untouched at gen2, and Phase 1 already cleared
+                // sidecar_generation_id so every read/verify/scrub/recover path
+                // fails closed even when .symbols/.envelope.json were partially or
+                // fully replaced before Phase 2.
+                assert_eq!(std::fs::read(&primary).expect("read gen2"), gen2_bytes);
+                let rec_after_crash =
+                    read_authenticated_generation_record(&primary, &key).expect("gen2 phase1 rec");
+                assert_eq!(rec_after_crash.generation_seq, 2);
+                assert_eq!(rec_after_crash.sidecar_generation_id, None);
+
+                let (env_path, _) = sidecar_paths(&primary);
+                let env_before_scrub = std::fs::read(&env_path).expect("read env before scrub");
+
+                let bind_err = verify_generation_binding(&primary, &key)
+                    .expect_err("interrupted pair commit must fail generation binding");
+                assert!(bind_err.contains("no committed sidecar"), "{bind_err}");
+
+                let gate_err = verify_sidecar_gate(&primary, NOW + 20)
+                    .expect_err("verify_sidecar_gate must fail closed on interrupted pair commit");
+                assert!(gate_err.contains("no committed sidecar"), "{gate_err}");
+
+                let gen_gate_err =
+                    verify_generation_bound_sidecar_gate(&primary, Some(&key), NOW + 20)
+                        .expect_err("generation-bound gate must fail closed");
+                assert!(
+                    gen_gate_err.contains("no committed sidecar"),
+                    "{gen_gate_err}"
+                );
+
+                let scrub_outcome =
+                    scrub_sidecar(&primary, NOW + 25).expect("scrub interrupted pair commit");
+                match scrub_outcome {
+                    ScrubOutcome::Failed { reason } => {
+                        assert!(reason.contains("no committed sidecar"), "{reason}");
+                    }
+                    other => panic!("expected ScrubOutcome::Failed, got {other:?}"),
+                }
+                assert_eq!(
+                    std::fs::read(&env_path).expect("env untouched by failed scrub"),
+                    env_before_scrub
+                );
+
+                let recover_err = recover_sidecar_in_place(&primary, Some(&key), NOW + 30)
+                    .expect_err("in-place recovery must refuse interrupted pair commit");
+                assert!(
+                    recover_err.contains("no committed sidecar"),
+                    "{recover_err}"
+                );
+                assert_eq!(
+                    std::fs::read(&primary).expect("primary unchanged"),
+                    gen2_bytes
+                );
+
+                // Retiring the interrupted/superseded sidecars succeeds cleanly, and
+                // retrying write_generation_bound_sidecar establishes a clean gen3.
+                let retired =
+                    retire_superseded_sidecar(&primary, &key).expect("retire interrupted sidecars");
+                assert!(retired.retired_envelope.is_some() || retired.retired_symbols.is_some());
+
+                let (gen3_rec, ..) = write_generation_bound_sidecar(
+                    &primary,
+                    "state",
+                    4,
+                    64,
+                    chunk_size,
+                    &key,
+                    NOW + 40,
+                )
+                .expect("retry generation-bound sidecar commit");
+                assert_eq!(gen3_rec.generation_seq, 3);
+                verify_sidecar_gate(&primary, NOW + 50).expect("gate passes after clean retry");
+                verify_generation_bound_sidecar_gate(&primary, Some(&key), NOW + 50)
+                    .expect("generation-bound gate passes after clean retry");
+                assert!(matches!(
+                    scrub_sidecar(&primary, NOW + 55).expect("scrub clean retry"),
+                    ScrubOutcome::Clean
+                ));
+            }
+        }
     }
 
     fn directory(label: &str) -> PathBuf {

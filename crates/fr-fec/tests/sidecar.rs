@@ -2050,3 +2050,148 @@ fn cli_inspect_and_migrate_end_to_end() {
         );
     }
 }
+
+#[test]
+fn verify_sidecar_gate_and_scrub_enforce_generation_authority_on_disabled_tampered_and_interrupted_sidecars()
+ {
+    // 1. Disabled-FEC transition with IDENTICAL primary bytes: even though decoded
+    //    bytes still equal the primary, .generation.json says fec_enabled=false, so
+    //    verify_sidecar_gate, scrub_sidecar, and CLI verify-gate/scrub MUST refuse
+    //    and scrub must not rewrite .envelope.json.
+    let dir_dis = unique_gen_dir("gate-scrub-disabled-same-bytes");
+    let primary_dis = dir_dis.join("dump.rdb");
+    let same_bytes = b"REDIS0011\xfe\x00identical-snapshot-bytes-across-fec-disable";
+    fs::write(&primary_dis, same_bytes).expect("write primary");
+    let key_dis = fr_fec::load_or_create_generation_auth_key(&dir_dis).expect("key");
+    fr_fec::write_generation_bound_sidecar(&primary_dis, "state", 4, 64, None, &key_dis, NOW)
+        .expect("write gen1 sidecar");
+    verify_sidecar_gate(&primary_dis, NOW + 1).expect("active gen1 passes gate");
+
+    let (env_dis_path, _) = fr_fec::sidecar_paths(&primary_dis);
+    let env_dis_before = fs::read(&env_dis_path).expect("read env before disable");
+    fr_fec::commit_primary_generation(
+        &primary_dis,
+        &fr_fec::sha256_hex(same_bytes),
+        same_bytes.len() as u64,
+        false,
+        &key_dis,
+        NOW + 10,
+    )
+    .expect("commit fec_enabled=false generation with identical bytes");
+
+    let gate_err = verify_sidecar_gate(&primary_dis, NOW + 20)
+        .expect_err("verify_sidecar_gate must refuse disabled-FEC generation even on equal bytes");
+    assert!(gate_err.contains("FEC disabled"), "{gate_err}");
+
+    match scrub_sidecar(&primary_dis, NOW + 25).expect("scrub disabled generation") {
+        ScrubOutcome::Failed { reason } => {
+            assert!(reason.contains("FEC disabled"), "{reason}");
+        }
+        other => panic!("expected ScrubOutcome::Failed on disabled-FEC generation, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&env_dis_path).expect("env untouched by failed scrub"),
+        env_dis_before
+    );
+
+    let cli_gate = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+        .arg("verify-gate")
+        .arg(&primary_dis)
+        .output()
+        .expect("run fr-fec verify-gate");
+    assert!(!cli_gate.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_gate.stderr).contains("FEC disabled"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&cli_gate.stderr)
+    );
+
+    let cli_scrub = std::process::Command::new(env!("CARGO_BIN_EXE_fr-fec"))
+        .arg("scrub")
+        .arg(&primary_dis)
+        .output()
+        .expect("run fr-fec scrub");
+    assert!(!cli_scrub.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_scrub.stderr).contains("FEC disabled"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&cli_scrub.stderr)
+    );
+
+    // 2. Interrupted Phase 1 commit with identical primary bytes fails both gate and scrub.
+    let dir_int = unique_gen_dir("gate-scrub-interrupted-same-bytes");
+    let primary_int = dir_int.join("dump.rdb");
+    fs::write(&primary_int, same_bytes).expect("write primary");
+    let key_int = fr_fec::load_or_create_generation_auth_key(&dir_int).expect("key");
+    fr_fec::write_generation_bound_sidecar(&primary_int, "state", 4, 64, Some(32), &key_int, NOW)
+        .expect("write chunked gen1 sidecar");
+    fr_fec::commit_primary_generation(
+        &primary_int,
+        &fr_fec::sha256_hex(same_bytes),
+        same_bytes.len() as u64,
+        true,
+        &key_int,
+        NOW + 10,
+    )
+    .expect("phase 1 commit leaving sidecar_generation_id=None");
+    let int_err = verify_sidecar_gate(&primary_int, NOW + 20)
+        .expect_err("interrupted phase 1 must fail verify_sidecar_gate");
+    assert!(int_err.contains("no committed sidecar"), "{int_err}");
+    assert!(matches!(
+        scrub_sidecar(&primary_int, NOW + 25).expect("scrub interrupted"),
+        ScrubOutcome::Failed { reason } if reason.contains("no committed sidecar")
+    ));
+
+    // 3. Tampered .generation.json MAC fails gate and scrub.
+    let dir_tamper = unique_gen_dir("gate-scrub-tampered-mac");
+    let primary_tamper = dir_tamper.join("dump.rdb");
+    fs::write(&primary_tamper, same_bytes).expect("write primary");
+    let key_tamper = fr_fec::load_or_create_generation_auth_key(&dir_tamper).expect("key");
+    let (mut rec, _, gen_path, _, _) = fr_fec::write_generation_bound_sidecar(
+        &primary_tamper,
+        "state",
+        4,
+        64,
+        None,
+        &key_tamper,
+        NOW,
+    )
+    .expect("write gen1");
+    rec.generation_seq = 42;
+    fs::write(&gen_path, serde_json::to_vec_pretty(&rec).expect("json")).expect("tamper rec");
+    let tamper_err = verify_sidecar_gate(&primary_tamper, NOW + 20)
+        .expect_err("tampered generation record must fail verify_sidecar_gate");
+    assert!(tamper_err.contains("authentication failed"), "{tamper_err}");
+    assert!(matches!(
+        scrub_sidecar(&primary_tamper, NOW + 25).expect("scrub tampered"),
+        ScrubOutcome::Failed { reason } if reason.contains("authentication failed")
+    ));
+
+    // 4. Stripped .generation.json while envelope.generation is present fails gate and scrub.
+    let dir_strip = unique_gen_dir("gate-scrub-stripped-gen");
+    let primary_strip = dir_strip.join("dump.rdb");
+    fs::write(&primary_strip, same_bytes).expect("write primary");
+    let key_strip = fr_fec::load_or_create_generation_auth_key(&dir_strip).expect("key");
+    let (_, _, strip_gen_path, _, _) = fr_fec::write_generation_bound_sidecar(
+        &primary_strip,
+        "state",
+        4,
+        64,
+        None,
+        &key_strip,
+        NOW,
+    )
+    .expect("write gen1");
+    fs::rename(
+        &strip_gen_path,
+        dir_strip.join("moved-aside.generation.json"),
+    )
+    .expect("move generation record aside");
+    let strip_err = verify_sidecar_gate(&primary_strip, NOW + 20)
+        .expect_err("missing generation record for generation-bound envelope must fail gate");
+    assert!(strip_err.contains("read generation record"), "{strip_err}");
+    assert!(matches!(
+        scrub_sidecar(&primary_strip, NOW + 25).expect("scrub stripped"),
+        ScrubOutcome::Failed { reason } if reason.contains("read generation record")
+    ));
+}
