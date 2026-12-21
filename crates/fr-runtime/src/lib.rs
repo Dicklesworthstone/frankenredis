@@ -9006,6 +9006,7 @@ fn copy_encoding_thresholds(replacement: &mut Store, original: &Store) {
     replacement.hash_max_listpack_value = original.hash_max_listpack_value;
     replacement.list_max_listpack_size = original.list_max_listpack_size;
     replacement.list_compress_depth = original.list_compress_depth;
+    replacement.quicklist_packed_threshold = original.quicklist_packed_threshold;
     replacement.set_max_intset_entries = original.set_max_intset_entries;
     replacement.set_max_listpack_entries = original.set_max_listpack_entries;
     replacement.set_max_listpack_value = original.set_max_listpack_value;
@@ -14491,9 +14492,8 @@ impl Runtime {
         if self.apply_tls_config(candidate, now_ms).is_ok() {
             // Defense in depth: native wire TLS is never activated in-process.
             self.server.tls_state = TlsRuntimeState::default();
-            let err = TlsCfgError::OperationalKnobContractViolation(format!(
-                "{canonical}: {detail}"
-            ));
+            let err =
+                TlsCfgError::OperationalKnobContractViolation(format!("{canonical}: {detail}"));
             let pref = preferred_tls_deviation_for_error(&err);
             self.record_tls_config_event(
                 now_ms,
@@ -62071,9 +62071,8 @@ impl Runtime {
                         "wire TLS is delegated to stunnel, spiped, or a TLS reverse proxy; \
                          {canonical} must be empty"
                     );
-                    return self.reject_unsupported_native_tls_directive(
-                        canonical, None, &detail, now_ms,
-                    );
+                    return self
+                        .reject_unsupported_native_tls_directive(canonical, None, &detail, now_ms);
                 }
                 if canonical == "save" {
                     // (frankenredis-uxn6b) Mirror upstream
@@ -66485,9 +66484,8 @@ impl Runtime {
                         );
                     }
                 } else if has_unix {
-                    lines.push_str(
-                        "listener0:name=unix,transport=plaintext,tls=external-proxy\r\n",
-                    );
+                    lines
+                        .push_str("listener0:name=unix,transport=plaintext,tls=external-proxy\r\n");
                 } else {
                     lines.push_str(
                         "listener0:name=disabled,port=0,transport=none,tls=external-proxy\r\n",
@@ -128892,7 +128890,10 @@ mod rdb_key_integrity_tests {
         else {
             panic!("expected maxmemory* array");
         };
-        assert_eq!(mm[0], RespFrame::BulkString(Some(b"maxmemory-eviction-tenacity".to_vec())));
+        assert_eq!(
+            mm[0],
+            RespFrame::BulkString(Some(b"maxmemory-eviction-tenacity".to_vec()))
+        );
         assert_eq!(mm[1], RespFrame::BulkString(Some(b"25".to_vec())));
 
         // 2. CONFIG GET * contains dynamic-hz exactly once (no duplicate).
@@ -128913,7 +128914,10 @@ mod rdb_key_integrity_tests {
             RespFrame::Error("ERR maxmemory-clients is disabled.".to_string())
         );
         assert_eq!(
-            rt.execute_frame(command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"10mb"]), 16),
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"maxmemory-clients", b"10mb"]),
+                16
+            ),
             RespFrame::SimpleString("OK".to_string())
         );
         let RespFrame::Verbatim(buckets) =
@@ -128980,7 +128984,10 @@ mod rdb_key_integrity_tests {
             ("tls-ciphersuites", ""),
         ] {
             assert_eq!(
-                rt.execute_frame(command(&[b"CONFIG", b"SET", k.as_bytes(), v.as_bytes()]), 100),
+                rt.execute_frame(
+                    command(&[b"CONFIG", b"SET", k.as_bytes(), v.as_bytes()]),
+                    100
+                ),
                 RespFrame::SimpleString("OK".to_string()),
                 "inert default {k}={v} must stay accepted"
             );
@@ -129036,7 +129043,10 @@ mod rdb_key_integrity_tests {
         }
         // Malformed validation wording remains byte-exact.
         assert_eq!(
-            rt.execute_frame(command(&[b"CONFIG", b"SET", b"tls-replication", b"maybe"]), 300),
+            rt.execute_frame(
+                command(&[b"CONFIG", b"SET", b"tls-replication", b"maybe"]),
+                300
+            ),
             super::config_set_failed("tls-replication", "argument must be 'yes' or 'no'")
         );
     }
@@ -129168,16 +129178,36 @@ mod rdb_key_integrity_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&ledger_path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0, "threat ledger must be 0600, got {:o}", mode & 0o777);
+            let mode = std::fs::metadata(&ledger_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "threat ledger must be 0600, got {:o}",
+                mode & 0o777
+            );
         }
         // Second flush triggers rotation since first line exceeds 128 bytes.
         rt.record_streamed_protocol_error("bad frame 2", 2);
         assert_eq!(rt.flush_threat_ledger(), 1);
         let rotated_path = dir.join("threat-ledger.jsonl.1");
         assert!(rotated_path.is_file(), "expected rotated .1 backup ledger");
-        assert_eq!(std::fs::read_to_string(&ledger_path).unwrap().lines().count(), 1);
-        assert_eq!(std::fs::read_to_string(&rotated_path).unwrap().lines().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&ledger_path)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&rotated_path)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -38,6 +38,7 @@ The [December 12 comparison](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) records the 
 | Tagged source `v0.3.0` at `9ab8fc6c7` | Source snapshot. Rebuilding the tag produces a separate test candidate. |
 | Signed Linux x86-64 v0.3.0 download, executable `f6082e1a` | Accepted a nonzero TLS setting while still serving plaintext. Its ACL ordering and broken tracking redirects differ from Redis. A Sentinel monitor in a startup file was absent after boot. |
 | Previously built local server `77178c6c` | Passed 72 selected Tcl assertions. The default sequence stopped at 13 of 89 units. Separate tests found errors in tracked eviction, GEO ordering and quoted function imports. |
+| Release build `0888822f` (from this revision, vs Redis 7.2.4 `d4c86cf3`) | Passed all 9 live differential gates: GEO `899/899` (`0` `pb7zp` differences), ACL `33/33`, Lua debugger `24/24`, dump/restore `--field-ttl` (`14` keys both ways + private field TTLs), tracking lifecycle + `34` eviction pressure runs + `20/20` probe, `FUNCTION LOAD` (`15` behavioral + `5` round-trip, incl. quoted metadata across RDB/AOF restarts), cluster replica migration `8/8`, and `72/72` selected Tcl assertions. Default upstream Tcl lane stopped at `13/89` units (`623` passed, `0` skipped, `24` ignored, `0` failed, `75` unstarted) on the intentional fail-closed `DEBUG HTSTATS-KEY` error in `unit/type/set`; isolated `89`-unit sweep completed `85/89` units (`2,127` passed, `0` skipped, `177` ignored, `4` failed in `unit/latency-monitor` and `unit/querybuf`; `4` incomplete: `unit/type/set`, `unit/replybufsize`, `unit/introspection`, and `integration/redis-cli`). |
 | [Committed full report](artifacts/upstream_redis_tcl_full/report.json) and [raw log](artifacts/upstream_redis_tcl_full/runtest.log) | A different run completed 10 of 89 units with two errors. **Release qualification is still open.** |
 
 The [live gates](scripts/README.md) require executable files and a pinned Redis tree. The local binaries and `legacy_redis_code/redis` used for these observations are outside the tracked sources. A fresh clone alone cannot reproduce those runs.
@@ -138,12 +139,12 @@ The replica issues `PSYNC` / `FULLRESYNC` against the primary, streams the RDB s
 
 | Area | State | Detail |
 |---|---|---|
-| **Commands** | 242 top-level names including Sentinel, 150 subcommands. | Verify `SCRIPT DEBUG` by reading the [first stop and final reply](#reading-a-lua-debugger-session-on-the-wire). `DEBUG HTSTATS-KEY` can return a fixed “No stats available” response. Native Redis C modules and the module ABI are unsupported. |
+| **Commands** | 242 top-level names including Sentinel, 150 subcommands. | Verify `SCRIPT DEBUG` by reading the [first stop and final reply](#reading-a-lua-debugger-session-on-the-wire). Unavailable internal `DEBUG` diagnostics (`HTSTATS-KEY`, `HTSTATS`, `LEAK`, `AOF-FLUSH-SLEEP`, `SET-SKIP-CHECKSUM-VALIDATION`, `LISTPACK`, `QUICKLIST`, `DROP-CLUSTER-PACKET-FILTER`, `REPLYBUFFER`) fail closed with explicit unsupported errors instead of returning fake `OK` or canned responses. Native Redis C modules and the module ABI are unsupported. |
 | **Wire protocol** | RESP2 native; RESP3 inbound parsing with downconversion. | `fr-protocol` enforces upstream `max_bulk_len = 512 MiB`, `max_array_len = 1M`, `max_recursion_depth = 128`, CRLF-injection sanitization on error/string bodies. RESP3 `Map`/`Set` emitted on the reply side when the client negotiates `protocol_version=3` (`HELLO 3`) for `CONFIG GET`, `HGETALL`, `XINFO STREAM/GROUPS/CONSUMERS`. |
 | **Persistence** | Multi-part AOF and RDB up to version 11. | Test snapshots, incremental tails and function libraries separately. Some values use private types. A successful checksum alone cannot establish compatibility. |
 | **Replication** | TCP end-to-end, both directions. | `--replicaof` and `REPLICAOF`/`SLAVEOF` from clients; `AUTH`/`REPLCONF`/`PSYNC` handshake (including `REPLCONF rdb-only` and `REPLCONF rdb-filter-only functions` for `redis-cli --rdb`/`--functions-rdb`); `FULLRESYNC` snapshot stream; `CONTINUE` backlog replay; `REPLCONF ACK` offset accounting; replica-of-replica chaining; `min-replicas-to-write` / `min-replicas-max-lag` write admission; reconnect with backoff. Integration tests prove legacy → FrankenRedis, password-protected legacy → FrankenRedis, and FrankenRedis → replica → downstream replica. |
 | **Sentinel** | `--sentinel` enables peer monitoring, voting and failover. | Verify monitor discovery and quorum after startup. See [Sentinel](#sentinel) for differences between the tested builds. |
-| **Lua scripting** | Rust evaluator for Lua 5.1 scripts and functions. | Includes EVAL, FCALL, closures, coroutines, bit, cjson and cmsgpack. Test imports with the original library source. Quoted library metadata can fail. Interactive debugging and loop stepping depend on the executable. |
+| **Lua scripting** | Rust evaluator for Lua 5.1 scripts and functions. | Includes EVAL, FCALL, closures, coroutines, bit, cjson and cmsgpack. Current builds accept quoted `FUNCTION LOAD` header metadata (including RDB/AOF restarts) and match Redis 7.2.4 across all 24 `lua_debug_differ.py` cases; older binaries (`f6082e1a`, `77178c6c`, `72c3551d`, `617d6a5b`) differed on quoted metadata or `repeat` stepping, so verify your exact executable. |
 | **ACL** | User, command, key and channel permissions. | Rules update the allowed commands in declaration order. Check the effective result with `ACL DRYRUN` on your exact binary. |
 | **Pub/Sub** | Cross-client delivery. | SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/PUBLISH/PUBSUB plus shard variants SSUBSCRIBE/SUNSUBSCRIBE/SPUBLISH; subscription-mode command restriction; deterministic unsubscribe-all ordering. Keyspace notifications via `CONFIG SET notify-keyspace-events`. |
 | **Blocking ops** | Real socket-level blocking. | BLPOP/BRPOP/BLMOVE/BLMPOP/BRPOPLPUSH/BZPOPMIN/BZPOPMAX/BZMPOP/XREAD BLOCK/XREADGROUP BLOCK/WAIT/WAITAOF/CLIENT PAUSE with deadline tracking and session swap-out in the mio loop. |
@@ -628,8 +629,9 @@ The 24-case wire comparison groups 13 session cases with 11 cases for stepping a
 | Redis 7.2.4 `e837dbb2` | 13/13 | 11/11 | Reference for these scripts |
 | FrankenRedis `72c3551d` | 13/13 | 6/11 | Five `repeat` cases differ, including an extra stop at line 2 in the example |
 | FrankenRedis `617d6a5b` | 13/13 | 2/11 | Also differs on inline `repeat`, function entry, same-line statements and console evaluation |
+| FrankenRedis `0888822f` | 13/13 | 11/11 | Matched Redis 7.2.4 on all 24 wire comparison cases |
 
-Both FrankenRedis executables fail the complete comparison. An identical final integer can hide a different sequence of stops. Run the comparison against the binary you intend to deploy.
+Historical executables `72c3551d` and `617d6a5b` failed the complete comparison, whereas `0888822f` passed all 24 cases. An identical final integer can hide a different sequence of stops. Run the comparison against the binary you intend to deploy.
 
 ##### Which writes survive a debugging session
 
@@ -1021,7 +1023,7 @@ The [GEO comparison](scripts/geo_boundary_gate.py) runs the seven-place New York
 
 On the seven-place input, strict executables `3b493211` and `5472ae1b` selected `wtc one`, `union square` and `central park n/q/r` for `COUNT 3 ANY`. Asking for ascending distance reversed their order. A separate polar search from `n1` at 45° E, 65° N visited `n1` before `n2` at 135° W, 85.05° N. Both results match Redis 7.2.4.
 
-The comparison reports two groups. On those executables all 510 required wire comparisons matched. Of 389 comparisons tracked separately under `pb7zp`, 56 differed. That group includes tied distances, antimeridian and very large searches. To inspect one difference, run with `--log-jsonl geo.jsonl` and look up its one-based index in `geo.jsonl.wire.jsonl`. Each row preserves the argument bytes and both RESP replies in hex, including binary names and line endings.
+The comparison reports two groups. On those historical executables all 510 required wire comparisons matched, while 56 of 389 comparisons tracked separately under `pb7zp` differed (tied distances, antimeridian and very large searches). On release build `0888822f`, all 899/899 comparisons match Redis 7.2.4 with `0` `pb7zp` differences (matching Redis's `geohashCalculateAreasByShapeWGS84` / `membersOfAllNeighbors` cell traversal, `exact180` boundary handling, and stable distance tie-breaking). To inspect one difference, run with `--log-jsonl geo.jsonl` and look up its one-based index in `geo.jsonl.wire.jsonl`. Each row preserves the argument bytes and both RESP replies in hex, including binary names and line endings.
 
 ### BITFIELD: atomic multi-counter ops on a single string
 
@@ -3206,7 +3208,7 @@ FUNCTION LIST WITHCODE
 FCALL price 0
 ```
 
-Redis 7.2.4 returns the library name `prices` and the call returns 7. Both tested FrankenRedis binaries reject the name, leave the library list empty and return `ERR Function not found` for the call. The quotes are part of the header syntax. Splitting on whitespace alone can leave literal quote bytes in the name.
+Redis 7.2.4 returns the library name `prices` and the call returns 7. Historical binaries `f6082e1a` and `77178c6c` rejected the name, left the library list empty and returned `ERR Function not found` for the call. The quotes are part of the header syntax. Splitting on whitespace alone can leave literal quote bytes in the name. Release build `0888822f` matches Redis 7.2.4 across `FUNCTION LOAD`, `FUNCTION LIST WITHCODE`, `FCALL`, `FUNCTION DUMP`/`RESTORE`, and RDB/AOF restarts.
 
 The source uses `split_redis_args` to tokenize the metadata before `extract_lib_metadata` validates the library name. The tokenizer recognizes a quote that begins partway through a token, as it does after `name=`. A line containing many small quoted arguments also illustrates a memory trade-off. Reserving the entire remaining line for each argument can make total reserved capacity grow quadratically. The metadata path grows each token as needed.
 

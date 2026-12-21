@@ -6968,40 +6968,6 @@ fn geo_radius_bbox(clon: f64, clat: f64, radius_m: f64) -> (f64, f64, f64, f64, 
     (lat_min, lat_max, lon_min, lon_max, lon_wrap)
 }
 
-/// Largest geohash precision (1..=26) at which a single cell is at least
-/// `radius_m` across in BOTH dimensions — N-S, and E-W at the poleward edge of
-/// the search band (where a degree of longitude is shortest). At that precision
-/// the center cell plus its 8 neighbours provably cover the whole radius disk
-/// (the disk reaches at most `radius_m` beyond the center cell, i.e. at most one
-/// neighbour cell), so the scan can never miss an in-range point. Unlike
-/// upstream's `geohashEstimateStepsByRadius` heuristic this guarantees coverage,
-/// which fr's exact full scan requires. Returns 0 when even precision 1 is too
-/// fine (radius spans most of the globe).
-/// (frankenredis-7hg0r)
-fn geo_radius_cover_steps(clat: f64, radius_m: f64) -> u8 {
-    if radius_m <= 0.0 {
-        return 26;
-    }
-    let m_per_deg = GEO_EARTH_RADIUS_IN_METERS * std::f64::consts::PI / 180.0;
-    let lat_span = GEO_LAT_MAX - GEO_LAT_MIN;
-    let lon_span = GEO_LONG_MAX - GEO_LONG_MIN;
-    let lat_delta_deg = (radius_m / GEO_EARTH_RADIUS_IN_METERS).to_degrees();
-    let worst_lat = (clat.abs() + lat_delta_deg).min(89.9);
-    let cos_worst = worst_lat.to_radians().cos();
-    let mut steps = 0u8;
-    for s in 1..=GEO_STEP_MAX {
-        let cells = (1u64 << s) as f64;
-        let cell_lat_m = (lat_span / cells) * m_per_deg;
-        let cell_lon_m = (lon_span / cells) * m_per_deg * cos_worst;
-        if cell_lat_m >= radius_m && cell_lon_m >= radius_m {
-            steps = s;
-        } else {
-            break; // cells only shrink as precision grows
-        }
-    }
-    steps
-}
-
 /// Stack-allocated container for up to 9 disjoint geohash cell score ranges
 /// (center cell + 8 neighbours). Implements `Deref<Target = [(f64, f64)]>` so
 /// callers pass `&ranges` directly without a heap allocation per GEOSEARCH.
@@ -7019,28 +6985,6 @@ impl std::ops::Deref for GeoCellRanges {
     }
 }
 
-/// Disjoint geohash-score ranges covering the center cell and its 8 neighbours
-/// at the precision from `geo_radius_cover_steps` — the only score
-/// sub-intervals that can hold a point within `radius_m` of the center. For a
-/// globe-scale radius, this deliberately retains the level-1 cells instead of
-/// falling back to a raw score scan: Redis 7.2.4 searches geohash cells even at
-/// that scale, and the inclusive north-latitude endpoint encodes just outside
-/// the normal 52-bit cells. Longitude wraps modulo 2^steps; out-of-range
-/// latitude neighbours are dropped (they hold no points — stored latitudes are
-/// clamped to +/-85.05). Each returned cell maps
-/// to `[cell << shift, (cell << shift) | (2^shift - 1)]` because the stored score
-/// is the 52-bit interleave whose top `2*steps` bits identify the cell.
-/// (frankenredis-7hg0r)
-fn geo_radius_cell_ranges(clon: f64, clat: f64, radius_m: f64) -> Option<GeoCellRanges> {
-    if !(GEO_LAT_MIN..=GEO_LAT_MAX).contains(&clat)
-        || !(GEO_LONG_MIN..=GEO_LONG_MAX).contains(&clon)
-    {
-        return None;
-    }
-    let steps = geo_radius_cover_steps(clat, radius_m).max(1);
-    Some(geo_cells_for_steps(clon, clat, steps))
-}
-
 /// The up-to-9 disjoint geohash-score ranges for the cell containing
 /// (`clon`, `clat`) at precision `steps` plus its 8 neighbours. Longitude wraps
 /// mod 2^steps; out-of-range latitude neighbours are dropped (they hold no
@@ -7048,6 +6992,7 @@ fn geo_radius_cell_ranges(clon: f64, clat: f64, radius_m: f64) -> Option<GeoCell
 /// where `shift = 2*(26 - steps)`, because the stored score is the 52-bit
 /// interleave whose top `2*steps` bits identify the cell. Shared by the radius
 /// and box neighbour scans. (frankenredis-b9utp)
+#[cfg(test)]
 fn geo_cells_for_steps(clon: f64, clat: f64, steps: u8) -> GeoCellRanges {
     let cells = 1i64 << steps;
     let scale = cells as f64;
@@ -7098,6 +7043,7 @@ fn geo_cells_for_steps(clon: f64, clat: f64, steps: u8) -> GeoCellRanges {
 /// covers it. Returns `None` when the box wraps the antimeridian or is so wide the
 /// cells span most of the keyspace (the caller then does a full scan).
 /// (frankenredis-b9utp)
+#[cfg(test)]
 fn geo_box_cell_ranges(clon: f64, clat: f64, half_w: f64, half_h: f64) -> Option<GeoCellRanges> {
     if !(GEO_LAT_MIN..=GEO_LAT_MAX).contains(&clat)
         || !(GEO_LONG_MIN..=GEO_LONG_MAX).contains(&clon)
@@ -7171,65 +7117,218 @@ fn geo_box_match_and_distance(
     Some(2.0 * GEO_EARTH_RADIUS_IN_METERS * a.sqrt().asin())
 }
 
-/// Exact tie-breaking comparator matching ascending `(score, member)` followed by
-/// stable `GeoSort::Asc` (`dist` ascending, then `score` ascending, then `member` ascending).
+/// Redis 7.2.4 `GeoHashBits` (`geohash.h`), preserving exact overflow bits when
+/// `longitude == 180.0` or `latitude == 85.05112878`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+struct GeoHashBits {
+    bits: u64,
+    step: u8,
+}
+
+impl GeoHashBits {
+    const ZERO: Self = Self { bits: 0, step: 0 };
+
+    #[inline]
+    const fn is_zero(self) -> bool {
+        self.bits == 0 && self.step == 0
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct GeoHashArea {
+    lon_min: f64,
+    lon_max: f64,
+    lat_min: f64,
+    lat_max: f64,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct GeoHashNeighbors {
+    north: GeoHashBits,
+    east: GeoHashBits,
+    west: GeoHashBits,
+    south: GeoHashBits,
+    north_east: GeoHashBits,
+    south_east: GeoHashBits,
+    north_west: GeoHashBits,
+    south_west: GeoHashBits,
+}
+
+#[inline]
+fn geohash_encode_wgs84_step(longitude: f64, latitude: f64, step: u8) -> GeoHashBits {
+    if step == 0
+        || step > 32
+        || !(GEO_LONG_MIN..=GEO_LONG_MAX).contains(&longitude)
+        || !(GEO_LAT_MIN..=GEO_LAT_MAX).contains(&latitude)
+    {
+        return GeoHashBits::ZERO;
+    }
+    let lat_offset = (latitude - GEO_LAT_MIN) / (GEO_LAT_MAX - GEO_LAT_MIN);
+    let long_offset = (longitude - GEO_LONG_MIN) / (GEO_LONG_MAX - GEO_LONG_MIN);
+    let scale = (1_u64 << u32::from(step)) as f64;
+    let lat_fixed = (lat_offset * scale) as u32;
+    let long_fixed = (long_offset * scale) as u32;
+    GeoHashBits {
+        bits: geo_interleave64(lat_fixed, long_fixed),
+        step,
+    }
+}
+
+#[inline]
+fn geohash_decode_area(hash: GeoHashBits) -> GeoHashArea {
+    if hash.is_zero() {
+        return GeoHashArea {
+            lon_min: 0.0,
+            lon_max: 0.0,
+            lat_min: 0.0,
+            lat_max: 0.0,
+        };
+    }
+    let hash_sep = geo_deinterleave64(hash.bits);
+    let ilato = hash_sep as u32;
+    let ilono = (hash_sep >> 32) as u32;
+    let scale = (1_u64 << u32::from(hash.step)) as f64;
+    let lat_scale = GEO_LAT_MAX - GEO_LAT_MIN;
+    let long_scale = GEO_LONG_MAX - GEO_LONG_MIN;
+    GeoHashArea {
+        lat_min: GEO_LAT_MIN + (f64::from(ilato) / scale) * lat_scale,
+        lat_max: GEO_LAT_MIN + (f64::from(ilato.wrapping_add(1)) / scale) * lat_scale,
+        lon_min: GEO_LONG_MIN + (f64::from(ilono) / scale) * long_scale,
+        lon_max: GEO_LONG_MIN + (f64::from(ilono.wrapping_add(1)) / scale) * long_scale,
+    }
+}
+
+/// Bit-identical port of Redis 7.2.4 `geohash.c::geohash_move_x`.
+#[inline]
+fn geohash_move_x(hash: &mut GeoHashBits, d: i8) {
+    if d == 0 || hash.step == 0 {
+        return;
+    }
+    let mut x = hash.bits & 0xaaaa_aaaa_aaaa_aaaa;
+    let y = hash.bits & 0x5555_5555_5555_5555;
+    let shift = 64 - u32::from(hash.step) * 2;
+    let zz = 0x5555_5555_5555_5555_u64 >> shift;
+    if d > 0 {
+        x = x.wrapping_add(zz + 1);
+    } else {
+        x |= zz;
+        x = x.wrapping_sub(zz + 1);
+    }
+    x &= 0xaaaa_aaaa_aaaa_aaaa_u64 >> shift;
+    hash.bits = x | y;
+}
+
+/// Bit-identical port of Redis 7.2.4 `geohash.c::geohash_move_y`.
+#[inline]
+fn geohash_move_y(hash: &mut GeoHashBits, d: i8) {
+    if d == 0 || hash.step == 0 {
+        return;
+    }
+    let x = hash.bits & 0xaaaa_aaaa_aaaa_aaaa;
+    let mut y = hash.bits & 0x5555_5555_5555_5555;
+    let shift = 64 - u32::from(hash.step) * 2;
+    let zz = 0xaaaa_aaaa_aaaa_aaaa_u64 >> shift;
+    if d > 0 {
+        y = y.wrapping_add(zz + 1);
+    } else {
+        y |= zz;
+        y = y.wrapping_sub(zz + 1);
+    }
+    y &= 0x5555_5555_5555_5555_u64 >> shift;
+    hash.bits = x | y;
+}
+
+#[inline]
+fn geohash_neighbors(hash: GeoHashBits) -> GeoHashNeighbors {
+    let mut n = GeoHashNeighbors {
+        east: hash,
+        west: hash,
+        north: hash,
+        south: hash,
+        south_east: hash,
+        south_west: hash,
+        north_east: hash,
+        north_west: hash,
+    };
+    geohash_move_x(&mut n.east, 1);
+    geohash_move_x(&mut n.west, -1);
+    geohash_move_y(&mut n.south, -1);
+    geohash_move_y(&mut n.north, 1);
+    geohash_move_x(&mut n.north_west, -1);
+    geohash_move_y(&mut n.north_west, 1);
+    geohash_move_x(&mut n.north_east, 1);
+    geohash_move_y(&mut n.north_east, 1);
+    geohash_move_x(&mut n.south_east, 1);
+    geohash_move_y(&mut n.south_east, -1);
+    geohash_move_x(&mut n.south_west, -1);
+    geohash_move_y(&mut n.south_west, -1);
+    n
+}
+
+/// Bit-identical port of Redis 7.2.4 `geohash_helper.c::geohashBoundingBox`.
+#[inline]
+fn geohash_bounding_box(lon: f64, lat: f64, width: f64, height: f64) -> (f64, f64, f64, f64) {
+    const D_R: f64 = std::f64::consts::PI / 180.0;
+    let lat_delta = (height / GEO_EARTH_RADIUS_IN_METERS) / D_R;
+    let long_delta_top =
+        (width / GEO_EARTH_RADIUS_IN_METERS / ((lat + lat_delta) * D_R).cos()) / D_R;
+    let long_delta_bottom =
+        (width / GEO_EARTH_RADIUS_IN_METERS / ((lat - lat_delta) * D_R).cos()) / D_R;
+    let southern_hemisphere = lat < 0.0;
+    let min_lon = if southern_hemisphere {
+        lon - long_delta_bottom
+    } else {
+        lon - long_delta_top
+    };
+    let max_lon = if southern_hemisphere {
+        lon + long_delta_bottom
+    } else {
+        lon + long_delta_top
+    };
+    let min_lat = lat - lat_delta;
+    let max_lat = lat + lat_delta;
+    (min_lon, min_lat, max_lon, max_lat)
+}
+
+/// Exact tie-breaking comparator matching Redis 7.2.4 `geo.c::sort_gp_asc` under
+/// stable `qsort`: `dist` ascending, ties broken by `membersOfAllNeighbors` visit order.
 #[inline]
 fn geo_cmp_asc_parts(
     a_dist: f64,
-    a_score: f64,
-    a_member: &[u8],
+    a_visit: usize,
     b_dist: f64,
-    b_score: f64,
-    b_member: &[u8],
+    b_visit: usize,
 ) -> std::cmp::Ordering {
     a_dist
         .partial_cmp(&b_dist)
         .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| {
-            a_score
-                .partial_cmp(&b_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .then_with(|| a_member.cmp(b_member))
+        .then_with(|| a_visit.cmp(&b_visit))
 }
 
-/// Exact tie-breaking comparator matching ascending `(score, member)` followed by
-/// stable `GeoSort::Desc` (`dist` descending, then `score` ascending, then `member` ascending).
+/// Exact tie-breaking comparator matching Redis 7.2.4 `geo.c::sort_gp_desc` under
+/// stable `qsort`: `dist` descending, ties broken by `membersOfAllNeighbors` visit order.
 #[inline]
 fn geo_cmp_desc_parts(
     a_dist: f64,
-    a_score: f64,
-    a_member: &[u8],
+    a_visit: usize,
     b_dist: f64,
-    b_score: f64,
-    b_member: &[u8],
+    b_visit: usize,
 ) -> std::cmp::Ordering {
     b_dist
         .partial_cmp(&a_dist)
         .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| {
-            a_score
-                .partial_cmp(&b_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .then_with(|| a_member.cmp(b_member))
+        .then_with(|| a_visit.cmp(&b_visit))
 }
 
-#[inline]
-fn geo_cmp_score_member(
-    a: &(Vec<u8>, f64, f64, f64, f64),
-    b: &(Vec<u8>, f64, f64, f64, f64),
-) -> std::cmp::Ordering {
-    a.1.partial_cmp(&b.1)
-        .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| a.0.cmp(&b.0))
-}
+type GeoCollectedItem = (Vec<u8>, f64, f64, f64, f64, usize);
 
-/// Collects GEOSEARCH hits, using an in-place bounded max-heap (zero wasted
-/// `member.to_vec()` allocations for worse candidates) when `COUNT <= 256` with
-/// `ASC`/`DESC`, and a single `select_nth_unstable_by` / `sort_unstable_by` otherwise.
+/// Collects GEOSEARCH hits in `membersOfAllNeighbors` visit order, using an in-place
+/// bounded max-heap (zero wasted `member.to_vec()` allocations for worse candidates)
+/// when `COUNT <= 256` with `ASC`/`DESC`, and `select_nth_unstable_by` / `sort_unstable_by`
+/// keyed by `(dist, visit_idx)` otherwise — reproducing Redis 7.2.4 stable `qsort` ties.
 struct GeoResultCollector {
-    results: Vec<(Vec<u8>, f64, f64, f64, f64)>,
+    results: Vec<GeoCollectedItem>,
+    next_visit_idx: usize,
     bounded_limit: usize,
     descending: bool,
     heapified: bool,
@@ -7243,18 +7342,21 @@ impl GeoResultCollector {
         match (effective, count) {
             (GeoSort::Asc, Some(limit)) if (1..=Self::MAX_BOUNDED_HEAP).contains(&limit) => Self {
                 results: Vec::with_capacity(limit),
+                next_visit_idx: 0,
                 bounded_limit: limit,
                 descending: false,
                 heapified: false,
             },
             (GeoSort::Desc, Some(limit)) if (1..=Self::MAX_BOUNDED_HEAP).contains(&limit) => Self {
                 results: Vec::with_capacity(limit),
+                next_visit_idx: 0,
                 bounded_limit: limit,
                 descending: true,
                 heapified: false,
             },
             _ => Self {
                 results: Vec::new(),
+                next_visit_idx: 0,
                 bounded_limit: 0,
                 descending: false,
                 heapified: false,
@@ -7265,18 +7367,18 @@ impl GeoResultCollector {
     #[inline]
     fn cmp_tuple(
         descending: bool,
-        a: &(Vec<u8>, f64, f64, f64, f64),
-        b: &(Vec<u8>, f64, f64, f64, f64),
+        a: &GeoCollectedItem,
+        b: &GeoCollectedItem,
     ) -> std::cmp::Ordering {
         if descending {
-            geo_cmp_desc_parts(a.2, a.1, &a.0, b.2, b.1, &b.0)
+            geo_cmp_desc_parts(a.2, a.5, b.2, b.5)
         } else {
-            geo_cmp_asc_parts(a.2, a.1, &a.0, b.2, b.1, &b.0)
+            geo_cmp_asc_parts(a.2, a.5, b.2, b.5)
         }
     }
 
     #[inline]
-    fn sift_down(heap: &mut [(Vec<u8>, f64, f64, f64, f64)], mut idx: usize, descending: bool) {
+    fn sift_down(heap: &mut [GeoCollectedItem], mut idx: usize, descending: bool) {
         let len = heap.len();
         loop {
             let left = 2 * idx + 1;
@@ -7299,12 +7401,16 @@ impl GeoResultCollector {
 
     #[inline]
     fn push(&mut self, member: &[u8], score: f64, dist: f64, lon: f64, lat: f64) {
+        let visit_idx = self.next_visit_idx;
+        self.next_visit_idx += 1;
         if self.bounded_limit == 0 {
-            self.results.push((member.to_vec(), score, dist, lon, lat));
+            self.results
+                .push((member.to_vec(), score, dist, lon, lat, visit_idx));
             return;
         }
         if self.results.len() < self.bounded_limit {
-            self.results.push((member.to_vec(), score, dist, lon, lat));
+            self.results
+                .push((member.to_vec(), score, dist, lon, lat, visit_idx));
             return;
         }
         if !self.heapified {
@@ -7315,12 +7421,12 @@ impl GeoResultCollector {
             self.heapified = true;
         }
         // Root (index 0) is the WORST kept candidate; replace it in place iff the
-        // new candidate strictly beats it under the exact (dist, score, member) order.
+        // new candidate strictly beats it under the exact (dist, visit_idx) order.
         let worst = &self.results[0];
         let ord = if self.descending {
-            geo_cmp_desc_parts(dist, score, member, worst.2, worst.1, &worst.0)
+            geo_cmp_desc_parts(dist, visit_idx, worst.2, worst.5)
         } else {
-            geo_cmp_asc_parts(dist, score, member, worst.2, worst.1, &worst.0)
+            geo_cmp_asc_parts(dist, visit_idx, worst.2, worst.5)
         };
         if ord.is_lt() {
             let slot = &mut self.results[0];
@@ -7330,24 +7436,25 @@ impl GeoResultCollector {
             slot.2 = dist;
             slot.3 = lon;
             slot.4 = lat;
+            slot.5 = visit_idx;
             Self::sift_down(&mut self.results, 0, self.descending);
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn finish(
         mut self,
-        from_cells: bool,
         effective: GeoSort,
         count: Option<usize>,
     ) -> Vec<(Vec<u8>, f64, f64, f64, f64)> {
         if let Some(0) = count {
             self.results.clear();
-            return self.results;
+            return Vec::new();
         }
         match effective {
             GeoSort::Asc => {
-                let cmp = |a: &(Vec<u8>, f64, f64, f64, f64), b: &(Vec<u8>, f64, f64, f64, f64)| {
-                    geo_cmp_asc_parts(a.2, a.1, &a.0, b.2, b.1, &b.0)
+                let cmp = |a: &GeoCollectedItem, b: &GeoCollectedItem| {
+                    geo_cmp_asc_parts(a.2, a.5, b.2, b.5)
                 };
                 if let Some(limit) = count
                     && limit < self.results.len()
@@ -7358,8 +7465,8 @@ impl GeoResultCollector {
                 self.results.sort_unstable_by(cmp);
             }
             GeoSort::Desc => {
-                let cmp = |a: &(Vec<u8>, f64, f64, f64, f64), b: &(Vec<u8>, f64, f64, f64, f64)| {
-                    geo_cmp_desc_parts(a.2, a.1, &a.0, b.2, b.1, &b.0)
+                let cmp = |a: &GeoCollectedItem, b: &GeoCollectedItem| {
+                    geo_cmp_desc_parts(a.2, a.5, b.2, b.5)
                 };
                 if let Some(limit) = count
                     && limit < self.results.len()
@@ -7370,21 +7477,15 @@ impl GeoResultCollector {
                 self.results.sort_unstable_by(cmp);
             }
             GeoSort::Unspecified => {
-                if from_cells {
-                    if let Some(limit) = count
-                        && limit < self.results.len()
-                    {
-                        self.results
-                            .select_nth_unstable_by(limit, geo_cmp_score_member);
-                        self.results.truncate(limit);
-                    }
-                    self.results.sort_unstable_by(geo_cmp_score_member);
-                } else if let Some(limit) = count {
+                if let Some(limit) = count {
                     self.results.truncate(limit);
                 }
             }
         }
         self.results
+            .into_iter()
+            .map(|(m, s, d, lo, la, _)| (m, s, d, lo, la))
+            .collect()
     }
 }
 
@@ -7506,6 +7607,7 @@ fn geo_collect_box_candidate_into(
 /// latitude predicate. Keep that observable predicate byte-for-byte while
 /// borrowing members and pruning with the already-proven conservative bbox.
 /// (frankenredis-3oviz)
+#[cfg(any(test, feature = "bench-reference"))]
 #[allow(clippy::too_many_arguments)]
 fn geo_collect_searchstore_box_candidate(
     member: &[u8],
@@ -7541,6 +7643,7 @@ fn geo_collect_searchstore_box_candidate(
 /// still be visited because ordinary ZADD can put fractional/negative scores in
 /// a GEO-readable zset and `geo_decode_score` casts those raw f64 values to u64.
 /// (frankenredis-3oviz)
+#[cfg(any(test, feature = "bench-reference"))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[cfg_attr(feature = "bench-reference", inline(never))]
 fn geo_searchstore_box_results(
@@ -8800,10 +8903,11 @@ enum GeoShape {
 }
 
 impl GeoShape {
-    /// Redis 7.2.4 geohash_helper.c estimates precision from the radius
-    /// (half-diagonal for a box), then coarsens once if an adjacent cell
-    /// ends inside the requested bounds. A different covering precision
-    /// can yield the same set but a different first COUNT ANY member.
+    /// Bit-identical port of Redis 7.2.4 `geohashCalculateAreasByShapeWGS84` +
+    /// `membersOfAllNeighbors` (`geohash_helper.c:121-211`, `geo.c:328-421`).
+    /// Preserves exact step estimation, neighbor-boundary coarsening, `steps >= 2`
+    /// useless-neighbor zeroing, `exact180`/pole bit-overflow semantics, and
+    /// `[hash, N, S, E, W, NE, NW, SE, SW]` traversal order.
     fn scan_ranges(self, lon: f64, lat: f64) -> GeoCellRanges {
         let (w, h, mut radius) = match self {
             Self::Radius(r) => (r, r, r),
@@ -8811,36 +8915,104 @@ impl GeoShape {
                 (half_w, half_h, (half_w * half_w + half_h * half_h).sqrt())
             }
         };
-        let mut steps = 1_i32;
-        if radius == 0.0 {
-            steps = i32::from(GEO_STEP_MAX);
+        let (min_lon, min_lat, max_lon, max_lat) = geohash_bounding_box(lon, lat, w, h);
+        let mut steps = if radius == 0.0 {
+            i32::from(GEO_STEP_MAX)
         } else {
+            let mut s = 1_i32;
             while radius > 0.0 && radius < 20_037_726.37 {
                 radius *= 2.0;
-                steps += 1;
+                s += 1;
             }
-            steps -= 2 + i32::from(lat.abs() > 66.0) + i32::from(lat.abs() > 80.0);
-            steps = steps.clamp(1, i32::from(GEO_STEP_MAX));
+            s -= 2;
+            if lat > 66.0 || lat < -66.0 {
+                s -= 1;
+                if lat > 80.0 || lat < -80.0 {
+                    s -= 1;
+                }
+            }
+            s.clamp(1, i32::from(GEO_STEP_MAX))
+        };
+
+        let mut hash = geohash_encode_wgs84_step(lon, lat, steps as u8);
+        let mut neighbors = geohash_neighbors(hash);
+        let mut area = geohash_decode_area(hash);
+
+        let north = geohash_decode_area(neighbors.north);
+        let south = geohash_decode_area(neighbors.south);
+        let east = geohash_decode_area(neighbors.east);
+        let west = geohash_decode_area(neighbors.west);
+        let decrease_step = north.lat_max < max_lat
+            || south.lat_min > min_lat
+            || east.lon_max < max_lon
+            || west.lon_min > min_lon;
+
+        if steps > 1 && decrease_step {
+            steps -= 1;
+            hash = geohash_encode_wgs84_step(lon, lat, steps as u8);
+            neighbors = geohash_neighbors(hash);
+            area = geohash_decode_area(hash);
         }
-        if steps > 1 {
-            let dlat = (h / GEO_EARTH_RADIUS_IN_METERS).to_degrees();
-            let cos = (lat.abs() + dlat).to_radians().cos();
-            let dlon = (w / GEO_EARTH_RADIUS_IN_METERS / cos).to_degrees();
-            let cells = 1_i64 << steps;
-            let falls_short = |c: f64, delta: f64, min: f64, max: f64| {
-                let span = max - min;
-                let idx = ((c - min) / span * cells as f64) as i64;
-                let edge = |i: i64| min + (i as f64 / cells as f64) * span;
-                edge((idx + 1).rem_euclid(cells) + 1) < c + delta
-                    || edge((idx - 1).rem_euclid(cells)) > c - delta
-            };
-            if falls_short(lat, dlat, GEO_LAT_MIN, GEO_LAT_MAX)
-                || falls_short(lon, dlon, GEO_LONG_MIN, GEO_LONG_MAX)
+
+        if steps >= 2 {
+            if area.lat_min < min_lat {
+                neighbors.south = GeoHashBits::ZERO;
+                neighbors.south_west = GeoHashBits::ZERO;
+                neighbors.south_east = GeoHashBits::ZERO;
+            }
+            if area.lat_max > max_lat {
+                neighbors.north = GeoHashBits::ZERO;
+                neighbors.north_east = GeoHashBits::ZERO;
+                neighbors.north_west = GeoHashBits::ZERO;
+            }
+            if area.lon_min < min_lon {
+                neighbors.west = GeoHashBits::ZERO;
+                neighbors.south_west = GeoHashBits::ZERO;
+                neighbors.north_west = GeoHashBits::ZERO;
+            }
+            if area.lon_max > max_lon {
+                neighbors.east = GeoHashBits::ZERO;
+                neighbors.south_east = GeoHashBits::ZERO;
+                neighbors.north_east = GeoHashBits::ZERO;
+            }
+        }
+
+        let ordered = [
+            hash,
+            neighbors.north,
+            neighbors.south,
+            neighbors.east,
+            neighbors.west,
+            neighbors.north_east,
+            neighbors.north_west,
+            neighbors.south_east,
+            neighbors.south_west,
+        ];
+        let mut slots = [(0.0_f64, 0.0_f64); 9];
+        let mut nseen = 0usize;
+        let mut last_processed = 0usize;
+        for (i, &cell) in ordered.iter().enumerate() {
+            if cell.is_zero() {
+                continue;
+            }
+            if last_processed != 0
+                && cell.bits == ordered[last_processed].bits
+                && cell.step == ordered[last_processed].step
             {
-                steps -= 1;
+                continue;
             }
+            let align_shift = 52 - u32::from(cell.step) * 2;
+            let min_u64 = cell.bits << align_shift;
+            let max_u64 = cell.bits.wrapping_add(1) << align_shift;
+            let min_f = min_u64 as f64;
+            let max_f = max_u64 as f64;
+            if min_f < max_f {
+                slots[nseen] = (min_f, max_f.next_down());
+                nseen += 1;
+            }
+            last_processed = i;
         }
-        geo_cells_for_steps(lon, lat, steps as u8)
+        GeoCellRanges { slots, len: nseen }
     }
 }
 
@@ -8890,7 +9062,7 @@ fn geo_search_in_cell_order(
         }
     })?;
     // The scan is already in reply order for SORT_NONE.
-    Ok(collector.finish(false, sort, limit))
+    Ok(collector.finish(sort, limit))
 }
 
 /// Shared core for GEORADIUS, GEORADIUSBYMEMBER, GEOSEARCH, GEOSEARCHSTORE.
@@ -8925,38 +9097,70 @@ fn geo_search_core(
         sort
     };
     let bb = geo_radius_bbox(center_lon, center_lat, radius_m);
+    let ranges = GeoShape::Radius(radius_m).scan_ranges(center_lon, center_lat);
     let mut collector = GeoResultCollector::new(effective, count);
-    let from_cells = match geo_radius_cell_ranges(center_lon, center_lat, radius_m) {
-        Some(ranges) => {
-            store.zset_for_each_in_score_ranges(key, &ranges, now_ms, |member, score| {
-                geo_collect_candidate_into(
-                    member,
-                    score,
-                    center_lon,
-                    center_lat,
-                    radius_m,
-                    bb,
-                    &mut collector,
-                );
-            })?;
-            true
-        }
-        None => {
-            store.zset_for_each_asc(key, now_ms, |member, score| {
-                geo_collect_candidate_into(
-                    member,
-                    score,
-                    center_lon,
-                    center_lat,
-                    radius_m,
-                    bb,
-                    &mut collector,
-                );
-            })?;
-            false
-        }
+    store.zset_for_each_in_score_ranges(key, &ranges, now_ms, |member, score| {
+        geo_collect_candidate_into(
+            member,
+            score,
+            center_lon,
+            center_lat,
+            radius_m,
+            bb,
+            &mut collector,
+        );
+    })?;
+    Ok(collector.finish(effective, count))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn geo_search_box_core(
+    store: &mut Store,
+    key: &[u8],
+    cx: f64,
+    cy: f64,
+    half_w: f64,
+    half_h: f64,
+    count: Option<usize>,
+    sort: GeoSort,
+    any: bool,
+    need_dist: bool,
+    now_ms: u64,
+) -> Result<Vec<(Vec<u8>, f64, f64, f64, f64)>, CommandError> {
+    if any || (sort == GeoSort::Unspecified && count.is_none()) {
+        return geo_search_in_cell_order(
+            store,
+            key,
+            (cx, cy),
+            GeoShape::Box { half_w, half_h },
+            sort,
+            count,
+            now_ms,
+        );
+    }
+    let effective = if matches!(sort, GeoSort::Unspecified) && count.is_some() && !any {
+        GeoSort::Asc
+    } else {
+        sort
     };
-    Ok(collector.finish(from_cells, effective, count))
+    let need_dist = need_dist || !matches!(effective, GeoSort::Unspecified);
+    let bb = geo_box_bbox(cx, cy, half_w, half_h);
+    let ranges = GeoShape::Box { half_w, half_h }.scan_ranges(cx, cy);
+    let mut collector = GeoResultCollector::new(effective, count);
+    store.zset_for_each_in_score_ranges(key, &ranges, now_ms, |member, score| {
+        geo_collect_box_candidate_into(
+            member,
+            score,
+            cx,
+            cy,
+            half_w,
+            half_h,
+            bb,
+            need_dist,
+            &mut collector,
+        );
+    })?;
+    Ok(collector.finish(effective, count))
 }
 
 /// Formats GEOSEARCH-family results as RESP frames, consuming `results` to move
@@ -9667,73 +9871,9 @@ fn geosearch(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
     } else if let (Some(w), Some(h)) = (box_width_m, box_height_m) {
         let half_w = w / 2.0;
         let half_h = h / 2.0;
-        if any || (sort == GeoSort::Unspecified && count.is_none()) {
-            let results = geo_search_in_cell_order(
-                store,
-                &argv[1],
-                (cx, cy),
-                GeoShape::Box { half_w, half_h },
-                sort,
-                count,
-                now_ms,
-            )?;
-            return Ok(geo_search_reply(
-                results,
-                withcoord,
-                withdist,
-                withhash,
-                unit_mult,
-                store.dispatch_client_ctx.resp_protocol_version == 3,
-            ));
-        }
-        let effective = if matches!(sort, GeoSort::Unspecified) && count.is_some() && !any {
-            GeoSort::Asc
-        } else {
-            sort
-        };
-        let need_dist = withdist || !matches!(effective, GeoSort::Unspecified);
-        let bb = geo_box_bbox(cx, cy, half_w, half_h);
-        let mut collector = GeoResultCollector::new(effective, count);
-        let from_cells = match geo_box_cell_ranges(cx, cy, half_w, half_h) {
-            Some(ranges) => {
-                store.zset_for_each_in_score_ranges(
-                    &argv[1],
-                    &ranges,
-                    now_ms,
-                    |member, score| {
-                        geo_collect_box_candidate_into(
-                            member,
-                            score,
-                            cx,
-                            cy,
-                            half_w,
-                            half_h,
-                            bb,
-                            need_dist,
-                            &mut collector,
-                        );
-                    },
-                )?;
-                true
-            }
-            None => {
-                store.zset_for_each_asc(&argv[1], now_ms, |member, score| {
-                    geo_collect_box_candidate_into(
-                        member,
-                        score,
-                        cx,
-                        cy,
-                        half_w,
-                        half_h,
-                        bb,
-                        need_dist,
-                        &mut collector,
-                    );
-                })?;
-                false
-            }
-        };
-        let results = collector.finish(from_cells, effective, count);
+        let results = geo_search_box_core(
+            store, &argv[1], cx, cy, half_w, half_h, count, sort, any, withdist, now_ms,
+        )?;
         Ok(geo_search_reply(
             results,
             withcoord,
@@ -9984,7 +10124,7 @@ fn geosearchstore(
     let (Some(cx), Some(cy)) = (center_lon, center_lat) else {
         // FROMMEMBER with missing source key: store nothing,
         // return 0.
-        store.delete_server_keys(std::slice::from_ref(&synth[0]));
+        store.delete_server_keys(std::slice::from_ref(&dest));
         return Ok(RespFrame::Integer(0));
     };
 
@@ -9993,48 +10133,43 @@ fn geosearchstore(
     } else if let (Some(w), Some(h)) = (box_width_m, box_height_m) {
         let half_w = w / 2.0;
         let half_h = h / 2.0;
-        if any {
-            let selected = geo_search_in_cell_order(
-                store,
-                &synth[1],
-                (cx, cy),
-                GeoShape::Box { half_w, half_h },
-                sort,
-                count,
-                now_ms,
-            )?;
-            return geo_store_results(store, &dest, &selected, unit_mult, storedist, now_ms);
-        }
         #[cfg(feature = "bench-reference")]
-        let mut res =
-            if BENCH_GEOSEARCHSTORE_BYBOX_REFERENCE.load(std::sync::atomic::Ordering::Relaxed) {
-                geo_searchstore_box_reference(store, &synth[1], cx, cy, half_w, half_h, now_ms)?
-            } else {
-                geo_searchstore_box_results(store, &synth[1], cx, cy, half_w, half_h, now_ms)?
-            };
-        #[cfg(not(feature = "bench-reference"))]
-        let mut res =
-            geo_searchstore_box_results(store, &synth[1], cx, cy, half_w, half_h, now_ms)?;
-        // (frankenredis-1axne) Apply same SORT_NONE handling as
-        // geo_search_core / GEOSEARCH BYBOX (upstream geo.c:714-718).
-        let effective = if matches!(sort, GeoSort::Unspecified) && count.is_some() && !any {
-            GeoSort::Asc
-        } else {
-            sort
-        };
-        match effective {
-            GeoSort::Asc => {
-                res.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        {
+            if !any {
+                let mut res = if BENCH_GEOSEARCHSTORE_BYBOX_REFERENCE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    geo_searchstore_box_reference(store, &synth[1], cx, cy, half_w, half_h, now_ms)?
+                } else {
+                    geo_searchstore_box_results(store, &synth[1], cx, cy, half_w, half_h, now_ms)?
+                };
+                let effective = if matches!(sort, GeoSort::Unspecified) && count.is_some() {
+                    GeoSort::Asc
+                } else {
+                    sort
+                };
+                match effective {
+                    GeoSort::Asc => {
+                        res.sort_by(|a, b| {
+                            a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    }
+                    GeoSort::Desc => {
+                        res.sort_by(|a, b| {
+                            b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    }
+                    GeoSort::Unspecified => {}
+                }
+                if let Some(limit) = count {
+                    res.truncate(limit);
+                }
+                return geo_store_results(store, &dest, &res, unit_mult, storedist, now_ms);
             }
-            GeoSort::Desc => {
-                res.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-            }
-            GeoSort::Unspecified => {}
         }
-        if let Some(limit) = count {
-            res.truncate(limit);
-        }
-        res
+        geo_search_box_core(
+            store, &synth[1], cx, cy, half_w, half_h, count, sort, any, storedist, now_ms,
+        )?
     } else {
         // Same twin as in `geosearch` above: upstream has one wording for this
         // (geo.c:686-689) and this copy drifted in three ways. GEOSEARCHSTORE
@@ -30677,13 +30812,14 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         store.last_debug_log = Some(msg.to_string());
         Ok(RespFrame::SimpleString("OK".to_string()))
     } else if sub.eq_ignore_ascii_case("LEAK") {
-        // Upstream debug.c::debugCommand:532-534 leaks an sdsdup of the
-        // argument and returns OK. We accept-and-OK without leaking.
-        // (frankenredis-l2zqy)
+        // Intentional memory leak injection is unavailable; refuse rather than
+        // returning a fake +OK no-op.
         if argv.len() != 3 {
             return Err(debug_subcommand_envelope_error(sub));
         }
-        Ok(RespFrame::SimpleString("OK".to_string()))
+        Ok(RespFrame::Error(
+            "ERR DEBUG LEAK is not supported in this server build".to_string(),
+        ))
     } else if sub.eq_ignore_ascii_case("PAUSE-CRON") {
         // Upstream debug.c::debugCommand:997-1000 toggles server.pause_cron
         // via atoi(); runtime active-expire and server cron honour store.pause_cron.
@@ -30708,23 +30844,24 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
             .is_some_and(|v| v != 0);
         Ok(RespFrame::SimpleString("OK".to_string()))
     } else if sub.eq_ignore_ascii_case("AOF-FLUSH-SLEEP") {
-        // Upstream debug.c::debugCommand:862-866 sets server.aof_flush_sleep
-        // via atoi(). fr-command's AOF path has no flush-sleep injection
-        // point, so accept-and-OK matches the wire contract.
-        // (frankenredis-r2l7c)
+        // AOF flush-sleep fault injection is unavailable; refuse rather than
+        // returning a fake +OK no-op.
         if argv.len() != 3 {
             return Err(debug_subcommand_envelope_error(sub));
         }
-        Ok(RespFrame::SimpleString("OK".to_string()))
+        Ok(RespFrame::Error(
+            "ERR DEBUG AOF-FLUSH-SLEEP is not supported in this server build".to_string(),
+        ))
     } else if sub.eq_ignore_ascii_case("SET-SKIP-CHECKSUM-VALIDATION") {
-        // Upstream debug.c::debugCommand:857-861 sets
-        // server.skip_checksum_validation via atoi(). fr-command's RESTORE
-        // path validates checksums unconditionally, so accept-and-OK
-        // matches the wire contract. (frankenredis-r2l7c)
+        // Checksum validation is enforced unconditionally; refuse disabling it
+        // rather than returning a fake +OK no-op.
         if argv.len() != 3 {
             return Err(debug_subcommand_envelope_error(sub));
         }
-        Ok(RespFrame::SimpleString("OK".to_string()))
+        Ok(RespFrame::Error(
+            "ERR DEBUG SET-SKIP-CHECKSUM-VALIDATION is not supported in this server build"
+                .to_string(),
+        ))
     } else if sub.eq_ignore_ascii_case("SDSLEN") {
         // Upstream debug.c::debugCommand:655-679 returns:
         //   ERR no such key                       if missing
@@ -30811,8 +30948,8 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         //   ERR no such key                       if missing
         //   ERR Not a listpack encoded object.    if encoding != listpack
         //   +Listpack structure printed on stdout otherwise (lpRepr stdout)
-        // fr has no listpack repr to print, so we skip the print and
-        // return the canned status. (frankenredis-wcedk)
+        // Validate arity, key lookup (preserving expireIfNeeded), and
+        // encoding, then fail closed rather than faking a stdout dump.
         if argv.len() != 3 {
             return Err(debug_subcommand_envelope_error(sub));
         }
@@ -30830,23 +30967,17 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
                 "ERR Not a listpack encoded object.".to_string(),
             ));
         }
-        Ok(RespFrame::SimpleString(
-            "Listpack structure printed on stdout".to_string(),
+        Ok(RespFrame::Error(
+            "ERR DEBUG LISTPACK is not supported in this server build".to_string(),
         ))
     } else if sub.eq_ignore_ascii_case("QUICKLIST") {
         // Upstream debug.c::debugCommand:692-706 accepts argc 3 or 4
-        // (optional `full` 0/1 verbosity flag). Returns:
-        //   ERR no such key                        if missing
-        //   ERR Not a quicklist encoded object.    if encoding != quicklist
-        //   +Quicklist structure printed on stdout otherwise
-        // (frankenredis-wcedk)
+        // (optional `full` 0/1 verbosity flag). Validate arity, key lookup
+        // (preserving expireIfNeeded), and encoding, then return an explicit
+        // unsupported outcome rather than a fake stdout dump message.
         if argv.len() != 3 && argv.len() != 4 {
             return Err(debug_subcommand_envelope_error(sub));
         }
-        // DEBUG <sub> <key> must resolve the key in the client's SELECTed DB.
-        // fr stores keys DB-namespaced (encode_db_key); the raw arg only matches
-        // db 0, so without this a non-zero-DB key reads db 0's same-named object
-        // (wrong value) or "no such key" — same class as the DIGEST-VALUE fix.
         let key_buf = store.encode_logical_db_key(store.dispatch_client_ctx.db_index, &argv[2]);
         let key = key_buf.as_slice();
         let Some(encoding) = store.object_encoding(key, now_ms) else {
@@ -30857,8 +30988,8 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
                 "ERR Not a quicklist encoded object.".to_string(),
             ));
         }
-        Ok(RespFrame::SimpleString(
-            "Quicklist structure printed on stdout".to_string(),
+        Ok(RespFrame::Error(
+            "ERR DEBUG QUICKLIST is not supported in this server build".to_string(),
         ))
     } else if sub.eq_ignore_ascii_case("CONFIG-REWRITE-FORCE-ALL") {
         // (frankenredis-i7oxt) Upstream debug.c::debugCommand line 962-967
@@ -30895,7 +31026,10 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         // "ERR value is not an integer or out of range" — same wire
         // shape as upstream.
         let _packet_type = parse_i64_arg(&argv[2])?;
-        Ok(RespFrame::SimpleString("OK".to_string()))
+        Ok(RespFrame::Error(
+            "ERR DEBUG DROP-CLUSTER-PACKET-FILTER is not supported in this server build"
+                .to_string(),
+        ))
     } else if sub.eq_ignore_ascii_case("CLIENT-EVICTION") {
         // Upstream debug.c::debugCommand:968-988 emits a Verbatim
         // bucket-stats block when maxmemory-clients-buckets is
@@ -30909,11 +31043,10 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
             "ERR maxmemory-clients is disabled.".to_string(),
         ))
     } else if sub.eq_ignore_ascii_case("HTSTATS") {
-        // Upstream debug.c::debugCommand:889-916 returns a Verbatim block
-        // with [Dictionary HT] + [Expires HT] dict stats. fr stores
-        // entries via Rust HashMap so we can't surface upstream's
-        // bucket-distribution numbers; emit a synthetic minimal block
-        // that's syntactically valid for tooling. (frankenredis-72pfi)
+        // FrankenRedis stores databases in Rust HashMaps rather than Redis's
+        // chained C dict tables, so bucket-chain histograms are unavailable.
+        // Validate arity and database bounds, then fail closed explicitly
+        // instead of emitting fabricated bucket diagnostics.
         if argv.len() < 3 || argv.len() > 4 {
             return Err(debug_subcommand_envelope_error(sub));
         }
@@ -30921,39 +31054,18 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         if dbid < 0 || dbid >= store.database_count as i64 {
             return Ok(RespFrame::Error("ERR Out of range database".to_string()));
         }
-        // Optional `full` flag — accept-and-ignore.
-        let _full = argv.len() == 4
-            && std::str::from_utf8(&argv[3])
-                .ok()
-                .is_some_and(|s| s.eq_ignore_ascii_case("full"));
-        let entries = store.dbsize_in_db(dbid as usize);
-        let report = format!(
-            "[Dictionary HT]\n\
-             Hash table 0 stats (main hash table):\n\
-              table size: {entries}\n\
-              number of elements: {entries}\n\
-             [Expires HT]\n\
-             No stats available for empty dictionaries\n"
-        );
-        if store.dispatch_client_ctx.resp_protocol_version == 3 {
-            Ok(RespFrame::Verbatim(report))
-        } else {
-            Ok(RespFrame::BulkString(Some(report.into_bytes())))
-        }
+        Ok(RespFrame::Error(
+            "ERR DEBUG HTSTATS is not supported: internal hash table bucket diagnostics are unavailable"
+                .to_string(),
+        ))
     } else if sub.eq_ignore_ascii_case("HTSTATS-KEY") {
-        // Upstream debug.c::debugCommand:917-949 looks up the key,
-        // accepts only ht / skiplist encodings (i.e. hash + sortedset),
-        // and emits a Verbatim block with dict stats. fr's encoding
-        // helper returns 'hashtable' / 'hashtable_ex' / 'skiplist' for
-        // those families; everything else triggers the "not represented
-        // using an hash table" error. (frankenredis-72pfi)
+        // Validate arity, key lookup (preserving expireIfNeeded), and encoding
+        // parity (`no such key` / `not represented using an hash table`), then
+        // return an explicit unsupported error rather than a fake
+        // "No stats available" payload.
         if argv.len() < 3 || argv.len() > 4 {
             return Err(debug_subcommand_envelope_error(sub));
         }
-        // DEBUG <sub> <key> must resolve the key in the client's SELECTed DB.
-        // fr stores keys DB-namespaced (encode_db_key); the raw arg only matches
-        // db 0, so without this a non-zero-DB key reads db 0's same-named object
-        // (wrong value) or "no such key" — same class as the DIGEST-VALUE fix.
         let key_buf = store.encode_logical_db_key(store.dispatch_client_ctx.db_index, &argv[2]);
         let key = key_buf.as_slice();
         let Some(encoding) = store.object_encoding(key, now_ms) else {
@@ -30966,17 +31078,10 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
                     .to_string(),
             ));
         }
-        // Optional `full` flag — accept-and-ignore.
-        let _full = argv.len() == 4
-            && std::str::from_utf8(&argv[3])
-                .ok()
-                .is_some_and(|s| s.eq_ignore_ascii_case("full"));
-        let report = "Hash table 0 stats (main hash table):\n No stats available\n".to_string();
-        if store.dispatch_client_ctx.resp_protocol_version == 3 {
-            Ok(RespFrame::Verbatim(report))
-        } else {
-            Ok(RespFrame::BulkString(Some(report.into_bytes())))
-        }
+        Ok(RespFrame::Error(
+            "ERR DEBUG HTSTATS-KEY is not supported: internal hash table bucket diagnostics are unavailable"
+                .to_string(),
+        ))
     } else if sub.eq_ignore_ascii_case("REPLICATE") {
         // Upstream debug.c::debugCommand:867-870 calls
         // replicationFeedSlaves(...) to propagate the trailing args to
@@ -31016,18 +31121,49 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
                     "ERR value is not an integer or out of range".to_string(),
                 ));
             }
-            Ok(RespFrame::SimpleString("OK".to_string()))
+            Ok(RespFrame::Error(
+                "ERR DEBUG REPLYBUFFER is not supported in this server build".to_string(),
+            ))
         } else if sub2.eq_ignore_ascii_case("RESIZING") {
-            // atoi-permissive: any input is accepted, treated as 0 if
-            // unparseable. Mirrors upstream's atoi(c->argv[3]->ptr).
-            Ok(RespFrame::SimpleString("OK".to_string()))
+            Ok(RespFrame::Error(
+                "ERR DEBUG REPLYBUFFER is not supported in this server build".to_string(),
+            ))
         } else {
             Err(debug_subcommand_envelope_error(sub))
         }
     } else if sub.eq_ignore_ascii_case("STRINGMATCH-TEST") {
-        // (frankenredis-dbgenv)
+        // Execute a real deterministic self-test against `fr_store::glob_match`
+        // covering wildcards, empty strings, character classes, escapes, and
+        // pathological backtracking rather than returning a no-op string.
         if argv.len() != 2 {
             return Err(debug_subcommand_envelope_error(sub));
+        }
+        const CASES: &[(&[u8], &[u8], bool)] = &[
+            (b"", b"", true),
+            (b"*", b"", false),
+            (b"**", b"", false),
+            (b"***", b"", false),
+            (b"*", b"anything", true),
+            (b"h?llo", b"hello", true),
+            (b"h?llo", b"hllo", false),
+            (b"h[ae]llo", b"hallo", true),
+            (b"h[ae]llo", b"hbllo", false),
+            (b"[^a]bc", b"xbc", true),
+            (b"[^a]bc", b"abc", false),
+            (b"[a-z]*", b"hello", true),
+            (b"h\\*llo", b"h*llo", true),
+            (b"h\\*llo", b"hxllo", false),
+            (b"a*b*c", b"axxbxxc", true),
+            (b"*a*a*a*a*a*a*b", b"aaaaaaaaaaaaaaaaaaaa", false),
+        ];
+        for &(pat, text, expected) in CASES {
+            if fr_store::glob_match(pat, text) != expected {
+                return Ok(RespFrame::Error(format!(
+                    "ERR STRINGMATCH-TEST failed for pattern {:?} on {:?}",
+                    String::from_utf8_lossy(pat),
+                    String::from_utf8_lossy(text),
+                )));
+            }
         }
         Ok(RespFrame::SimpleString(
             "Apparently Redis did not crash: test passed".to_string(),
@@ -31105,6 +31241,11 @@ fn debug_cmd(argv: &[Vec<u8>], store: &mut Store, now_ms: u64) -> Result<RespFra
         if value > PACKED_THRESHOLD_MAX {
             return bad();
         }
+        store.quicklist_packed_threshold = if value == 0 {
+            fr_store::DEFAULT_QUICKLIST_PACKED_THRESHOLD
+        } else {
+            usize::try_from(value).unwrap_or(fr_store::DEFAULT_QUICKLIST_PACKED_THRESHOLD)
+        };
         Ok(RespFrame::SimpleString("OK".to_string()))
     } else if sub.eq_ignore_ascii_case("CLUSTERLINK") {
         // Upstream debug.c::debugCommand handles
@@ -36152,8 +36293,8 @@ mod tests {
             );
         }
 
-        // 2. Bounded top-K collector matches collect-all + ascending-(score,member) + stable dist sort
-        //    including exact tie-breaking on equal distances and equal scores.
+        // 2. Bounded top-K collector matches collect-all + stable dist sort (preserving
+        //    visit order on ties, matching Redis 7.2.4 qsort over membersOfAllNeighbors).
         let mut items: Vec<(Vec<u8>, f64, f64, f64, f64)> = Vec::with_capacity(300);
         for i in 0..300usize {
             let dist = ((i * 37) % 40) as f64; // heavy ties on distance!
@@ -36164,9 +36305,6 @@ mod tests {
         for sort in [GeoSort::Asc, GeoSort::Desc, GeoSort::Unspecified] {
             for limit in [Some(1), Some(7), Some(20), Some(150), Some(300), None] {
                 let mut ref_v = items.clone();
-                ref_v.sort_unstable_by(|a, b| {
-                    a.1.partial_cmp(&b.1).unwrap().then_with(|| a.0.cmp(&b.0))
-                });
                 match sort {
                     GeoSort::Asc => ref_v.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap()),
                     GeoSort::Desc => ref_v.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap()),
@@ -36180,13 +36318,152 @@ mod tests {
                 for (m, s, d, lo, la) in &items {
                     collector.push(m, *s, *d, *lo, *la);
                 }
-                let got = collector.finish(true, sort, limit);
+                let got = collector.finish(sort, limit);
                 assert_eq!(
                     got, ref_v,
                     "collector mismatch sort={sort:?} limit={limit:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn geo_tied_distances_follow_members_of_all_neighbors_and_exact180_matches_redis() {
+        let mut store = Store::new();
+        // Symmetric cardinal ring around (0, 0): N and S are equidistant; E and W are equidistant.
+        // Redis visits [center, N, S, E, W, NE, NW, SE, SW] and stable-sorts on dist.
+        dispatch_argv(
+            &[
+                b"GEOADD".to_vec(),
+                b"ring".to_vec(),
+                b"0".to_vec(),
+                b"1".to_vec(),
+                b"north".to_vec(),
+                b"0".to_vec(),
+                b"-1".to_vec(),
+                b"south".to_vec(),
+                b"1".to_vec(),
+                b"0".to_vec(),
+                b"east".to_vec(),
+                b"-1".to_vec(),
+                b"0".to_vec(),
+                b"west".to_vec(),
+            ],
+            &mut store,
+            0,
+        )
+        .expect("geoadd ring");
+
+        for dir in [b"ASC".as_slice(), b"DESC"] {
+            let reply = dispatch_argv(
+                &[
+                    b"GEOSEARCH".to_vec(),
+                    b"ring".to_vec(),
+                    b"FROMLONLAT".to_vec(),
+                    b"0".to_vec(),
+                    b"0".to_vec(),
+                    b"BYRADIUS".to_vec(),
+                    b"200".to_vec(),
+                    b"km".to_vec(),
+                    dir.to_vec(),
+                ],
+                &mut store,
+                0,
+            )
+            .expect("geosearch ring");
+            let RespFrame::Array(Some(items)) = reply else {
+                panic!("expected array, got {reply:?}");
+            };
+            let names: Vec<String> = items
+                .into_iter()
+                .map(|f| match f {
+                    RespFrame::BulkString(Some(b)) => String::from_utf8(b).unwrap(),
+                    other => panic!("unexpected item {other:?}"),
+                })
+                .collect();
+            let pos = |name: &str| names.iter().position(|n| n == name).unwrap();
+            assert!(
+                pos("north") < pos("south"),
+                "north must precede equidistant south in {} order: {:?}",
+                String::from_utf8_lossy(dir),
+                names
+            );
+            assert!(
+                pos("east") < pos("west"),
+                "east must precede equidistant west in {} order: {:?}",
+                String::from_utf8_lossy(dir),
+                names
+            );
+        }
+
+        // Antimeridian exact180 vs exactneg180: matches Redis 7.2.4 bit-overflow semantics.
+        dispatch_argv(
+            &[
+                b"GEOADD".to_vec(),
+                b"dl".to_vec(),
+                b"180".to_vec(),
+                b"0".to_vec(),
+                b"exact180".to_vec(),
+                b"-180".to_vec(),
+                b"0".to_vec(),
+                b"exactneg180".to_vec(),
+                b"179.99".to_vec(),
+                b"10".to_vec(),
+                b"east".to_vec(),
+                b"-179.99".to_vec(),
+                b"10".to_vec(),
+                b"west".to_vec(),
+            ],
+            &mut store,
+            0,
+        )
+        .expect("geoadd dl");
+
+        let from_exact180 = dispatch_argv(
+            &[
+                b"GEOSEARCH".to_vec(),
+                b"dl".to_vec(),
+                b"FROMMEMBER".to_vec(),
+                b"exact180".to_vec(),
+                b"BYRADIUS".to_vec(),
+                b"5000".to_vec(),
+                b"km".to_vec(),
+                b"ASC".to_vec(),
+            ],
+            &mut store,
+            0,
+        )
+        .expect("geosearch from exact180");
+        assert_eq!(
+            from_exact180,
+            RespFrame::Array(Some(vec![
+                RespFrame::BulkString(Some(b"exact180".to_vec())),
+                RespFrame::BulkString(Some(b"east".to_vec())),
+            ]))
+        );
+
+        let from_exactneg180_box = dispatch_argv(
+            &[
+                b"GEOSEARCH".to_vec(),
+                b"dl".to_vec(),
+                b"FROMMEMBER".to_vec(),
+                b"exactneg180".to_vec(),
+                b"BYBOX".to_vec(),
+                b"1000".to_vec(),
+                b"1000".to_vec(),
+                b"km".to_vec(),
+                b"ASC".to_vec(),
+            ],
+            &mut store,
+            0,
+        )
+        .expect("geosearch box from exactneg180");
+        assert_eq!(
+            from_exactneg180_box,
+            RespFrame::Array(Some(vec![RespFrame::BulkString(Some(
+                b"exactneg180".to_vec()
+            ))]))
+        );
     }
 
     #[test]
@@ -65158,6 +65435,59 @@ mod tests {
                 std::str::from_utf8(arg).unwrap_or("<bin>")
             );
         }
+        // Verify observable consumer effect: lowering threshold splits elements
+        // into standalone PLAIN quicklist nodes visible in DEBUG OBJECT and DUMP.
+        dispatch_argv(
+            &[
+                b"RPUSH".to_vec(),
+                b"qltest".to_vec(),
+                b"short".to_vec(),
+                b"longer-than-ten-bytes".to_vec(),
+                b"also-longer-than-ten".to_vec(),
+            ],
+            &mut store,
+            0,
+        )
+        .expect("seed list");
+        dispatch_argv(
+            &[
+                b"DEBUG".to_vec(),
+                b"QUICKLIST-PACKED-THRESHOLD".to_vec(),
+                b"10b".to_vec(),
+            ],
+            &mut store,
+            0,
+        )
+        .expect("set 10b threshold");
+        assert_eq!(store.quicklist_packed_threshold, 10);
+        let obj = dispatch_argv(
+            &[b"DEBUG".to_vec(), b"OBJECT".to_vec(), b"qltest".to_vec()],
+            &mut store,
+            0,
+        )
+        .expect("debug object qltest");
+        let RespFrame::SimpleString(obj_str) = obj else {
+            panic!("expected SimpleString, got {obj:?}");
+        };
+        assert!(
+            obj_str.contains("encoding:quicklist") && obj_str.contains("ql_nodes:3 "),
+            "expected quicklist with 3 nodes (1 packed + 2 plain), got {obj_str}"
+        );
+        // Resetting to 0 restores default 1 GiB threshold.
+        dispatch_argv(
+            &[
+                b"DEBUG".to_vec(),
+                b"QUICKLIST-PACKED-THRESHOLD".to_vec(),
+                b"0".to_vec(),
+            ],
+            &mut store,
+            0,
+        )
+        .expect("reset threshold");
+        assert_eq!(
+            store.quicklist_packed_threshold,
+            fr_store::DEFAULT_QUICKLIST_PACKED_THRESHOLD
+        );
     }
 
     #[test]
@@ -66551,29 +66881,24 @@ mod tests {
     }
 
     #[test]
-    fn debug_htstats_and_htstats_key_match_upstream_wire_shapes() {
-        // Upstream debug.c::debugCommand:
-        //   HTSTATS <dbid> [full]    at 889-916 → BulkString or "Out of range database"
-        //   HTSTATS-KEY <key> [full] at 917-949 → BulkString | no such key |
-        //                                          "not represented using an hash table"
-        // (frankenredis-72pfi)
+    fn debug_htstats_and_htstats_key_fail_closed_instead_of_fabricating_stats() {
         let mut store = Store::new();
 
-        // HTSTATS with valid dbid → BulkString containing both sections.
+        // HTSTATS with valid dbid → explicit unsupported error (no fabricated dict histograms).
         let stats = dispatch_argv(
             &[b"DEBUG".to_vec(), b"HTSTATS".to_vec(), b"0".to_vec()],
             &mut store,
             0,
         )
         .expect("htstats db 0");
-        let RespFrame::BulkString(Some(bytes)) = stats else {
-            panic!("expected BulkString, got {stats:?}");
-        };
-        let body = std::str::from_utf8(&bytes).unwrap();
-        assert!(body.contains("[Dictionary HT]"), "{body}");
-        assert!(body.contains("[Expires HT]"), "{body}");
+        assert_eq!(
+            stats,
+            RespFrame::Error(
+                "ERR DEBUG HTSTATS is not supported: internal hash table bucket diagnostics are unavailable"
+                    .to_string()
+            )
+        );
 
-        // HTSTATS with `full` flag accepted-and-ignored.
         let stats_full = dispatch_argv(
             &[
                 b"DEBUG".to_vec(),
@@ -66585,7 +66910,7 @@ mod tests {
             0,
         )
         .expect("htstats full");
-        assert!(matches!(stats_full, RespFrame::BulkString(Some(_))));
+        assert_eq!(stats_full, stats);
 
         // HTSTATS with out-of-range dbid → upstream error.
         let oor = dispatch_argv(
@@ -66649,9 +66974,8 @@ mod tests {
             )
         );
 
-        // HTSTATS-KEY against a sortedset → BulkString with synthetic stats.
-        // ZADD with enough elements to force skiplist encoding (default
-        // zset-max-listpack-entries is 128).
+        // HTSTATS-KEY against a skiplist sortedset → explicit unsupported error
+        // (never a fake "No stats available" payload).
         for i in 0..200 {
             dispatch_argv(
                 &[
@@ -66665,7 +66989,7 @@ mod tests {
             )
             .expect("seed zset");
         }
-        let zset_ok = dispatch_argv(
+        let zset_err = dispatch_argv(
             &[
                 b"DEBUG".to_vec(),
                 b"HTSTATS-KEY".to_vec(),
@@ -66675,7 +66999,13 @@ mod tests {
             0,
         )
         .expect("htstats-key zset");
-        assert!(matches!(zset_ok, RespFrame::BulkString(Some(_))));
+        assert_eq!(
+            zset_err,
+            RespFrame::Error(
+                "ERR DEBUG HTSTATS-KEY is not supported: internal hash table bucket diagnostics are unavailable"
+                    .to_string()
+            )
+        );
     }
 
     #[test]
@@ -66723,7 +67053,7 @@ mod tests {
             )
         );
 
-        // DROP-CLUSTER-PACKET-FILTER with parseable integer → +OK
+        // DROP-CLUSTER-PACKET-FILTER with parseable integer → explicit unsupported error
         for v in [b"-1".as_slice(), b"0", b"7", b"42"] {
             let out = dispatch_argv(
                 &[
@@ -66734,8 +67064,14 @@ mod tests {
                 &mut store,
                 0,
             )
-            .unwrap_or_else(|_| panic!("dcpf {} ok", std::str::from_utf8(v).unwrap()));
-            assert_eq!(out, RespFrame::SimpleString("OK".to_string()));
+            .unwrap_or_else(|_| panic!("dcpf {} err", std::str::from_utf8(v).unwrap()));
+            assert_eq!(
+                out,
+                RespFrame::Error(
+                    "ERR DEBUG DROP-CLUSTER-PACKET-FILTER is not supported in this server build"
+                        .to_string()
+                )
+            );
         }
 
         // DROP-CLUSTER-PACKET-FILTER with bad integer → InvalidInteger error.
@@ -66868,7 +67204,7 @@ mod tests {
             0,
         )
         .expect("seed list");
-        let lp_ok = dispatch_argv(
+        let lp_unsupported = dispatch_argv(
             &[
                 b"DEBUG".to_vec(),
                 b"LISTPACK".to_vec(),
@@ -66877,10 +67213,12 @@ mod tests {
             &mut store,
             0,
         )
-        .expect("listpack ok");
+        .expect("listpack unsupported");
         assert_eq!(
-            lp_ok,
-            RespFrame::SimpleString("Listpack structure printed on stdout".to_string())
+            lp_unsupported,
+            RespFrame::Error(
+                "ERR DEBUG LISTPACK is not supported in this server build".to_string()
+            )
         );
 
         // The same key is listpack-encoded, so QUICKLIST must reject it.
@@ -67165,11 +67503,16 @@ mod tests {
             )
             .unwrap_or_else(|_| {
                 panic!(
-                    "REPLYBUFFER PEAK-RESET-TIME {} should be ok",
+                    "REPLYBUFFER PEAK-RESET-TIME {} should return explicit unsupported error",
                     std::str::from_utf8(value).unwrap()
                 )
             });
-            assert_eq!(out, RespFrame::SimpleString("OK".to_string()));
+            assert_eq!(
+                out,
+                RespFrame::Error(
+                    "ERR DEBUG REPLYBUFFER is not supported in this server build".to_string()
+                )
+            );
         }
 
         let resizing = dispatch_argv(
@@ -67183,7 +67526,12 @@ mod tests {
             0,
         )
         .expect("debug replybuffer resizing");
-        assert_eq!(resizing, RespFrame::SimpleString("OK".to_string()));
+        assert_eq!(
+            resizing,
+            RespFrame::Error(
+                "ERR DEBUG REPLYBUFFER is not supported in this server build".to_string()
+            )
+        );
 
         let unknown_sub2 = dispatch_argv(
             &[
@@ -67223,22 +67571,12 @@ mod tests {
     }
 
     #[test]
-    fn debug_pause_cron_set_disable_deny_scripts_aof_flush_sleep_skip_checksum_accept_and_ok() {
-        // Upstream debug.c::debugCommand:
-        //   PAUSE-CRON <0|1>                     at 997-1000  → +OK
-        //   SET-DISABLE-DENY-SCRIPTS <0|1>        at 958-961   → +OK
-        //   AOF-FLUSH-SLEEP <microsec>            at 862-866   → +OK
-        //   SET-SKIP-CHECKSUM-VALIDATION <0|1>    at 857-861   → +OK
-        // All four parse with atoi() and store on a server flag. fr-command
-        // has no equivalent server-loop hooks, so accept-and-OK matches the
-        // wire contract. (frankenredis-r2l7c)
+    fn debug_pause_cron_set_disable_deny_scripts_wired_and_unimplemented_fail_closed() {
         let mut store = Store::new();
 
         for (sub, arg) in [
             (b"PAUSE-CRON".as_slice(), b"1".as_slice()),
             (b"SET-DISABLE-DENY-SCRIPTS", b"1"),
-            (b"AOF-FLUSH-SLEEP", b"1000"),
-            (b"SET-SKIP-CHECKSUM-VALIDATION", b"0"),
         ] {
             let out = dispatch_argv(
                 &[b"DEBUG".to_vec(), sub.to_vec(), arg.to_vec()],
@@ -67252,9 +67590,35 @@ mod tests {
                 "DEBUG {} expected +OK",
                 std::str::from_utf8(sub).unwrap()
             );
+        }
+        assert!(store.pause_cron);
+        assert!(store.script_disable_deny_scripts);
 
-            // Wrong arity surfaces upstream's "unknown subcommand or wrong
-            // number" text.
+        for (sub, arg) in [
+            (b"AOF-FLUSH-SLEEP".as_slice(), b"1000".as_slice()),
+            (b"SET-SKIP-CHECKSUM-VALIDATION", b"0"),
+        ] {
+            let out = dispatch_argv(
+                &[b"DEBUG".to_vec(), sub.to_vec(), arg.to_vec()],
+                &mut store,
+                0,
+            )
+            .unwrap_or_else(|_| panic!("debug {} unsupported", std::str::from_utf8(sub).unwrap()));
+            let sub_str = std::str::from_utf8(sub).unwrap();
+            assert_eq!(
+                out,
+                RespFrame::Error(format!(
+                    "ERR DEBUG {sub_str} is not supported in this server build"
+                ))
+            );
+        }
+
+        for sub in [
+            b"PAUSE-CRON".as_slice(),
+            b"SET-DISABLE-DENY-SCRIPTS",
+            b"AOF-FLUSH-SLEEP",
+            b"SET-SKIP-CHECKSUM-VALIDATION",
+        ] {
             let bad = dispatch_argv(&[b"DEBUG".to_vec(), sub.to_vec()], &mut store, 0)
                 .expect_err("missing arg");
             assert_eq!(
@@ -67316,7 +67680,10 @@ mod tests {
             0,
         )
         .expect("debug leak");
-        assert_eq!(leak, RespFrame::SimpleString("OK".to_string()));
+        assert_eq!(
+            leak,
+            RespFrame::Error("ERR DEBUG LEAK is not supported in this server build".to_string())
+        );
 
         // Wrong-arity surfaces upstream's "unknown subcommand or wrong number"
         // text, matching the existing OBJECT / SET-ACTIVE-EXPIRE handling.

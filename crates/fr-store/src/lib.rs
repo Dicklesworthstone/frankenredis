@@ -1506,8 +1506,11 @@ struct PendingZSet {
 impl PendingZSet {
     #[inline]
     fn inner_heap_bytes(&self) -> usize {
-        packed_set::mimalloc_size_class(self.raw.len())
-            .saturating_add(self.decoded.get().map_or(0, SortedSet::allocated_heap_bytes))
+        packed_set::mimalloc_size_class(self.raw.len()).saturating_add(
+            self.decoded
+                .get()
+                .map_or(0, SortedSet::allocated_heap_bytes),
+        )
     }
 }
 
@@ -2039,19 +2042,15 @@ impl FullSortedSet {
     fn inner_heap_bytes(&self) -> usize {
         let cap = self.dict.capacity();
         // IndexMap stores Bucket<K, V> (hash + K + V) plus a hashbrown index table.
-        let dict_entries = packed_set::mimalloc_size_class(
-            cap.saturating_mul(
-                std::mem::size_of::<usize>()
-                    + std::mem::size_of::<SharedZSetMember>()
-                    + std::mem::size_of::<f64>(),
-            ),
-        );
+        let dict_entries = packed_set::mimalloc_size_class(cap.saturating_mul(
+            std::mem::size_of::<usize>()
+                + std::mem::size_of::<SharedZSetMember>()
+                + std::mem::size_of::<f64>(),
+        ));
         let dict_table = if cap == 0 {
             0
         } else {
-            let buckets = (cap.saturating_mul(8) / 7)
-                .max(8)
-                .next_power_of_two();
+            let buckets = (cap.saturating_mul(8) / 7).max(8).next_power_of_two();
             packed_set::mimalloc_size_class(
                 buckets.saturating_mul(std::mem::size_of::<usize>() + 1),
             )
@@ -2059,8 +2058,8 @@ impl FullSortedSet {
         let mut members_bytes = 0usize;
         for m in self.dict.keys() {
             // Arc<[u8]> header (16B strong+weak) + byte slice payload.
-            members_bytes = members_bytes
-                .saturating_add(packed_set::mimalloc_size_class(16 + m.len()));
+            members_bytes =
+                members_bytes.saturating_add(packed_set::mimalloc_size_class(16 + m.len()));
         }
         let ordered_bytes = match &self.ordered {
             FullZSetOrder::Compact(keys) => packed_set::mimalloc_size_class(
@@ -2733,7 +2732,9 @@ impl SortedSet {
     fn promote(&mut self) {
         self.collapse_pending();
         let full = match self.0.view() {
-            SortedSetView::Empty => FullSortedSet::from_sorted_unique_borrowed_pairs(std::iter::empty()),
+            SortedSetView::Empty => {
+                FullSortedSet::from_sorted_unique_borrowed_pairs(std::iter::empty())
+            }
             SortedSetView::Packed(p) => FullSortedSet::from_sorted_unique_borrowed_pairs(p.iter()),
             SortedSetView::Full(_) => return,
             SortedSetView::Pending(_) => unreachable!("pending collapsed above"),
@@ -2922,8 +2923,7 @@ impl SortedSet {
                         if new_byte_len <= data.len() && count < usize::from(u16::MAX) {
                             data.copy_within(ins..byte_len, ins + rec_len);
                             data[ins..ins + member.len()].copy_from_slice(member);
-                            data[ins + member.len()..ins + rec_len]
-                                .copy_from_slice(&sbuf[..slen]);
+                            data[ins + member.len()..ins + rec_len].copy_from_slice(&sbuf[..slen]);
                             header.byte_len = new_byte_len as u16;
                             header.count += 1;
                             header.aux = header.aux.saturating_add(member.len() as u16);
@@ -3001,11 +3001,8 @@ impl SortedSet {
                         arg1: old_max_u8,
                         aux: old_total_mbytes as u16,
                     };
-                    let new_storage = alloc_zset_packed_slab(
-                        new_byte_len,
-                        new_header,
-                        old_total_mbytes,
-                        |dst| {
+                    let new_storage =
+                        alloc_zset_packed_slab(new_byte_len, new_header, old_total_mbytes, |dst| {
                             dst[..old_start].copy_from_slice(&old_buf[..old_start]);
                             dst[old_start..rem_len].copy_from_slice(&old_buf[old_end..]);
                             let ins = packed_set::packed_zset_insert_offset(
@@ -3024,8 +3021,7 @@ impl SortedSet {
                             dst[m_start..m_start + member.len()].copy_from_slice(member);
                             dst[m_start + member.len()..m_start + member.len() + slen]
                                 .copy_from_slice(&sbuf[..slen]);
-                        },
-                    );
+                        });
                     self.0 = new_storage;
                     ZSetInsertResult::Updated
                 } else {
@@ -3059,11 +3055,8 @@ impl SortedSet {
                         arg1: new_max_u8,
                         aux: new_total_mbytes as u16,
                     };
-                    let new_storage = alloc_zset_packed_slab(
-                        new_byte_len,
-                        new_header,
-                        new_total_mbytes,
-                        |dst| {
+                    let new_storage =
+                        alloc_zset_packed_slab(new_byte_len, new_header, new_total_mbytes, |dst| {
                             dst[..ins].copy_from_slice(&old_buf[..ins]);
                             let m_start = if fixed_mode {
                                 ins
@@ -3074,8 +3067,7 @@ impl SortedSet {
                             dst[m_start + member.len()..m_start + member.len() + slen]
                                 .copy_from_slice(&sbuf[..slen]);
                             dst[ins + rec_len..].copy_from_slice(&old_buf[ins..]);
-                        },
-                    );
+                        });
                     self.0 = new_storage;
                     ZSetInsertResult::Added
                 } else {
@@ -3087,7 +3079,8 @@ impl SortedSet {
                 }
             }
             SlabRealloc::AddConvertToVarint => {
-                let varint_buf = packed_set::packed_zset_to_varint_bytes(old_buf, old_count, old_fixed);
+                let varint_buf =
+                    packed_set::packed_zset_to_varint_bytes(old_buf, old_count, old_fixed);
                 let rec_len = packed_set::varint_len(member.len()) + member.len() + slen;
                 let new_byte_len = varint_buf.len() + rec_len;
                 let new_count = old_count + 1;
@@ -3110,19 +3103,15 @@ impl SortedSet {
                         arg1: new_max_u8,
                         aux: new_total_mbytes as u16,
                     };
-                    let new_storage = alloc_zset_packed_slab(
-                        new_byte_len,
-                        new_header,
-                        new_total_mbytes,
-                        |dst| {
+                    let new_storage =
+                        alloc_zset_packed_slab(new_byte_len, new_header, new_total_mbytes, |dst| {
                             dst[..ins].copy_from_slice(&varint_buf[..ins]);
                             let m_start = packed_set::write_varint_into(dst, ins, member.len());
                             dst[m_start..m_start + member.len()].copy_from_slice(member);
                             dst[m_start + member.len()..m_start + member.len() + slen]
                                 .copy_from_slice(&sbuf[..slen]);
                             dst[ins + rec_len..].copy_from_slice(&varint_buf[ins..]);
-                        },
-                    );
+                        });
                     self.0 = new_storage;
                     ZSetInsertResult::Added
                 } else {
@@ -4185,8 +4174,11 @@ impl SortedSet {
                 let fixed_len = header.arg0;
                 let mut split_pos = 0usize;
                 for _ in 0..keep {
-                    split_pos =
-                        packed_set::packed_zset_skip_record(&data[..byte_len], split_pos, fixed_len);
+                    split_pos = packed_set::packed_zset_skip_record(
+                        &data[..byte_len],
+                        split_pos,
+                        fixed_len,
+                    );
                 }
                 let mut removed_mbytes = 0usize;
                 let mut tail = Vec::with_capacity(take);
@@ -4237,8 +4229,11 @@ impl SortedSet {
                 let fixed_len = header.arg0;
                 let mut start_pos = 0usize;
                 for _ in 0..s_idx {
-                    start_pos =
-                        packed_set::packed_zset_skip_record(&data[..byte_len], start_pos, fixed_len);
+                    start_pos = packed_set::packed_zset_skip_record(
+                        &data[..byte_len],
+                        start_pos,
+                        fixed_len,
+                    );
                 }
                 let mut end_pos = start_pos;
                 let mut removed_mbytes = 0usize;
@@ -6330,7 +6325,9 @@ impl SetValue {
         };
         let added = unique.len() as u64;
         let packed = unique.len() <= packed_set::PACKED_MAX_ENTRIES
-            && unique.iter().all(|m| m.len() <= packed_set::PACKED_MAX_VALUE);
+            && unique
+                .iter()
+                .all(|m| m.len() <= packed_set::PACKED_MAX_VALUE);
         let sv = if packed {
             Self(build_packed_set_storage(&unique))
         } else {
@@ -6358,7 +6355,10 @@ impl SetValue {
         ints.sort_unstable();
         ints.dedup();
         let added = ints.len() as u64;
-        Some((SetValue::from_int(IntSet::from_sorted_unique_i64s(ints)), added))
+        Some((
+            SetValue::from_int(IntSet::from_sorted_unique_i64s(ints)),
+            added,
+        ))
     }
 
     pub fn len(&self) -> usize {
@@ -6434,7 +6434,9 @@ impl SetValue {
                 } else {
                     let rendered: Vec<Vec<u8>> = v.iter().map(set_int_to_bytes).collect();
                     let packed = rendered.len() <= packed_set::PACKED_MAX_ENTRIES
-                        && rendered.iter().all(|m| m.len() <= packed_set::PACKED_MAX_VALUE);
+                        && rendered
+                            .iter()
+                            .all(|m| m.len() <= packed_set::PACKED_MAX_VALUE);
                     if packed {
                         Some(build_packed_set_storage(&rendered))
                     } else {
@@ -6614,12 +6616,10 @@ impl SetValue {
                     arg1: 0,
                     aux: u16::try_from(new_payload_bytes).unwrap_or(u16::MAX),
                 };
-                self.0 = alloc_set_packed_slab(
-                    new_buf.len(),
-                    new_header,
-                    new_payload_bytes,
-                    |dst| dst.copy_from_slice(&new_buf),
-                );
+                self.0 =
+                    alloc_set_packed_slab(new_buf.len(), new_header, new_payload_bytes, |dst| {
+                        dst.copy_from_slice(&new_buf)
+                    });
                 true
             }
         }
@@ -9541,10 +9541,11 @@ struct DumpPayloadCache {
     zset_max_listpack_entries: usize,
     zset_max_listpack_value: usize,
     // (frankenredis-99fwc) The encoded DUMP depends on the LIST config too (a `list` payload
-    // re-derives listpack↔quicklist split from list-max-listpack-size), so a config change must
-    // invalidate. Checked for every cached entry — an unrelated-type config change over-invalidates
-    // rarely and harmlessly.
+    // re-derives listpack↔quicklist split from list-max-listpack-size and
+    // quicklist-packed-threshold), so a config change must invalidate. Checked for every
+    // cached entry — an unrelated-type config change over-invalidates rarely and harmlessly.
     list_max_listpack_size: i64,
+    quicklist_packed_threshold: usize,
     // (frankenredis-hsdumpcache) The small (listpack/intset) HASH and SET DUMP encodings are now
     // cached too; each re-derives its encoding from the collection config, so a config change must
     // invalidate the cached bytes exactly as for list/zset.
@@ -9558,6 +9559,11 @@ struct DumpPayloadCache {
     rdb_compression: bool,
     payload: Vec<u8>,
 }
+
+/// Default element byte threshold at or above which quicklist elements live in
+/// standalone PLAIN nodes (`RDB` container type 1), matching Redis 7.2.4
+/// `quicklist.c::packed_threshold = 1 << 30` (1 GiB).
+pub const DEFAULT_QUICKLIST_PACKED_THRESHOLD: usize = 1 << 30;
 
 /// Upstream `shared.noreplicaserr` (server.c:1871). Owned here because BOTH the runtime's
 /// command gate and the command layer's script-prepare gate answer with it, and this repo has
@@ -10010,6 +10016,10 @@ pub struct Store {
     /// many head/tail quicklist nodes remain uncompressed while interior nodes
     /// are LZF-compressed when a list becomes (or loads as) a quicklist.
     pub list_compress_depth: u32,
+    /// Upstream `quicklist.c::packed_threshold` (default 1 GiB), controlled by
+    /// `DEBUG QUICKLIST-PACKED-THRESHOLD`. Elements with byte length >= this
+    /// threshold serialize and report as standalone PLAIN quicklist nodes.
+    pub quicklist_packed_threshold: usize,
     pub set_max_intset_entries: usize,
     pub set_max_listpack_entries: usize,
     pub set_max_listpack_value: usize,
@@ -10845,6 +10855,7 @@ impl Default for Store {
             hash_max_listpack_value: 64,
             list_max_listpack_size: -2,
             list_compress_depth: 0,
+            quicklist_packed_threshold: DEFAULT_QUICKLIST_PACKED_THRESHOLD,
             set_max_intset_entries: 512,
             set_max_listpack_entries: 128,
             set_max_listpack_value: 64,
@@ -11152,7 +11163,6 @@ impl Store {
 
     /// Return the configured voting-primary count and its reachable subset.
     fn cluster_primary_reachability(&self) -> (usize, usize) {
-
         // Redis 7.2.4 clusterUpdateState counts primaries with at least one
         // slot, including the local primary. Replicas and empty primaries
         // neither contribute votes nor increase the required majority. A
@@ -12416,6 +12426,7 @@ impl Store {
         copy.use_calibrated_maxmemory = self.use_calibrated_maxmemory;
         copy.proto_max_bulk_len = self.proto_max_bulk_len;
         copy.forward_hash_field_ttl_enabled = self.forward_hash_field_ttl_enabled;
+        copy.quicklist_packed_threshold = self.quicklist_packed_threshold;
         copy.lua_random_state = self.lua_random_state;
         copy.busy_reply_threshold_ms = self.busy_reply_threshold_ms;
         Ok(copy)
@@ -15521,7 +15532,12 @@ impl Store {
             }
             Value::List(l) => {
                 l.len() > LIMIT
-                    && quicklist_nodes_up_to(l, self.list_max_listpack_size, LIMIT + 1) > LIMIT
+                    && quicklist_nodes_up_to(
+                        l,
+                        self.list_max_listpack_size,
+                        self.quicklist_packed_threshold,
+                        LIMIT + 1,
+                    ) > LIMIT
             }
             Value::Stream(s) => {
                 // The current XADD limit cannot describe nodes built before
@@ -15620,12 +15636,7 @@ impl Store {
         true
     }
 
-    fn del_inner<K: AsRef<[u8]>>(
-        &mut self,
-        keys: &[K],
-        now_ms: Option<u64>,
-        lazy: bool,
-    ) -> u64 {
+    fn del_inner<K: AsRef<[u8]>>(&mut self, keys: &[K], now_ms: Option<u64>, lazy: bool) -> u64 {
         let mut removed = 0_u64;
         self.last_del_removed.clear();
         // (perf) `last_del_removed` records the keys DEL/UNLINK actually removed so the command
@@ -19530,26 +19541,12 @@ impl Store {
                 }
             }
             Value::List(l) => {
-                // Upstream Redis 7.2 t_list.c::listTypeTryConversion gates
-                // single-listpack/quicklist conversion purely on the byte
-                // budget (server.list_max_listpack_size, default -2 = 8 KiB).
-                // Neither the entries-count cap (`list-max-listpack-entries`,
-                // frankenredis-llry) nor the per-element value cap
-                // (`list-max-listpack-value`, frankenredis-udxy) exists in
-                // upstream — both fr-only configs remain read/write through
-                // CONFIG SET as benign no-ops.
-                //
-                // Crucially, redis decides the transition at ADD time on the
-                // RAW byte length of the newly-pushed element (not its encoded
-                // listpack size), making the result construction-order
-                // dependent and sticky — a stateless re-encode of the final
-                // contents over-counts the boundary element by
-                // `encoded_len - raw_len` and flips ~±1 element early
-                // (frankenredis-rc49s). For the default `-2` budget we consult
-                // the order-faithful decision tracked incrementally on the
-                // value; non-default budgets fall back to the stateless
-                // byte-budget estimate.
-                if self.list_max_listpack_size == -2 {
+                if self.quicklist_packed_threshold != DEFAULT_QUICKLIST_PACKED_THRESHOLD
+                    && l.iter()
+                        .any(|item| item.len() >= self.quicklist_packed_threshold)
+                {
+                    "quicklist"
+                } else if self.list_max_listpack_size == -2 {
                     if l.reports_quicklist_default() {
                         "quicklist"
                     } else {
@@ -21263,7 +21260,8 @@ impl Store {
         safety_gate: EvictionSafetyGateState,
     ) -> (EvictionLoopResult, Vec<MaxmemoryDeletion>) {
         let mut deletions = Vec::new();
-        let mut initial_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
+        let mut initial_state =
+            self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
         // A paused pass is successful without a keyspace mutation. Returning an
         // OOM failure would reject reads and read-only scripts during failover.
         if initial_state.bytes_to_free == 0 || self.expiry_deletion_paused {
@@ -21291,7 +21289,8 @@ impl Store {
                 || self.cached_actual_memory_dirty.get() != self.dirty
             {
                 self.refresh_actual_memory_cache();
-                initial_state = self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
+                initial_state =
+                    self.classify_maxmemory_pressure(maxmemory_bytes, not_counted_bytes);
                 if initial_state.bytes_to_free == 0 {
                     return (
                         EvictionLoopResult {
@@ -23048,7 +23047,10 @@ impl Store {
                     .get_mut(key)
                     .expect("hash entry present at LFU probe is still present")
             } else {
-                self.internal_entries_insert(key, Entry::new(Value::Hash(HashFieldMap::default()), now_ms));
+                self.internal_entries_insert(
+                    key,
+                    Entry::new(Value::Hash(HashFieldMap::default()), now_ms),
+                );
                 self.entries
                     .get_mut(key)
                     .expect("hash entry inserted above must exist")
@@ -23476,7 +23478,10 @@ impl Store {
                 .get_mut(key)
                 .expect("hash entry present at read is still present")
         } else {
-            self.internal_entries_insert(key, Entry::new(Value::Hash(HashFieldMap::default()), now_ms));
+            self.internal_entries_insert(
+                key,
+                Entry::new(Value::Hash(HashFieldMap::default()), now_ms),
+            );
             self.entries
                 .get_mut(key)
                 .expect("hash entry inserted above must exist")
@@ -23846,7 +23851,10 @@ impl Store {
                 .get_mut(key)
                 .expect("hash entry present at LFU probe is still present")
         } else {
-            self.internal_entries_insert(key, Entry::new(Value::Hash(HashFieldMap::default()), now_ms));
+            self.internal_entries_insert(
+                key,
+                Entry::new(Value::Hash(HashFieldMap::default()), now_ms),
+            );
             self.entries
                 .get_mut(key)
                 .expect("hash entry inserted above must exist")
@@ -25236,7 +25244,12 @@ impl Store {
         } else if GETMUT_FIRST {
             // (perf) Fuse ensure-exists + mutate into one `get_mut`-first probe on the common
             // stale-digest path (saves the `ensure_entry` contains_key). Byte-identical.
-            self.with_mutated_or_created_entry(key, || Value::Hash(HashFieldMap::default()), now_ms, apply)
+            self.with_mutated_or_created_entry(
+                key,
+                || Value::Hash(HashFieldMap::default()),
+                now_ms,
+                apply,
+            )
         } else {
             // Reference: pre-`get_mut`-first ensure_entry + with_mutated_entry (two probes).
             if lfu_tracking_enabled {
@@ -25397,7 +25410,12 @@ impl Store {
             self.bump_digest_mutations();
             result
         } else if GETMUT_FIRST {
-            self.with_mutated_or_created_entry(key, || Value::Hash(HashFieldMap::default()), now_ms, apply)
+            self.with_mutated_or_created_entry(
+                key,
+                || Value::Hash(HashFieldMap::default()),
+                now_ms,
+                apply,
+            )
         } else {
             if lfu_tracking_enabled {
                 if !should_bump_lfu {
@@ -25654,7 +25672,12 @@ impl Store {
             self.bump_digest_mutations();
             result
         } else if GETMUT_FIRST {
-            self.with_mutated_or_created_entry(key, || Value::Hash(HashFieldMap::default()), now_ms, apply)
+            self.with_mutated_or_created_entry(
+                key,
+                || Value::Hash(HashFieldMap::default()),
+                now_ms,
+                apply,
+            )
         } else {
             if lfu_tracking_enabled {
                 if !should_bump_lfu {
@@ -26220,12 +26243,10 @@ impl Store {
                 }
             }
             None => {
-                let (mut l, raw_add) = if BORROW && DIRECT_PREPEND
-                    && let Some(built) = ListValue::try_from_packed_slice(
-                        values,
-                        self.list_max_listpack_size,
-                        true,
-                    )
+                let (mut l, raw_add) = if BORROW
+                    && DIRECT_PREPEND
+                    && let Some(built) =
+                        ListValue::try_from_packed_slice(values, self.list_max_listpack_size, true)
                 {
                     built
                 } else {
@@ -26356,11 +26377,9 @@ impl Store {
                 }
             }
             None => {
-                let (mut l, raw_add) = if let Some(built) = ListValue::try_from_packed_slice(
-                    values,
-                    self.list_max_listpack_size,
-                    false,
-                ) {
+                let (mut l, raw_add) = if let Some(built) =
+                    ListValue::try_from_packed_slice(values, self.list_max_listpack_size, false)
+                {
                     built
                 } else {
                     let (mut l, _) = ListValue::with_packed_capacity_for(values);
@@ -29333,9 +29352,7 @@ impl Store {
         } else {
             let added = u64::try_from(members.len()).unwrap_or(u64::MAX);
             let entry = Entry::new(
-                Value::Set(SetValue::from_int(IntSet::from_sorted_unique_i64s(
-                    members,
-                ))),
+                Value::Set(SetValue::from_int(IntSet::from_sorted_unique_i64s(members))),
                 now_ms,
             );
             self.internal_entries_insert(key, entry);
@@ -35740,8 +35757,7 @@ impl Store {
                 zset_max_value,
             )
         } else {
-            let entry =
-                self.internal_entry(key, || Value::SortedSet(SortedSet::new()), now_ms);
+            let entry = self.internal_entry(key, || Value::SortedSet(SortedSet::new()), now_ms);
             Self::zincrby_apply_entry(
                 entry,
                 member,
@@ -45027,13 +45043,9 @@ impl Store {
         if !self.expiry_deadlines.is_empty() {
             let cap = self.expiry_deadlines.capacity();
             let buckets = (cap.saturating_mul(8) / 7).max(8).next_power_of_two();
-            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(
-                buckets.saturating_mul(
-                    std::mem::size_of::<StoreKey>()
-                        + std::mem::size_of::<std::num::NonZeroU64>()
-                        + 1,
-                ),
-            ));
+            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(buckets.saturating_mul(
+                std::mem::size_of::<StoreKey>() + std::mem::size_of::<std::num::NonZeroU64>() + 1,
+            )));
             for key in self.expiry_deadlines.keys() {
                 bytes = bytes.saturating_add(packed_set::mimalloc_size_class(key.len()));
             }
@@ -45050,11 +45062,9 @@ impl Store {
         if !self.stream_last_ids.is_empty() {
             let cap = self.stream_last_ids.capacity();
             let buckets = (cap.saturating_mul(8) / 7).max(8).next_power_of_two();
-            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(
-                buckets.saturating_mul(
-                    std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<StreamId>() + 1,
-                ),
-            ));
+            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(buckets.saturating_mul(
+                std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<StreamId>() + 1,
+            )));
             for k in self.stream_last_ids.keys() {
                 bytes = bytes.saturating_add(packed_set::mimalloc_size_class(k.capacity()));
             }
@@ -45062,11 +45072,10 @@ impl Store {
         if !self.stream_entries_added.is_empty() {
             let cap = self.stream_entries_added.capacity();
             let buckets = (cap.saturating_mul(8) / 7).max(8).next_power_of_two();
-            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(
-                buckets.saturating_mul(
+            bytes =
+                bytes.saturating_add(packed_set::mimalloc_size_class(buckets.saturating_mul(
                     std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<u64>() + 1,
-                ),
-            ));
+                )));
             for k in self.stream_entries_added.keys() {
                 bytes = bytes.saturating_add(packed_set::mimalloc_size_class(k.capacity()));
             }
@@ -45074,11 +45083,9 @@ impl Store {
         if !self.stream_groups.is_empty() {
             let cap = self.stream_groups.capacity();
             let buckets = (cap.saturating_mul(8) / 7).max(8).next_power_of_two();
-            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(
-                buckets.saturating_mul(
-                    std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<StreamGroupState>() + 1,
-                ),
-            ));
+            bytes = bytes.saturating_add(packed_set::mimalloc_size_class(buckets.saturating_mul(
+                std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<StreamGroupState>() + 1,
+            )));
             for (k, groups) in &self.stream_groups {
                 bytes = bytes.saturating_add(packed_set::mimalloc_size_class(k.capacity()));
                 bytes = bytes.saturating_add(groups.len().saturating_mul(256));
@@ -45585,7 +45592,9 @@ impl Store {
                     *rng_seed = rng_seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
                     *rng_seed
                 };
-                entries.random_sample(&mut next_rand).map(|(k, _)| k.to_vec())
+                entries
+                    .random_sample(&mut next_rand)
+                    .map(|(k, _)| k.to_vec())
             }
 
             MaxmemoryPolicy::VolatileRandom => {
@@ -46931,7 +46940,11 @@ impl Store {
         let Value::List(list) = &entry.value else {
             return None;
         };
-        let (nodes, uncompressed_size) = quicklist_node_stats(list, self.list_max_listpack_size);
+        let (nodes, uncompressed_size) = quicklist_node_stats(
+            list,
+            self.list_max_listpack_size,
+            self.quicklist_packed_threshold,
+        );
         let ql_compressed = list.compress_depth() != 0;
         Some((nodes, list.len(), uncompressed_size, ql_compressed))
     }
@@ -47003,6 +47016,7 @@ impl Store {
                     && cache.zset_max_listpack_entries == self.zset_max_listpack_entries
                     && cache.zset_max_listpack_value == self.zset_max_listpack_value
                     && cache.list_max_listpack_size == self.list_max_listpack_size
+                    && cache.quicklist_packed_threshold == self.quicklist_packed_threshold
                     && cache.hash_max_listpack_entries == self.hash_max_listpack_entries
                     && cache.hash_max_listpack_value == self.hash_max_listpack_value
                     && cache.set_max_intset_entries == self.set_max_intset_entries
@@ -47024,6 +47038,7 @@ impl Store {
                     zset_max_listpack_entries: self.zset_max_listpack_entries,
                     zset_max_listpack_value: self.zset_max_listpack_value,
                     list_max_listpack_size: self.list_max_listpack_size,
+                    quicklist_packed_threshold: self.quicklist_packed_threshold,
                     rdb_compression: fr_persist::rdb_compression_enabled(),
                     hash_max_listpack_entries: self.hash_max_listpack_entries,
                     hash_max_listpack_value: self.hash_max_listpack_value,
@@ -47056,6 +47071,7 @@ impl Store {
                     && cache.zset_max_listpack_entries == self.zset_max_listpack_entries
                     && cache.zset_max_listpack_value == self.zset_max_listpack_value
                     && cache.list_max_listpack_size == self.list_max_listpack_size
+                    && cache.quicklist_packed_threshold == self.quicklist_packed_threshold
                     && cache.hash_max_listpack_entries == self.hash_max_listpack_entries
                     && cache.hash_max_listpack_value == self.hash_max_listpack_value
                     && cache.set_max_intset_entries == self.set_max_intset_entries
@@ -47074,6 +47090,7 @@ impl Store {
                     zset_max_listpack_entries: self.zset_max_listpack_entries,
                     zset_max_listpack_value: self.zset_max_listpack_value,
                     list_max_listpack_size: self.list_max_listpack_size,
+                    quicklist_packed_threshold: self.quicklist_packed_threshold,
                     rdb_compression: fr_persist::rdb_compression_enabled(),
                     hash_max_listpack_entries: self.hash_max_listpack_entries,
                     hash_max_listpack_value: self.hash_max_listpack_value,
@@ -47113,7 +47130,12 @@ impl Store {
             }
             Value::List(l) => {
                 buf.push(RDB_TYPE_LIST_QUICKLIST_2);
-                encode_dump_quicklist2(&mut buf, l, self.list_max_listpack_size)?;
+                encode_dump_quicklist2(
+                    &mut buf,
+                    l,
+                    self.list_max_listpack_size,
+                    self.quicklist_packed_threshold,
+                )?;
                 // (frankenredis-99fwc) Memoize the list DUMP: fr re-encodes ChunkedList/PackedList
                 // to the redis listpack wire format every DUMP (redis keeps the raw listpack), so a
                 // repeated DUMP of an unchanged list re-pays the whole re-encode. Cache it like the
@@ -47585,10 +47607,7 @@ impl Store {
                 // picks listpack vs hashtable by the configured thresholds. Completes
                 // nom8d on the RESTORE path; the old 39is8 force-hashtable premise
                 // ("sets keep the type-byte mapping") was wrong vs redis 7.2.4.
-                Value::Set(SetValue::from_index_set(
-                    set,
-                    self.set_max_intset_entries,
-                ))
+                Value::Set(SetValue::from_index_set(set, self.set_max_intset_entries))
             }
             fr_persist::RDB_TYPE_HASH_WITH_TTLS => {
                 // This private format has no upstream footer-overlap or
@@ -47654,13 +47673,11 @@ impl Store {
                     return Err(StoreError::InvalidDumpPayload);
                 }
                 restored_max_element_len = Some(max_element_len);
-                Value::Hash(
-                    HashFieldMap::from_unique_borrowed_pairs_with_shape(
-                        &pairs,
-                        max_element_len,
-                        total_bytes,
-                    ),
-                )
+                Value::Hash(HashFieldMap::from_unique_borrowed_pairs_with_shape(
+                    &pairs,
+                    max_element_len,
+                    total_bytes,
+                ))
             }
             RDB_TYPE_ZSET | RDB_TYPE_ZSET_2 => {
                 // Sorted set
@@ -48889,7 +48906,12 @@ pub fn encode_quicklist2_rdb_body(
     list_max_listpack_size: i64,
 ) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
-    encode_dump_quicklist2(&mut buf, list, list_max_listpack_size)?;
+    encode_dump_quicklist2(
+        &mut buf,
+        list,
+        list_max_listpack_size,
+        DEFAULT_QUICKLIST_PACKED_THRESHOLD,
+    )?;
     Some(buf)
 }
 
@@ -48897,11 +48919,14 @@ fn encode_dump_quicklist2(
     buf: &mut Vec<u8>,
     list: &ListValue,
     list_max_listpack_size: i64,
+    packed_threshold: usize,
 ) -> Option<()> {
     if list.is_empty() {
         return None;
     }
-    if let Some(nodes) = list.quicklist_packed_nodes(list_max_listpack_size) {
+    if packed_threshold == DEFAULT_QUICKLIST_PACKED_THRESHOLD
+        && let Some(nodes) = list.quicklist_packed_nodes(list_max_listpack_size)
+    {
         encode_length(buf, nodes.len());
         for node in nodes {
             encode_length(buf, 2);
@@ -48926,7 +48951,11 @@ fn encode_dump_quicklist2(
         return Some(());
     }
     if let Some(chunks) = list.retained_listpack_chunks()
-        && retained_quicklist2_chunks_match_dump_rules(&chunks, list_max_listpack_size)
+        && retained_quicklist2_chunks_match_dump_rules(
+            &chunks,
+            list_max_listpack_size,
+            packed_threshold,
+        )
     {
         encode_length(buf, chunks.len());
         for chunk in chunks {
@@ -49011,7 +49040,7 @@ fn encode_dump_quicklist2(
         Some(())
     };
     for item in list.iter() {
-        if quicklist_plain_node_required(item, list_max_listpack_size) {
+        if quicklist_plain_node_required(item, packed_threshold) {
             if packed_len != 0 {
                 flush_packed(
                     &mut packed_entries,
@@ -49075,10 +49104,20 @@ fn encode_dump_quicklist2(
 /// `feedback_test_oracle_derived_from_source_is_tautological` is on record about.
 #[cfg(test)]
 fn quicklist_fallback_node_count(list: &ListValue, list_max_listpack_size: i64) -> usize {
-    quicklist_nodes_up_to(list, list_max_listpack_size, usize::MAX)
+    quicklist_nodes_up_to(
+        list,
+        list_max_listpack_size,
+        DEFAULT_QUICKLIST_PACKED_THRESHOLD,
+        usize::MAX,
+    )
 }
 
-fn quicklist_nodes_up_to(list: &ListValue, list_max_listpack_size: i64, limit: usize) -> usize {
+fn quicklist_nodes_up_to(
+    list: &ListValue,
+    list_max_listpack_size: i64,
+    packed_threshold: usize,
+    limit: usize,
+) -> usize {
     let mut nodes = 0usize;
     let mut packed_len = 0usize;
     let mut packed_bytes = LISTPACK_FRAME_OVERHEAD;
@@ -49086,7 +49125,7 @@ fn quicklist_nodes_up_to(list: &ListValue, list_max_listpack_size: i64, limit: u
         if nodes >= limit {
             return limit;
         }
-        if quicklist_plain_node_required(item, list_max_listpack_size) {
+        if quicklist_plain_node_required(item, packed_threshold) {
             if packed_len != 0 {
                 nodes += 1;
                 packed_len = 0;
@@ -49124,16 +49163,26 @@ fn quicklist_nodes_up_to(list: &ListValue, list_max_listpack_size: i64, limit: u
 /// OBJECT's `ql_nodes` / `ql_uncompressed_size` match upstream
 /// debug.c::debugCommand byte-for-byte (each packed node contributes its
 /// `lpBytes` listpack size; a plain node contributes its raw element size).
-fn quicklist_node_stats(list: &ListValue, list_max_listpack_size: i64) -> (usize, usize) {
+fn quicklist_node_stats(
+    list: &ListValue,
+    list_max_listpack_size: i64,
+    packed_threshold: usize,
+) -> (usize, usize) {
     if list.is_empty() {
         return (0, 0);
     }
-    if let Some(nodes) = list.quicklist_packed_nodes(list_max_listpack_size) {
+    if packed_threshold == DEFAULT_QUICKLIST_PACKED_THRESHOLD
+        && let Some(nodes) = list.quicklist_packed_nodes(list_max_listpack_size)
+    {
         let total: usize = nodes.iter().map(|node| node.uncompressed_len).sum();
         return (nodes.len(), total);
     }
     if let Some(chunks) = list.retained_listpack_chunks()
-        && retained_quicklist2_chunks_match_dump_rules(&chunks, list_max_listpack_size)
+        && retained_quicklist2_chunks_match_dump_rules(
+            &chunks,
+            list_max_listpack_size,
+            packed_threshold,
+        )
     {
         let total: usize = chunks.iter().map(|chunk| chunk.bytes.len()).sum();
         return (chunks.len(), total);
@@ -49144,7 +49193,7 @@ fn quicklist_node_stats(list: &ListValue, list_max_listpack_size: i64) -> (usize
     let mut packed_len: usize = 0;
     let mut packed_bytes = LISTPACK_FRAME_OVERHEAD;
     for item in list.iter() {
-        if quicklist_plain_node_required(item, list_max_listpack_size) {
+        if quicklist_plain_node_required(item, packed_threshold) {
             if packed_len > 0 {
                 nodes += 1;
                 total += packed_bytes;
@@ -49182,13 +49231,14 @@ fn quicklist_node_stats(list: &ListValue, list_max_listpack_size: i64) -> (usize
 fn retained_quicklist2_chunks_match_dump_rules(
     chunks: &[RetainedListpackChunk<'_>],
     list_max_listpack_size: i64,
+    packed_threshold: usize,
 ) -> bool {
     for chunk in chunks {
         let mut packed_bytes = LISTPACK_FRAME_OVERHEAD;
         let mut first_entry_bytes = None;
         for (index, entry) in chunk.entries.iter().enumerate() {
             let item = entry.as_bytes(chunk.bytes, chunk.integer_bytes);
-            if quicklist_plain_node_required(item, list_max_listpack_size) {
+            if quicklist_plain_node_required(item, packed_threshold) {
                 return false;
             }
             let entry_bytes = listpack_entry_encoded_len(item);
@@ -49321,19 +49371,12 @@ fn quicklist_packed_node_accepts(
     trial_bytes <= max_bytes
 }
 
-fn quicklist_plain_node_required(item: &[u8], _list_max_listpack_size: i64) -> bool {
-    // (frankenredis-1z4ba) Upstream quicklist.c: `isLargeElement(sz) = sz >= packed_threshold`
-    // with `packed_threshold = 1<<30` (1 GiB), INDEPENDENT of the fill. An element that merely
-    // exceeds the per-node listpack budget (e.g. >8 KiB under fill=-2) is NOT a PLAIN node — it
-    // becomes its OWN 1-element PACKED listpack node (RDB container 0x02); the encode loop's
-    // budget-flush already gives it that node. Only a >=1 GiB element is PLAIN (container 0x01).
-    // The previous `!packed_node_fits` test made any >8 KiB element PLAIN, so a DUMP of a list
-    // with an 8 KiB..1 GiB element diverged from redis byte-for-byte (container 0x01 vs 0x02),
-    // breaking MIGRATE/payload interchange. node-count stays in sync: this helper gates both the
-    // encode loop and quicklist_fallback_node_count, and an over-budget element is "its own node"
-    // either way (PLAIN raw vs PACKED 1-element listpack).
-    const QUICKLIST_PACKED_THRESHOLD: usize = 1 << 30;
-    item.len() >= QUICKLIST_PACKED_THRESHOLD
+fn quicklist_plain_node_required(item: &[u8], packed_threshold: usize) -> bool {
+    // Upstream quicklist.c: `isLargeElement(sz) = sz >= packed_threshold`
+    // with default `packed_threshold = 1<<30` (1 GiB), adjustable via
+    // `DEBUG QUICKLIST-PACKED-THRESHOLD`. Only elements meeting or exceeding
+    // the threshold live in standalone PLAIN nodes (RDB container 0x01).
+    item.len() >= packed_threshold
 }
 
 fn quicklist_packed_node_fits(entries: &[&[u8]], list_max_listpack_size: i64) -> Option<bool> {
@@ -50210,7 +50253,12 @@ impl Store {
         };
         let mut buf = Vec::new();
         buf.push(RDB_TYPE_LIST_QUICKLIST_2);
-        encode_dump_quicklist2(&mut buf, l, self.list_max_listpack_size)?;
+        encode_dump_quicklist2(
+            &mut buf,
+            l,
+            self.list_max_listpack_size,
+            self.quicklist_packed_threshold,
+        )?;
         buf.extend_from_slice(&RDB_DUMP_VERSION.to_le_bytes());
         let crc = fr_persist::crc64_redis(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
@@ -55686,7 +55734,12 @@ mod tests {
                     ..super::ClusterPeer::default()
                 },
             );
-            store.cluster_bus.peer_runtime.entry(id.to_string()).or_default().pfail = true;
+            store
+                .cluster_bus
+                .peer_runtime
+                .entry(id.to_string())
+                .or_default()
+                .pfail = true;
         }
         store
     }
@@ -55698,9 +55751,17 @@ mod tests {
             store.cluster_node_timeout_ms = timeout;
             store.refresh_cluster_rejoin_fence(10_000);
             assert!(store.cluster_is_down());
-            store.cluster_bus.peer_runtime.get_mut("first").unwrap().pfail = false;
+            store
+                .cluster_bus
+                .peer_runtime
+                .get_mut("first")
+                .unwrap()
+                .pfail = false;
             store.refresh_cluster_rejoin_fence(10_001);
-            assert!(store.cluster_is_down(), "healthy quorum must wait: {timeout}");
+            assert!(
+                store.cluster_is_down(),
+                "healthy quorum must wait: {timeout}"
+            );
             store.refresh_cluster_rejoin_fence(10_000 + delay - 1);
             assert!(store.cluster_is_down());
             store.refresh_cluster_rejoin_fence(10_000 + delay);
@@ -55709,9 +55770,15 @@ mod tests {
 
             store.cluster_node_timeout_ms = 60_000;
             store.refresh_cluster_rejoin_fence(10_000 + delay + 1);
-            assert!(!store.cluster_is_down(), "a larger timeout cannot undo recovery");
+            assert!(
+                !store.cluster_is_down(),
+                "a larger timeout cannot undo recovery"
+            );
             store.refresh_cluster_rejoin_fence(9_000);
-            assert!(!store.cluster_is_down(), "a backward clock cannot resurrect an old fence");
+            assert!(
+                !store.cluster_is_down(),
+                "a backward clock cannot resurrect an old fence"
+            );
         }
     }
 
@@ -55722,17 +55789,30 @@ mod tests {
         store.refresh_cluster_rejoin_fence(10_000);
         store.refresh_cluster_rejoin_fence(9_000);
         assert_eq!(store.cluster_bus.last_minority_time_ms, Some(10_000));
-        store.cluster_bus.peer_runtime.get_mut("first").unwrap().pfail = false;
+        store
+            .cluster_bus
+            .peer_runtime
+            .get_mut("first")
+            .unwrap()
+            .pfail = false;
         store.refresh_cluster_rejoin_fence(10_600);
         assert!(store.cluster_is_down());
 
-        store.cluster_bus.peer_runtime.get_mut("first").unwrap().pfail = true;
+        store
+            .cluster_bus
+            .peer_runtime
+            .get_mut("first")
+            .unwrap()
+            .pfail = true;
         store.refresh_cluster_rejoin_fence(10_650);
         assert_eq!(store.cluster_bus.last_minority_time_ms, Some(10_650));
         store.cluster_bus.reset();
         assert!(store.cluster_bus.peer_runtime.is_empty());
         assert_eq!(store.cluster_bus.last_minority_time_ms, Some(10_650));
-        assert!(store.cluster_is_down(), "RESET must retain the pending grace period");
+        assert!(
+            store.cluster_is_down(),
+            "RESET must retain the pending grace period"
+        );
         store.refresh_cluster_rejoin_fence(11_349);
         assert!(store.cluster_is_down());
         store.refresh_cluster_rejoin_fence(11_350);
@@ -55747,7 +55827,10 @@ mod tests {
         assert_eq!(empty.cluster_bus.last_minority_time_ms, None);
         empty.cluster_assigned_slots.insert(0);
         empty.refresh_cluster_rejoin_fence(2);
-        assert!(!empty.cluster_is_down(), "startup timing is separate from rejoin timing");
+        assert!(
+            !empty.cluster_is_down(),
+            "startup timing is separate from rejoin timing"
+        );
 
         let mut store = cluster_rejoin_fixture();
         store.cluster_node_timeout_ms = 1_000;
@@ -55759,10 +55842,16 @@ mod tests {
             health.pfail = false;
         }
         store.refresh_cluster_rejoin_fence(10_001);
-        assert!(!store.cluster_is_down(), "replica reads do not wait for primary rejoin");
+        assert!(
+            !store.cluster_is_down(),
+            "replica reads do not wait for primary rejoin"
+        );
         store.cluster_replica_of = None;
         store.refresh_cluster_rejoin_fence(10_002);
-        assert!(store.cluster_is_down(), "promotion inherits the recent minority interval");
+        assert!(
+            store.cluster_is_down(),
+            "promotion inherits the recent minority interval"
+        );
         store.refresh_cluster_rejoin_fence(11_000);
         assert!(!store.cluster_is_down());
     }
@@ -56892,7 +56981,10 @@ mod tests {
         {
             assert_eq!(job.args, vec![event, description]);
         }
-        assert_eq!(store.drain_sentinel_pubsub_events().len(), descriptions.len());
+        assert_eq!(
+            store.drain_sentinel_pubsub_events().len(),
+            descriptions.len()
+        );
     }
 
     #[test]
@@ -56963,7 +57055,10 @@ mod tests {
         );
         assert_eq!(
             store.sentinel_state.scripts_queue[1].args,
-            vec!["+failover-state-reconf-slaves", "master mymaster 127.0.0.1 6379"]
+            vec![
+                "+failover-state-reconf-slaves",
+                "master mymaster 127.0.0.1 6379"
+            ]
         );
         assert_eq!(store.drain_sentinel_pubsub_events().len(), 2);
 
@@ -60032,9 +60127,9 @@ mod tests {
         };
         // {1,2,3}: all fit i16 -> width 2 -> 16 + alloc(14)=16 -> 32
         assert_eq!(
-            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![
-                1, 2, 3
-            ]))),
+            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(
+                vec![1, 2, 3]
+            ))),
             val(2, 3)
         );
         // 10 small ints -> width 2 -> 16 + alloc(28)=32 -> 48
@@ -60046,24 +60141,23 @@ mod tests {
         );
         // a value needing INT32 -> width 4
         assert_eq!(
-            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![
-                1, 100_000
-            ]))),
+            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(
+                vec![1, 100_000]
+            ))),
             val(4, 2)
         );
         // a value needing INT64 -> width 8
         assert_eq!(
-            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![
-                1,
-                5_000_000_000
-            ]))),
+            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(
+                vec![1, 5_000_000_000]
+            ))),
             val(8, 2)
         );
         // sanity: small-int width is strictly smaller than the old 8-wide model
         assert!(
-            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(vec![
-                1, 2, 3
-            ]))) < REDIS_OBJECT_OVERHEAD_BYTES + redis_allocation_size(8 + 3 * REDIS_SCORE_BYTES)
+            estimate_set_memory_usage_bytes(&SetValue::from_int(IntSet::from_sorted_unique_i64s(
+                vec![1, 2, 3]
+            ))) < REDIS_OBJECT_OVERHEAD_BYTES + redis_allocation_size(8 + 3 * REDIS_SCORE_BYTES)
         );
     }
 
@@ -97507,7 +97601,11 @@ mod tests {
         //    while on the hashtable tier (>64B entry) FrankenRedis fails closed instead of panicking.
         let dup_hash_dump = wrap_dump(
             RDB_TYPE_HASH_LISTPACK,
-            &build_lp(&[b"f1", b"v_first", b"f2", b"v2", b"f1", b"v_second"], false, false),
+            &build_lp(
+                &[b"f1", b"v_first", b"f2", b"v2", b"f1", b"v_second"],
+                false,
+                false,
+            ),
         );
         let mut store = Store::new();
         store
@@ -97544,8 +97642,7 @@ mod tests {
         assert!(
             matches!(
                 store.restore_key(b"h:crc", 0, &bad_crc, false, 100),
-                Err(StoreError::InvalidDumpPayload)
-                    | Err(StoreError::GenericError(_))
+                Err(StoreError::InvalidDumpPayload) | Err(StoreError::GenericError(_))
             ),
             "corrupted CRC64 payload must reject"
         );
@@ -97577,7 +97674,11 @@ mod tests {
         // 4. +inf / -inf zset scores round-trip cleanly through retained RESTORE -> DUMP.
         let inf_zset = wrap_dump(
             RDB_TYPE_ZSET_LISTPACK,
-            &build_lp(&[b"neg", b"-inf", b"zero", b"0", b"pos", b"inf"], false, false),
+            &build_lp(
+                &[b"neg", b"-inf", b"zero", b"0", b"pos", b"inf"],
+                false,
+                false,
+            ),
         );
         store
             .restore_key(b"z:inf", 0, &inf_zset, false, 100)
@@ -97588,8 +97689,14 @@ mod tests {
         store2
             .restore_key(b"z:inf", 0, &redump_inf, false, 100)
             .expect("redumped inf zset must restore");
-        assert_eq!(store2.zscore(b"z:inf", b"neg", 100).unwrap(), Some(f64::NEG_INFINITY));
-        assert_eq!(store2.zscore(b"z:inf", b"pos", 100).unwrap(), Some(f64::INFINITY));
+        assert_eq!(
+            store2.zscore(b"z:inf", b"neg", 100).unwrap(),
+            Some(f64::NEG_INFINITY)
+        );
+        assert_eq!(
+            store2.zscore(b"z:inf", b"pos", 100).unwrap(),
+            Some(f64::INFINITY)
+        );
 
         // 5. OBJECT ENCODING stays `listpack` after RESTORE and reads, then promotes lazily on
         //    threshold-crossing writes across hash, set, and zset.
@@ -97597,11 +97704,16 @@ mod tests {
         for i in 0..40usize {
             let f = format!("f{i:02}");
             let v = format!("val_{i:02}");
-            src.hset(b"src:h", f.into_bytes(), v.into_bytes(), 100).unwrap();
+            src.hset(b"src:h", f.into_bytes(), v.into_bytes(), 100)
+                .unwrap();
             src.sadd(b"src:s", &[format!("mem_{i:02}").into_bytes()], 100)
                 .unwrap();
-            src.zadd(b"src:z", &[(i as f64, format!("zm_{i:02}").into_bytes())], 100)
-                .unwrap();
+            src.zadd(
+                b"src:z",
+                &[(i as f64, format!("zm_{i:02}").into_bytes())],
+                100,
+            )
+            .unwrap();
         }
         let dh = src.dump_key(b"src:h", 100).unwrap();
         let ds = src.dump_key(b"src:s", 100).unwrap();
@@ -97619,7 +97731,10 @@ mod tests {
         assert_eq!(dst.dump_key(b"dst:s", 100).unwrap(), ds);
         assert_eq!(dst.dump_key(b"dst:z", 100).unwrap(), dz);
         // Reads keep listpack encoding intact.
-        assert_eq!(dst.hget(b"dst:h", b"f17", 100).unwrap(), Some(b"val_17".to_vec()));
+        assert_eq!(
+            dst.hget(b"dst:h", b"f17", 100).unwrap(),
+            Some(b"val_17".to_vec())
+        );
         assert!(dst.sismember(b"dst:s", b"mem_17", 100).unwrap());
         assert_eq!(dst.zscore(b"dst:z", b"zm_17", 100).unwrap(), Some(17.0));
         assert_eq!(dst.object_encoding(b"dst:h", 100), Some("listpack"));
@@ -97627,7 +97742,8 @@ mod tests {
         assert_eq!(dst.object_encoding(b"dst:z", 100), Some("listpack"));
         // Oversized (>64B) write promotes each retained collection lazily to its full encoding.
         let big = vec![b'Z'; 80];
-        dst.hset(b"dst:h", b"bigf".to_vec(), big.clone(), 100).unwrap();
+        dst.hset(b"dst:h", b"bigf".to_vec(), big.clone(), 100)
+            .unwrap();
         dst.sadd(b"dst:s", std::slice::from_ref(&big), 100).unwrap();
         dst.zadd(b"dst:z", &[(99.5, big)], 100).unwrap();
         assert_eq!(dst.object_encoding(b"dst:h", 100), Some("hashtable"));
@@ -100156,7 +100272,7 @@ mod tests {
 
     #[test]
     fn packed_slab_layout_mutations_promotions_scan_copy_rename_rdb_and_calibrated_maxmemory_j6rnr8()
-    {
+     {
         use crate::{HashFieldMap, ListValue, SetValue, SortedSet};
 
         // 1. Strict compile-time & runtime layout invariants.
@@ -100185,10 +100301,21 @@ mod tests {
             .unwrap();
         assert_eq!(store.object_encoding(b"h_pack", now), Some("listpack"));
         // Overwrite existing field (same len), then switch to variable len (fixed -> varint), then delete.
-        assert!(!store.hset(b"h_pack", b"f1".to_vec(), b"XXXX".to_vec(), now).unwrap());
-        assert!(store.hset(b"h_pack", b"long_field".to_vec(), b"v".to_vec(), now).unwrap());
+        assert!(
+            !store
+                .hset(b"h_pack", b"f1".to_vec(), b"XXXX".to_vec(), now)
+                .unwrap()
+        );
+        assert!(
+            store
+                .hset(b"h_pack", b"long_field".to_vec(), b"v".to_vec(), now)
+                .unwrap()
+        );
         assert_eq!(store.object_encoding(b"h_pack", now), Some("listpack"));
-        assert_eq!(store.hget(b"h_pack", b"f1", now).unwrap(), Some(b"XXXX".to_vec()));
+        assert_eq!(
+            store.hget(b"h_pack", b"f1", now).unwrap(),
+            Some(b"XXXX".to_vec())
+        );
         assert_eq!(
             store.hget(b"h_pack", b"long_field", now).unwrap(),
             Some(b"v".to_vec())
@@ -100214,7 +100341,10 @@ mod tests {
         store
             .hset_many(
                 b"h_promo",
-                vec![(b"f0".to_vec(), b"short".to_vec()), (b"f1".to_vec(), vec![b'a'; 80])],
+                vec![
+                    (b"f0".to_vec(), b"short".to_vec()),
+                    (b"f1".to_vec(), vec![b'a'; 80]),
+                ],
                 now,
             )
             .unwrap();
@@ -100225,11 +100355,17 @@ mod tests {
         store
             .hset_many(
                 b"h_promo_big",
-                vec![(b"f0".to_vec(), b"short".to_vec()), (b"f1".to_vec(), vec![b'a'; 80])],
+                vec![
+                    (b"f0".to_vec(), b"short".to_vec()),
+                    (b"f1".to_vec(), vec![b'a'; 80]),
+                ],
                 now,
             )
             .unwrap();
-        assert_eq!(store.object_encoding(b"h_promo_big", now), Some("hashtable"));
+        assert_eq!(
+            store.object_encoding(b"h_promo_big", now),
+            Some("hashtable")
+        );
 
         // 3. Set: intset -> uniform packed slab -> varint fallback -> SSCAN -> empty removal -> sticky promotion.
         assert_eq!(
@@ -100247,7 +100383,9 @@ mod tests {
         );
         assert_eq!(store.object_encoding(b"s_pack", now), Some("listpack"));
         assert_eq!(
-            store.sadd(b"s_pack", &[b"longer_member".to_vec()], now).unwrap(),
+            store
+                .sadd(b"s_pack", &[b"longer_member".to_vec()], now)
+                .unwrap(),
             1
         );
         let (scur, sitems) = store.sscan(b"s_pack", 0, None, 10, now).unwrap();
@@ -100277,7 +100415,10 @@ mod tests {
         store
             .sadd(b"s_promo_big", &[b"m0".to_vec(), big_set_member], now)
             .unwrap();
-        assert_eq!(store.object_encoding(b"s_promo_big", now), Some("hashtable"));
+        assert_eq!(
+            store.object_encoding(b"s_promo_big", now),
+            Some("hashtable")
+        );
 
         // 4. List: uniform fixed-len packed slab -> varint fallback -> LPOP/RPOP/LSET -> empty removal -> quicklist promotion.
         assert_eq!(
@@ -100292,7 +100433,9 @@ mod tests {
         );
         assert_eq!(store.object_encoding(b"l_pack", now), Some("listpack"));
         assert_eq!(
-            store.lpush(b"l_pack", &[b"head_varlen".to_vec()], now).unwrap(),
+            store
+                .lpush(b"l_pack", &[b"head_varlen".to_vec()], now)
+                .unwrap(),
             4
         );
         assert_eq!(store.object_encoding(b"l_pack", now), Some("listpack"));
@@ -100306,9 +100449,15 @@ mod tests {
             ]
         );
         store.lset(b"l_pack", 1, b"updated".to_vec(), now).unwrap();
-        assert_eq!(store.lpop(b"l_pack", now).unwrap(), Some(b"head_varlen".to_vec()));
+        assert_eq!(
+            store.lpop(b"l_pack", now).unwrap(),
+            Some(b"head_varlen".to_vec())
+        );
         assert_eq!(store.rpop(b"l_pack", now).unwrap(), Some(b"i02".to_vec()));
-        assert_eq!(store.lpop(b"l_pack", now).unwrap(), Some(b"updated".to_vec()));
+        assert_eq!(
+            store.lpop(b"l_pack", now).unwrap(),
+            Some(b"updated".to_vec())
+        );
         assert_eq!(store.rpop(b"l_pack", now).unwrap(), Some(b"i01".to_vec()));
         assert!(!store.exists(b"l_pack", now));
         // Sticky quicklist promotion past list-max-listpack-size (-2 = 8 KiB).
@@ -100377,15 +100526,26 @@ mod tests {
         store
             .hset_many(
                 b"k_h",
-                vec![(b"f0".to_vec(), b"v0".to_vec()), (b"f1".to_vec(), b"v1".to_vec())],
+                vec![
+                    (b"f0".to_vec(), b"v0".to_vec()),
+                    (b"f1".to_vec(), b"v1".to_vec()),
+                ],
                 now,
             )
             .unwrap();
         store
-            .sadd(b"k_s", &[b"s0".to_vec(), b"s1".to_vec(), b"s2".to_vec()], now)
+            .sadd(
+                b"k_s",
+                &[b"s0".to_vec(), b"s1".to_vec(), b"s2".to_vec()],
+                now,
+            )
             .unwrap();
         store
-            .rpush(b"k_l", &[b"l0".to_vec(), b"l1".to_vec(), b"l2".to_vec()], now)
+            .rpush(
+                b"k_l",
+                &[b"l0".to_vec(), b"l1".to_vec(), b"l2".to_vec()],
+                now,
+            )
             .unwrap();
         store
             .zadd(b"k_z", &[(1.0, b"z0".to_vec()), (2.5, b"z1".to_vec())], now)
@@ -100394,7 +100554,10 @@ mod tests {
         // COPY + RENAME
         assert!(store.copy(b"k_h", b"k_h_copy", false, now).unwrap());
         store.rename(b"k_h_copy", b"k_h_ren", now).unwrap();
-        assert_eq!(store.hget(b"k_h_ren", b"f1", now).unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(
+            store.hget(b"k_h_ren", b"f1", now).unwrap(),
+            Some(b"v1".to_vec())
+        );
 
         // Full keyspace SCAN visits every seeded key.
         let mut seen = std::collections::BTreeSet::new();
@@ -100456,9 +100619,18 @@ mod tests {
             .unwrap();
         assert!(reloaded.sismember(b"s_promo", b"m0", now).unwrap());
         assert_eq!(reloaded.object_encoding(b"s_promo", now), Some("listpack"));
-        assert_eq!(reloaded.object_encoding(b"h_promo_big", now), Some("hashtable"));
-        assert_eq!(reloaded.object_encoding(b"s_promo_big", now), Some("hashtable"));
-        assert_eq!(reloaded.hget(b"k_h", b"f0", now).unwrap(), Some(b"v0".to_vec()));
+        assert_eq!(
+            reloaded.object_encoding(b"h_promo_big", now),
+            Some("hashtable")
+        );
+        assert_eq!(
+            reloaded.object_encoding(b"s_promo_big", now),
+            Some("hashtable")
+        );
+        assert_eq!(
+            reloaded.hget(b"k_h", b"f0", now).unwrap(),
+            Some(b"v0".to_vec())
+        );
         assert!(reloaded.sismember(b"k_s", b"s2", now).unwrap());
         assert_eq!(
             reloaded.lrange(b"k_l", 0, -1, now).unwrap(),
@@ -100506,7 +100678,10 @@ mod tests {
                     .unwrap();
             }
         }
-        assert!(total_evicted > 100, "expected substantial eviction, got {total_evicted}");
+        assert!(
+            total_evicted > 100,
+            "expected substantial eviction, got {total_evicted}"
+        );
         let final_bytes = mm_store.actual_memory_usage_bytes_exact();
         assert!(
             final_bytes <= limit + 64 * 1024,
@@ -100558,7 +100733,9 @@ mod tests {
         store.set_plain_borrowed(b"s1", &vec![b'a'; 1024], 1_001);
         store.set_plain_borrowed(b"s1", b"42", 1_002);
         store.set_plain_borrowed(b"s2", &vec![b'b'; 512], 1_003);
-        store.hset_borrowed_slice(b"h1", b"f0", b"v0", 1_004).unwrap();
+        store
+            .hset_borrowed_slice(b"h1", b"f0", b"v0", 1_004)
+            .unwrap();
         store
             .hset_borrowed_slice(b"h1", b"f1", &vec![b'c'; 512], 1_005)
             .unwrap();
