@@ -44627,14 +44627,67 @@ impl Store {
         // worker itself so completions can still be reported after the swap.
         self.lazy_free = previous.lazy_free.take();
         self.latency_tracker = std::mem::take(&mut previous.latency_tracker);
+        self.command_histograms = std::mem::take(&mut previous.command_histograms);
+        self.slowlog = std::mem::take(&mut previous.slowlog);
+        self.slowlog_id_counter = previous.slowlog_id_counter;
+        self.lua_random_state = previous.lua_random_state;
+
+        // Live process, connection, blocking, tracking, and cumulative server
+        // stats outlive an in-place RDB/AOF store replacement (upstream reloads
+        // `server.db[]` in place without zeroing `server.clients` or stats).
+        self.server_start_ms = previous.server_start_ms;
+        self.stat_total_commands_processed = previous.stat_total_commands_processed;
+        self.stat_total_connections_received = previous.stat_total_connections_received;
+        self.stat_connected_clients = previous.stat_connected_clients;
+        self.stat_blocked_clients = previous.stat_blocked_clients;
+        self.stat_total_blocking_keys = previous.stat_total_blocking_keys;
+        self.stat_total_blocking_keys_on_nokey = previous.stat_total_blocking_keys_on_nokey;
+        self.stat_tracking_clients = previous.stat_tracking_clients;
+        self.stat_tracking_total_keys = previous.stat_tracking_total_keys;
+        self.stat_tracking_total_items = previous.stat_tracking_total_items;
+        self.stat_tracking_total_prefixes = previous.stat_tracking_total_prefixes;
+        self.stat_clients_recent_max_input_buffer = previous.stat_clients_recent_max_input_buffer;
+        self.stat_clients_recent_max_output_buffer = previous.stat_clients_recent_max_output_buffer;
+        self.stat_clients_normal_mem_bytes = previous.stat_clients_normal_mem_bytes;
+        self.stat_clients_replica_mem_bytes = previous.stat_clients_replica_mem_bytes;
+        self.stat_keyspace_hits = previous.stat_keyspace_hits;
+        self.stat_keyspace_misses = previous.stat_keyspace_misses;
+        self.stat_unexpected_error_replies = previous.stat_unexpected_error_replies;
+        self.stat_total_error_replies = previous.stat_total_error_replies;
+        self.errorstats_per_type = std::mem::take(&mut previous.errorstats_per_type);
+        self.stat_eventloop_cycles = previous.stat_eventloop_cycles;
+        self.stat_eventloop_duration_sum_usec = previous.stat_eventloop_duration_sum_usec;
+        self.stat_acl_access_denied_auth = previous.stat_acl_access_denied_auth;
+        self.stat_acl_access_denied_cmd = previous.stat_acl_access_denied_cmd;
+        self.stat_acl_access_denied_key = previous.stat_acl_access_denied_key;
+        self.stat_acl_access_denied_channel = previous.stat_acl_access_denied_channel;
+        self.stat_total_reads_processed = previous.stat_total_reads_processed;
+        self.stat_total_writes_processed = previous.stat_total_writes_processed;
         self.stat_expire_cycle_time_us = previous.stat_expire_cycle_time_us;
         self.stat_expired_keys = previous.stat_expired_keys;
         self.stat_evicted_keys = previous.stat_evicted_keys;
+        self.stat_evicted_clients = previous.stat_evicted_clients;
+        self.stat_expired_stale_perc = previous.stat_expired_stale_perc;
         self.stat_used_memory_startup = previous.stat_used_memory_startup;
         self.stat_used_memory_peak = previous.stat_used_memory_peak;
         self.stat_used_memory_rss = previous.stat_used_memory_rss;
-        self.stat_clients_normal_mem_bytes = previous.stat_clients_normal_mem_bytes;
-        self.stat_clients_replica_mem_bytes = previous.stat_clients_replica_mem_bytes;
+        self.stat_rejected_connections = previous.stat_rejected_connections;
+        self.stat_sync_full = previous.stat_sync_full;
+        self.stat_sync_partial_ok = previous.stat_sync_partial_ok;
+        self.stat_sync_partial_err = previous.stat_sync_partial_err;
+        self.stat_total_net_input_bytes = previous.stat_total_net_input_bytes;
+        self.stat_total_net_output_bytes = previous.stat_total_net_output_bytes;
+        self.ops_sec_samples = previous.ops_sec_samples;
+        self.ops_sec_idx = previous.ops_sec_idx;
+        self.ops_sec_last_sample_count = previous.ops_sec_last_sample_count;
+        self.input_kbps_samples = previous.input_kbps_samples;
+        self.output_kbps_samples = previous.output_kbps_samples;
+        self.eventloop_cycles_per_sec_samples = previous.eventloop_cycles_per_sec_samples;
+        self.eventloop_duration_usec_samples = previous.eventloop_duration_usec_samples;
+        self.net_input_last_sample_bytes = previous.net_input_last_sample_bytes;
+        self.net_output_last_sample_bytes = previous.net_output_last_sample_bytes;
+        self.eventloop_last_sample_cycles = previous.eventloop_last_sample_cycles;
+        self.eventloop_last_sample_duration_usec = previous.eventloop_last_sample_duration_usec;
 
         // Invalidate WATCH against both the outgoing and incoming datasets.
         let Some(registry) = previous.key_lifecycle_watches.take() else {
@@ -100891,5 +100944,48 @@ mod tests {
         store.rpush_owned(b"l1", items, 1_009).unwrap();
         let (_, _, _, regrown_comp) = store.list_quicklist_debug_stats(b"l1").expect("regrown");
         assert!(!regrown_comp);
+    }
+
+    #[test]
+    fn inherit_live_state_after_load_preserves_client_and_server_counters() {
+        let mut previous = Store::new();
+        previous.server_start_ms = 123_456;
+        previous.stat_connected_clients = 7;
+        previous.stat_total_connections_received = 42;
+        previous.stat_total_commands_processed = 9001;
+        previous.stat_blocked_clients = 2;
+        previous.stat_total_blocking_keys = 3;
+        previous.stat_total_blocking_keys_on_nokey = 1;
+        previous.stat_tracking_clients = 4;
+        previous.stat_tracking_total_keys = 5;
+        previous.stat_tracking_total_items = 6;
+        previous.stat_tracking_total_prefixes = 2;
+        previous.stat_keyspace_hits = 11;
+        previous.stat_keyspace_misses = 13;
+        previous.stat_total_net_input_bytes = 2048;
+        previous.stat_total_net_output_bytes = 4096;
+        previous.slowlog_id_counter = 19;
+        previous.lua_random_state = [1, 2, 3];
+
+        let mut replacement = Store::new();
+        replacement.inherit_live_state_after_load(&mut previous, 500_000);
+
+        assert_eq!(replacement.server_start_ms, 123_456);
+        assert_eq!(replacement.stat_connected_clients, 7);
+        assert_eq!(replacement.stat_total_connections_received, 42);
+        assert_eq!(replacement.stat_total_commands_processed, 9001);
+        assert_eq!(replacement.stat_blocked_clients, 2);
+        assert_eq!(replacement.stat_total_blocking_keys, 3);
+        assert_eq!(replacement.stat_total_blocking_keys_on_nokey, 1);
+        assert_eq!(replacement.stat_tracking_clients, 4);
+        assert_eq!(replacement.stat_tracking_total_keys, 5);
+        assert_eq!(replacement.stat_tracking_total_items, 6);
+        assert_eq!(replacement.stat_tracking_total_prefixes, 2);
+        assert_eq!(replacement.stat_keyspace_hits, 11);
+        assert_eq!(replacement.stat_keyspace_misses, 13);
+        assert_eq!(replacement.stat_total_net_input_bytes, 2048);
+        assert_eq!(replacement.stat_total_net_output_bytes, 4096);
+        assert_eq!(replacement.slowlog_id_counter, 19);
+        assert_eq!(replacement.lua_random_state, [1, 2, 3]);
     }
 }

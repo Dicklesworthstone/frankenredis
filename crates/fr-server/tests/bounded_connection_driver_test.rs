@@ -1113,3 +1113,213 @@ fn separated_driver_real_sockets_mio_tcp_adapter() {
         snap.aggregate_accounting.commands_executed
     );
 }
+
+#[test]
+fn large_reply_under_multi_client_write_budget_never_stalls_on_epollet() {
+    let dir = unique_temp_dir("fr-budget-write-epollet");
+    let _server = ManagedServer::spawn_frankenredis(&dir);
+
+    // Keep a second idle connection open so `active_client_count() >= 2` and the
+    // server enforces the contended 256 KiB per-turn synchronous write budget.
+    let mut peer_idle = RespClient::connect(_server.addr);
+    assert_eq!(
+        peer_idle.cmd(&[b"PING"]),
+        RespFrame::SimpleString("PONG".to_string())
+    );
+
+    let mut client = RespClient::connect(_server.addr);
+    // 1. Single bulk reply > 3 * 256 KiB (exceeds multiple write_limit slices).
+    let payload = vec![b'z'; 900 * 1024];
+    assert_eq!(
+        client.cmd(&[b"SET", b"big:blob", &payload]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    let started = Instant::now();
+    assert_eq!(
+        client.cmd(&[b"GET", b"big:blob"]),
+        RespFrame::BulkString(Some(payload))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "900 KiB GET under 2-client write budget stalled ({:?})",
+        started.elapsed()
+    );
+
+    // 2. Multi-element XRANGE reply > 2 * 256 KiB (the exact shape that previously
+    //    deadlocked on turn 2 when `try_flush_bounded` stopped without WouldBlock).
+    let mut batch = Vec::new();
+    for idx in 0..5000usize {
+        let val = format!("entry-payload-{idx:05}-0123456789abcdef0123456789abcdef");
+        batch.extend_from_slice(&encode_command(&[
+            b"XADD",
+            b"big:stream",
+            b"*",
+            b"field",
+            val.as_bytes(),
+        ]));
+    }
+    let mut writer_sock = client.stream.try_clone().expect("clone client socket");
+    let writer_thr = thread::spawn(move || {
+        writer_sock.write_all(&batch).expect("write XADD batch");
+        writer_sock.flush().expect("flush XADD batch");
+    });
+    for _ in 0..5000 {
+        assert!(matches!(
+            client.read_frame(),
+            RespFrame::BulkString(Some(_))
+        ));
+    }
+    writer_thr.join().expect("join XADD writer");
+
+    let xrange_started = Instant::now();
+    let RespFrame::Array(Some(entries)) = client.cmd(&[b"XRANGE", b"big:stream", b"-", b"+"])
+    else {
+        panic!("expected XRANGE array");
+    };
+    assert_eq!(entries.len(), 5000);
+    assert!(
+        xrange_started.elapsed() < Duration::from_secs(5),
+        "5000-entry XRANGE under 2-client write budget stalled ({:?})",
+        xrange_started.elapsed()
+    );
+
+    // Verify peer connection remains responsive afterwards.
+    assert_eq!(
+        peer_idle.cmd(&[b"PING"]),
+        RespFrame::SimpleString("PONG".to_string())
+    );
+}
+
+#[test]
+fn mio_tcp_driver_budget_yielded_writes_do_not_sleep_for_max_wait() {
+    let budget = ConnectionWorkBudget {
+        max_read_bytes_per_turn: 4096,
+        max_commands_per_turn: 32,
+        max_uncontended_commands_per_turn: 32,
+        max_reply_bytes_per_turn: 256 * 1024,
+        max_write_bytes_per_turn: 4096,
+        max_commands_per_tick: 256,
+        max_query_buffer_bytes: 2 * 1024 * 1024,
+        max_output_buffer_bytes: 2 * 1024 * 1024,
+    };
+    let mut mio_driver = MioTcpDriver::bind(
+        "127.0.0.1:0".parse().expect("loopback addr"),
+        Runtime::default_strict(),
+        budget,
+    )
+    .expect("bind MioTcpDriver");
+    let addr = mio_driver.local_addr();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let driver_thr = thread::spawn(move || {
+        let start = Instant::now();
+        while !stop_bg.load(Ordering::Acquire) {
+            let now_ms = 1_000 + start.elapsed().as_millis() as u64;
+            // Deliberately huge max_wait (2 seconds): if write_budget_yielded
+            // failed to force a 0ms poll timeout, a 64 KiB reply at 4 KiB/turn
+            // would stall for 20+ seconds instead of finishing in milliseconds.
+            let _ = mio_driver.poll_once(Duration::from_secs(2), now_ms);
+        }
+        mio_driver.driver().snapshot()
+    });
+
+    let mut idle = RespClient::connect(addr);
+    assert_eq!(
+        idle.cmd(&[b"PING"]),
+        RespFrame::SimpleString("PONG".to_string())
+    );
+
+    let mut client = RespClient::connect(addr);
+    let blob = vec![b'q'; 64 * 1024];
+    assert_eq!(
+        client.cmd(&[b"SET", b"mio:big", &blob]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    let started = Instant::now();
+    assert_eq!(
+        client.cmd(&[b"GET", b"mio:big"]),
+        RespFrame::BulkString(Some(blob))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "MioTcpDriver stalled on budgeted multi-slice write ({:?})",
+        started.elapsed()
+    );
+
+    drop(client);
+    drop(idle);
+    stop.store(true, Ordering::Release);
+    let snap = driver_thr.join().expect("driver join");
+    assert!(
+        snap.aggregate_accounting.yields_write_budget >= 8,
+        "expected >= 8 write-budget yields for 64 KiB reply at 4 KiB cap, got {:?}",
+        snap.aggregate_accounting
+    );
+}
+
+#[test]
+fn debug_reload_preserves_connected_clients_for_client_kill_skipme() {
+    let dir = unique_temp_dir("fr-debug-reload-clients");
+    let port = reserve_port();
+    let log_path = dir.join("frankenredis.log");
+    let log_file = fs::File::create(&log_path).expect("create log");
+    let child = Command::new(bin_path())
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--enable-debug-command",
+            "yes",
+        ])
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .expect("spawn frankenredis");
+    let server = ManagedServer::wait_ready(child.id(), child, port, &log_path);
+
+    let mut main_client = RespClient::connect(server.addr);
+    let mut peer1 = RespClient::connect(server.addr);
+    let mut peer2 = RespClient::connect(server.addr);
+    let mut peer3 = RespClient::connect(server.addr);
+    for c in [&mut main_client, &mut peer1, &mut peer2, &mut peer3] {
+        assert_eq!(
+            c.cmd(&[b"PING"]),
+            RespFrame::SimpleString("PONG".to_string())
+        );
+    }
+    assert_eq!(
+        info_field_u64(&mut main_client, "clients", "connected_clients"),
+        4
+    );
+
+    // Reload dataset in-place while 4 clients remain connected.
+    assert_eq!(
+        main_client.cmd(&[b"SET", b"reload:key", b"hello"]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    assert_eq!(
+        main_client.cmd(&[b"DEBUG", b"RELOAD"]),
+        RespFrame::SimpleString("OK".to_string())
+    );
+    assert_eq!(
+        main_client.cmd(&[b"GET", b"reload:key"]),
+        RespFrame::BulkString(Some(b"hello".to_vec()))
+    );
+
+    // connected_clients must still reflect all 4 live connections and match CLIENT KILL SKIPME YES.
+    let connected = info_field_u64(&mut main_client, "clients", "connected_clients");
+    assert_eq!(connected, 4, "DEBUG RELOAD must not zero connected_clients");
+    let killed = main_client.cmd(&[b"CLIENT", b"KILL", b"SKIPME", b"YES"]);
+    assert_eq!(
+        killed,
+        RespFrame::Integer((connected - 1) as i64),
+        "CLIENT KILL SKIPME YES count must equal connected_clients - 1 after DEBUG RELOAD"
+    );
+}

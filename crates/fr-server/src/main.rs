@@ -754,6 +754,11 @@ struct ClientConnection {
     /// the rare writable-backpressure fallback.
     main_registered: bool,
     main_writable_armed: bool,
+    /// True when `try_flush_bounded` stopped at the per-turn byte cap while the
+    /// socket was still writable (never observing `WouldBlock`), so the event
+    /// loop must drive the next slice immediately on the next tick rather than
+    /// sleeping for an edge-triggered `WRITABLE` notification that will never fire.
+    write_budget_yielded: bool,
     /// True when reads are owned by a persistent io_uring multishot request.
     uring_read_active: bool,
     /// True if the client sent QUIT or must be disconnected.
@@ -1277,6 +1282,7 @@ impl ClientConnection {
             write_pos: 0,
             main_registered: true,
             main_writable_armed: false,
+            write_budget_yielded: false,
             uring_read_active: false,
             closing: false,
             blocked: None,
@@ -1455,19 +1461,24 @@ impl ClientConnection {
     /// drained (or was already empty).
     #[cfg_attr(not(test), allow(dead_code))]
     fn try_flush(&mut self) -> io::Result<bool> {
-        self.try_flush_bounded(usize::MAX)
+        Ok(matches!(
+            self.try_flush_bounded(usize::MAX)?,
+            FlushOutcome::Drained
+        ))
     }
 
     /// Try to flush at most `max_bytes` from the write buffer so a single
     /// connection with a large reply cannot monopolize the event loop under
-    /// multi-client contention. Returns true only if the buffer is fully drained.
-    fn try_flush_bounded(&mut self, max_bytes: usize) -> io::Result<bool> {
-        let mut result = Ok(true);
+    /// multi-client contention. Distinguishes draining the buffer, blocking on
+    /// kernel backpressure (`WouldBlock`), and stopping at `max_bytes` while
+    /// the socket is still writable (`BudgetExhausted`).
+    fn try_flush_bounded(&mut self, max_bytes: usize) -> io::Result<FlushOutcome> {
+        let mut result = Ok(FlushOutcome::Drained);
         let mut flushed = 0usize;
         while self.write_pos < self.write_buf.len() {
             let remaining = max_bytes.saturating_sub(flushed);
             if remaining == 0 {
-                result = Ok(false);
+                result = Ok(FlushOutcome::BudgetExhausted);
                 break;
             }
             let end = self
@@ -1485,7 +1496,7 @@ impl ClientConnection {
                     self.note_replica_output_progress(n);
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                    result = Ok(false);
+                    result = Ok(FlushOutcome::WouldBlock);
                     break;
                 }
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -1500,6 +1511,9 @@ impl ClientConnection {
             self.write_pos = 0;
             if self.write_buf.capacity() > MAX_RETAINED_QUERY_CAPACITY {
                 self.write_buf.shrink_to(16_384);
+            }
+            if result.is_ok() {
+                result = Ok(FlushOutcome::Drained);
             }
         }
         result
@@ -3663,19 +3677,22 @@ fn run_shared_nothing_worker(
         // via SourceFd, so epoll wakes immediately when any CQE arrives. However,
         // if post-submit draining left ready-to-submit writes (e.g. a short write,
         // pipelined reply completed mid-tick, or >ring-capacity batch) with
-        // WRITABLE disarmed, poll with zero timeout so we submit them immediately
-        // instead of sleeping forever in epoll_wait.
+        // WRITABLE disarmed, or if a synchronous bounded write stopped at the
+        // per-turn byte cap without observing WouldBlock, poll with zero timeout
+        // so we resume immediately instead of sleeping forever in epoll_wait.
+        let has_yielded_writes = has_budget_yielded_writes(&clients, &write_tokens);
         #[cfg(feature = "io-uring-writes")]
-        let poll_timeout =
-            (uring.writer.as_ref().is_some_and(|writer| {
+        let poll_timeout = (has_yielded_writes
+            || uring.writer.as_ref().is_some_and(|writer| {
                 has_submittable_uring_writes(&clients, &write_tokens, writer)
-            }) || uring
+            })
+            || uring
                 .receiver
                 .as_mut()
                 .is_some_and(fr_uring::MultishotReceiver::has_pending_cqes))
-            .then_some(Duration::ZERO);
+        .then_some(Duration::ZERO);
         #[cfg(not(feature = "io-uring-writes"))]
-        let poll_timeout = None;
+        let poll_timeout = has_yielded_writes.then_some(Duration::ZERO);
 
         match poll.poll(&mut events, poll_timeout) {
             Ok(()) => {}
@@ -3685,6 +3702,17 @@ fn run_shared_nothing_worker(
                 return;
             }
         }
+
+        let mut drained_yielded_writes = TokenSet::default();
+        drive_budget_yielded_writes(
+            &mut clients,
+            &mut runtime,
+            &mut poll,
+            &mut write_tokens,
+            &mut closing_tokens,
+            None,
+            &mut drained_yielded_writes,
+        );
 
         for event in &events {
             let token = event.token();
@@ -3707,7 +3735,7 @@ fn run_shared_nothing_worker(
                     &mut read_scratch,
                 );
             }
-            if event.is_writable() {
+            if event.is_writable() && !drained_yielded_writes.contains(&token) {
                 handle_writable(
                     token,
                     &mut clients,
@@ -3721,6 +3749,7 @@ fn run_shared_nothing_worker(
             if (event.is_error() || event.is_write_closed())
                 && let Some(connection) = clients.get_mut(&token)
             {
+                connection.write_budget_yielded = false;
                 connection.closing = true;
                 closing_tokens.insert(token);
             }
@@ -7458,13 +7487,16 @@ fn main() -> ExitCode {
         // sinterstore_big -- the identical 512-member intersection with no reply -- ran
         // 0.001. The passes were entirely reply-driven, and this is why.
         //
-        // Edge-triggering is satisfied: `try_flush` always drains to `WouldBlock`, so the
-        // next writable edge is generated when the kernel buffer frees space, and the
-        // writer-pool path issues its own wakeup. Nothing here relies on the spin to make
-        // progress. `tick_plan` feeds only `poll_timeout_ms`; no other field is read.
+        // Edge-triggering is satisfied: socket-blocked writes (`FlushOutcome::WouldBlock`)
+        // wait for a real kernel writable edge (and writer-pool writes issue their own
+        // wakeup), while budget-yielded writes (`FlushOutcome::BudgetExhausted`, which
+        // stopped at the per-turn byte cap without observing `WouldBlock`) are flagged
+        // via `has_yielded_writes` so the next tick immediately drives their next slice
+        // without sleeping for a nonexistent edge. `tick_plan` feeds only
+        // `poll_timeout_ms`; no other field is read.
         // Pass actual immediately-runnable deferred accepts and commands into
-        // `fr-eventloop::plan_tick` (keeping output-waiting `write_tokens` out
-        // of `pending_commands` per zw36c so idle sockets never spin).
+        // `fr-eventloop::plan_tick` (keeping backpressured `write_tokens` out
+        // of `pending_commands` per zw36c so blocked sockets never spin).
         let tick_plan = plan_tick(
             deferred_accept_listeners.len(),
             deferred_tokens.len(),
@@ -7490,6 +7522,7 @@ fn main() -> ExitCode {
             .is_some_and(|writer| has_submittable_uring_writes(&clients, &write_tokens, writer));
         #[cfg(not(feature = "io-uring-writes"))]
         let has_uring_ready_writes = false;
+        let has_yielded_writes = has_budget_yielded_writes(&clients, &write_tokens);
         let cron_interval_ms = (1000u64 / runtime.server_hz().max(1)).max(1);
         let poll_timeout = if tick_plan.poll_timeout_ms == 0
             || has_deferred
@@ -7497,6 +7530,7 @@ fn main() -> ExitCode {
             || has_ready_blocked
             || has_deferred_replication
             || has_uring_ready_writes
+            || has_yielded_writes
             || (runtime.server.shutdown_requested && runtime.server.shutdown_deadline_ms.is_none())
         {
             Some(std::time::Duration::from_millis(0))
@@ -7623,6 +7657,17 @@ fn main() -> ExitCode {
             ts,
             writer_pool.as_ref(),
             &mut sharded_staging,
+        );
+
+        let mut drained_yielded_writes: TokenSet = TokenSet::default();
+        drive_budget_yielded_writes(
+            &mut clients,
+            &mut runtime,
+            &mut poll,
+            &mut write_tokens,
+            &mut closing_tokens,
+            writer_pool.as_ref(),
+            &mut drained_yielded_writes,
         );
 
         let mut drained_accept_listeners: TokenSet = TokenSet::default();
@@ -7771,7 +7816,7 @@ fn main() -> ExitCode {
                             );
                         }
                     }
-                    if event.is_writable() {
+                    if event.is_writable() && !drained_yielded_writes.contains(&conn_handle) {
                         handle_writable(
                             conn_handle,
                             &mut clients,
@@ -7785,6 +7830,7 @@ fn main() -> ExitCode {
                     if (event.is_error() || event.is_write_closed())
                         && let Some(conn) = clients.get_mut(&conn_handle)
                     {
+                        conn.write_budget_yielded = false;
                         conn.write_failed = true;
                         conn.closing = true;
                         closing_tokens.insert(conn_handle);
@@ -43620,6 +43666,7 @@ fn enforce_current_client_memory_limit(
 fn abort_client_output(token: Token, conn: &mut ClientConnection, closing_tokens: &mut TokenSet) {
     conn.closing = true;
     conn.write_failed = true;
+    conn.write_budget_yielded = false;
     closing_tokens.insert(token);
     // Worker clones share the socket; dropping only the main descriptor would
     // leave their writes alive. In-flight buffers stay owned by their worker or
@@ -47756,6 +47803,77 @@ fn enforce_aof_reply_barrier(runtime: &mut Runtime) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushOutcome {
+    Drained,
+    WouldBlock,
+    BudgetExhausted,
+}
+
+fn has_budget_yielded_writes(clients: &ClientMap, write_tokens: &TokenSet) -> bool {
+    write_tokens.iter().any(|token| {
+        clients.get(token).is_some_and(|conn| {
+            conn.write_budget_yielded
+                && !conn.write_failed
+                && !conn.output_in_flight()
+                && conn.has_pending_output()
+        })
+    })
+}
+
+fn drive_budget_yielded_writes(
+    clients: &mut ClientMap,
+    runtime: &mut Runtime,
+    poll: &mut Poll,
+    write_tokens: &mut TokenSet,
+    closing_tokens: &mut TokenSet,
+    writer_pool: Option<&WriterPool>,
+    drained_this_tick: &mut TokenSet,
+) {
+    if write_tokens.is_empty() {
+        return;
+    }
+    let mut yielded: Vec<Token> = write_tokens
+        .iter()
+        .copied()
+        .filter(|token| {
+            clients.get(token).is_some_and(|conn| {
+                conn.write_budget_yielded
+                    && !conn.write_failed
+                    && !conn.output_in_flight()
+                    && conn.has_pending_output()
+            })
+        })
+        .collect();
+    if yielded.is_empty() {
+        return;
+    }
+    yielded.sort_unstable_by_key(|token| token.0);
+    for token in yielded {
+        let Some(conn) = clients.get_mut(&token) else {
+            write_tokens.remove(&token);
+            continue;
+        };
+        if !conn.write_budget_yielded {
+            continue;
+        }
+        conn.write_budget_yielded = false;
+        drained_this_tick.insert(token);
+        drive_client_output(
+            token,
+            conn,
+            OutputDriveContext {
+                runtime,
+                poll,
+                write_tokens,
+                closing_tokens,
+                writer_pool,
+            },
+            true,
+        );
+    }
+}
+
 fn drive_client_output(
     token: Token,
     conn: &mut ClientConnection,
@@ -47791,12 +47909,14 @@ fn drive_client_output_inner(
         abort_client_output(token, conn, ctx.closing_tokens);
     }
     if conn.write_failed {
+        conn.write_budget_yielded = false;
         ctx.write_tokens.remove(&token);
         ensure_main_writable_disarmed(token, conn, ctx.poll);
         return;
     }
 
     if conn.output_in_flight() {
+        conn.write_budget_yielded = false;
         ctx.write_tokens.insert(token);
         sync_client_output_memory(ctx.runtime, conn);
         ensure_main_writable_disarmed(token, conn, ctx.poll);
@@ -47804,6 +47924,7 @@ fn drive_client_output_inner(
     }
 
     if conn.write_buf.is_empty() {
+        conn.write_budget_yielded = false;
         ctx.write_tokens.remove(&token);
         sync_client_output_memory(ctx.runtime, conn);
         ensure_main_writable_disarmed(token, conn, ctx.poll);
@@ -47820,6 +47941,7 @@ fn drive_client_output_inner(
     // restores any unsent prefix before newer replies. WRITABLE stays disarmed
     // because the CQ path drives the retry; a WouldBlock outcome re-arms it.
     if allow_sync_fallback && uring_writes_active() {
+        conn.write_budget_yielded = false;
         ctx.write_tokens.insert(token);
         sync_client_output_memory(ctx.runtime, conn);
         ensure_main_writable_disarmed(token, conn, ctx.poll);
@@ -47842,22 +47964,34 @@ fn drive_client_output_inner(
     // arm WRITABLE: identical bytes, identical per-client ordering (nothing is in
     // flight — `writer_in_flight()` was false above). Gated on `allow_sync_fallback`
     // so callers that must not write synchronously keep the prior behaviour.
+    let mut hit_write_budget = false;
     if allow_sync_fallback {
         let write_limit = ConnectionWorkBudget::default()
             .write_limit_for_clients(ctx.runtime.active_client_count());
         match conn.try_flush_bounded(write_limit) {
-            Ok(true) => {
+            Ok(FlushOutcome::Drained) => {
+                conn.write_budget_yielded = false;
                 ctx.runtime.note_write_event();
                 ctx.write_tokens.remove(&token);
                 sync_client_output_memory(ctx.runtime, conn);
                 ensure_main_writable_disarmed(token, conn, ctx.poll);
                 return;
             }
-            Ok(false) => {
-                // Partial write: `conn.write_buf` now holds the unwritten suffix;
-                // fall through to offload that remainder (writer pool / WRITABLE).
+            Ok(FlushOutcome::WouldBlock) => {
+                conn.write_budget_yielded = false;
+                // Kernel send buffer is full; `conn.write_buf` now holds the
+                // unwritten suffix and EPOLLET will emit a fresh WRITABLE edge
+                // when space frees (or the writer pool drives it below).
+            }
+            Ok(FlushOutcome::BudgetExhausted) => {
+                // Reached the per-turn byte cap while the socket remained
+                // writable (no WouldBlock observed). Without a writer-pool
+                // handoff below, keep the token immediately runnable for the
+                // next tick instead of sleeping for a nonexistent EPOLLET edge.
+                hit_write_budget = true;
             }
             Err(_) => {
+                conn.write_budget_yielded = false;
                 conn.write_failed = true;
                 conn.closing = true;
                 sync_client_output_memory(ctx.runtime, conn);
@@ -47879,6 +48013,7 @@ fn drive_client_output_inner(
         let pending_len = bytes.len().saturating_sub(start);
         match pool.try_enqueue(token, writer_stream, bytes, start) {
             Ok(()) => {
+                conn.write_budget_yielded = false;
                 conn.writer_in_flight_bytes = pending_len;
                 sync_client_output_memory(ctx.runtime, conn);
                 ctx.write_tokens.insert(token);
@@ -47893,9 +48028,16 @@ fn drive_client_output_inner(
         }
     }
 
+    if hit_write_budget || conn.write_budget_yielded {
+        conn.write_budget_yielded = true;
+        ctx.write_tokens.insert(token);
+        sync_client_output_memory(ctx.runtime, conn);
+        return;
+    }
+
     // When `allow_sync_fallback` was true we already attempted one inline
-    // non-blocking `try_flush()` above and only reach here on partial/WouldBlock
-    // output (with no writer-pool handoff taken), so arm WRITABLE directly
+    // non-blocking `try_flush_bounded()` above and only reach here on
+    // WouldBlock (with no writer-pool handoff taken), so arm WRITABLE directly
     // without issuing a redundant back-to-back write syscall.
     arm_main_writable(token, conn, ctx.poll, ctx.write_tokens);
     sync_client_output_memory(ctx.runtime, conn);
@@ -75320,5 +75462,112 @@ $3\r\nGET\r\n$3\r\nu16\r\n$2\r\n16\r\n$3\r\nGET\r\n$2\r\nu8\r\n$2\r\n32\r\n",
             super::announced_pending_bulk_bytes(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"),
             0
         );
+    }
+
+    #[test]
+    fn budget_yielded_writes_drain_without_waiting_on_epollet_edge() {
+        use std::io::Read as _;
+
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut peer = StdTcpStream::connect(addr).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+
+        let mut runtime = Runtime::default_strict();
+        // Register two active clients so `write_limit_for_clients` enforces the
+        // contended 256 KiB per-turn ceiling (matching external Tcl runs).
+        let session = runtime.new_session();
+        runtime.record_client_session(&session);
+        let peer_session = runtime.new_session();
+        runtime.record_client_session(&peer_session);
+        assert!(runtime.active_client_count() >= 2);
+
+        let payload_len = 800 * 1024;
+        let expected: Vec<u8> = (0..payload_len).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut conn =
+            crate::ClientConnection::new(mio::net::TcpStream::from_std(server), session, 0);
+        conn.write_buf.extend_from_slice(&expected);
+
+        let mut poll = mio::Poll::new().unwrap();
+        let token = Token(crate::MAX_LISTENERS + 95);
+        poll.registry()
+            .register(&mut conn.stream, token, mio::Interest::READABLE)
+            .unwrap();
+        let mut write_tokens = crate::TokenSet::default();
+        let mut closing_tokens = crate::TokenSet::default();
+
+        // Reader thread continuously drains loopback so kernel send buffer stays writable
+        // and every bounded flush stops at `BudgetExhausted` rather than `WouldBlock`.
+        let reader = std::thread::spawn(move || {
+            let mut got = vec![0u8; payload_len];
+            peer.read_exact(&mut got).unwrap();
+            got
+        });
+
+        crate::drive_client_output(
+            token,
+            &mut conn,
+            crate::OutputDriveContext {
+                runtime: &mut runtime,
+                poll: &mut poll,
+                write_tokens: &mut write_tokens,
+                closing_tokens: &mut closing_tokens,
+                writer_pool: None,
+            },
+            true,
+        );
+        assert!(
+            conn.has_pending_output(),
+            "800 KiB payload under 256 KiB write budget must leave remainder after turn 1"
+        );
+        assert!(
+            conn.write_budget_yielded,
+            "writable socket hitting byte cap must mark write_budget_yielded instead of waiting on EPOLLET"
+        );
+        assert!(write_tokens.contains(&token));
+
+        let mut clients: crate::ClientMap = [(token, conn)].into_iter().collect();
+        assert!(crate::has_budget_yielded_writes(&clients, &write_tokens));
+
+        let mut turns = 0usize;
+        while clients[&token].has_pending_output() {
+            turns += 1;
+            assert!(turns <= 32, "budgeted writes failed to converge");
+            let mut drained_this_tick = crate::TokenSet::default();
+            if crate::has_budget_yielded_writes(&clients, &write_tokens) {
+                crate::drive_budget_yielded_writes(
+                    &mut clients,
+                    &mut runtime,
+                    &mut poll,
+                    &mut write_tokens,
+                    &mut closing_tokens,
+                    None,
+                    &mut drained_this_tick,
+                );
+            } else {
+                // If kernel send buffer briefly hit WouldBlock on a tight loopback,
+                // wait briefly and pump writable once.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                crate::handle_writable(
+                    token,
+                    &mut clients,
+                    &mut runtime,
+                    &mut write_tokens,
+                    &mut closing_tokens,
+                    &mut poll,
+                    None,
+                );
+            }
+        }
+
+        let conn = &clients[&token];
+        assert!(!conn.write_budget_yielded);
+        assert!(!conn.main_writable_armed);
+        assert!(!write_tokens.contains(&token));
+        assert!(closing_tokens.is_empty());
+        assert_eq!(reader.join().unwrap(), expected);
     }
 }

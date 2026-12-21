@@ -607,6 +607,7 @@ struct DriverConnection<T: TransportEndpoint> {
     blocked: Option<DriverBlockedState>,
     closing: bool,
     write_failed: bool,
+    write_budget_yielded: bool,
     deferred_socket_read: bool,
     output_soft_limit_reached_ms: Option<u64>,
 }
@@ -623,6 +624,7 @@ impl<T: TransportEndpoint> DriverConnection<T> {
     fn abort_output(&mut self) {
         self.closing = true;
         self.write_failed = true;
+        self.write_budget_yielded = false;
         self.write_buf.clear();
         self.write_pos = 0;
         self.transport.shutdown();
@@ -735,6 +737,7 @@ impl<T: TransportEndpoint> HostedServerDriver<T> {
             blocked: None,
             closing: false,
             write_failed: false,
+            write_budget_yielded: false,
             deferred_socket_read: false,
             output_soft_limit_reached_ms: None,
         };
@@ -789,10 +792,11 @@ impl<T: TransportEndpoint> HostedServerDriver<T> {
             || self.runtime.pending_client_unblocks_len() > 0
             || !self.runtime.server.pending_client_kills.is_empty()
             || self.runtime.has_active_bounded_snapshot()
-            || self
-                .connections
-                .values()
-                .any(|c| c.context.is_cancelled() || (c.closing && c.output_drained_or_failed()))
+            || self.connections.values().any(|c| {
+                c.context.is_cancelled()
+                    || (c.closing && c.output_drained_or_failed())
+                    || (c.write_budget_yielded && !c.write_failed && c.pending_output_bytes() > 0)
+            })
     }
 
     /// Exact next timer deadline needed by the external driver, in milliseconds.
@@ -889,9 +893,10 @@ impl<T: TransportEndpoint> HostedServerDriver<T> {
             self.runtime.server.query_buffer_limit
         };
 
-        // Track which connections received an explicit readable notification this turn
-        // so we don't double-read them during deferred-read rotation.
+        // Track which connections received an explicit readable or writable
+        // notification this turn so we don't double-drive them during deferred rotation.
         let mut read_this_step: HashSet<ConnId> = HashSet::new();
+        let mut written_this_step: HashSet<ConnId> = HashSet::new();
 
         for &ev in events {
             if ev.error {
@@ -911,8 +916,26 @@ impl<T: TransportEndpoint> HostedServerDriver<T> {
                 );
             }
             if ev.writable {
+                written_this_step.insert(ev.conn_id);
                 self.flush_one_connection(ev.conn_id, write_cap, now_ms, &mut report);
             }
+        }
+
+        // Continue any connection whose previous flush stopped at `write_cap`
+        // while the transport remained writable (never observing WouldBlock).
+        let yielded_write_ids: Vec<ConnId> = self
+            .connections
+            .iter()
+            .filter(|(id, c)| {
+                !written_this_step.contains(id)
+                    && c.write_budget_yielded
+                    && !c.write_failed
+                    && c.pending_output_bytes() > 0
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for conn_id in yielded_write_ids {
+            self.flush_one_connection(conn_id, write_cap, now_ms, &mut report);
         }
 
         // Fairly rotate previously yielded readable connections (one bounded slice each).
@@ -1184,6 +1207,7 @@ impl<T: TransportEndpoint> HostedServerDriver<T> {
         let mut yielded = false;
 
         if let Some(conn) = self.connections.get_mut(&conn_id) {
+            conn.write_budget_yielded = false;
             if conn.write_failed || conn.pending_output_bytes() == 0 {
                 return;
             }
@@ -1234,7 +1258,8 @@ impl<T: TransportEndpoint> HostedServerDriver<T> {
                 conn.write_buf.drain(..conn.write_pos);
                 conn.write_pos = 0;
             }
-            if yielded {
+            if yielded && conn.pending_output_bytes() > 0 && !failed {
+                conn.write_budget_yielded = true;
                 conn.accounting.yields_write_budget =
                     conn.accounting.yields_write_budget.saturating_add(1);
                 self.aggregate_accounting.yields_write_budget = self
